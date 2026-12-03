@@ -1,0 +1,147 @@
+From 75e853b2c792ec5a91368a7524b9b1f3dbb8b720 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 21:14:01 +0530
+Subject: [PATCH 2/3] ScrollView: the scroll position is the GtkScrolledWindow's vertical adjustment
+
+ATL's ScrollView is a GtkScrolledWindow that scrolls natively, and the Java side never saw its position:
+canScrollVertically was always false (the compute*Scroll* defaults give a range of 0), scrollTo/scrollBy/
+smoothScrollTo/fullScroll did nothing, and getScrollY stayed 0. The D-pad focus could not get past the last
+visible view of a ScrollView (no candidate below the fold, no container it could scroll) and nothing scrolled a
+focused view into view. computeVerticalScrollRange/Extent/Offset now come from the adjustment (upper, page size,
+value), scrollTo sets it (GTK clamps it) and keeps the Java scroll position in step; smoothScrollTo/By, fullScroll,
+pageScroll and getMaxScrollAmount as on Android. The drawing does not move with the Java position (a WrapperWidget
+only offsets views that implement computeScroll).
+---
+ .../android_widget_ScrollView.h               | 16 ++++++
+ .../widgets/android_widget_ScrollView.c       | 20 +++++++
+ src/api-impl/android/widget/ScrollView.java   | 55 +++++++++++++++++++
+ 3 files changed, 91 insertions(+)
+
+diff --git a/src/api-impl-jni/generated_headers/android_widget_ScrollView.h b/src/api-impl-jni/generated_headers/android_widget_ScrollView.h
+index 3a7e6443..5ff9edda 100644
+--- a/src/api-impl-jni/generated_headers/android_widget_ScrollView.h
++++ b/src/api-impl-jni/generated_headers/android_widget_ScrollView.h
+@@ -267,6 +267,22 @@ JNIEXPORT void JNICALL Java_android_widget_ScrollView_native_1addView
+ JNIEXPORT void JNICALL Java_android_widget_ScrollView_native_1removeView
+   (JNIEnv *, jobject, jlong, jlong);
+ 
++/*
++ * Class:     android_widget_ScrollView
++ * Method:    native_getVScroll
++ * Signature: (J[I)V
++ */
++JNIEXPORT void JNICALL Java_android_widget_ScrollView_native_1getVScroll
++  (JNIEnv *, jclass, jlong, jintArray);
++
++/*
++ * Class:     android_widget_ScrollView
++ * Method:    native_setVScroll
++ * Signature: (JI)V
++ */
++JNIEXPORT void JNICALL Java_android_widget_ScrollView_native_1setVScroll
++  (JNIEnv *, jclass, jlong, jint);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/api-impl-jni/widgets/android_widget_ScrollView.c b/src/api-impl-jni/widgets/android_widget_ScrollView.c
+index 78f5eb89..52b67247 100644
+--- a/src/api-impl-jni/widgets/android_widget_ScrollView.c
++++ b/src/api-impl-jni/widgets/android_widget_ScrollView.c
+@@ -28,6 +28,26 @@ JNIEXPORT void JNICALL Java_android_widget_ScrollView_native_1addView(JNIEnv *en
+ 	gtk_viewport_set_child(GTK_VIEWPORT(viewport), child);
+ }
+ 
++/* value, upper, page size of the vertical adjustment (0 0 0 before the window has one) */
++JNIEXPORT void JNICALL Java_android_widget_ScrollView_native_1getVScroll(JNIEnv *env, jclass klass, jlong widget_ptr, jintArray out)
++{
++	GtkAdjustment *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(_PTR(widget_ptr)));
++	jint v[3] = {0, 0, 0};
++	if (a) {
++		v[0] = gtk_adjustment_get_value(a) - gtk_adjustment_get_lower(a);
++		v[1] = gtk_adjustment_get_upper(a) - gtk_adjustment_get_lower(a);
++		v[2] = gtk_adjustment_get_page_size(a);
++	}
++	(*env)->SetIntArrayRegion(env, out, 0, 3, v);
++}
++
++JNIEXPORT void JNICALL Java_android_widget_ScrollView_native_1setVScroll(JNIEnv *env, jclass klass, jlong widget_ptr, jint y)
++{
++	GtkAdjustment *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(_PTR(widget_ptr)));
++	if (a)
++		gtk_adjustment_set_value(a, gtk_adjustment_get_lower(a) + y); /* GTK clamps it to the range */
++}
++
+ JNIEXPORT void JNICALL Java_android_widget_ScrollView_native_1removeView(JNIEnv *env, jobject this, jlong widget_ptr, jlong child_ptr)
+ {
+ 	GtkScrolledWindow *widget = _PTR(widget_ptr);
+diff --git a/src/api-impl/android/widget/ScrollView.java b/src/api-impl/android/widget/ScrollView.java
+index b27526f5..6deedc3c 100644
+--- a/src/api-impl/android/widget/ScrollView.java
++++ b/src/api-impl/android/widget/ScrollView.java
+@@ -49,7 +49,62 @@ public class ScrollView extends FrameLayout {
+ 
+ 	public void setFillViewport(boolean fillViewport) {}
+ 
++	/* ATL's ScrollView scrolls natively (a GtkScrolledWindow); its vertical adjustment is the scroll position. The Java
++	 * side never saw it: canScrollVertically was always false and scrollTo/smoothScrollTo/fullScroll did nothing, so
++	 * the D-pad focus could not get past the last visible view and nothing scrolled the focused one into view. */
++	private static native void native_getVScroll(long widget, int[] out);
++	private static native void native_setVScroll(long widget, int y);
++
++	private int[] vscroll() {
++		int[] v = new int[3];
++		native_getVScroll(widget, v);
++		return v;
++	}
++
++	@Override
++	protected int computeVerticalScrollRange() {
++		int[] v = vscroll();
++		return v[1] > 0 ? v[1] : getHeight();
++	}
++
++	@Override
++	protected int computeVerticalScrollExtent() {
++		int[] v = vscroll();
++		return v[1] > 0 ? v[2] : getHeight();
++	}
++
++	@Override
++	protected int computeVerticalScrollOffset() {
++		return vscroll()[0];
++	}
++
++	@Override
++	public void scrollTo(int x, int y) {
++		native_setVScroll(widget, Math.max(0, y));
++		super.scrollTo(x, vscroll()[0]); /* the Java scroll position follows (getScrollY); it does not move the drawing */
++	}
++
++	public final void smoothScrollTo(int x, int y) {
++		scrollTo(x, y);
++	}
++
++	public final void smoothScrollBy(int dx, int dy) {
++		scrollTo(getScrollX() + dx, vscroll()[0] + dy);
++	}
++
++	public int getMaxScrollAmount() {
++		return (int)(0.5f * getHeight());
++	}
++
+ 	public boolean fullScroll(int direction) {
++		int[] v = vscroll();
++		scrollTo(0, direction == View.FOCUS_UP ? 0 : Math.max(0, v[1] - v[2]));
++		return true;
++	}
++
++	public boolean pageScroll(int direction) {
++		int[] v = vscroll();
++		scrollTo(0, v[0] + (direction == View.FOCUS_UP ? -v[2] : v[2]));
+ 		return true;
+ 	}
+ }
+-- 
+2.43.0
+

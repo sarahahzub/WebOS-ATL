@@ -1,0 +1,173 @@
+From 7e3d2478180d1ff0c61be9c9d714b11171e80dc2 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 16:30:00 +0530
+Subject: [PATCH] capture-phase window key controller offers D-pad keys to DpadFocus before a focused GtkButton eats them
+
+912 ColorNote is key-deaf on 4.0 and 10.3.1: DOWN/OK produce zero DPADKEY
+and zero KeyTrace, while BACK (which no button handler consumes) bubbles
+through the window controller and works, and 353 with gtkfocus=- receives
+every key. ATL renders an Android Button as a plain GtkButton, and the
+focused button consumes Return (native activate) and arrows (GTK focus
+navigation) in bubble phase before the window key controller ever runs, so
+activity_key never runs and DpadFocus never sees the key. The w4 B
+mitigation (gtk_focus_takes_arrows + dpad_later) only helps once
+activity_key runs, so this class was unreachable by it.
+
+Install a capture-phase twin of the window key controller. It runs before
+any child widget and, only when the focused widget is one of the eating
+kinds (Button/ScrolledWindow/Viewport, i.e. !gtk_focus_takes_arrows) and
+the key maps to a D-pad key (19-23, 66), offers it to activity_key first.
+Every other widget (WrapperWidget with its own key controller, GtkText,
+WebKit) and every other key keep the bubble path exactly as before.
+A 50 ms memo stops the bubble controller offering the same key to the
+Android side a second time when capture offered it but it went unconsumed.
+The file chooser is exempt: while it is open the bubble handler forwards
+keys to filechooser_key, and capture must not steal them.
+
+v2: regenerated against the build tree (pinned 07c34aba + oracle32 +
+webosatl + after + patchset series); v1 was generated against w5-base,
+whose file lacks the file-chooser early-return lines, so it did not apply.
+
+v3: a confirm key (DPAD_CENTER 23 / ENTER 66) is offered to activity_key
+AND let through to GTK (capture returns FALSE), so a focused GtkButton can
+still activate. v2 swallowed press and release, and DpadFocus then clicked
+912's Android-focused inner view (sm.S2.a, no onClick) instead of the
+button, so OK never navigated while the old runtime did (button eats the
+press, activates on release) -- the independent verifier proved the v2
+mechanism (OK a0+a1 delivered) but the effect regressed (912-1031-vfix-
+verify.md). Arrows still return activity_key's result: GTK must not see
+them, or it moves its own focus invisibly between buttons and the
+next OK hits the wrong button. The memo is now recorded for every offered
+key, since confirm keys reach the bubble controller.
+---
+ src/api-impl-jni/app/android_app_Activity.c | 94 +++++++++++++++++++++
+ 1 file changed, 94 insertions(+)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index f5d06ef9..f8af6af2 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -990,11 +990,16 @@ gboolean atl_activity_dispatch_touch(JNIEnv *env, jobject motion_event)
+ 	return ret;
+ }
+ 
++/* defined below, before activity_install_key_controller */
++static gboolean capture_offered(guint keyval, guint keycode, int action);
++
+ static gboolean on_window_key_pressed(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
+ {
+ 	if (atl_filechooser_dialog)
+ 		return filechooser_key(c, keyval, keycode, 0 /* ACTION_DOWN */);
+ 	atl_key_window = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
++	if (capture_offered(keyval, keycode, 0 /* ACTION_DOWN */))
++		return FALSE; /* capture already offered this key to the Android side */
+ 	return activity_key(keyval, keycode, state, 0 /* ACTION_DOWN */);
+ }
+ 
+@@ -1003,9 +1008,92 @@ static gboolean on_window_key_released(GtkEventControllerKey *c, guint keyval, g
+ 	if (atl_filechooser_dialog)
+ 		return filechooser_key(c, keyval, keycode, 1 /* ACTION_UP */);
+ 	atl_key_window = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
++	if (capture_offered(keyval, keycode, 1 /* ACTION_UP */))
++		return FALSE; /* capture already offered this key to the Android side */
+ 	return activity_key(keyval, keycode, state, 1 /* ACTION_UP */);
+ }
+ 
++/* a D-pad key the capture phase already offered to the
++ * Android side must not be offered a second time by the bubble controller
++ * (same keyval/keycode/action within 50 ms: the bubble handler for the same
++ * event runs microseconds after capture; a real repeat press is >100 ms away).
++ * v3: the offer is recorded whether activity_key consumed the key or not,
++ * because confirm keys are let through to GTK (return FALSE below) and the
++ * bubble controller will run for them. */
++static guint capture_offered_keyval, capture_offered_keycode;
++static int capture_offered_action = -1;
++static gint64 capture_offered_at;
++
++static gboolean capture_offered(guint keyval, guint keycode, int action)
++{
++	if (capture_offered_action != action || capture_offered_keyval != keyval
++	    || capture_offered_keycode != keycode)
++		return FALSE;
++	if (g_get_monotonic_time() - capture_offered_at > 50 * 1000)
++		return FALSE;
++	capture_offered_action = -1;
++	return TRUE;
++}
++
++/* the window key controller is bubble phase, so a GTK
++ * focus on a plain GtkButton (ATL's Button/ImageButton), GtkScrolledWindow
++ * (ScrollView) or GtkViewport eats arrows/Return before it ever runs: 912
++ * ColorNote shows zero DPADKEY/KeyTrace for DOWN/OK on 4.0 and 10.3.1, while
++ * BACK (no button handler) bubbles through and works, and 353 with
++ * gtkfocus=- receives every key. Capture runs before any child widget, so
++ * offer D-pad keys to activity_key first when such a widget has focus.
++ * Every other widget (a WrapperWidget with its own key controller, GtkText,
++ * WebKit) and every other key keep the bubble path exactly as before.
++ * The file chooser is exempt: while it is open the bubble handler forwards
++ * keys to filechooser_key, and capture must not steal them.
++ * v3: a confirm key (DPAD_CENTER/ENTER) is offered AND let through (return
++ * FALSE), so the focused GtkButton still sees it and can activate. v2
++ * swallowed press and release, and DpadFocus then clicked the Android-
++ * focused inner view (912's sm.S2.a, no onClick) instead of the button, so
++ * OK never navigated while the old runtime (button eats the press, activates
++ * on the release) did. Arrows still return activity_key's result: GTK must
++ * not see them, or it moves its own focus invisibly between buttons while
++ * the Android focus stays put and the next OK hits the wrong button.
++ * Residual risk: if the Android-focused view itself has an onClick, the
++ * DpadFocus click and the GTK activation can both fire; for 912 the inner
++ * view has no onClick, so the DpadFocus half is a no-op. */
++static gboolean on_window_key_capture(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, int action)
++{
++	if (atl_filechooser_dialog)
++		return FALSE;
++	GtkWidget *w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
++	GtkWidget *gf = w ? gtk_root_get_focus(GTK_ROOT(w)) : NULL;
++	if (!gf || gf == w || gtk_focus_takes_arrows(gf))
++		return FALSE;
++	int code = atl_map_key_code(keyval, keycode);
++	if (!((code >= 19 && code <= 23) || code == 66 /* KEYCODE_ENTER */))
++		return FALSE;
++	atl_key_window = w;
++	gboolean ret = activity_key(keyval, keycode, state, action);
++	/* zz95142 v3: record the offer whether activity_key consumed the key or
++	 * not. Capture no longer always stops propagation (confirm keys return
++	 * FALSE below), so the bubble controller will run for them and must not
++	 * offer the same key to the Android side a second time. */
++	capture_offered_keyval = keyval;
++	capture_offered_keycode = keycode;
++	capture_offered_action = action;
++	capture_offered_at = g_get_monotonic_time();
++	if (code == 23 /* KEYCODE_DPAD_CENTER */ || code == 66 /* KEYCODE_ENTER */)
++		return FALSE; /* zz95142 v3: let a confirm key reach GTK too, so a
++		 * focused GtkButton can activate on it (see comment above). */
++	return ret;
++}
++
++static gboolean on_window_key_pressed_capture(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
++{
++	return on_window_key_capture(c, keyval, keycode, state, 0 /* ACTION_DOWN */);
++}
++
++static gboolean on_window_key_released_capture(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
++{
++	return on_window_key_capture(c, keyval, keycode, state, 1 /* ACTION_UP */);
++}
++
+ void activity_install_key_controller(GtkWindow *w)
+ {
+ 	GtkEventController *controller = gtk_event_controller_key_new();
+@@ -1013,4 +1101,10 @@ void activity_install_key_controller(GtkWindow *w)
+ 	g_signal_connect(controller, "key-pressed", G_CALLBACK(on_window_key_pressed), NULL);
+ 	g_signal_connect(controller, "key-released", G_CALLBACK(on_window_key_released), NULL);
+ 	gtk_widget_add_controller(GTK_WIDGET(w), controller);
++	/* capture-phase twin of the above; see on_window_key_capture */
++	GtkEventController *capture = gtk_event_controller_key_new();
++	gtk_event_controller_set_propagation_phase(capture, GTK_PHASE_CAPTURE);
++	g_signal_connect(capture, "key-pressed", G_CALLBACK(on_window_key_pressed_capture), NULL);
++	g_signal_connect(capture, "key-released", G_CALLBACK(on_window_key_released_capture), NULL);
++	gtk_widget_add_controller(GTK_WIDGET(w), capture);
+ }
+-- 
+2.43.0
+

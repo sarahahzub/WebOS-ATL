@@ -1,0 +1,571 @@
+From 3575636e9cc3ef9afc9ec56c83edba93f2744352 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 21:36:27 +0530
+Subject: [PATCH] in-ATL TV provider android.media.tv (channels + preview programs) (AppLauncher)
+
+---
+ .../android/atl/ATLTVContentProvider.java     | 531 ++++++++++++++++++
+ .../android/content/ContentProvider.java      |   2 +
+ 2 files changed, 533 insertions(+)
+ create mode 100644 src/api-impl/android/atl/ATLTVContentProvider.java
+
+diff --git a/src/api-impl/android/atl/ATLTVContentProvider.java b/src/api-impl/android/atl/ATLTVContentProvider.java
+new file mode 100644
+index 00000000..3840855b
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLTVContentProvider.java
+@@ -0,0 +1,531 @@
++package android.atl;
++
++import android.content.ContentProvider;
++import android.content.ContentUris;
++import android.content.ContentValues;
++import android.database.Cursor;
++import android.database.MatrixCursor;
++import android.net.Uri;
++import android.os.ParcelFileDescriptor;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileNotFoundException;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.ObjectInputStream;
++import java.io.ObjectOutputStream;
++import java.io.Serializable;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * minimal in-ATL TV provider for authority
++ * "android.media.tv" (precedent: ATLMediaContentProvider registered as "media"
++ * in ContentProvider.createContentProviders()).
++ *
++ * The app's createAppsChannel() calls ContentResolver.insert(
++ * TvContract.Channels.CONTENT_URI, values); with no provider registered that
++ * returned null, so the channel could never be created ("can't create
++ * channel") and the channel id was never persisted. This provider stores
++ * channels, programs, preview/watch-next/recorded programs and channel logos
++ * so insert() returns a real content://android.media.tv/.../&lt;id&gt; URI,
++ * query() returns a (possibly empty, never null) MatrixCursor, and
++ * openFile() serves channel logos.
++ *
++ * Persistence: ATLMediaContentProvider keeps its state in memory only, which
++ * is NOT enough here -- the app persists the channel id in SharedPreferences
++ * and will not re-create the channel after a restart, so an in-memory store
++ * would leave a dangling id. Rows are therefore serialized to
++ * getFilesDir()/tv_provider.dat (atomic write via a .tmp file + rename) on
++ * every insert/update/delete, and reloaded on first use. If the store file
++ * is missing or corrupt the provider starts empty (the app then re-creates
++ * its channel) instead of crashing; if no app context/files dir is
++ * available it degrades to an in-memory store for the session.
++ */
++public class ATLTVContentProvider extends ContentProvider {
++
++	private static final String AUTHORITY = "android.media.tv";
++	private static final String STORE_FILE = "tv_provider.dat";
++	private static final String LOGO_DIR = "tv_logos";
++
++	private static final String TABLE_CHANNEL = "channel";
++	private static final String TABLE_PROGRAM = "program";
++	private static final String TABLE_PREVIEW_PROGRAM = "preview_program";
++	private static final String TABLE_WATCH_NEXT_PROGRAM = "watch_next_program";
++	private static final String TABLE_RECORDED_PROGRAM = "recorded_program";
++	private static final String TABLE_WATCHED_PROGRAM = "watched_program";
++
++	private static final String[] CHANNEL_COLUMNS = {
++		"_id", "package_name", "input_id", "type", "display_number", "display_name",
++		"description", "video_format", "browsable", "searchable", "locked",
++		"app_link_intent_uri", "app_link_text", "app_link_color", "app_link_icon_uri",
++		"internal_provider_id", "internal_provider_data", "version_number"
++	};
++
++	private static final String[] PROGRAM_COLUMNS = {
++		"_id", "package_name", "channel_id", "title", "episode_title", "season_number",
++		"episode_number", "season_title", "series_id", "short_description",
++		"long_description", "poster_art_uri", "thumbnail_uri", "audio_language",
++		"canonical_genre", "content_rating", "start_time_utc_millis",
++		"end_time_utc_millis", "video_width", "video_height", "internal_provider_id",
++		"version_number", "intent_uri", "browsable", "searchable", "live", "transient",
++		"recording_prohibited", "weight", "last_engagement_time_utc_millis",
++		"last_playback_position_millis", "duration_millis", "watch_next_type",
++		"recording_duration_millis", "internal_provider_flag1"
++	};
++
++	/** One table's rows + id counter; serialized as a whole to the store file. */
++	private static class TableState implements Serializable {
++		private static final long serialVersionUID = 1L;
++		LinkedHashMap<Long, HashMap<String, Object>> rows = new LinkedHashMap<>();
++		long nextId = 1;
++	}
++
++	private HashMap<String, TableState> mStore;
++	private boolean mLoaded;
++	private boolean mStoreFailed; // logged once; keep serving from memory
++
++	private synchronized void ensureLoaded() {
++		if (mLoaded)
++			return;
++		mLoaded = true;
++		mStore = new HashMap<>();
++		File storeFile = storeFile();
++		if (storeFile == null || !storeFile.exists())
++			return;
++		ObjectInputStream in = null;
++		try {
++			in = new ObjectInputStream(new FileInputStream(storeFile));
++			Object loaded = in.readObject();
++			if (loaded instanceof HashMap) {
++				@SuppressWarnings("unchecked")
++				HashMap<String, TableState> cast = (HashMap<String, TableState>) loaded;
++				mStore = cast;
++			}
++		} catch (Exception e) {
++			// Corrupt/old store: start empty so the app re-creates its channel.
++			System.out.println("ATLTVContentProvider: ignoring unreadable store " + storeFile + ": " + e);
++			mStore = new HashMap<>();
++		} finally {
++			if (in != null) {
++				try {
++					in.close();
++				} catch (IOException ignored) {
++				}
++			}
++		}
++	}
++
++	/** The store file, or null when no app files dir is available (memory-only). */
++	private File storeFile() {
++		try {
++			if (getContext() == null || getContext().getFilesDir() == null)
++				return null;
++			return new File(getContext().getFilesDir(), STORE_FILE);
++		} catch (Exception e) {
++			if (!mStoreFailed) {
++				mStoreFailed = true;
++				System.out.println("ATLTVContentProvider: no files dir, in-memory only: " + e);
++			}
++			return null;
++		}
++	}
++
++	private synchronized void persist() {
++		File storeFile = storeFile();
++		if (storeFile == null)
++			return;
++		File tmp = new File(storeFile.getParentFile(), STORE_FILE + ".tmp");
++		ObjectOutputStream out = null;
++		try {
++			out = new ObjectOutputStream(new FileOutputStream(tmp));
++			out.writeObject(mStore);
++			out.flush();
++			out.close();
++			out = null;
++			if (!tmp.renameTo(storeFile)) {
++				// renameTo can fail across filesystems; same dir so fall back to copy
++				FileInputStream in = new FileInputStream(tmp);
++				FileOutputStream copy = new FileOutputStream(storeFile);
++				byte[] buf = new byte[8192];
++				int n;
++				while ((n = in.read(buf)) != -1)
++					copy.write(buf, 0, n);
++				copy.close();
++				in.close();
++				tmp.delete();
++			}
++		} catch (Exception e) {
++			System.out.println("ATLTVContentProvider: failed to persist store: " + e);
++		} finally {
++			if (out != null) {
++				try {
++					out.close();
++				} catch (IOException ignored) {
++				}
++			}
++			tmp.delete();
++		}
++	}
++
++	private TableState table(String name) {
++		TableState state = mStore.get(name);
++		if (state == null) {
++			state = new TableState();
++			mStore.put(name, state);
++		}
++		return state;
++	}
++
++	private static boolean isTable(String segment) {
++		return TABLE_CHANNEL.equals(segment) || TABLE_PROGRAM.equals(segment)
++			|| TABLE_PREVIEW_PROGRAM.equals(segment) || TABLE_WATCH_NEXT_PROGRAM.equals(segment)
++			|| TABLE_RECORDED_PROGRAM.equals(segment) || TABLE_WATCHED_PROGRAM.equals(segment);
++	}
++
++	/** Numeric id in segments[1], or -1 when the URI has no id segment. */
++	private static long uriId(Uri uri) {
++		List<String> segments = uri.getPathSegments();
++		if (segments.size() < 2)
++			return -1;
++		try {
++			return Long.parseLong(segments.get(1));
++		} catch (NumberFormatException e) {
++			return -1;
++		}
++	}
++
++	private static boolean isLogoUri(Uri uri) {
++		List<String> segments = uri.getPathSegments();
++		return segments.size() == 3 && TABLE_CHANNEL.equals(segments.get(0)) && "logo".equals(segments.get(2));
++	}
++
++	private static String tableOf(Uri uri) {
++		List<String> segments = uri.getPathSegments();
++		if (segments.isEmpty())
++			return null;
++		String first = segments.get(0);
++		return isTable(first) ? first : null;
++	}
++
++	@Override
++	public boolean onCreate() {
++		ensureLoaded();
++		return true;
++	}
++
++	@Override
++	public synchronized Uri insert(Uri uri, ContentValues values) {
++		ensureLoaded();
++		String tableName = tableOf(uri);
++		if (tableName == null || isLogoUri(uri))
++			return null;
++		TableState state = table(tableName);
++		long id = state.nextId++;
++		HashMap<String, Object> row = new HashMap<>();
++		if (values != null) {
++			for (Map.Entry<String, Object> entry : values.valueSet())
++				row.put(entry.getKey(), entry.getValue());
++		}
++		row.put("_id", id);
++		state.rows.put(id, row);
++		persist();
++		return ContentUris.withAppendedId(Uri.parse("content://" + AUTHORITY + "/" + tableName), id);
++	}
++
++	@Override
++	public synchronized Cursor query(Uri uri, String[] projection, String selection,
++			String[] selectionArgs, String sortOrder) {
++		ensureLoaded();
++		String tableName = tableOf(uri);
++		if (tableName == null || isLogoUri(uri)) {
++			// Unknown table / logo: an empty cursor, never null.
++			return new MatrixCursor(projection != null ? projection : new String[] {"_id"});
++		}
++		TableState state = mStore.get(tableName);
++		long id = uriId(uri);
++		String channelParam = uri.getQueryParameter("channel");
++		String inputParam = uri.getQueryParameter("input");
++		String browsableOnly = uri.getQueryParameter("browsable_only");
++		String startTime = uri.getQueryParameter("start_time");
++		String endTime = uri.getQueryParameter("end_time");
++
++		String[] columns = projection;
++		if (columns == null) {
++			ArrayList<String> cols = new ArrayList<>();
++			String[] base = TABLE_CHANNEL.equals(tableName) ? CHANNEL_COLUMNS : PROGRAM_COLUMNS;
++			for (String col : base)
++				cols.add(col);
++			// Also expose any extra keys the app stored that we do not know by name.
++			if (state != null) {
++				for (HashMap<String, Object> row : state.rows.values()) {
++					for (String key : row.keySet()) {
++						if (!cols.contains(key))
++							cols.add(key);
++					}
++				}
++			}
++			columns = cols.toArray(new String[0]);
++		}
++		MatrixCursor cursor = new MatrixCursor(columns);
++		if (state == null)
++			return cursor;
++		for (Map.Entry<Long, HashMap<String, Object>> entry : state.rows.entrySet()) {
++			long rowId = entry.getKey();
++			HashMap<String, Object> row = entry.getValue();
++			if (id != -1 && rowId != id)
++				continue;
++			if (channelParam != null && !matchesValue(row.get("channel_id"), channelParam))
++				continue;
++			if (inputParam != null && !matchesValue(row.get("input_id"), inputParam))
++				continue;
++			if ("true".equals(browsableOnly) && !isBrowsable(row))
++				continue;
++			if (startTime != null && !overlapsStart(row, startTime))
++				continue;
++			if (endTime != null && !overlapsEnd(row, endTime))
++				continue;
++			if (!matchesSelection(row, rowId, selection, selectionArgs))
++				continue;
++			Object[] out = new Object[columns.length];
++			for (int i = 0; i < columns.length; i++) {
++				if ("_id".equals(columns[i]))
++					out[i] = rowId;
++				else
++					out[i] = row.get(columns[i]);
++			}
++			cursor.addRow(out);
++		}
++		return cursor;
++	}
++
++	@Override
++	public synchronized int delete(Uri uri, String selection, String[] selectionArgs) {
++		ensureLoaded();
++		String tableName = tableOf(uri);
++		if (tableName == null || isLogoUri(uri))
++			return 0;
++		TableState state = mStore.get(tableName);
++		if (state == null)
++			return 0;
++		long id = uriId(uri);
++		String channelParam = uri.getQueryParameter("channel");
++		ArrayList<Long> doomed = new ArrayList<>();
++		for (Map.Entry<Long, HashMap<String, Object>> entry : state.rows.entrySet()) {
++			long rowId = entry.getKey();
++			if (id != -1 && rowId != id)
++				continue;
++			if (channelParam != null && !matchesValue(entry.getValue().get("channel_id"), channelParam))
++				continue;
++			if (!matchesSelection(entry.getValue(), rowId, selection, selectionArgs))
++				continue;
++			doomed.add(rowId);
++		}
++		for (Long rowId : doomed) {
++			state.rows.remove(rowId);
++			if (TABLE_CHANNEL.equals(tableName))
++				logoFile(rowId).delete();
++		}
++		if (!doomed.isEmpty())
++			persist();
++		return doomed.size();
++	}
++
++	@Override
++	public synchronized int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
++		ensureLoaded();
++		String tableName = tableOf(uri);
++		if (tableName == null || isLogoUri(uri))
++			return 0;
++		TableState state = mStore.get(tableName);
++		if (state == null || values == null)
++			return 0;
++		long id = uriId(uri);
++		String channelParam = uri.getQueryParameter("channel");
++		int count = 0;
++		for (Map.Entry<Long, HashMap<String, Object>> entry : state.rows.entrySet()) {
++			long rowId = entry.getKey();
++			if (id != -1 && rowId != id)
++				continue;
++			if (channelParam != null && !matchesValue(entry.getValue().get("channel_id"), channelParam))
++				continue;
++			if (!matchesSelection(entry.getValue(), rowId, selection, selectionArgs))
++				continue;
++			for (Map.Entry<String, Object> change : values.valueSet())
++				entry.getValue().put(change.getKey(), change.getValue());
++			count++;
++		}
++		if (count > 0)
++			persist();
++		return count;
++	}
++
++	@Override
++	public String getType(Uri uri) {
++		String tableName = tableOf(uri);
++		if (tableName == null || isLogoUri(uri))
++			return null;
++		boolean item = uriId(uri) != -1;
++		String suffix = TABLE_CHANNEL.equals(tableName) ? "channel" : tableName;
++		return "vnd.android.cursor." + (item ? "item/" : "dir/") + suffix;
++	}
++
++	@Override
++	public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
++		ensureLoaded();
++		if (!isLogoUri(uri))
++			throw new FileNotFoundException("no file for " + uri);
++		long id = uriId(uri);
++		if (id == -1)
++			throw new FileNotFoundException("no channel id in " + uri);
++		File logo = logoFile(id);
++		if (logo.getParentFile() != null)
++			logo.getParentFile().mkdirs();
++		return ParcelFileDescriptor.open(logo, ParcelFileDescriptor.parseMode(mode));
++	}
++
++	private File logoFile(long channelId) {
++		File dir = null;
++		try {
++			if (getContext() != null && getContext().getFilesDir() != null)
++				dir = new File(getContext().getFilesDir(), LOGO_DIR);
++		} catch (Exception e) {
++			dir = null;
++		}
++		if (dir == null)
++			dir = new File(System.getProperty("java.io.tmpdir", "/tmp"), LOGO_DIR);
++		return new File(dir, "logo_" + channelId);
++	}
++
++	/** AOSP default: a channel with no browsable flag stored counts as browsable. */
++	private static boolean isBrowsable(HashMap<String, Object> row) {
++		Object value = row.get("browsable");
++		if (value == null)
++			return true;
++		if (value instanceof Boolean)
++			return (Boolean) value;
++		if (value instanceof Number)
++			return ((Number) value).longValue() != 0;
++		String s = String.valueOf(value);
++		return !"0".equals(s) && !"false".equalsIgnoreCase(s);
++	}
++
++	/** Program overlaps [startTime, ...): keep rows whose end is unknown or >= start. */
++	private static boolean overlapsStart(HashMap<String, Object> row, String startTime) {
++		Object end = row.get("end_time_utc_millis");
++		if (end == null)
++			return true;
++		try {
++			return toLong(end) >= Long.parseLong(startTime);
++		} catch (NumberFormatException e) {
++			return true;
++		}
++	}
++
++	/** Program overlaps [..., endTime): keep rows whose start is unknown or <= end. */
++	private static boolean overlapsEnd(HashMap<String, Object> row, String endTime) {
++		Object start = row.get("start_time_utc_millis");
++		if (start == null)
++			return true;
++		try {
++			return toLong(start) <= Long.parseLong(endTime);
++		} catch (NumberFormatException e) {
++			return true;
++		}
++	}
++
++	private static long toLong(Object value) {
++		if (value instanceof Number)
++			return ((Number) value).longValue();
++		return Long.parseLong(String.valueOf(value));
++	}
++
++	private static boolean matchesValue(Object rowValue, String arg) {
++		if (rowValue == null || arg == null)
++			return rowValue == null && arg == null;
++		if (rowValue instanceof Boolean) {
++			boolean wanted = "1".equals(arg) || "true".equalsIgnoreCase(arg);
++			return (Boolean) rowValue == wanted;
++		}
++		if (rowValue instanceof Number && arg.length() > 0) {
++			try {
++				return ((Number) rowValue).longValue() == Long.parseLong(arg)
++					|| String.valueOf(rowValue).equals(arg);
++			} catch (NumberFormatException e) {
++				return String.valueOf(rowValue).equals(arg);
++			}
++		}
++		return String.valueOf(rowValue).equals(arg);
++	}
++
++	/**
++	 * Small selection matcher for the forms apps use against this provider:
++	 * "col = ?", "col = 'lit'", "col = lit", "col != ?" / "col &lt;&gt; ?", "col IS NULL",
++	 * "col IS NOT NULL", joined by AND. Unknown clauses do not match (fail closed
++	 * only for that clause: an unparsable clause is ignored so a query still returns
++	 * rows rather than failing the app).
++	 */
++	private static boolean matchesSelection(HashMap<String, Object> row, long rowId,
++			String selection, String[] selectionArgs) {
++		if (selection == null || selection.trim().isEmpty())
++			return true;
++		int argIndex = 0;
++		String[] clauses = selection.split("(?i)\\s+AND\\s+");
++		for (String clause : clauses) {
++			clause = clause.trim();
++			if (clause.isEmpty())
++				continue;
++			String upper = clause.toUpperCase();
++			if (upper.endsWith("IS NULL")) {
++				String col = clause.substring(0, clause.length() - "IS NULL".length()).trim();
++				if (valueOf(row, rowId, col) != null)
++					return false;
++				continue;
++			}
++			if (upper.endsWith("IS NOT NULL")) {
++				String col = clause.substring(0, clause.length() - "IS NOT NULL".length()).trim();
++				if (valueOf(row, rowId, col) == null)
++					return false;
++				continue;
++			}
++			String op = null;
++			int opAt = -1;
++			for (String candidate : new String[] {"!=", "<>", "="}) {
++				opAt = clause.indexOf(candidate);
++				if (opAt != -1) {
++					op = candidate;
++					break;
++				}
++			}
++			if (op == null)
++				continue; // unparsable clause: ignore it
++			String col = clause.substring(0, opAt).trim();
++			String rhs = clause.substring(opAt + op.length()).trim();
++			String arg;
++			if ("?".equals(rhs)) {
++				if (selectionArgs == null || argIndex >= selectionArgs.length)
++					return false;
++				arg = selectionArgs[argIndex++];
++			} else if (rhs.length() >= 2 && rhs.startsWith("'") && rhs.endsWith("'")) {
++				arg = rhs.substring(1, rhs.length() - 1);
++			} else {
++				arg = rhs;
++			}
++			boolean equal = matchesValue(valueOf(row, rowId, col), arg);
++			if ("=".equals(op) && !equal)
++				return false;
++			if (!"=".equals(op) && equal)
++				return false;
++		}
++		return true;
++	}
++
++	private static Object valueOf(HashMap<String, Object> row, long rowId, String column) {
++		if ("_id".equals(column))
++			return rowId;
++		return row.get(column);
++	}
++}
+diff --git a/src/api-impl/android/content/ContentProvider.java b/src/api-impl/android/content/ContentProvider.java
+index e58ed795..4f564342 100644
+--- a/src/api-impl/android/content/ContentProvider.java
++++ b/src/api-impl/android/content/ContentProvider.java
+@@ -3,6 +3,7 @@ package android.content;
+ import android.atl.ATLLoadedApp;
+ import android.atl.ATLMediaContentProvider;
+ import android.atl.ATLProvider;
++import android.atl.ATLTVContentProvider;
+ import android.content.pm.PackageParser;
+ import android.content.pm.ProviderInfo;
+ import android.content.res.AssetFileDescriptor;
+@@ -21,6 +22,7 @@ public abstract class ContentProvider {
+ 
+ 	static void createContentProviders() {
+ 		atl_providers.put("media", new ATLProvider(new ATLMediaContentProvider()));
++		atl_providers.put("android.media.tv", new ATLProvider(new ATLTVContentProvider()));
+ 		ATLLoadedApp primary = ATLLoadedApp.getPrimaryApplication();
+ 		/* Android installs providers by android:initOrder, highest first (stable for equal values, manifest order).
+ 		 * The HashMap below lost every order, so e.g. ReactNativeFirebase*InitProvider or a coroutine started by
+-- 
+2.43.0
+

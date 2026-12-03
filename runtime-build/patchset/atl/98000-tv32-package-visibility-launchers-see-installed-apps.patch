@@ -1,0 +1,419 @@
+diff --git a/src/api-impl/android/atl/ATLLoadedAppManager.java b/src/api-impl/android/atl/ATLLoadedAppManager.java
+index 28b05be9..38ade5dc 100644
+--- a/src/api-impl/android/atl/ATLLoadedAppManager.java
++++ b/src/api-impl/android/atl/ATLLoadedAppManager.java
+@@ -6,7 +6,9 @@ import android.util.DisplayMetrics;
+ import android.util.Slog;
+ import java.io.File;
+ import java.io.IOException;
++import java.util.ArrayList;
+ import java.util.Arrays;
++import java.util.List;
+ import java.util.HashMap;
+ import java.util.HashSet;
+ 
+@@ -73,6 +75,13 @@ public final class ATLLoadedAppManager {
+ 			// No right to view this package.
+ 			return null;
+ 		}
++		return loadPackageUnchecked(packageName);
++	}
++
++	/* the same load, without the visibility gate. Used only by
++	 * the enumeration path (getInstalledPackages), which lists what the caller may
++	 * see and filters visibility itself. */
++	private static PackageParser.Package loadPackageUnchecked(String packageName) {
+ 		PackageParser.Package pkg;
+ 		synchronized (load_lock) {
+ 			ATLLoadedApp app = loaded_apps.get(packageName);
+@@ -83,8 +92,8 @@ public final class ATLLoadedAppManager {
+ 			if (pkg != null) {
+ 				return pkg;
+ 			}
+-			File installed_apk_location = new File(ATLPaths.installed_apks_dir, packageName + ".apk");
+-			if (!installed_apk_location.isFile()) {
++			File installed_apk_location = findInstalledApk(packageName);
++			if (installed_apk_location == null) {
+ 				if (ATLLoadedApp.play_services.contains(packageName)) {
+ 					return loadGStub(packageName).pkg;
+ 				}
+@@ -118,9 +127,9 @@ public final class ATLLoadedAppManager {
+ 				return app;
+ 			}
+ 			Slog.i(TAG, "Attempting to load " + packageName + " into " + ATLLoadedApp.getPrimaryApplication().pkg.packageName);
+-			File installed_apk_location = new File(ATLPaths.installed_apks_dir, packageName + ".apk");
++			File installed_apk_location = findInstalledApk(packageName);
+ 			File installed_lib_location = new File(ATLPaths.app_data_dir_base, packageName + "_/lib");
+-			if (!installed_apk_location.isFile()) {
++			if (installed_apk_location == null) {
+ 				if (ATLLoadedApp.play_services.contains(packageName)) {
+ 					return loadGStub(packageName);
+ 				}
+@@ -144,8 +153,163 @@ public final class ATLLoadedAppManager {
+ 		return app;
+ 	}
+ 
++	/* Android 11 package visibility. Before this, an app could
++	 * only see itself and the fake Play-services packages, so launchers (CouchyTV 833,
++	 * at4k ) enumerated zero apps: their queryIntentActivities(MAIN + LAUNCHER)
++	 * and getInstalledApplications() calls returned only the launcher itself. AOSP
++	 * makes a package visible when the caller holds QUERY_ALL_PACKAGES, targets below
++	 * API 30 (visibility predates Android 11), declares the package in <queries>, or
++	 * declares a <queries> intent the target's activities match. */
+ 	private static boolean isPackageVisible(String sourcePackageName, String targetPackageName) {
+-		return always_visible_packages.contains(targetPackageName) || always_allow_query_all_packages.contains(sourcePackageName);
++		if (always_visible_packages.contains(targetPackageName)
++		    || always_allow_query_all_packages.contains(sourcePackageName))
++			return true;
++		PackageParser.Package src = ATLLoadedApp.getPrimaryApplication().pkg;
++		if (src == null)
++			return false;
++		if (src.requestedPermissions.contains("android.permission.QUERY_ALL_PACKAGES"))
++			return true;
++		if (src.applicationInfo.targetSdkVersion < 30)
++			return true;
++		if (src.queriesPackages.contains(targetPackageName))
++			return true;
++		if (!src.queriesIntents.isEmpty()) {
++			PackageParser.Package tgt = loadPackageUnchecked(targetPackageName);
++			if (tgt != null) {
++				for (PackageParser.IntentInfo query : src.queriesIntents) {
++					for (PackageParser.Activity activity : tgt.activities) {
++						for (PackageParser.IntentInfo filter : activity.intents) {
++							if (queryMatchesFilter(query, filter))
++								return true;
++						}
++					}
++				}
++			}
++		}
++		return false;
++	}
++
++	/* Does every action/category of the <queries> intent appear in the target's
++	 * intent filter? (The query is the pattern, the filter is the candidate.) */
++	private static boolean queryMatchesFilter(PackageParser.IntentInfo query, PackageParser.IntentInfo filter) {
++		for (int i = 0; i < query.countActions(); i++) {
++			if (!filter.matchAction(query.getAction(i)))
++				return false;
++		}
++		java.util.Iterator<String> cats = query.categoriesIterator();
++		while (cats.hasNext()) {
++			if (!filter.hasCategory(cats.next()))
++				return false;
++		}
++		return true;
++	}
++
++	private static boolean visibilityProbeLogged = false;
++	public static boolean isPackageVisibleToCaller(String targetPackageName) {
++		if (!visibilityProbeLogged) {
++			visibilityProbeLogged = true;
++			PackageParser.Package src = ATLLoadedApp.getPrimaryApplication().pkg;
++			Slog.i(TAG, "fixer201 visibility caller=" + src.packageName + " targetSdk=" + src.applicationInfo.targetSdkVersion + " hasQueryAll=" + src.requestedPermissions.contains("android.permission.QUERY_ALL_PACKAGES") + " queriesPkgs=" + src.queriesPackages + " queriesIntents=" + src.queriesIntents.size());
++		}
++		return isPackageVisible(ATLLoadedApp.getPrimaryApplication().pkg.packageName, targetPackageName);
++	}
++
++	/* All packages installed on the device, parsed (not loaded: no code runs).
++	 * Two sources: the designed registry ATLPaths.installed_apks_dir (<package>.apk)
++	 * and atld's install dir <base>/apks/<label>.apk — the registry is never populated
++	 * on the twin/TV (no _installed_apks_ exists there), so without the second source
++	 * the enumeration would still be empty. The atld files are matched by parsing
++	 * their manifests; parsed packages are cached in loaded_packages. */
++	public static List<PackageParser.Package> getInstalledPackages() {
++		ArrayList<PackageParser.Package> out = new ArrayList<>();
++		HashSet<String> seen = new HashSet<>();
++		File[] regFiles = ATLPaths.installed_apks_dir.listFiles();
++		if (regFiles != null) {
++			for (File f : regFiles) {
++				if (!f.isFile() || !f.getName().endsWith(".apk"))
++					continue;
++				String name = f.getName().substring(0, f.getName().length() - 4);
++				PackageParser.Package p = loadPackageUnchecked(name);
++				if (p != null && seen.add(p.packageName))
++					out.add(p);
++			}
++		}
++		File apksDir = atldApksDir();
++		File[] files = apksDir.listFiles();
++		Slog.i(TAG, "fixer201 getInstalledPackages apksDir=" + apksDir.getAbsolutePath() + " files=" + (files == null ? "null" : files.length));
++		if (files != null) {
++			for (File f : files) {
++				if (!f.isFile() || !f.getName().endsWith(".apk"))
++					continue;
++				PackageParser.Package p = parseApkFile(f);
++				if (p != null && seen.add(p.packageName))
++					out.add(p);
++			}
++		}
++		Slog.i(TAG, "fixer201 getInstalledPackages returning " + out.size());
++		return out;
++	}
++
++	/* Find the APK file for a package: the registry first, then atld's install dir
++	 * (matched by parsed package name). Returns null when not installed. */
++	private static File findInstalledApk(String packageName) {
++		File direct = new File(ATLPaths.installed_apks_dir, packageName + ".apk");
++		if (direct.isFile())
++			return direct;
++		File apksDir = atldApksDir();
++		File[] files = apksDir.listFiles();
++		if (files == null)
++			return null;
++		for (File f : files) {
++			if (!f.isFile() || !f.getName().endsWith(".apk"))
++				continue;
++			PackageParser.Package p = parseApkFile(f);
++			if (p != null && packageName.equals(p.packageName))
++				return f;
++		}
++		return null;
++	}
++
++	/* atld install dir. app_data_dir_base is
++	 * .../home/data on the twin/TV (NOT .../home), so the APKs live at
++	 * ../../apks from it; try ../apks and apks too so the lookup survives
++	 * a different app_data_dir_base layout. Returns the first candidate
++	 * that lists. */
++	private static File atldApksDir() {
++		for (String rel : new String[] { "../../apks", "../apks", "apks" }) {
++			File dir = new File(ATLPaths.app_data_dir_base, rel);
++			if (dir.isDirectory() && dir.listFiles() != null)
++				return dir;
++		}
++		return new File(ATLPaths.app_data_dir_base, "../../apks");
++	}
++
++	/* Parse an APK's manifest into a Package (cached by APK path and package name).
++	 * No code runs. */
++	private static final HashMap<String, PackageParser.Package> parsed_apks_by_path = new HashMap<>();
++
++	private static PackageParser.Package parseApkFile(File apk) {
++		synchronized (load_lock) {
++			PackageParser.Package cached = parsed_apks_by_path.get(apk.getPath());
++			if (cached != null)
++				return cached;
++			PackageParser.Package pkg = null;
++			try {
++				PackageParser packageParser = new PackageParser(apk.getPath());
++				pkg = packageParser.parsePackage(apk, apk.getPath(), new DisplayMetrics(), 0);
++				if (pkg != null) {
++					packageParser.collectCertificates(pkg, 0);
++					loaded_packages.put(pkg.packageName, pkg);
++					parsed_apks_by_path.put(apk.getPath(), pkg);
++					Slog.i(TAG, "fixer201 parseApkFile OK " + pkg.packageName + " activities=" + pkg.activities.size());
++				} else {
++					Slog.w(TAG, "fixer201 parseApkFile NULL for " + apk);
++				}
++			} catch (Exception e) {
++				Slog.w(TAG, "parseApkFile failed for " + apk, e);
++			}
++			return pkg;
++		}
+ 	}
+ 
+ 	private static ATLLoadedApp loadGStub(String packageName) {
+diff --git a/src/api-impl/android/content/IntentFilter.java b/src/api-impl/android/content/IntentFilter.java
+index ebe639d4..9899d7da 100644
+--- a/src/api-impl/android/content/IntentFilter.java
++++ b/src/api-impl/android/content/IntentFilter.java
+@@ -40,6 +40,10 @@ public class IntentFilter {
+ 		return categories.contains(category);
+ 	}
+ 
++	public final Iterator<String> categoriesIterator() {
++		return categories.iterator();
++	}
++
+ 	public String getAction(int index) {
+ 		return actions.get(index);
+ 	}
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index cc4223d2..354c3d37 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -1460,7 +1460,10 @@ public class PackageManager {
+ 		for (PackageParser.Activity activity : pkg.activities) {
+ 			for (PackageParser.IntentInfo intent : activity.intents) {
+ 				Slog.i(TAG, intent.toString());
+-				if (intent.hasCategory("android.intent.category.LAUNCHER")) {
++				/* AOSP answers the LEANBACK_LAUNCHER activity too;
++				 * TV apps often declare only it, so launchers got null for them. */
++				if (intent.hasCategory("android.intent.category.LAUNCHER")
++				    || intent.hasCategory("android.intent.category.LEANBACK_LAUNCHER")) {
+ 					return new Intent("android.intent.action.MAIN", null).setComponent(new ComponentName(packageName, activity.className));
+ 				}
+ 			}
+@@ -1780,6 +1783,18 @@ public class PackageManager {
+ 		} catch (NameNotFoundException e) {
+ 		}
+ 		ret.add(info);
++		/* AOSP returns every installed package visible to the
++		 * caller, not just itself. Before this, launchers saw only themselves. */
++		for (PackageParser.Package p : ATLLoadedAppManager.getInstalledPackages()) {
++			if (p.packageName.equals(package_info.packageName))
++				continue;
++			if (!ATLLoadedAppManager.isPackageVisibleToCaller(p.packageName))
++				continue;
++			try {
++				ret.add(getPackageInfo(p.packageName, flags));
++			} catch (NameNotFoundException e) {
++			}
++		}
+ 		return ret;
+ 	}
+ 
+@@ -2208,6 +2223,16 @@ public class PackageManager {
+ 		// AOSP never returns null here; apps iterate the result (kotlin collectionSizeOrDefault NPE)
+ 		List<ApplicationInfo> ret = new ArrayList<ApplicationInfo>();
+ 		ret.add(package_info.applicationInfo);
++		/* every installed application visible to the caller. */
++		for (PackageParser.Package p : ATLLoadedAppManager.getInstalledPackages()) {
++			if (p.packageName.equals(package_info.packageName))
++				continue;
++			if (!ATLLoadedAppManager.isPackageVisibleToCaller(p.packageName))
++				continue;
++			ApplicationInfo ai = PackageParser.generateApplicationInfo(p, flags, new PackageUserState());
++			if (ai != null)
++				ret.add(ai);
++		}
+ 		return ret;
+ 	}
+ 
+@@ -2419,12 +2444,61 @@ public class PackageManager {
+ 			ri.filter.addDataScheme("https");
+ 			return Arrays.asList(ri);
+ 		}
+-		/* FIXME - we may need to return more than one */
+-		ResolveInfo info = resolveActivity(intent, flags);
+-		if (info != null)
+-			return Arrays.asList(info);
+-		else
+-			return Collections.emptyList();
++		/* AOSP returns every visible app with a matching
++		 * activity, not just the caller's own. Launchers enumerate apps this way
++		 * (queryIntentActivities MAIN + LAUNCHER/LEANBACK_LAUNCHER); returning only
++		 * self left their home screens empty. */
++		Slog.i(TAG, "fixer201 queryIntentActivities action=" + intent.getAction() + " cats=" + intent.getCategories() + " flags=" + flags);
++		List<ResolveInfo> out = new ArrayList<ResolveInfo>();
++		ResolveInfo self = resolveActivity(intent, flags);
++		if (self != null)
++			out.add(self);
++		for (PackageParser.Package p : ATLLoadedAppManager.getInstalledPackages()) {
++			if (p.packageName.equals(package_info.packageName))
++				continue;
++			if (!ATLLoadedAppManager.isPackageVisibleToCaller(p.packageName))
++				continue;
++			for (PackageParser.Activity activity : p.activities) {
++				if (!activity.info.exported)
++					continue;
++				for (PackageParser.IntentInfo filter : activity.intents) {
++					if ((flags & MATCH_DEFAULT_ONLY) != 0 && !filter.hasCategory(Intent.CATEGORY_DEFAULT))
++						continue;
++					if (intentMatchesFilter(intent, filter)) {
++						ResolveInfo ri = new ResolveInfo();
++						ri.activityInfo = activity.info;
++						ri.activityInfo.exported = true;
++						if ((flags & GET_INTENT_FILTERS) != 0)
++							ri.filter = filter;
++						out.add(ri);
++						break;
++					}
++				}
++			}
++		}
++		Slog.i(TAG, "fixer201 queryIntentActivities returning " + out.size());
++		return out;
++	}
++
++	/* Does the intent match this filter? (ATL's IntentFilter.match ignores categories
++	 * and lets an action mismatch through when the scheme is null, so match here
++	 * explicitly: action, every requested category, and the data scheme when the
++	 * intent carries data and the filter declares schemes.) */
++	private static boolean intentMatchesFilter(Intent intent, IntentFilter filter) {
++		if (intent.getAction() != null && !filter.matchAction(intent.getAction()))
++			return false;
++		java.util.Set<String> categories = intent.getCategories();
++		if (categories != null) {
++			for (String category : categories) {
++				if (!filter.hasCategory(category))
++					return false;
++			}
++		}
++		if (intent.getData() != null && intent.getData().getScheme() != null) {
++			if (filter.countDataSchemes() == 0 || !filter.hasDataScheme(intent.getData().getScheme()))
++				return false;
++		}
++		return true;
+ 	}
+ 
+ 	/**
+diff --git a/src/api-impl/android/content/pm/PackageParser.java b/src/api-impl/android/content/pm/PackageParser.java
+index 1164a8bf..6cd10a89 100644
+--- a/src/api-impl/android/content/pm/PackageParser.java
++++ b/src/api-impl/android/content/pm/PackageParser.java
+@@ -1086,6 +1086,10 @@ public class PackageParser {
+ 				} else if (!parseUsesPermission(pkg, res, parser, attrs, outError)) {
+ 					return null;
+ 				}
++			} else if (tagName.equals("queries")) {
++				if (!parseQueries(pkg, res, parser, attrs, outError)) {
++					return null;
++				}
+ 			} /* else if (tagName.equals("uses-configuration")) {
+ 			     ConfigurationInfo cPref = new ConfigurationInfo();
+ 			     sa = res.obtainAttributes(attrs,
+@@ -3299,6 +3303,11 @@ public class PackageParser {
+ 		public final ArrayList<String> requestedPermissions = new ArrayList<String>();
+ 		public final ArrayList<Boolean> requestedPermissionsRequired = new ArrayList<Boolean>();
+ 
++		/* Android 11 <queries> declarations, for package
++		 * visibility (ATLLoadedAppManager.isPackageVisible). */
++		public final ArrayList<String> queriesPackages = new ArrayList<String>(0);
++		public final ArrayList<IntentInfo> queriesIntents = new ArrayList<IntentInfo>(0);
++
+ 		public ArrayList<String> protectedBroadcasts;
+ 
+ 		public ArrayList<String> libraryNames = null;
+@@ -3979,6 +3988,40 @@ public class PackageParser {
+ 		}
+ 	}
+ 
++	/* parse <queries> (Android 11 package visibility).
++	 * <package android:name="..."> names a visible package; <intent> carries an
++	 * intent filter whose matches are visible; <provider> and anything else is
++	 * skipped (not needed for visibility). */
++	private boolean parseQueries(Package pkg, Resources res, XmlPullParser parser,
++	                             AttributeSet attrs, String[] outError)
++	    throws XmlPullParserException, IOException {
++		int outerDepth = parser.getDepth();
++		int type;
++		while ((type = parser.next()) != XmlPullParser.END_DOCUMENT
++		       && (type != XmlPullParser.END_TAG || parser.getDepth() > outerDepth)) {
++			if (type == XmlPullParser.END_TAG || type == XmlPullParser.TEXT) {
++				continue;
++			}
++			String nodeName = parser.getName();
++			if (nodeName.equals("package")) {
++				String name = parser.getAttributeValue(ANDROID_RESOURCES, "name");
++				if (name != null && !name.isEmpty()) {
++					pkg.queriesPackages.add(name.intern());
++				}
++				XmlUtils.skipCurrentTag(parser);
++			} else if (nodeName.equals("intent")) {
++				IntentInfo intent = new IntentInfo();
++				if (!parseIntent(res, parser, attrs, false, false, intent, outError)) {
++					return false;
++				}
++				pkg.queriesIntents.add(intent);
++			} else {
++				XmlUtils.skipCurrentTag(parser);
++			}
++		}
++		return true;
++	}
++
+ 	/**
+ 	 * @hide
+ 	 */

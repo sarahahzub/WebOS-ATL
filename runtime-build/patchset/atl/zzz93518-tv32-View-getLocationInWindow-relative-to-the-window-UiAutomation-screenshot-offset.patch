@@ -1,0 +1,74 @@
+From 35a6813bbf77d3128b6a3bf2567ec257571f06f6 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 08:33:25 +0530
+Subject: [PATCH] View.getLocationInWindow is relative to the window; UiAutomation screenshots put the window where it is on screen
+
+getLocationInWindow() returned the screen location. The two differ when the window is not at the screen's origin:
+with client-side decorations (a desktop session, the headless harness) the root view sits below the title bar, at
+(5, 51) on the harness. Code that maps window coordinates was off by that offset: PixelCopy source rectangles,
+popup placement, and every CTS uirendering capture (the test crops at its container's getLocationInWindow()), so
+even LayoutTests#testSimpleRedLayout failed. It is now the screen location minus the root view's, as on Android
+(0,0 for the root view). On the TV, where the window covers the screen, nothing changes.
+
+UiAutomation.takeScreenshot() draws the decor view at its getLocationOnScreen() position, so crops at screen
+coordinates line up too.
+
+compatprobe "locations": decor screen 5,51 window 0,0; child screen 65,111 window 60,60. CTS LayoutTests: 0 -> 2 of 3.
+---
+ src/api-impl/android/app/UiAutomation.java | 12 ++++++++++--
+ src/api-impl/android/view/View.java        | 14 ++++++++++++++
+ 2 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/app/UiAutomation.java b/src/api-impl/android/app/UiAutomation.java
+index deeb26bb..3a7e3bae 100644
+--- a/src/api-impl/android/app/UiAutomation.java
++++ b/src/api-impl/android/app/UiAutomation.java
+@@ -96,8 +96,16 @@ public final class UiAutomation {
+ 				android.view.View decor = activity.getWindow() != null ? activity.getWindow().peekDecorView() : null;
+ 				if (decor == null || decor.getWidth() <= 0 || decor.getHeight() <= 0)
+ 					return;
+-				Bitmap b = Bitmap.createBitmap(decor.getWidth(), decor.getHeight(), Bitmap.Config.ARGB_8888);
+-				decor.draw(new android.graphics.Canvas(b));
++				/* the decor view where getLocationOnScreen() reports it: in a window with client-side
++				 * decorations (a desktop session, the headless harness) it sits below the title bar, and
++				 * callers crop the screenshot at their views' getLocationOnScreen() */
++				int[] loc = new int[2];
++				decor.getLocationOnScreen(loc);
++				int x = Math.max(0, loc[0]), y = Math.max(0, loc[1]);
++				Bitmap b = Bitmap.createBitmap(x + decor.getWidth(), y + decor.getHeight(), Bitmap.Config.ARGB_8888);
++				android.graphics.Canvas c = new android.graphics.Canvas(b);
++				c.translate(x, y);
++				decor.draw(c);
+ 				out[0] = b;
+ 			}
+ 		};
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 064294dd..d83449c3 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1679,8 +1679,22 @@ public class View implements Drawable.Callback {
+ 		return isAttachedToWindow() ? ATL_WINDOW_TOKEN : null;
+ 	}
+ 
++	/* relative to the window's root view, as on Android. It returned the screen location, which differs when the
++	 * window is not at the screen's origin (client-side decorations on a desktop or the headless harness put the
++	 * root view below the title bar): code that maps window coordinates (PixelCopy source rectangles, popups, CTS
++	 * test captures) was off by the window's offset. Unchanged on the TV, where the window covers the screen. */
+ 	public void getLocationInWindow(int[] location) {
+ 		getLocationOnScreen(location);
++		View root = getRootView();
++		if (root == this) {
++			location[0] = 0;
++			location[1] = 0;
++		} else if (root != null) {
++			int[] origin = new int[2];
++			root.getLocationOnScreen(origin);
++			location[0] -= origin[0];
++			location[1] -= origin[1];
++		}
+ 	}
+ 
+ 	public void addOnAttachStateChangeListener(OnAttachStateChangeListener l) {
+-- 
+2.43.0
+

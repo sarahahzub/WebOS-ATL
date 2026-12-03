@@ -1,0 +1,153 @@
+From ba9fd6df34351ac9c587a8841cfbcdab2adb4110 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 09:17:51 +0530
+Subject: [PATCH] ContextImpl.mPackageInfo (LoadedApk) so PairIP KeyImport can attach its ClassLoader
+
+TOD crashes at launch before any UI: PairIP KeyImportApplication.attachBaseContext -> attachKeyImportClassLoader reflects on ContextImpl.mPackageInfo (AOSP android.app.ContextImpl field of type LoadedApk) and ATL has no such field -> NoSuchFieldException: mPackageInfo -> IllegalStateException: Failed to attach custom ClassLoader -> ART runtime abort (exit -11). The app never reaches VMRunner.executeVM.
+
+Add a minimal AOSP-shaped android.app.LoadedApk (mClassLoader, non-final so PairIP can install its custom loader; mApplicationInfo, mPackageName, mApplication, mResources, mAppDir/mResDir + getters) and a ContextImpl.mPackageInfo field initialised from the ATLLoadedApp. ContextImpl.getClassLoader() now delegates to mPackageInfo.getClassLoader() (AOSP behaviour) so a swapped loader actually takes effect; the NO_CODE flag path is unchanged.
+
+Iteration 2: rebased onto the effective pre-99815 tree (pin + all earlier patches). The meson entry is listed after KeyguardManager, not alphabetically after ListActivity: patch 99840 (applies after this one) inserts LocaleConfig/LocaleManager between LoaderManager and NativeActivity with a 6-line context window covering ListActivity..NotificationChannel, so an entry inside that window would break 99840.
+
+Patch 99815 (lowest free in 99815-99899 by zips-tree filenames; NOTE it falls inside fixer36s assigned block 99815-99819 in RESULTS-LEDGER.md -- renumber at merge if fixer36 has taken it).
+---
+ src/api-impl/android/app/ContextImpl.java | 13 ++++
+ src/api-impl/android/app/LoadedApk.java   | 75 +++++++++++++++++++++++
+ src/api-impl/meson.build                  |  1 +
+ 3 files changed, 89 insertions(+)
+ create mode 100644 src/api-impl/android/app/LoadedApk.java
+
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index 075158d..e283cc9 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -47,6 +47,15 @@ public final class ContextImpl extends Context {
+ 	private final static String TAG = "ContextImpl";
+ 	private final Resources resources;
+ 	private final ATLLoadedApp atl_loaded_app;
++	/**
++	 * AOSP LoadedApk for this context's package. PairIP/DexGuard VM-encryption
++	 * (KeyImportApplication.attachKeyImportClassLoader) reflects on this field
++	 * to obtain the app ClassLoader and attach its custom ClassLoader; ATL had
++	 * no such field (NoSuchFieldException: mPackageInfo -> "Failed to attach
++	 * custom ClassLoader", TOD). Mirrors AOSP ContextImpl.mPackageInfo.
++	 */
++	@UnsupportedAppUsage
++	private final LoadedApk mPackageInfo;
+ 	/**
+ 	 * While not being part of the official Android API, some applications use it to reset/reload the theme in the context.
+ 	 */
+@@ -80,6 +89,7 @@ public final class ContextImpl extends Context {
+ 	private ContextImpl(Resources resources, ATLLoadedApp loadedApp, int themeResource, int flags) {
+ 		this.resources = resources;
+ 		this.atl_loaded_app = loadedApp;
++		this.mPackageInfo = loadedApp != null ? new LoadedApk(loadedApp, resources) : null;
+ 		mThemeResource = themeResource;
+ 		this.atl_flags = flags;
+ 	}
+@@ -254,6 +264,9 @@ public final class ContextImpl extends Context {
+ 		if ((this.atl_flags & ATL_FLAG_NO_CODE) != 0) {
+ 			return null;
+ 		}
++		if (this.mPackageInfo != null) {
++			return this.mPackageInfo.getClassLoader();
++		}
+ 		return this.atl_loaded_app.class_loader;
+ 	}
+ 
+diff --git a/src/api-impl/android/app/LoadedApk.java b/src/api-impl/android/app/LoadedApk.java
+new file mode 100644
+index 0000000..9eb96f7
+--- /dev/null
++++ b/src/api-impl/android/app/LoadedApk.java
+@@ -0,0 +1,75 @@
++package android.app;
++
++import android.atl.ATLLoadedApp;
++import android.content.pm.ApplicationInfo;
++import android.content.res.AssetManager;
++import android.content.res.Resources;
++
++/**
++ * Minimal AOSP-shaped LoadedApk: the per-package data ContextImpl holds in
++ * {@code mPackageInfo} (AOSP android.app.ContextImpl). ATL previously had no
++ * such class or field, so anything reflecting on ContextImpl.mPackageInfo
++ * (PairIP/DexGuard KeyImportApplication.attachKeyImportClassLoader, TOD)
++ * died with NoSuchFieldException: mPackageInfo -> IllegalStateException:
++ * "Failed to attach custom ClassLoader" -> runtime abort. Only the surface
++ * other code plausibly touches is present: the app ClassLoader (swappable --
++ * PairIP installs its custom ClassLoader here), ApplicationInfo, package
++ * name, Resources, and the Application once attached (null during
++ * attachBaseContext, exactly as on AOSP).
++ */
++public final class LoadedApk {
++	/** The app ClassLoader; intentionally non-final so a custom loader can be installed. */
++	ClassLoader mClassLoader;
++	ApplicationInfo mApplicationInfo;
++	String mPackageName;
++	Application mApplication;
++	Resources mResources;
++	String mAppDir;
++	String mResDir;
++
++	LoadedApk(ATLLoadedApp app, Resources res) {
++		this.mClassLoader = app.class_loader;
++		this.mApplicationInfo = app.pkg.applicationInfo;
++		this.mPackageName = app.pkg.packageName;
++		this.mResources = res;
++		this.mAppDir = app.pkg.applicationInfo.sourceDir;
++		this.mResDir = app.pkg.applicationInfo.publicSourceDir;
++	}
++
++	public ClassLoader getClassLoader() {
++		return mClassLoader;
++	}
++
++	public ApplicationInfo getApplicationInfo() {
++		return mApplicationInfo;
++	}
++
++	public String getPackageName() {
++		return mPackageName;
++	}
++
++	public Application getApplication() {
++		return mApplication;
++	}
++
++	/** Set once the Application is attached (AOSP sets it only after attach). */
++	public void setApplication(Application app) {
++		this.mApplication = app;
++	}
++
++	public Resources getResources() {
++		return mResources;
++	}
++
++	public AssetManager getAssets() {
++		return mResources.getAssets();
++	}
++
++	public String getAppDir() {
++		return mAppDir;
++	}
++
++	public String getResDir() {
++		return mResDir;
++	}
++}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index b44dc60..252181a 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -55,6 +55,7 @@ srcs = [
+ 	'android/app/Instrumentation.java',
+ 	'android/app/IntentService.java',
+ 	'android/app/KeyguardManager.java',
++	'android/app/LoadedApk.java',
+ 	'android/app/ListActivity.java',
+ 	'android/app/ListFragment.java',
+ 	'android/app/LoaderManager.java',
+-- 
+2.43.0
+

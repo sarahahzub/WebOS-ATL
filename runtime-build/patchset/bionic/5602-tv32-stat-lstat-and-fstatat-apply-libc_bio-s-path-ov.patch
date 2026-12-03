@@ -1,0 +1,98 @@
+From 92e008a012ee51e4c1b921e05ea898c262b327a9 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 05:18:22 +0000
+Subject: [PATCH] stat, lstat and fstatat apply libc_bio's path overrides like open and fopen
+
+Flutter's dart:io (BoringSSL) checks /system/etc/security/cacerts with fstatat before loading the root certificates
+from it. ATL maps that directory with its open/fopen path overrides (after/atl 5603), but the stat family went to
+glibc unchanged, so every HTTPS request failed with 'TlsException: Failed to find root cert cache' (540 PiliPala,
+568 Zangetsu). Absolute paths of stat/lstat/fstatat now go through the same override function (32-bit).
+---
+ libc/libc-open-overrides.c |  6 ++++++
+ libc/libc.c                | 33 ++++++++++++++++++++++++++++++---
+ 2 files changed, 36 insertions(+), 3 deletions(-)
+
+diff --git a/libc/libc-open-overrides.c b/libc/libc-open-overrides.c
+index e7cccdf..55d3be2 100644
+--- a/libc/libc-open-overrides.c
++++ b/libc/libc-open-overrides.c
+@@ -23,6 +23,12 @@ void libc_bio_set_apply_path_overrides_func(apply_path_overrides_func_type *func
+ 	apply_path_overrides_func = func;
+ }
+ 
++/* the stat family in libc.c uses the same overrides */
++bool libc_bio_apply_path_overrides(char **path)
++{
++	return (*apply_path_overrides_func)(path);
++}
++
+ /* open and fopen overrides */
+ int bionic_open(char *path, int oflag, ...)
+ {
+diff --git a/libc/libc.c b/libc/libc.c
+index bba8c52..b693641 100644
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -128,6 +128,21 @@ bionic___get_h_errno(void)
+ #ifndef __LP64__
+ typedef uint32_t bionic_time_t;
+ 
++/* stat/lstat/fstatat of an absolute path go through the same path overrides as
++ * open/fopen (libc-open-overrides.c), so a directory that ATL maps somewhere else also exists for stat. Flutter's
++ * dart:io checks /system/etc/security/cacerts with fstatat before it loads the root certificates from it; without
++ * the override every HTTPS request failed with "TlsException: Failed to find root cert cache". */
++#include <stdbool.h>
++bool libc_bio_apply_path_overrides(char **path);
++static void path_override_done(char *path, bool free_path)
++{
++	if (free_path) {
++		int saved_errno = errno;
++		free(path);
++		errno = saved_errno;
++	}
++}
++
+ struct bionic_timespec {
+ 	bionic_time_t tv_sec;
+ 	long tv_nsec;
+@@ -186,14 +201,22 @@ int bionic_stat(const char *restrict path, struct bionic_stat *restrict buf)
+ {
+ 	verbose("%s", path);
+ 	struct stat native_stat;
+-	return stat_to_bionic(stat(path, &native_stat), &native_stat, buf);
++	char *p = (char *)path;
++	bool free_path = libc_bio_apply_path_overrides(&p);
++	int ret = stat(p, &native_stat);
++	path_override_done(p, free_path);
++	return stat_to_bionic(ret, &native_stat, buf);
+ }
+ 
+ int bionic_lstat(const char *restrict path, struct bionic_stat *restrict buf)
+ {
+ 	verbose("%s", path);
+ 	struct stat native_stat;
+-	return stat_to_bionic(lstat(path, &native_stat), &native_stat, buf);
++	char *p = (char *)path;
++	bool free_path = libc_bio_apply_path_overrides(&p);
++	int ret = lstat(p, &native_stat);
++	path_override_done(p, free_path);
++	return stat_to_bionic(ret, &native_stat, buf);
+ }
+ 
+ int bionic_fstat(int fd, struct bionic_stat *buf)
+@@ -207,7 +230,11 @@ int bionic_fstatat(int dirfd, const char *pathname, struct bionic_stat *buf, int
+ {
+ 	verbose("%d, %s", dirfd, pathname);
+ 	struct stat native_stat;
+-	return stat_to_bionic(fstatat(dirfd, pathname, &native_stat, flags), &native_stat, buf);
++	char *p = (char *)pathname;
++	bool free_path = p && p[0] == '/' && libc_bio_apply_path_overrides(&p);
++	int ret = fstatat(dirfd, p, &native_stat, flags);
++	path_override_done(p, free_path);
++	return stat_to_bionic(ret, &native_stat, buf);
+ }
+ #else
+ int bionic_stat(const char *restrict path, struct stat *restrict buf)
+-- 
+2.50.1
+

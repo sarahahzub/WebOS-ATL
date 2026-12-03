@@ -1,0 +1,1340 @@
+From 0086238f4f71b94365aaf17ef70a1b28fa5ebcf4 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:51:14 +0000
+Subject: [PATCH 13/57] WebView for web-shell apps (port of 64-bit g4 ATL 0048): local origin served through shouldInterceptRequest, JS bridge and dialogs, Android user agent, worker threads detached from ART, sandbox off
+
+Cause 12 (DIAGNOSIS 2026-10-30; atl32 COMPARISON "WebView local origin"): web-shell apps load a local origin
+(https://localhost/, http://tauri.localhost) that ATL's WebView never passed to WebViewClient.shouldInterceptRequest,
+so the page timed out (Cordova "The connection to the server was unsuccessful. (https://localhost/)") or stayed blank.
+Apps: p024 Kanopy (Cordova), xg11 Megacubo (Capacitor), xg12 Extreme InfiniTV (Tauri/wry).
+
+Same code as fixes-64bit work/g4 iterations 1-5 (android_webkit_WebView.c, handle_cache.{c,h}, android/webkit/*,
+api-impl meson.build, main-executable/main.c stderr dup against tao's fd 1/2 pipe log loop):
+atl-/atl-https custom schemes for localhost origins, shouldInterceptRequest on WebViewIntercept worker threads
+(attach/detach), addJavascriptInterface over prompt() on a JavaBridge thread, WebChromeClient JS dialogs,
+evaluateJavascript, navigation APIs, WebResourceResponse, getCurrentWebViewPackage, Android WebView user agent and
+Web Audio/media for local-origin pages, OffscreenCanvas removed for local-origin pages, WebKit sandbox off and
+DMABUF/Skia GPU off by default (apk.conf ENV_ wins).
+Not in this patch (owned by f1, sent as a CROSS.md note): Activity.getWindowManager() one instance (wry
+"no available activity"), View.getViewTreeObserver() one floating observer (splash).
+Not in this patch: libandroid/looper.c main-thread ALooper fds (64-bit g3 version kept, owned by f2).
+Untested on 32-bit.
+---
+ src/api-impl-jni/handle_cache.c               |   4 +
+ src/api-impl-jni/handle_cache.h               |   4 +
+ .../widgets/android_webkit_WebView.c          | 494 +++++++++++++++++-
+ .../android/webkit/JavascriptInterface.java   |  11 +
+ .../android/webkit/JsPromptResult.java        |  10 +
+ src/api-impl/android/webkit/JsResult.java     |  16 +
+ .../android/webkit/ValueCallback.java         |   4 +-
+ .../android/webkit/WebChromeClient.java       |  16 +
+ .../android/webkit/WebResourceResponse.java   |  45 +-
+ src/api-impl/android/webkit/WebView.java      | 418 ++++++++++++++-
+ .../android/webkit/WebViewClient.java         |  15 +
+ src/api-impl/meson.build                      |   3 +
+ src/main-executable/main.c                    |  10 +
+ 13 files changed, 1025 insertions(+), 25 deletions(-)
+ create mode 100644 src/api-impl/android/webkit/JavascriptInterface.java
+ create mode 100644 src/api-impl/android/webkit/JsPromptResult.java
+ create mode 100644 src/api-impl/android/webkit/JsResult.java
+
+diff --git a/src/api-impl-jni/handle_cache.c b/src/api-impl-jni/handle_cache.c
+index a971238..fa40309 100644
+--- a/src/api-impl-jni/handle_cache.c
++++ b/src/api-impl-jni/handle_cache.c
+@@ -140,6 +140,10 @@ void set_up_handle_cache(JNIEnv *env)
+ 	handle_cache.webview.internalGetAssetManager = _METHOD(handle_cache.webview.class, "internalGetAssetManager", "()Landroid/content/res/AssetManager;");
+ 	handle_cache.webview.internalLoadChanged = _METHOD(handle_cache.webview.class, "internalLoadChanged", "(ILjava/lang/String;)V");
+ 	handle_cache.webview.internalShouldOverrideUrlLoading = _METHOD(handle_cache.webview.class, "internalShouldOverrideUrlLoading", "(Ljava/lang/String;)Z");
++	handle_cache.webview.internalInterceptRequest = _METHOD(handle_cache.webview.class, "internalInterceptRequest", "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;)[Ljava/lang/Object;");
++	handle_cache.webview.internalJavascriptInterfaceCall = _METHOD(handle_cache.webview.class, "internalJavascriptInterfaceCall", "(Ljava/lang/String;)Ljava/lang/String;");
++	handle_cache.webview.internalJavascriptResult = _METHOD(handle_cache.webview.class, "internalJavascriptResult", "(Landroid/webkit/ValueCallback;Ljava/lang/String;)V");
++	handle_cache.webview.internalScriptDialog = _METHOD(handle_cache.webview.class, "internalScriptDialog", "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;");
+ 
+ 	handle_cache.canvas.class = _REF((*env)->FindClass(env, "android/graphics/Canvas"));
+ 	handle_cache.canvas.drawText = _METHOD(handle_cache.canvas.class, "drawText", "(Ljava/lang/CharSequence;IIFFLandroid/graphics/Paint;)V");
+diff --git a/src/api-impl-jni/handle_cache.h b/src/api-impl-jni/handle_cache.h
+index bf8fbea..87694a6 100644
+--- a/src/api-impl-jni/handle_cache.h
++++ b/src/api-impl-jni/handle_cache.h
+@@ -142,6 +142,10 @@ struct handle_cache {
+ 		jmethodID internalGetAssetManager;
+ 		jmethodID internalLoadChanged;
+ 		jmethodID internalShouldOverrideUrlLoading;
++		jmethodID internalInterceptRequest;
++		jmethodID internalJavascriptInterfaceCall;
++		jmethodID internalJavascriptResult;
++		jmethodID internalScriptDialog;
+ 	} webview;
+ 	struct {
+ 		jclass class;
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index 6a06c53..55d7eb7 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -1,3 +1,6 @@
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <gio/gunixinputstream.h>
+ #include <gtk/gtk.h>
+ #include <webkit/webkit.h>
+@@ -31,6 +34,12 @@ static void asset_uri_scheme_request_cb(WebKitURISchemeRequest *request, gpointe
+ 
+ static void web_view_load_changed(WebKitWebView *web_view, WebKitLoadEvent load_event, gpointer user_data)
+ {
++	static const char *const names[] = {"started", "redirected", "committed", "finished"};
++	if (load_event == WEBKIT_LOAD_FINISHED)
++		fprintf(stderr, "WebView: load finished %s (view %dx%d)\n", webkit_web_view_get_uri(web_view),
++		        gtk_widget_get_width(GTK_WIDGET(web_view)), gtk_widget_get_height(GTK_WIDGET(web_view)));
++	else if (load_event < ARRAY_SIZE(names))
++		fprintf(stderr, "WebView: load %s %s\n", names[load_event], webkit_web_view_get_uri(web_view));
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(web_view)));
+ 	JNIEnv *env = get_jni_env();
+ 	(*env)->CallVoidMethod(env, wrapper->jobj, handle_cache.webview.internalLoadChanged, load_event, _JSTRING(webkit_web_view_get_uri(web_view)));
+@@ -55,6 +64,19 @@ static gboolean decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *dec
+ 	return FALSE;
+ }
+ 
++static gboolean web_view_load_failed(WebKitWebView *web_view, WebKitLoadEvent load_event, gchar *failing_uri, GError *error, gpointer user_data)
++{
++	fprintf(stderr, "WebView: load failed %s: %s\n", failing_uri, error ? error->message : "?");
++	return FALSE;
++}
++
++static void web_process_terminated(WebKitWebView *web_view, WebKitWebProcessTerminationReason reason, gpointer user_data)
++{
++	fprintf(stderr, "WebView: web process terminated (%s)\n", reason == WEBKIT_WEB_PROCESS_CRASHED ? "crashed" : reason == WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT ? "memory limit" : "terminated by API");
++}
++
++static gboolean script_dialog(WebKitWebView *web_view, WebKitScriptDialog *dialog, WrapperWidget *wrapper);
++
+ JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+ 	/*
+@@ -67,10 +89,18 @@ JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor(JNIEnv *
+ 
+ 	if (!getenv("ATL_WEBVIEW_FULL"))  // TV memory: JSC JIT off in the WebKit processes (inherited env)
+ 		setenv("JSC_useJIT", "false", 0);
++	/* read when the first web process starts (an apk.conf ENV_ entry wins): the bubblewrap sandbox cannot start on
++	 * the TV or in the twin, and WebKit then aborts in webkit_web_view_load_uri */
++	setenv("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "1", 0);
++	/* with the default (DMA-BUF, GPU) renderer the web process hangs after WebPage::constructor on the TV and in
++	 * the twin, and no page loads; shared-memory buffers and Skia CPU rendering work (GSK_RENDERER is cairo anyway) */
++	setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
++	setenv("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1", 0);
+ 	GtkWidget *wrapper = g_object_ref(wrapper_widget_new());
+ 	GtkWidget *webview = webkit_web_view_new();
++	WebKitSettings *ws = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(webview));
++	webkit_settings_set_enable_write_console_messages_to_stdout(ws, TRUE); // page console lines go to the app log
+ 	if (!getenv("ATL_WEBVIEW_FULL")) {  // WebGL/WebAudio/media fingerprinting made a Turnstile page take ~1 GB
+-		WebKitSettings *ws = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(webview));
+ 		webkit_settings_set_enable_webgl(ws, FALSE);
+ 		webkit_settings_set_enable_webaudio(ws, FALSE);
+ 		webkit_settings_set_enable_media(ws, FALSE);
+@@ -80,7 +110,10 @@ JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor(JNIEnv *
+ 	wrapper_widget_register_invalidation_listener(WRAPPER_WIDGET(wrapper));
+ 	webkit_web_context_register_uri_scheme(webkit_web_view_get_context(WEBKIT_WEB_VIEW(webview)), "android-asset", asset_uri_scheme_request_cb, NULL, NULL);
+ 	g_signal_connect(G_OBJECT(webview), "load-changed", G_CALLBACK(web_view_load_changed), NULL);
++	g_signal_connect(webview, "load-failed", G_CALLBACK(web_view_load_failed), NULL);
++	g_signal_connect(webview, "web-process-terminated", G_CALLBACK(web_process_terminated), NULL);
+ 	g_signal_connect(webview, "decide-policy", G_CALLBACK(decide_policy), wrapper);
++	g_signal_connect(webview, "script-dialog", G_CALLBACK(script_dialog), wrapper);
+ 	return _INTPTR(webview);
+ }
+ 
+@@ -229,7 +262,10 @@ JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1loadUrl(JNIEnv *env,
+ 		return;
+ 
+ 	WebKitWebView *webview = _PTR(widget_ptr);
+-	webkit_web_view_load_uri(webview, _CSTRING(url));
++	const char *uri = _CSTRING(url);
++	fprintf(stderr, "WebView: loadUrl %s\n", uri);
++	webkit_web_view_load_uri(webview, uri);
++	(*env)->ReleaseStringUTFChars(env, url, uri);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1loadDataWithBaseURL(JNIEnv *env, jobject this, jlong widget_ptr, jstring base_url, jstring data_jstr, jstring mime_type, jstring encoding)
+@@ -244,3 +280,457 @@ JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1loadDataWithBaseURL(J
+ 	(*env)->GetStringUTFRegion(env, data_jstr, 0, data_jlen, data);
+ 	webkit_web_view_load_bytes(webview, g_bytes_new(data, data_len), mime_type ? _CSTRING(mime_type) : "text/html", encoding ? _CSTRING(encoding) : NULL, base_url ? _CSTRING(base_url) : NULL);
+ }
++
++/* ---- g4 (fix64, DIAGNOSIS cause 12): local origin, JS bridge, evaluateJavascript, history ---- */
++
++/* local origin: WebView.java loads https://localhost/... (and other localhost-like hosts) as atl-https://localhost/...
++ * when the app's WebViewClient overrides shouldInterceptRequest; this serves those requests from it. Like on Android,
++ * shouldInterceptRequest runs on worker threads, not the main thread (apps block in it, e.g. Tauri waits for its
++ * Rust protocol handler, and code that waits for the main thread there would hang the app) */
++struct local_request {
++	WebKitURISchemeRequest *request;
++	jobject view; // global ref
++	char *uri;
++	char *method;
++	GPtrArray *headers; // name, value, ...
++	/* the response, filled in by the worker */
++	gboolean ok;
++	char *content_type;
++	int status;
++	char *reason;
++	GPtrArray *response_headers; // name, value, ...
++	GBytes *body;
++};
++
++static GThreadPool *local_origin_pool;
++
++/* GThreadPool threads exit when idle, and ART aborts when an attached thread exits without DetachCurrentThread,
++ * so a worker attaches for one task and detaches after it (*attached tells whether to detach) */
++static JNIEnv *attach_worker_thread(const char *name, gboolean *attached)
++{
++	JNIEnv *env;
++	*attached = FALSE;
++	if ((*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6) == JNI_OK)
++		return env;
++	JavaVMAttachArgs args = {JNI_VERSION_1_6, (char *)name, NULL};
++	if ((*jvm)->AttachCurrentThreadAsDaemon(jvm, (void **)&env, &args) != JNI_OK)
++		return NULL;
++	*attached = TRUE;
++	return env;
++}
++
++static void detach_worker_thread(gboolean attached)
++{
++	if (attached)
++		(*jvm)->DetachCurrentThread(jvm);
++}
++
++static void collect_header(const char *name, const char *value, gpointer data)
++{
++	g_ptr_array_add(data, g_strdup(name));
++	g_ptr_array_add(data, g_strdup(value));
++}
++
++static void local_origin_fail(WebKitURISchemeRequest *request, const char *uri)
++{
++	fprintf(stderr, "WebView: no local response for %s\n", uri);
++	GError *error = g_error_new(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "ATL WebView: no local response for %s", uri);
++	webkit_uri_scheme_request_finish_error(request, error);
++	g_error_free(error);
++}
++
++static char *dup_utf(JNIEnv *env, jobjectArray array, int index)
++{
++	jstring s = (*env)->GetObjectArrayElement(env, array, index);
++	if (!s)
++		return NULL;
++	const char *c = (*env)->GetStringUTFChars(env, s, NULL);
++	char *ret = g_strdup(c);
++	(*env)->ReleaseStringUTFChars(env, s, c);
++	(*env)->DeleteLocalRef(env, s);
++	return ret;
++}
++
++/* worker thread: WebView.internalInterceptRequest -> {mime, encoding, status, reason, String[] headers, byte[] body} */
++static void local_origin_call(JNIEnv *env, struct local_request *r)
++{
++	jclass string_class = (*env)->FindClass(env, "java/lang/String");
++	jobjectArray jheaders = (*env)->NewObjectArray(env, r->headers->len, string_class, NULL);
++	for (guint i = 0; i < r->headers->len; i++) {
++		jstring s = _JSTRING(r->headers->pdata[i]);
++		(*env)->SetObjectArrayElement(env, jheaders, i, s);
++		(*env)->DeleteLocalRef(env, s);
++	}
++	jobjectArray res = (*env)->CallObjectMethod(env, r->view, handle_cache.webview.internalInterceptRequest, _JSTRING(r->uri), _JSTRING(r->method), jheaders);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionDescribe(env);
++		(*env)->ExceptionClear(env);
++		res = NULL;
++	}
++	if (!res)
++		return;
++
++	char *mime = dup_utf(env, res, 0);
++	char *enc = dup_utf(env, res, 1);
++	char *status = dup_utf(env, res, 2);
++	r->reason = dup_utf(env, res, 3);
++	jobjectArray jrh = (*env)->GetObjectArrayElement(env, res, 4);
++	jbyteArray jbody = (*env)->GetObjectArrayElement(env, res, 5);
++
++	jsize len = jbody ? (*env)->GetArrayLength(env, jbody) : 0;
++	guint8 *buf = g_malloc(len ? len : 1);
++	if (len)
++		(*env)->GetByteArrayRegion(env, jbody, 0, len, (jbyte *)buf);
++	r->body = g_bytes_new_take(buf, len);
++
++	if (mime && *mime) {
++		r->content_type = enc && *enc ? g_strdup_printf("%s; charset=%s", mime, enc) : g_strdup(mime);
++	} else {
++		char *name = g_strdup(r->uri);
++		name[strcspn(name, "?#")] = '\0';
++		char *guess = g_content_type_guess(name, buf, len, NULL);
++		r->content_type = g_content_type_get_mime_type(guess);
++		g_free(guess);
++		g_free(name);
++	}
++	int code = status ? atoi(status) : 200;
++	r->status = code >= 100 && code <= 599 ? code : 200;
++
++	r->response_headers = g_ptr_array_new_with_free_func(g_free);
++	jsize nh = jrh ? (*env)->GetArrayLength(env, jrh) : 0;
++	for (jsize i = 0; i + 1 < nh; i += 2) {
++		char *k = dup_utf(env, jrh, i);
++		char *v = dup_utf(env, jrh, i + 1);
++		if (k && v) {
++			g_ptr_array_add(r->response_headers, k);
++			g_ptr_array_add(r->response_headers, v);
++		} else {
++			g_free(k);
++			g_free(v);
++		}
++	}
++	g_free(mime);
++	g_free(enc);
++	g_free(status);
++	r->ok = TRUE;
++}
++
++static gboolean local_origin_finish(gpointer data)
++{
++	struct local_request *r = data;
++	if (!r->ok) {
++		local_origin_fail(r->request, r->uri);
++	} else {
++		gsize len;
++		g_bytes_get_data(r->body, &len);
++		GInputStream *stream = g_memory_input_stream_new_from_bytes(r->body);
++		WebKitURISchemeResponse *response = webkit_uri_scheme_response_new(stream, len);
++		if (r->content_type)
++			webkit_uri_scheme_response_set_content_type(response, r->content_type);
++		webkit_uri_scheme_response_set_status(response, r->status, r->reason);
++		SoupMessageHeaders *headers = soup_message_headers_new(SOUP_MESSAGE_HEADERS_RESPONSE);
++		for (guint i = 0; i + 1 < r->response_headers->len; i += 2)
++			soup_message_headers_append(headers, r->response_headers->pdata[i], r->response_headers->pdata[i + 1]);
++		webkit_uri_scheme_response_set_http_headers(response, headers); // takes ownership
++		webkit_uri_scheme_request_finish_with_response(r->request, response);
++		g_object_unref(response);
++		g_object_unref(stream);
++		fprintf(stderr, "WebView: local %d %s %zu B %s\n", r->status, r->content_type ? r->content_type : "-", len, r->uri);
++	}
++	g_object_unref(r->request);
++	g_free(r->uri);
++	g_free(r->method);
++	g_ptr_array_unref(r->headers);
++	g_free(r->content_type);
++	g_free(r->reason);
++	if (r->response_headers)
++		g_ptr_array_unref(r->response_headers);
++	if (r->body)
++		g_bytes_unref(r->body);
++	g_free(r);
++	return G_SOURCE_REMOVE;
++}
++
++static void local_origin_work(gpointer data, gpointer user_data)
++{
++	struct local_request *r = data;
++	gboolean attached;
++	JNIEnv *env = attach_worker_thread("WebViewIntercept", &attached);
++	if (env && (*env)->PushLocalFrame(env, 64) == JNI_OK) {
++		local_origin_call(env, r);
++		(*env)->PopLocalFrame(env, NULL);
++	}
++	if (env)
++		(*env)->DeleteGlobalRef(env, r->view);
++	detach_worker_thread(attached);
++	g_main_context_invoke(NULL, local_origin_finish, r);
++}
++
++static void local_origin_request_cb(WebKitURISchemeRequest *request, gpointer user_data)
++{
++	const char *uri = webkit_uri_scheme_request_get_uri(request);
++	WebKitWebView *web_view = webkit_uri_scheme_request_get_web_view(request);
++	GtkWidget *parent = web_view ? gtk_widget_get_parent(GTK_WIDGET(web_view)) : NULL;
++	JNIEnv *env = get_jni_env();
++	jobject view = parent ? (*env)->NewGlobalRef(env, WRAPPER_WIDGET(parent)->jobj) : NULL;
++	if (!view) {
++		local_origin_fail(request, uri);
++		return;
++	}
++	struct local_request *r = g_new0(struct local_request, 1);
++	r->request = g_object_ref(request);
++	r->view = view;
++	r->uri = g_strdup(uri);
++	const char *method = webkit_uri_scheme_request_get_http_method(request);
++	r->method = g_strdup(method ? method : "GET");
++	r->headers = g_ptr_array_new_with_free_func(g_free);
++	SoupMessageHeaders *request_headers = webkit_uri_scheme_request_get_http_headers(request);
++	if (request_headers)
++		soup_message_headers_foreach(request_headers, collect_header, r->headers);
++	g_thread_pool_push(local_origin_pool, r, NULL);
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1enableLocalOrigin(JNIEnv *env, jclass cls, jlong widget_ptr)
++{
++	static gboolean registered = FALSE;
++	static const char *const schemes[] = {"atl-https", "atl-http"};
++	/* the page's origin is atl-http(s)://host: let it reach the app's servers, which only allow http(s)://localhost */
++	static const char *const cors_allowlist[] = {"http://*/*", "https://*/*", NULL};
++	WebKitWebView *webview = WEBKIT_WEB_VIEW(_PTR(widget_ptr));
++	if (!registered) {
++		local_origin_pool = g_thread_pool_new(local_origin_work, NULL, 4, FALSE, NULL);
++		WebKitWebContext *context = webkit_web_view_get_context(webview);
++		WebKitSecurityManager *security = webkit_web_context_get_security_manager(context);
++		for (size_t i = 0; i < ARRAY_SIZE(schemes); i++) {
++			webkit_web_context_register_uri_scheme(context, schemes[i], local_origin_request_cb, NULL, NULL);
++			webkit_security_manager_register_uri_scheme_as_secure(security, schemes[i]);
++			webkit_security_manager_register_uri_scheme_as_cors_enabled(security, schemes[i]);
++		}
++		registered = TRUE;
++	}
++	webkit_web_view_set_cors_allowlist(webview, cors_allowlist);
++	/* the page is the app's own UI (Cordova/Capacitor/Tauri), not a remote site: it gets Web Audio and media like on
++	 * Android (Megacubo constructs an AudioContext at startup, the IPTV/video apps play <video>). WebGL stays off */
++	WebKitSettings *ws = webkit_web_view_get_settings(webview);
++	webkit_settings_set_enable_webaudio(ws, TRUE);
++	webkit_settings_set_enable_media(ws, TRUE);
++	/* no window.OffscreenCanvas for these pages: Megacubo's bundled OffscreenCanvas polyfill reads its own class
++	 * before declaring it whenever the global exists (ReferenceError: Cannot access 'n' before initialization),
++	 * which stops App.js at load. Only its "is there a native one" check sees the difference.
++	 * (The OffscreenCanvasEnabled feature switch did not remove the global, tested in the twin.) */
++	if (!g_object_get_data(G_OBJECT(webview), "atl-local-origin-scripts")) {
++		WebKitUserContentManager *ucm = webkit_web_view_get_user_content_manager(webview);
++		WebKitUserScript *user_script = webkit_user_script_new("try { delete window.OffscreenCanvas; if (window.OffscreenCanvas !== undefined) window.OffscreenCanvas = undefined; } catch (e) {}",
++		                                                       WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
++		                                                       WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
++		webkit_user_content_manager_add_script(ucm, user_script);
++		webkit_user_script_unref(user_script);
++		g_object_set_data(G_OBJECT(webview), "atl-local-origin-scripts", GINT_TO_POINTER(1));
++	}
++}
++
++/* addJavascriptInterface: WebView.java injects window.<name> whose methods call prompt("__atl_jsi__", json).
++ * The page waits for the answer, so the call is synchronous for it, like Android's Java bridge. As on Android the
++ * Java method runs on one bridge thread, not the main thread; the dialog is answered when it returns. */
++struct jsi_call {
++	WebKitScriptDialog *dialog;
++	jobject view; // global ref
++	char *payload;
++	char *result;
++};
++
++static GThreadPool *jsi_pool;
++
++static gboolean jsi_finish(gpointer data)
++{
++	struct jsi_call *c = data;
++	if (c->result)
++		webkit_script_dialog_prompt_set_text(c->dialog, c->result);
++	webkit_script_dialog_close(c->dialog);
++	webkit_script_dialog_unref(c->dialog);
++	g_free(c->payload);
++	g_free(c->result);
++	g_free(c);
++	return G_SOURCE_REMOVE;
++}
++
++static void jsi_work(gpointer data, gpointer user_data)
++{
++	struct jsi_call *c = data;
++	gboolean attached;
++	JNIEnv *env = attach_worker_thread("JavaBridge", &attached);
++	if (env && (*env)->PushLocalFrame(env, 16) == JNI_OK) {
++		jstring result = (*env)->CallObjectMethod(env, c->view, handle_cache.webview.internalJavascriptInterfaceCall, _JSTRING(c->payload));
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionDescribe(env);
++			(*env)->ExceptionClear(env);
++			result = NULL;
++		}
++		if (result) {
++			const char *s = (*env)->GetStringUTFChars(env, result, NULL);
++			c->result = g_strdup(s);
++			(*env)->ReleaseStringUTFChars(env, result, s);
++		}
++		(*env)->PopLocalFrame(env, NULL);
++	}
++	if (env)
++		(*env)->DeleteGlobalRef(env, c->view);
++	detach_worker_thread(attached);
++	g_main_context_invoke(NULL, jsi_finish, c);
++}
++
++/* other JS dialogs go to WebChromeClient.onJsAlert/onJsConfirm/onJsPrompt/onJsBeforeUnload on the main thread
++ * (Cordova starts its bridge with prompt("", "gap_init:...")) */
++static gboolean chrome_client_dialog(WebKitWebView *web_view, WebKitScriptDialog *dialog, WrapperWidget *wrapper, JNIEnv *env)
++{
++	WebKitScriptDialogType type = webkit_script_dialog_get_dialog_type(dialog);
++	const char *message = webkit_script_dialog_get_message(dialog);
++	const char *default_text = type == WEBKIT_SCRIPT_DIALOG_PROMPT ? webkit_script_dialog_prompt_get_default_text(dialog) : NULL;
++	const char *uri = webkit_web_view_get_uri(web_view);
++	if ((*env)->PushLocalFrame(env, 16) != JNI_OK)
++		return FALSE;
++	jobjectArray res = (*env)->CallObjectMethod(env, wrapper->jobj, handle_cache.webview.internalScriptDialog, (jint)type,
++	                                            uri ? _JSTRING(uri) : NULL, message ? _JSTRING(message) : NULL,
++	                                            default_text ? _JSTRING(default_text) : NULL);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionDescribe(env);
++		(*env)->ExceptionClear(env);
++		res = NULL;
++	}
++	gboolean handled = res != NULL;
++	gboolean confirmed = FALSE;
++	if (res) {
++		char *c = dup_utf(env, res, 0);
++		char *text = dup_utf(env, res, 1);
++		confirmed = c && c[0] == '1';
++		if (type == WEBKIT_SCRIPT_DIALOG_CONFIRM || type == WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM)
++			webkit_script_dialog_confirm_set_confirmed(dialog, confirmed);
++		else if (type == WEBKIT_SCRIPT_DIALOG_PROMPT && confirmed && text)
++			webkit_script_dialog_prompt_set_text(dialog, text);
++		g_free(c);
++		g_free(text);
++	}
++	(*env)->PopLocalFrame(env, NULL);
++	fprintf(stderr, "WebView: JS dialog %d %s by the app%s: %.120s | %.60s\n", type, handled ? "answered" : "not handled",
++	        handled ? (confirmed ? " (confirmed)" : " (cancelled)") : ", WebKit shows it", message ? message : "",
++	        default_text ? default_text : "");
++	return handled;
++}
++
++static gboolean script_dialog(WebKitWebView *web_view, WebKitScriptDialog *dialog, WrapperWidget *wrapper)
++{
++	JNIEnv *env = get_jni_env();
++	const char *message = webkit_script_dialog_get_message(dialog);
++	if (webkit_script_dialog_get_dialog_type(dialog) != WEBKIT_SCRIPT_DIALOG_PROMPT || !message || strcmp(message, "__atl_jsi__"))
++		return chrome_client_dialog(web_view, dialog, wrapper, env);
++	jobject view = (*env)->NewGlobalRef(env, wrapper->jobj);
++	if (!view)
++		return TRUE; // the WebView is gone: answer null
++	if (!jsi_pool)
++		jsi_pool = g_thread_pool_new(jsi_work, NULL, 1, FALSE, NULL);
++	struct jsi_call *c = g_new0(struct jsi_call, 1);
++	c->dialog = webkit_script_dialog_ref(dialog);
++	c->view = view;
++	const char *text = webkit_script_dialog_prompt_get_default_text(dialog);
++	c->payload = g_strdup(text ? text : "{}");
++	g_thread_pool_push(jsi_pool, c, NULL);
++	return TRUE;
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1addUserScript(JNIEnv *env, jclass cls, jlong widget_ptr, jstring script)
++{
++	WebKitUserContentManager *ucm = webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(_PTR(widget_ptr)));
++	const char *s = (*env)->GetStringUTFChars(env, script, NULL);
++	WebKitUserScript *user_script = webkit_user_script_new(s, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
++	                                                       WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
++	webkit_user_content_manager_add_script(ucm, user_script);
++	webkit_user_script_unref(user_script);
++	(*env)->ReleaseStringUTFChars(env, script, s);
++}
++
++/* evaluateJavascript: run on the main thread (callers may be on another one); the result goes back as JSON */
++struct eval_request {
++	WebKitWebView *webview;
++	char *script;
++	jobject view;     // global ref
++	jobject callback; // global ref or NULL
++};
++
++static void eval_done(GObject *source, GAsyncResult *res, gpointer data)
++{
++	struct eval_request *r = data;
++	JNIEnv *env = get_jni_env();
++	GError *error = NULL;
++	JSCValue *value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(source), res, &error);
++	if (error) {
++		fprintf(stderr, "WebView.evaluateJavascript: %s\n", error->message);
++		g_error_free(error);
++	}
++	if (r->callback) {
++		char *json = value && !jsc_value_is_undefined(value) ? jsc_value_to_json(value, 0) : NULL;
++		jstring jjson = _JSTRING(json ? json : "null");
++		(*env)->CallVoidMethod(env, r->view, handle_cache.webview.internalJavascriptResult, r->callback, jjson);
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionDescribe(env);
++			(*env)->ExceptionClear(env);
++		}
++		(*env)->DeleteLocalRef(env, jjson);
++		g_free(json);
++		_UNREF(r->callback);
++	}
++	if (value)
++		g_object_unref(value);
++	_UNREF(r->view);
++	g_object_unref(r->webview);
++	g_free(r->script);
++	g_free(r);
++}
++
++static gboolean eval_start(gpointer data)
++{
++	struct eval_request *r = data;
++	webkit_web_view_evaluate_javascript(r->webview, r->script, -1, NULL, NULL, NULL, eval_done, r);
++	return G_SOURCE_REMOVE;
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1evaluateJavascript(JNIEnv *env, jobject this, jlong widget_ptr, jstring script, jobject callback)
++{
++	struct eval_request *r = g_new0(struct eval_request, 1);
++	r->webview = g_object_ref(WEBKIT_WEB_VIEW(_PTR(widget_ptr)));
++	const char *s = (*env)->GetStringUTFChars(env, script, NULL);
++	r->script = g_strdup(s);
++	(*env)->ReleaseStringUTFChars(env, script, s);
++	r->view = _REF(this);
++	r->callback = callback ? _REF(callback) : NULL;
++	g_main_context_invoke(NULL, eval_start, r);
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1reload(JNIEnv *env, jclass cls, jlong widget_ptr)
++{
++	webkit_web_view_reload(WEBKIT_WEB_VIEW(_PTR(widget_ptr)));
++}
++
++JNIEXPORT jboolean JNICALL Java_android_webkit_WebView_native_1canGoBack(JNIEnv *env, jclass cls, jlong widget_ptr)
++{
++	return webkit_web_view_can_go_back(WEBKIT_WEB_VIEW(_PTR(widget_ptr)));
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1goBack(JNIEnv *env, jclass cls, jlong widget_ptr)
++{
++	webkit_web_view_go_back(WEBKIT_WEB_VIEW(_PTR(widget_ptr)));
++}
++
++JNIEXPORT jboolean JNICALL Java_android_webkit_WebView_native_1canGoForward(JNIEnv *env, jclass cls, jlong widget_ptr)
++{
++	return webkit_web_view_can_go_forward(WEBKIT_WEB_VIEW(_PTR(widget_ptr)));
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1goForward(JNIEnv *env, jclass cls, jlong widget_ptr)
++{
++	webkit_web_view_go_forward(WEBKIT_WEB_VIEW(_PTR(widget_ptr)));
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1stopLoading(JNIEnv *env, jclass cls, jlong widget_ptr)
++{
++	webkit_web_view_stop_loading(WEBKIT_WEB_VIEW(_PTR(widget_ptr)));
++}
+diff --git a/src/api-impl/android/webkit/JavascriptInterface.java b/src/api-impl/android/webkit/JavascriptInterface.java
+new file mode 100644
+index 0000000..b06daa8
+--- /dev/null
++++ b/src/api-impl/android/webkit/JavascriptInterface.java
+@@ -0,0 +1,11 @@
++package android.webkit;
++
++import java.lang.annotation.ElementType;
++import java.lang.annotation.Retention;
++import java.lang.annotation.RetentionPolicy;
++import java.lang.annotation.Target;
++
++@Retention(RetentionPolicy.RUNTIME)
++@Target({ElementType.METHOD})
++public @interface JavascriptInterface {
++}
+diff --git a/src/api-impl/android/webkit/JsPromptResult.java b/src/api-impl/android/webkit/JsPromptResult.java
+new file mode 100644
+index 0000000..cea985c
+--- /dev/null
++++ b/src/api-impl/android/webkit/JsPromptResult.java
+@@ -0,0 +1,10 @@
++package android.webkit;
++
++public class JsPromptResult extends JsResult {
++	JsPromptResult() {}
++
++	public void confirm(String result) {
++		stringResult = result;
++		confirm();
++	}
++}
+diff --git a/src/api-impl/android/webkit/JsResult.java b/src/api-impl/android/webkit/JsResult.java
+new file mode 100644
+index 0000000..5dd0b78
+--- /dev/null
++++ b/src/api-impl/android/webkit/JsResult.java
+@@ -0,0 +1,16 @@
++package android.webkit;
++
++public class JsResult {
++	boolean confirmed;
++	String stringResult;
++
++	JsResult() {}
++
++	public final void cancel() {
++		confirmed = false;
++	}
++
++	public final void confirm() {
++		confirmed = true;
++	}
++}
+diff --git a/src/api-impl/android/webkit/ValueCallback.java b/src/api-impl/android/webkit/ValueCallback.java
+index a5c7442..f9cb84f 100644
+--- a/src/api-impl/android/webkit/ValueCallback.java
++++ b/src/api-impl/android/webkit/ValueCallback.java
+@@ -1,3 +1,5 @@
+ package android.webkit;
+ 
+-public interface ValueCallback {}
++public interface ValueCallback<T> {
++	void onReceiveValue(T value);
++}
+diff --git a/src/api-impl/android/webkit/WebChromeClient.java b/src/api-impl/android/webkit/WebChromeClient.java
+index 364d010..c050bfe 100644
+--- a/src/api-impl/android/webkit/WebChromeClient.java
++++ b/src/api-impl/android/webkit/WebChromeClient.java
+@@ -1,4 +1,20 @@
+ package android.webkit;
+ 
+ public class WebChromeClient {
++	/* JS dialogs: like Android, returning false lets the WebView show its own dialog */
++	public boolean onJsAlert(WebView view, String url, String message, JsResult result) {
++		return false;
++	}
++
++	public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
++		return false;
++	}
++
++	public boolean onJsPrompt(WebView view, String url, String message, String defaultValue, JsPromptResult result) {
++		return false;
++	}
++
++	public boolean onJsBeforeUnload(WebView view, String url, String message, JsResult result) {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/android/webkit/WebResourceResponse.java b/src/api-impl/android/webkit/WebResourceResponse.java
+index 8fd6fab..55408f4 100644
+--- a/src/api-impl/android/webkit/WebResourceResponse.java
++++ b/src/api-impl/android/webkit/WebResourceResponse.java
+@@ -1,8 +1,51 @@
+ package android.webkit;
+ 
+ import java.io.InputStream;
++import java.util.Map;
+ 
+ public class WebResourceResponse {
++	private String mimeType;
++	private String encoding;
++	private int statusCode = 200;
++	private String reasonPhrase = "OK";
++	private Map<String, String> responseHeaders;
++	private InputStream data;
+ 
+-	public WebResourceResponse(String mimeType, String encoding, InputStream data) {}
++	public WebResourceResponse(String mimeType, String encoding, InputStream data) {
++		this.mimeType = mimeType;
++		this.encoding = encoding;
++		this.data = data;
++	}
++
++	public WebResourceResponse(String mimeType, String encoding, int statusCode, String reasonPhrase,
++	                           Map<String, String> responseHeaders, InputStream data) {
++		this(mimeType, encoding, data);
++		setStatusCodeAndReasonPhrase(statusCode, reasonPhrase);
++		this.responseHeaders = responseHeaders;
++	}
++
++	public void setMimeType(String mimeType) { this.mimeType = mimeType; }
++	public String getMimeType() { return mimeType; }
++	public void setEncoding(String encoding) { this.encoding = encoding; }
++	public String getEncoding() { return encoding; }
++
++	public void setStatusCodeAndReasonPhrase(int statusCode, String reasonPhrase) {
++		if (statusCode < 100 || statusCode > 599)
++			throw new IllegalArgumentException("statusCode can't be less than 100 or greater than 599.");
++		if (statusCode > 299 && statusCode < 400)
++			throw new IllegalArgumentException("statusCode can't be in the [300, 399] range.");
++		if (reasonPhrase == null)
++			throw new IllegalArgumentException("reasonPhrase can't be null.");
++		if (reasonPhrase.trim().isEmpty())
++			throw new IllegalArgumentException("reasonPhrase can't be empty.");
++		this.statusCode = statusCode;
++		this.reasonPhrase = reasonPhrase;
++	}
++
++	public int getStatusCode() { return statusCode; }
++	public String getReasonPhrase() { return reasonPhrase; }
++	public void setResponseHeaders(Map<String, String> headers) { this.responseHeaders = headers; }
++	public Map<String, String> getResponseHeaders() { return responseHeaders; }
++	public void setData(InputStream data) { this.data = data; }
++	public InputStream getData() { return data; }
+ }
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index 339756b..c544bf3 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -1,18 +1,46 @@
+ package android.webkit;
+ 
+ import android.content.Context;
++import android.content.pm.PackageInfo;
+ import android.content.res.AssetManager;
++import android.net.Uri;
+ import android.util.AttributeSet;
+ import android.util.Base64;
+ import android.view.ViewGroup;
++import java.io.ByteArrayOutputStream;
++import java.io.InputStream;
++import java.lang.reflect.InvocationTargetException;
++import java.lang.reflect.Method;
++import java.lang.reflect.Modifier;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import org.json.JSONArray;
++import org.json.JSONObject;
+ 
+ public class WebView extends ViewGroup {
+ 
+ 	private WebViewClient webViewClient;
++	private WebChromeClient webChromeClient;
+ 	private WebSettings settings;
++	// engine URL of the last loadUrl(): Android does not ask shouldOverrideUrlLoading for loads the app started itself
++	private String appLoadUrl;
+ 	// WebKitGTK widget behind this view (native code returns a plain View widget without ATL_UGLY_ENABLE_WEBVIEW)
+ 	static final boolean REAL = System.getenv("ATL_UGLY_ENABLE_WEBVIEW") != null;
+ 
++	/* local origin: apps that serve their UI from a virtual origin (Cordova/Capacitor/WebViewAssetLoader https://localhost/,
++	 * Tauri http://tauri.localhost/) answer it in WebViewClient.shouldInterceptRequest. WebKitGTK cannot intercept
++	 * http(s), so such a URL is loaded as atl-http(s)://... (a custom scheme served by native code from
++	 * shouldInterceptRequest) and mapped back wherever the app sees a URL. */
++	static final String ENGINE_PREFIX = "atl-";
++	private boolean localOrigin;
++	private String mainFrameUrl;
++
++	/* addJavascriptInterface: name -> object; JS calls arrive synchronously via prompt(JSI_MARKER, json) */
++	static final String JSI_MARKER = "__atl_jsi__";
++	private final Map<String, Object> jsInterfaces = new ConcurrentHashMap<String, Object>(); // calls arrive on a bridge thread
++
+ 	public WebView(Context context) {
+ 		this(context, null);
+ 	}
+@@ -38,7 +66,11 @@ public class WebView extends ViewGroup {
+ 	}
+ 
+ 	public String getUrl() {
+-		return REAL ? native_getUrl(widget) : null;
++		return REAL ? fromEngineUrl(native_getUrl(widget)) : null;
++	}
++
++	public String getOriginalUrl() {
++		return getUrl();
+ 	}
+ 
+ 	public void setDownloadListener(DownloadListener downloadListener) {}
+@@ -49,20 +81,174 @@ public class WebView extends ViewGroup {
+ 		this.webViewClient = webViewClient;
+ 	}
+ 
++	public WebViewClient getWebViewClient() {
++		return webViewClient;
++	}
++
++	/* WebKitGTK stands in for the Chromium WebView; apps (Capacitor, Tauri/wry, androidx) check that one is installed
++	 * and parse the major version of versionName */
++	static final String CHROME_VERSION = "120.0.6099.230";
++	// WebKitGTK's default user agent without its trailing app-specific additions
++	private static final java.util.regex.Pattern WEBKIT_UA = java.util.regex.Pattern.compile(
++		"^Mozilla/5\\.0 \\([^)]*\\) AppleWebKit/[0-9.]+ \\(KHTML, like Gecko\\)( Version/[0-9.]+)?( Safari/[0-9.]+)?");
++
++	/* the user agent of Android System WebView on a TV (no "Mobile"). Web-shell apps read the Chrome major version from
++	 * it (Megacubo refuses to start below Chrome 68) and the platform from "Android" (Kanopy's device type) */
++	static String androidUserAgent() {
++		return "Mozilla/5.0 (Linux; Android " + android.os.Build.VERSION.RELEASE + "; " + android.os.Build.MODEL +
++		       "; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/" + CHROME_VERSION + " Safari/537.36";
++	}
++
++	public static PackageInfo getCurrentWebViewPackage() {
++		PackageInfo info = new PackageInfo();
++		info.packageName = "com.google.android.webview";
++		info.versionName = CHROME_VERSION;
++		info.versionCode = 609923000;
++		return info;
++	}
++
++	static String fromEngineUrl(String url) {
++		if (url != null && (url.startsWith(ENGINE_PREFIX + "https://") || url.startsWith(ENGINE_PREFIX + "http://")))
++			return url.substring(ENGINE_PREFIX.length());
++		return url;
++	}
++
++	/* localhost-like host without a port (an app's own server on localhost:port stays a real network load) */
++	static boolean isLocalOriginUrl(String url) {
++		if (url == null || !(url.startsWith("https://") || url.startsWith("http://")))
++			return false;
++		Uri u = Uri.parse(url);
++		String host = u.getHost();
++		if (host == null || u.getPort() != -1)
++			return false;
++		host = host.toLowerCase();
++		return host.equals("localhost") || host.endsWith(".localhost") || host.equals("appassets.androidplatform.net");
++	}
++
++	private boolean clientInterceptsRequests() {
++		if (webViewClient == null)
++			return false;
++		try {
++			Class<?> c = webViewClient.getClass();
++			return c.getMethod("shouldInterceptRequest", WebView.class, WebResourceRequest.class).getDeclaringClass() != WebViewClient.class ||
++			       c.getMethod("shouldInterceptRequest", WebView.class, String.class).getDeclaringClass() != WebViewClient.class;
++		} catch (NoSuchMethodException e) {
++			return false;
++		}
++	}
++
++	private String toEngineUrl(String url) {
++		if (!REAL || !isLocalOriginUrl(url) || !clientInterceptsRequests())
++			return url;
++		if (!localOrigin) {
++			native_enableLocalOrigin(widget);
++			localOrigin = true;
++			/* a web-shell app expects Android's WebView user agent; keep what the app appended to the default one */
++			String ua = native_getUserAgent(widget);
++			java.util.regex.Matcher m = ua != null ? WEBKIT_UA.matcher(ua) : null;
++			if (m != null && m.find())
++				native_setUserAgent(widget, androidUserAgent() + ua.substring(m.end()));
++		}
++		return ENGINE_PREFIX + url;
++	}
++
+ 	// to be used by native code
+ 	void internalLoadChanged(int loadState, String url) {
+-		if (loadState == /*WEBKIT_LOAD_STARTED*/ 0 && webViewClient != null) {
+-			webViewClient.onPageStarted(this, url);
++		url = fromEngineUrl(url);
++		/* Chromium's WebView calls onPageStarted once the navigation commits; scripts the app evaluates there (Tauri's
++		 * init scripts) must reach the new document, which WEBKIT_LOAD_STARTED is too early for */
++		if (loadState == /*WEBKIT_LOAD_COMMITTED*/ 2 && webViewClient != null) {
++			webViewClient.onPageStarted(this, url, null);
+ 		} else if (loadState == /*WEBKIT_LOAD_FINISHED*/ 3 && webViewClient != null) {
+ 			webViewClient.onPageFinished(this, url);
+ 		}
+ 	}
+ 
+-	boolean internalShouldOverrideUrlLoading(String url) {
+-		if (webViewClient != null)
+-			return webViewClient.shouldOverrideUrlLoading(this, url);
+-		else
++	boolean internalShouldOverrideUrlLoading(String engineUrl) {
++		if (engineUrl != null && appLoadUrl != null && (engineUrl.equals(appLoadUrl) || engineUrl.equals(appLoadUrl + "/"))) {
++			appLoadUrl = null;
+ 			return false;
++		}
++		String url = fromEngineUrl(engineUrl);
++		if (webViewClient != null && webViewClient.shouldOverrideUrlLoading(this, new Request(url, "GET", null, true)))
++			return true;
++		// a page navigating to its own local origin with a plain http(s) URL: load it through the custom scheme
++		if (engineUrl != null && !engineUrl.startsWith(ENGINE_PREFIX)) {
++			String mapped = toEngineUrl(url);
++			if (!mapped.equals(url)) {
++				mainFrameUrl = url;
++				appLoadUrl = mapped;
++				native_loadUrl(widget, mapped);
++				return true;
++			}
++		}
++		return false;
++	}
++
++	/* to be used by native code: an atl-http(s) request. Returns {mime, encoding, status, reason, String[] headers
++	 * (name, value, ...), byte[] body}, or null (served as an error) */
++	Object[] internalInterceptRequest(String engineUrl, String method, String[] headers) {
++		String url = fromEngineUrl(engineUrl);
++		WebViewClient client = webViewClient;
++		if (client == null)
++			return null;
++		WebResourceResponse r;
++		try {
++			r = client.shouldInterceptRequest(this, new Request(url, method, headers, url.equals(mainFrameUrl)));
++		} catch (Throwable t) {
++			System.err.println("WebView: shouldInterceptRequest(" + url + ") threw");
++			t.printStackTrace();
++			return null;
++		}
++		if (r == null || r.getData() == null) {
++			System.err.println("WebView: no local response for " + url);
++			return null;
++		}
++		byte[] body;
++		try (InputStream in = r.getData()) {
++			ByteArrayOutputStream out = new ByteArrayOutputStream();
++			byte[] buf = new byte[16384];
++			int n;
++			while ((n = in.read(buf)) > 0)
++				out.write(buf, 0, n);
++			body = out.toByteArray();
++		} catch (Exception e) {
++			System.err.println("WebView: reading the local response for " + url + " failed: " + e);
++			return null;
++		}
++		ArrayList<String> h = new ArrayList<String>();
++		Map<String, String> rh = r.getResponseHeaders();
++		if (rh != null)
++			for (Map.Entry<String, String> e : rh.entrySet())
++				if (e.getKey() != null && e.getValue() != null) {
++					h.add(e.getKey());
++					h.add(e.getValue());
++				}
++		return new Object[] {r.getMimeType(), r.getEncoding(), String.valueOf(r.getStatusCode()), r.getReasonPhrase(),
++		                     h.toArray(new String[h.size()]), body};
++	}
++
++	static final class Request implements WebResourceRequest {
++		private final Uri url;
++		private final String method;
++		private final Map<String, String> headers = new HashMap<String, String>();
++		private final boolean mainFrame;
++
++		Request(String url, String method, String[] h, boolean mainFrame) {
++			this.url = Uri.parse(url);
++			this.method = method != null ? method : "GET";
++			if (h != null)
++				for (int i = 0; i + 1 < h.length; i += 2)
++					headers.put(h[i], h[i + 1]);
++			this.mainFrame = mainFrame;
++		}
++
++		public Uri getUrl() { return url; }
++		public boolean isForMainFrame() { return mainFrame; }
++		public boolean isRedirect() { return false; }
++		public boolean hasGesture() { return false; }
++		public String getMethod() { return method; }
++		public Map<String, String> getRequestHeaders() { return headers; }
+ 	}
+ 
+ 	public void setVerticalScrollBarEnabled(boolean enabled) {}
+@@ -70,17 +256,157 @@ public class WebView extends ViewGroup {
+ 	public void setInitialScale(int scaleInPercent) {}
+ 
+ 	public void addJavascriptInterface(Object object, String name) {
+-		// HACK: directly call onRenderingDone for OctoDroid, as the javascript interface is not implemented yet
+-		if (object.getClass().getName().startsWith("com.gh4a") && "NativeClient".equals(name)) {
+-			try {
+-				object.getClass().getMethod("onRenderingDone").invoke(object);
+-			} catch (ReflectiveOperationException e) {
+-				e.printStackTrace();
++		if (object == null || name == null)
++			return;
++		if (!REAL) {
++			// HACK: directly call onRenderingDone for OctoDroid, as there is no page to call the interface
++			if (object.getClass().getName().startsWith("com.gh4a") && "NativeClient".equals(name)) {
++				try {
++					object.getClass().getMethod("onRenderingDone").invoke(object);
++				} catch (ReflectiveOperationException e) {
++					e.printStackTrace();
++				}
++			}
++			return;
++		}
++		jsInterfaces.put(name, object);
++		ArrayList<String> names = new ArrayList<String>();
++		for (Method m : exposedMethods(object.getClass()))
++			if (!names.contains(m.getName()))
++				names.add(m.getName());
++		StringBuilder js = new StringBuilder("(function(){var n=").append(JSONObject.quote(name)).append(",o={};[");
++		for (int i = 0; i < names.size(); i++)
++			js.append(i > 0 ? "," : "").append(JSONObject.quote(names.get(i)));
++		js.append("].forEach(function(m){o[m]=function(){var r=prompt('" + JSI_MARKER + "',JSON.stringify({o:n,m:m,a:Array.prototype.slice.call(arguments)}));")
++		  .append("if(r==null)return undefined;r=JSON.parse(r);if(r.e!==undefined)throw new Error(r.e);return r.v;};});")
++		  .append("try{Object.defineProperty(window,n,{value:o,configurable:true,writable:true});}catch(e){window[n]=o;}})();");
++		native_addUserScript(widget, js.toString());
++	}
++
++	public void removeJavascriptInterface(String name) {
++		jsInterfaces.remove(name);
++	}
++
++	/* @JavascriptInterface methods (like Android for targetSdk >= 17); all public non-Object methods if none is annotated */
++	private static ArrayList<Method> exposedMethods(Class<?> c) {
++		ArrayList<Method> annotated = new ArrayList<Method>(), all = new ArrayList<Method>();
++		for (Method m : c.getMethods()) {
++			if (m.getDeclaringClass() == Object.class || Modifier.isStatic(m.getModifiers()))
++				continue;
++			all.add(m);
++			if (m.isAnnotationPresent(JavascriptInterface.class))
++				annotated.add(m);
++		}
++		return annotated.isEmpty() ? all : annotated;
++	}
++
++	// to be used by native code: one JS -> Java interface call, {"o":name,"m":method,"a":[args]} -> {"v":result} / {"e":error}
++	String internalJavascriptInterfaceCall(String payload) {
++		try {
++			JSONObject call = new JSONObject(payload);
++			Object obj = jsInterfaces.get(call.getString("o"));
++			String name = call.getString("m");
++			JSONArray a = call.optJSONArray("a");
++			int argc = a == null ? 0 : a.length();
++			if (obj == null)
++				return error("no interface " + call.getString("o"));
++			Method target = null;
++			for (Method m : exposedMethods(obj.getClass()))
++				if (m.getName().equals(name) && m.getParameterTypes().length == argc) {
++					target = m;
++					break;
++				}
++			if (target == null)
++				return error("no method " + name + " with " + argc + " arguments");
++			Class<?>[] pt = target.getParameterTypes();
++			Object[] args = new Object[argc];
++			for (int i = 0; i < argc; i++)
++				args[i] = jsToJava(a.isNull(i) ? null : a.get(i), pt[i]);
++			target.setAccessible(true);
++			Object r = target.invoke(obj, args);
++			JSONObject out = new JSONObject();
++			if (r != null && target.getReturnType() != void.class)
++				out.put("v", (r instanceof String || r instanceof Boolean || r instanceof Number) ? r : String.valueOf(r));
++			return out.toString();
++		} catch (InvocationTargetException e) {
++			e.getCause().printStackTrace();
++			return error(String.valueOf(e.getCause()));
++		} catch (Throwable t) {
++			t.printStackTrace();
++			return error(String.valueOf(t));
++		}
++	}
++
++	private static String error(String msg) {
++		try {
++			return new JSONObject().put("e", msg).toString();
++		} catch (Exception e) {
++			return "{\"e\":\"error\"}";
++		}
++	}
++
++	private static Object jsToJava(Object v, Class<?> t) {
++		if (t == String.class)
++			return v == null ? null : String.valueOf(v);
++		if (t == boolean.class || t == Boolean.class)
++			return v instanceof Boolean ? v : (t == boolean.class ? Boolean.FALSE : null);
++		if (t.isPrimitive() || Number.class.isAssignableFrom(t)) {
++			Number n = v instanceof Number ? (Number)v : null;
++			if (n == null && v instanceof String) {
++				try {
++					n = Double.valueOf((String)v);
++				} catch (NumberFormatException e) {
++				}
+ 			}
++			if (n == null)
++				n = Integer.valueOf(0);
++			if (t == int.class || t == Integer.class) return n.intValue();
++			if (t == long.class || t == Long.class) return n.longValue();
++			if (t == double.class || t == Double.class) return n.doubleValue();
++			if (t == float.class || t == Float.class) return n.floatValue();
++			if (t == short.class || t == Short.class) return n.shortValue();
++			if (t == byte.class || t == Byte.class) return n.byteValue();
++			if (t == char.class) return (char)n.intValue();
++			return n;
+ 		}
++		return t.isInstance(v) ? v : null;
++	}
++
++	public void setWebChromeClient(WebChromeClient client) {
++		webChromeClient = client;
++	}
++
++	public WebChromeClient getWebChromeClient() {
++		return webChromeClient;
+ 	}
+ 
+-	public void setWebChromeClient(WebChromeClient dummy) {}
++	/* to be used by native code: JS alert (0), confirm (1), prompt (2), beforeunload (3) on the main thread.
++	 * Returns {"1" or "0" (confirmed), prompt text}, or null to let WebKit show its own dialog. Without a
++	 * WebChromeClient Android shows no dialog, so the dialog is answered with cancel. Cordova starts its bridge with
++	 * prompt("", "gap_init:...") answered by its onJsPrompt. */
++	String[] internalScriptDialog(int type, String engineUrl, String message, String defaultValue) {
++		WebChromeClient client = webChromeClient;
++		if (client == null)
++			return new String[] {"0", null};
++		String url = fromEngineUrl(engineUrl);
++		JsPromptResult result = new JsPromptResult();
++		boolean handled;
++		try {
++			switch (type) {
++				case 0: handled = client.onJsAlert(this, url, message, result); break;
++				case 1: handled = client.onJsConfirm(this, url, message, result); break;
++				case 2: handled = client.onJsPrompt(this, url, message, defaultValue, result); break;
++				default: handled = client.onJsBeforeUnload(this, url, message, result); break;
++			}
++		} catch (Throwable t) {
++			t.printStackTrace();
++			return new String[] {"0", null};
++		}
++		if (!handled)
++			return null;
++		// an app that answers later from its own dialog is answered with cancel: the page cannot wait on the main thread
++		return new String[] {result.confirmed ? "1" : "0", result.stringResult};
++	}
+ 
+ 	public void removeAllViews() {}
+ 
+@@ -95,20 +421,54 @@ public class WebView extends ViewGroup {
+ 		}
+ 		// webkit doesn't allow overwriting the file:// uri scheme. So we replace it with the android-asset:// scheme
+ 		data = data.replace("file:///android_asset/", "android-asset:///assets/");
+-		native_loadDataWithBaseURL(widget, baseUrl, data, mimeType, encoding);
++		native_loadDataWithBaseURL(widget, toEngineUrl(baseUrl), data, mimeType, encoding);
+ 	}
+ 
+ 	public void loadUrl(String url) {
++		if (url == null)
++			return;
+ 		if (url.startsWith("javascript:")) {
+-			System.out.println("loadUrl: " + url + " - not implemented yet");
++			evaluateJavascript(url.substring("javascript:".length()), null);
+ 			return;
+ 		}
+ 		// webkit doesn't allow overwriting the file:// uri scheme. So we replace it with the android-asset:// scheme
+ 		url = url.replace("file:///android_asset/", "android-asset:///assets/");
+-		native_loadUrl(widget, url);
++		mainFrameUrl = url;
++		appLoadUrl = toEngineUrl(url);
++		native_loadUrl(widget, appLoadUrl);
++	}
++
++	public void loadUrl(String url, Map<String, String> additionalHttpHeaders) {
++		loadUrl(url);
++	}
++
++	public void reload() {
++		if (REAL)
++			native_reload(widget);
++	}
++
++	public boolean canGoBack() {
++		return REAL && native_canGoBack(widget);
++	}
++
++	public void goBack() {
++		if (REAL)
++			native_goBack(widget);
+ 	}
+ 
+-	public void stopLoading() {}
++	public boolean canGoForward() {
++		return REAL && native_canGoForward(widget);
++	}
++
++	public void goForward() {
++		if (REAL)
++			native_goForward(widget);
++	}
++
++	public void stopLoading() {
++		if (REAL)
++			native_stopLoading(widget);
++	}
+ 
+ 	// to be used by native code
+ 	AssetManager internalGetAssetManager() {
+@@ -129,7 +489,16 @@ public class WebView extends ViewGroup {
+ 		loadDataWithBaseURL("about:blank", data, mimeType, encoding, "about:blank");
+ 	}
+ 
+-	public void evaluateJavascript(String script, ValueCallback resultCallback) {}
++	public void evaluateJavascript(String script, ValueCallback<String> resultCallback) {
++		if (!REAL || script == null)
++			return;
++		native_evaluateJavascript(widget, script, resultCallback);
++	}
++
++	// to be used by native code: result of evaluateJavascript as JSON ("null" for undefined), on the main thread
++	void internalJavascriptResult(ValueCallback<String> callback, String json) {
++		callback.onReceiveValue(json);
++	}
+ 
+ 	public static void setWebContentsDebuggingEnabled(boolean enabled) {}
+ 
+@@ -148,8 +517,6 @@ public class WebView extends ViewGroup {
+ 		return new Object();
+ 	}
+ 
+-	public void removeJavascriptInterface(String name) {}
+-
+ 	@Override
+ 	protected native long native_constructor(Context context, AttributeSet attrs);
+ 	private native void native_loadDataWithBaseURL(long widget, String baseUrl, String data, String mimeType, String encoding);
+@@ -158,4 +525,13 @@ public class WebView extends ViewGroup {
+ 	private static native String native_getUrl(long widget);
+ 	static native String native_getUserAgent(long widget);
+ 	static native void native_setUserAgent(long widget, String ua);
++	private static native void native_enableLocalOrigin(long widget);
++	private static native void native_addUserScript(long widget, String script);
++	private native void native_evaluateJavascript(long widget, String script, ValueCallback<String> callback);
++	private static native void native_reload(long widget);
++	private static native boolean native_canGoBack(long widget);
++	private static native void native_goBack(long widget);
++	private static native boolean native_canGoForward(long widget);
++	private static native void native_goForward(long widget);
++	private static native void native_stopLoading(long widget);
+ }
+diff --git a/src/api-impl/android/webkit/WebViewClient.java b/src/api-impl/android/webkit/WebViewClient.java
+index ade03d1..b733087 100644
+--- a/src/api-impl/android/webkit/WebViewClient.java
++++ b/src/api-impl/android/webkit/WebViewClient.java
+@@ -1,9 +1,24 @@
+ package android.webkit;
+ 
++import android.graphics.Bitmap;
++
+ public class WebViewClient {
+ 	public void onPageStarted(WebView view, String url) {}
++	public void onPageStarted(WebView view, String url, Bitmap favicon) {
++		onPageStarted(view, url);
++	}
+ 	public void onPageFinished(WebView view, String url) {}
+ 	public boolean shouldOverrideUrlLoading(WebView view, String url) {
+ 		return false; // continue loading the URL
+ 	}
++	/* like AOSP: the request variant (what the engine calls) defaults to the URL variant */
++	public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
++		return shouldOverrideUrlLoading(view, request.getUrl().toString());
++	}
++	public WebResourceResponse shouldInterceptRequest(WebView view, String url) {
++		return null;
++	}
++	public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
++		return shouldInterceptRequest(view, request.getUrl().toString());
++	}
+ }
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index c50f1ce..6c17ed5 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -716,6 +716,9 @@ srcs = [
+ 	'android/webkit/CookieManager.java',
+ 	'android/webkit/CookieSyncManager.java',
+ 	'android/webkit/DownloadListener.java',
++	'android/webkit/JavascriptInterface.java',
++	'android/webkit/JsPromptResult.java',
++	'android/webkit/JsResult.java',
+ 	'android/webkit/MimeTypeMap.java',
+ 	'android/webkit/ServiceWorkerClient.java',
+ 	'android/webkit/ServiceWorkerController.java',
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 17bc210..e26c2de 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -938,6 +938,16 @@ int main(int argc, char **argv)
+ 
+ 	pregrow_stack();
+ 
++	/* liblog (fake log device) writes to fileno(stderr). Some apps point fd 1 and 2 at a pipe that a thread reads and
++	 * passes to __android_log_write (Tauri/tao and ndk-glue, tag RustStdoutStderr). With stderr on fd 2 every line
++	 * goes round that loop forever and the log goes silent. Keep stderr on its own copy of the original fd 2. */
++	int log_fd = dup(STDERR_FILENO);
++	FILE *log_file = log_fd >= 0 ? fdopen(log_fd, "w") : NULL;
++	if (log_file) {
++		setvbuf(log_file, NULL, _IONBF, 0);
++		stderr = log_file;
++	}
++
+ 	glfwd_setup();
+ 
+ 	/* this has to be done in the main executable, so might as well do it here */
+-- 
+2.50.1
+

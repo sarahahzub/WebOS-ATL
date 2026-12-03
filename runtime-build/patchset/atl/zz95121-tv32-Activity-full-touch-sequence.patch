@@ -1,0 +1,175 @@
+From b09e367feeeb24bd9295f52a2ccce1fefed1b757 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 16:44:43 +0530
+Subject: [PATCH] offer the full touch sequence to the Activity when no view owns it
+
+Iter-1 gated MOVE/UP on the Activity returning TRUE on DOWN. Gesture handlers decide on UP -- VLC's tap delegate returns false on DOWN by design -- so every UP was dropped and no tap could complete. The window controller is bubble-phase and only fires for events no view took, so the gate now keys on whether the DOWN was offered at all (activity_offered), not on what it returned. The tail goes only to the target the DOWN went to (identity hash); if a new Activity/Dialog took over mid-gesture it is dropped, never offered to fresh touch state.
+---
+ src/api-impl-jni/app/android_app_Activity.c | 23 +++--
+ src/api-impl-jni/views/android_view_View.c  | 99 +++++++++++++++++----
+ 2 files changed, 98 insertions(+), 24 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 1def4110..ad445c38 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -644,3 +644,9 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+  * Activity.dispatchTouchEvent; mirrors activity_key above, same target order) ---- */
+-gboolean atl_activity_dispatch_touch(JNIEnv *env, jobject motion_event)
++/* The Activity/Dialog a window-level touch would be offered to, or NULL when a popup /
++ * inline WindowManager window owns the touch (their views already had it through GTK)
++ * or there is no current Activity. Caller owns the returned local reference.
++ * (vlc b3 iter2: factored out of atl_activity_dispatch_touch so the window touch
++ * controller can ask "who would this go to" without dispatching -- it must know whether
++ * the DOWN was offered at all, and to whom, to decide about the rest of the sequence.) */
++jobject atl_activity_touch_target(JNIEnv *env)
+ {
+@@ -650,11 +656,18 @@ gboolean atl_activity_dispatch_touch(JNIEnv *env, jobject motion_event)
+ 	if (target)
+-		return FALSE; /* their own views already had the touch through GTK; nothing further to offer it to */
++		return NULL; /* their own views already had the touch through GTK; nothing further to offer it to */
+ 	target = atl_inline_dialog_top(); /* a dialog shown inside the window gets the touch */
+-	if (!target && !activity_current)
+-		return FALSE;
+ 	if (!target)
+ 		target = activity_current;
++	if (!target)
++		return NULL;
+ 	/* a local reference: dispatching can dismiss the popup/dialog, which deletes
+ 	 * the global reference that target came from */
+-	target = (*env)->NewLocalRef(env, target);
++	return (*env)->NewLocalRef(env, target);
++}
++
++gboolean atl_activity_dispatch_touch(JNIEnv *env, jobject motion_event)
++{
++	jobject target = atl_activity_touch_target(env);
++	if (!target)
++		return FALSE;
+ 	jmethodID dispatch = _METHOD(_CLASS(target), "dispatchTouchEvent", "(Landroid/view/MotionEvent;)Z");
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 23b70629..dcb734db 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -372,2 +372,3 @@ gboolean atl_widget_takes_pointer(GtkWidget *widget);
+ gboolean atl_activity_dispatch_touch(JNIEnv *env, jobject motion_event); /* android_app_Activity.c: unhandled touch -> Activity/Dialog */
++jobject atl_activity_touch_target(JNIEnv *env); /* android_app_Activity.c: who a window touch would go to (NULL: popup owns it) */
+ static void touch_debug_tree(GtkWidget *w, GtkWidget *root, int depth)
+@@ -534,15 +535,40 @@ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, Gdk
+  * Activity (or the dialog on top of it), exactly as activity_key() does for keys no widget
+- * consumed. Once the Activity takes a DOWN it owns the sequence (AOSP): the rest of it goes to
+- * the Activity too, so a view that only reacts to a MOVE cannot steal a tap the Activity already
+- * claimed. Pointer bookkeeping mirrors on_pointer_event (same shared pointers[] array, same
++ * consumed. Iter-2: the Activity does NOT have to take the DOWN to own the sequence -- it only
++ * has to have been offered it. AOSP delivers the whole gesture to the Activity when no view
++ * consumed the DOWN, whatever the Activity returned for it (gesture handlers decide on UP:
++ * VLC's tap delegate returns false on DOWN by design). The rest of the sequence goes to the
++ * same target the DOWN went to; if a new Activity/Dialog took over mid-gesture the tail is
++ * dropped. Pointer bookkeeping mirrors on_pointer_event (same shared pointers[] array, same
+  * add/remove guards); the coordinates are window-relative, which is what the decor-relative
+  * coordinates of Activity.dispatchTouchEvent are on a fullscreen TV window. */
+-static gboolean activity_owned[MAX_POINTERS]; /* pointer ids whose DOWN the Activity took */
+-
+-static gboolean activity_gesture_owned(void)
+-{
+-	for (int i = 0; i < MAX_POINTERS; i++)
+-		if (activity_owned[i])
+-			return TRUE;
+-	return FALSE;
++/* Per-pointer window-touch state (vlc b3 iter2). activity_offered[id] is set when
++ * the window controller offered this sequence's DOWN to an Activity/Dialog -- which, by
++ * construction, means NO view consumed the DOWN: this controller is bubble-phase on the
++ * window and only runs for events no view controller took (a view that returns TRUE, or
++ * a click gesture that claims the sequence, stops propagation before it reaches here).
++ * activity_touch_hash[id] is the identity hash of the target the DOWN went to: a gesture
++ * sticks to its window (AOSP), so the rest of the sequence goes to that same target only.
++ * If a new Activity/Dialog took over mid-gesture the tail is dropped, never offered to
++ * the new target -- its touch state is fresh (touchDownMs 0, initTouch 0,0) and a stray UP
++ * would be read as a drag (VLC: doVerticalTouchAction with a garbage delta). The hash is
++ * a plain int, not a reference: nothing is pinned, nothing can dangle. (Collision odds
++ * ~2^-32 per target change, and only then if the Activity also switched mid-gesture.) */
++static gboolean activity_offered[MAX_POINTERS];
++static jint activity_touch_hash[MAX_POINTERS]; /* 0 = no sequence offered */
++
++/* Identity hash of the touch target (Object.hashCode: stable for the object's lifetime;
++ * Activity/Dialog do not override it). 0 on error -- a mismatch only drops the tail, the
++ * safe direction. */
++static jint activity_target_hash(JNIEnv *env, jobject target)
++{
++	jclass cls = (*env)->GetObjectClass(env, target);
++	jmethodID hash_mid = (*env)->GetMethodID(env, cls, "hashCode", "()I");
++	(*env)->DeleteLocalRef(env, cls);
++	jint h = (*env)->CallIntMethod(env, target, hash_mid);
++	if ((*env)->ExceptionCheck(env)) {
++		atl_describe_exception(env, __func__);
++		(*env)->ExceptionClear(env);
++		return 0;
++	}
++	return h;
+ }
+@@ -609,5 +635,13 @@ static gboolean on_window_pointer_event(GtkEventControllerLegacy *event_controll
+ 	int base_action = action & 0xff; /* pointer index rides in bits 8-15 for POINTER_DOWN/UP */
+-	gboolean owned = activity_owned[id] || activity_gesture_owned();
+-	if (base_action != ACTION_DOWN && base_action != ACTION_POINTER_DOWN && !owned) {
+-		/* a MOVE/UP no one owns: the Activity already declined this sequence (or a view owns it) */
++	gboolean is_down = (base_action == ACTION_DOWN || base_action == ACTION_POINTER_DOWN);
++	gboolean is_up = (base_action == ACTION_UP || base_action == ACTION_POINTER_UP || base_action == ACTION_CANCEL);
++	if (!is_down && !activity_offered[id]) {
++		/* A MOVE/UP whose DOWN was never offered to an Activity: a view owns this
++		 * sequence (it took the DOWN, so GTK propagation never reached the window for
++		 * it) or the DOWN went to a popup. AOSP: the rest of the sequence stays with
++		 * that owner; the Activity never sees it. Iter-1 gated this on "the Activity
++		 * returned TRUE on DOWN", which conflates declining the DOWN with not owning
++		 * the sequence -- gesture handlers decide on UP (VLC's tap delegate returns
++		 * false on DOWN by design), so that gate dropped every UP and no tap could
++		 * ever complete. */
+ 		if (event_type == GDK_BUTTON_RELEASE || event_type == GDK_TOUCH_END) {
+@@ -620,2 +654,18 @@ static gboolean on_window_pointer_event(GtkEventControllerLegacy *event_controll
+ 	JNIEnv *env = get_jni_env();
++	/* A gesture sticks to its target: offer the tail only to the Activity/Dialog the
++	 * DOWN went to. If a popup/window took over, or a new target is current, the tail
++	 * is dropped and the offer is cleared (see the state comment above). */
++	jobject target = atl_activity_touch_target(env);
++	jint target_hash = target ? activity_target_hash(env, target) : 0;
++	if (!is_down && (!target || target_hash != activity_touch_hash[id])) {
++		if (target)
++			(*env)->DeleteLocalRef(env, target);
++		activity_offered[id] = FALSE;
++		activity_touch_hash[id] = 0;
++		if (event_type == GDK_BUTTON_RELEASE || event_type == GDK_TOUCH_END) {
++			if (pointers[id].id)
++				remove_pointer_fast(pointer_indices, &pointers[id]);
++		}
++		return false;
++	}
+ 	jobject motion_event = build_motion_event(action, pointer_indices, timestamp, TRUE);
+@@ -626,7 +676,16 @@ static gboolean on_window_pointer_event(GtkEventControllerLegacy *event_controll
+ 
+-	if (base_action == ACTION_DOWN || base_action == ACTION_POINTER_DOWN) {
+-		if (ret)
+-			activity_owned[id] = TRUE;
+-	} else if (base_action == ACTION_UP || base_action == ACTION_POINTER_UP || base_action == ACTION_CANCEL) {
+-		activity_owned[id] = FALSE;
++	if (is_down) {
++		/* Record the offer even when the Activity declined it (ret FALSE): declining
++		 * the DOWN is not declining the sequence. A popup/window-top target means the
++		 * DOWN was not offered at all (atl_activity_dispatch_touch would no-op). */
++		if (target) {
++			activity_offered[id] = TRUE;
++			activity_touch_hash[id] = target_hash;
++		} else {
++			activity_offered[id] = FALSE;
++			activity_touch_hash[id] = 0;
++		}
++	} else if (is_up) {
++		activity_offered[id] = FALSE;
++		activity_touch_hash[id] = 0;
+ 	}
+@@ -639,2 +698,4 @@ static gboolean on_window_pointer_event(GtkEventControllerLegacy *event_controll
+ 	}
++	if (target)
++		(*env)->DeleteLocalRef(env, target);
+ 	return ret;
+-- 
+2.43.0
+

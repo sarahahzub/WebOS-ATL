@@ -1,0 +1,88 @@
+From 543db9196909a39a61ec9676cd339347a183df40 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 15:45:10 +0000
+Subject: [PATCH] View.setSystemUiVisibility and Activity.isInMultiWindowMode without a GtkWindow (gtk_window_is_maximized: GTK_IS_WINDOW failed)
+
+nativeSetFullscreen took gtk_widget_get_native() of the view as the window. A view that is not in a
+window yet (setSystemUiVisibility / WindowInsetsController from onCreate, e.g. Flutter's
+FlutterActivity, PianOli, Mupen64Plus) has no GtkNative, so GTK_WINDOW(NULL) went to
+gtk_window_is_maximized (Gtk-CRITICAL) and the request was dropped as "window is not maximized".
+Now the main activity window is used when the view has no native, and nothing is done without a
+window. On webOS the toplevel is configured fullscreen by xdgshim and is never maximized, so a
+fullscreen window also counts (the request was always blocked before), and isInMultiWindowMode
+returns false for a fullscreen or missing window (it returned true on the TV).
+The monitor lookup for the mocked fullscreen size is NULL-safe.
+---
+ src/api-impl-jni/app/android_app_Activity.c |  5 +++-
+ src/api-impl-jni/views/android_view_View.c  | 29 ++++++++++++++++-----
+ 2 files changed, 26 insertions(+), 8 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 92bae59..3286ad0 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -391,7 +391,10 @@ JNIEXPORT void JNICALL Java_android_app_Activity_nativeFileChooser(JNIEnv *env,
+ 
+ JNIEXPORT jboolean JNICALL Java_android_app_Activity_isInMultiWindowMode(JNIEnv *env, jobject this)
+ {
+-	return !gtk_window_is_maximized(window);
++	/* no window yet, or a fullscreen toplevel (webOS: xdgshim never sends maximized), is not multi-window */
++	if (!window || !GTK_IS_WINDOW(window))
++		return JNI_FALSE;
++	return !gtk_window_is_maximized(window) && !gtk_window_is_fullscreen(window);
+ }
+ 
+ JNIEXPORT jboolean JNICALL Java_android_app_Activity_isTaskRoot(JNIEnv *env, jobject this)
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 42a5115..5e81608 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1164,23 +1164,38 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1drawContent(JNIEnv *env, j
+ 	gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->child, snapshot);
+ }
+ 
++/* the toplevel of a view. A view that is not in a window yet (setSystemUiVisibility from onCreate,
++ * before the decor view is attached) has no GtkNative; use the main activity window then. */
++static GtkWindow *view_toplevel(GtkWidget *widget)
++{
++	extern GtkWindow *window; /* main activity window (main.c), declared GtkWindow * below too */
++	GtkNative *native = gtk_widget_get_native(widget);
++	if (native && GTK_IS_WINDOW(native))
++		return GTK_WINDOW(native);
++	return (window && GTK_IS_WINDOW(window)) ? GTK_WINDOW(window) : NULL;
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_nativeSetFullscreen(JNIEnv *env, jobject this, jlong widget_ptr, jboolean fullscreen)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+-	GtkWindow *window = GTK_WINDOW(gtk_widget_get_native(widget));
++	GtkWindow *window = view_toplevel(widget);
++	if (!window)
++		return;
+ 	if (fullscreen) {
+-		if (gtk_window_is_maximized(window)) {
++		/* on webOS the toplevel is configured fullscreen (xdgshim), never maximized */
++		if (gtk_window_is_maximized(window) || gtk_window_is_fullscreen(window)) {
+ 			gtk_window_fullscreen(window);
+ 			// Android apps expect the fullscreen to happen immediately, so we need to mock the fullscreened window size
+ 			if (ATL_IS_ANDROID_LAYOUT(gtk_widget_get_layout_manager(widget))) {
+ 				AndroidLayout *layout = ATL_ANDROID_LAYOUT(gtk_widget_get_layout_manager(widget));
+ 				GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+-				GdkDisplay *display = gdk_surface_get_display(surface);
+-				GdkMonitor *monitor = gdk_display_get_monitor_at_surface(display, surface);
+-				GdkRectangle geometry;
+-				gdk_monitor_get_geometry(monitor, &geometry);
++				GdkDisplay *display = surface ? gdk_surface_get_display(surface) : NULL;
++				GdkMonitor *monitor = display ? gdk_display_get_monitor_at_surface(display, surface) : NULL;
++				GdkRectangle geometry = {0};
++				if (monitor)
++					gdk_monitor_get_geometry(monitor, &geometry);
+ 				// check if fullscreen is slightly larger than the window, if so, we can safely mock the new size
+-				if (layout->real_width <= geometry.width && layout->real_width > geometry.width - 200 && layout->real_height <= geometry.height && layout->real_height > geometry.height - 200) {
++				if (monitor && layout->real_width <= geometry.width && layout->real_width > geometry.width - 200 && layout->real_height <= geometry.height && layout->real_height > geometry.height - 200) {
+ 					layout->real_width = geometry.width;
+ 					layout->real_height = geometry.height;
+ 					_SET_INT_FIELD(this, "right", geometry.width);
+-- 
+2.50.1
+

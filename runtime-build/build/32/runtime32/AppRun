@@ -1,0 +1,91 @@
+#!/bin/sh
+# AppRun of the 32-bit WebOS-ATL runtime (runtime32.sqfs, armv7 soft-float). Plain POSIX sh: it runs on the TV's
+# busybox sh and never needs the TV's own loader for ATL itself. Usage is the same as the 64-bit image's AppRun:
+#   AppRun [ATL options] <apk> [-l Activity]
+# It links /tmp/atl32/atl to this image's atl/ (ATL and ART were built with that prefix, and every cache in the
+# image uses it), sets up GTK/GIO/fontconfig/ALSA/GStreamer/WebKit/mesa for the bundled libraries and starts
+# atl/bin/.elf/android-translation-layer through the bundled glibc loader (atl/sys/lib/ld-linux.so.3).
+# Environment:
+#   ATL_GL=sw (default)  mesa (llvmpipe/softpipe) for EGL/GLES; GTK draws with GSK_RENDERER (atld: cairo)
+#   ATL_GL=lg            LG's PowerVR libEGL.so.1 / libGLESv2.so.2 from /usr/lib (the TV GPU). Only the two GL
+#                        libraries (and ATL_LG_EXTRA, space-separated sonames) are taken from /usr/lib; their own
+#                        dependencies are found in /usr/lib after the image's libraries. Needs the TV to verify.
+#   ATL_GSK=<renderer>   sets GSK_RENDERER (e.g. ngl with ATL_GL=lg)
+#   ATL_DRYRUN=1         print the environment and the libraries the loader would use, do not start ATL
+#   ATL32_LIBRARY_PATH   overrides the computed library path
+#   ATL32_GST_REGISTRY   GStreamer registry file (default /tmp/atl32/gst-registry.bin; the TV's GST_* and
+#                        GIO_EXTRA_MODULES are always dropped)
+self=$0
+[ -L "$self" ] && self=$(readlink -f "$self")
+A=$(cd "$(dirname "$self")" && pwd)
+R=/tmp/atl32/atl
+mkdir -p /tmp/atl32 2>/dev/null
+if [ -d "$R" ] && [ ! -L "$R" ]; then
+	# the build container mounts the build prefix itself at /tmp/atl32: use it as is
+	:
+elif [ "$(readlink "$R" 2>/dev/null)" != "$A/atl" ]; then
+	ln -sfn "$A/atl" "$R"
+fi
+
+LP=$R/lib:$R/lib/art:$R/lib/java/dex/art/natives:$R/sys/lib:$R/sys/lib/pulseaudio
+case "${ATL_GL:=sw}" in
+lg)
+	# a directory of links to just LG's GL libraries, first in the path; /usr/lib last for their dependencies
+	G=/tmp/atl32/lg-gl
+	mkdir -p "$G"
+	for so in libEGL.so.1 libGLESv2.so.2 $ATL_LG_EXTRA; do
+		for d in /usr/lib /lib; do
+			[ -e "$d/$so" ] && { ln -sfn "$d/$so" "$G/$so"; break; }
+		done
+	done
+	LP=$G:$LP:/usr/lib:/lib
+	export __EGL_VENDOR_LIBRARY_DIRS=/nonexistent
+	;;
+*)
+	export __EGL_VENDOR_LIBRARY_DIRS=$R/sys/share/glvnd/egl_vendor.d
+	export LIBGL_DRIVERS_PATH=$R/sys/lib/dri GBM_BACKENDS_PATH=$R/sys/lib/gbm
+	;;
+esac
+export ATL32_LIBRARY_PATH=${ATL32_LIBRARY_PATH:-$LP}
+[ -n "${ATL_GSK:-}" ] && export GSK_RENDERER=$ATL_GSK
+
+# atld passes on the TV's environment, which names LG's GIO modules and LG's GStreamer plugins and registry
+# (GST_REGISTRY_1_0=/mnt/flash/data/gst_1_0_registry.arm.bin): the bundled GLib/GStreamer must never load or
+# rewrite those
+unset GIO_EXTRA_MODULES GST_PLUGIN_PATH GST_PLUGIN_SCANNER GST_REGISTRY GST_REGISTRY_UPDATE GST_REGISTRY_1_0
+
+export ATL32_APPDIR=$A
+export XDG_DATA_DIRS=$R/sys/share:$R/share${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}
+export GIO_MODULE_DIR=$R/sys/lib/gio/modules
+export GSETTINGS_SCHEMA_DIR=$R/sys/share/glib-2.0/schemas
+export GSETTINGS_BACKEND=${GSETTINGS_BACKEND:-memory}
+export GDK_PIXBUF_MODULE_FILE=$R/sys/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache
+export FONTCONFIG_FILE=$R/sys/etc/fonts/fonts.conf
+export GCONV_PATH=$R/sys/lib/gconv
+export ALSA_CONFIG_DIR=$R/sys/share/alsa ALSA_CONFIG_PATH=$R/sys/share/alsa/alsa.conf ALSA_PLUGIN_DIR=$R/sys/lib/alsa-lib
+export GST_PLUGIN_SYSTEM_PATH_1_0=$R/sys/lib/gstreamer-1.0 GST_PLUGIN_PATH_1_0=
+export GST_PLUGIN_SCANNER_1_0=$R/sys/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner
+export GST_REGISTRY_1_0=${ATL32_GST_REGISTRY:-/tmp/atl32/gst-registry.bin}
+export WEBKIT_EXEC_PATH=$R/sys/lib/webkitgtk-6.0 WEBKIT_INJECTED_BUNDLE_PATH=$R/sys/lib/webkitgtk-6.0/injected-bundle
+export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+export XKB_CONFIG_ROOT=$R/sys/share/X11/xkb XLOCALEDIR=$R/sys/share/X11/locale
+export SSL_CERT_FILE=${SSL_CERT_FILE:-$R/sys/etc/ssl/certs/ca-certificates.crt}
+export SSL_CERT_DIR=${SSL_CERT_DIR:-/etc/ssl/certs}
+export PATH=$R/bin:$PATH
+
+if [ "${ATL_DRYRUN:-}" = 1 ]; then
+	echo "runtime32 $A (R=$R -> $(readlink "$R" 2>/dev/null || echo "$R"))"
+	head -1 "$A/VERSION" 2>/dev/null
+	env | grep -E '^(ATL|ATL32|LD_PRELOAD|GSK|GDK|GIO|GSETTINGS|XDG_DATA|FONTCONFIG|GCONV|ALSA|GST|WEBKIT|__EGL|LIBGL|GBM|SSL)' | sort
+	"$R/sys/lib/ld-linux.so.3" --library-path "$ATL32_LIBRARY_PATH" --list "$R/bin/.elf/android-translation-layer" | \
+		grep -E 'libEGL|libGLES|libgtk|libc\.so|ld-linux' || true
+	for so in libEGL.so.1 libGLESv2.so.2; do
+		for d in $(echo "$ATL32_LIBRARY_PATH" | tr ':' ' '); do
+			[ -e "$d/$so" ] && { echo "$so -> $d/$so ($(readlink -f "$d/$so"))"; break; }
+		done
+	done
+	exit 0
+fi
+
+exec "$R/sys/lib/ld-linux.so.3" --library-path "$ATL32_LIBRARY_PATH" --argv0 android-translation-layer \
+	"$R/bin/.elf/android-translation-layer" -X -Xcompiler-option -X --no-generate-debug-info "$@"

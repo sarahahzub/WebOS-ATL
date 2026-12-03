@@ -1,0 +1,140 @@
+From a7f264b033062f1249ee313f8fa49818b0f0bc03 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 18:55:05 +0530
+Subject: [PATCH] Bitmap null-Config default (240), armeabi lib fallback (134), RenderNode shadow methods
+
+---
+ src/api-impl/android/graphics/Bitmap.java | 16 +++++----
+ src/api-impl/android/view/RenderNode.java | 43 +++++++++++++++++++++++
+ src/main-executable/main.c                |  8 ++++-
+ 3 files changed, 60 insertions(+), 7 deletions(-)
+
+diff --git a/src/api-impl/android/graphics/Bitmap.java b/src/api-impl/android/graphics/Bitmap.java
+index b189ed9b..5f8f7a50 100644
+--- a/src/api-impl/android/graphics/Bitmap.java
++++ b/src/api-impl/android/graphics/Bitmap.java
+@@ -88,10 +88,12 @@ public final class Bitmap implements Parcelable {
+ 	}
+ 
+ 	private Bitmap(int width, int height, Config config) {
+-		this.config = config;
++		// AOSP treats a null Config as ARGB_8888;
++		// apps (e.g. decoded bitmaps, copy(null)) pass null and ATL NPEd in getTexture.
++		this.config = config != null ? config : Config.ARGB_8888;
+ 		this.width = width;
+ 		this.height = height;
+-		int stride = width * config.bytes_per_pixel;
++		int stride = width * this.config.bytes_per_pixel;
+ 		this.stride = (stride + 3) & ~3; // 4-byte alignment
+ 		accountNative();
+ 	}
+@@ -152,7 +154,8 @@ public final class Bitmap implements Parcelable {
+ 
+ 	public synchronized long getTexture() {
+ 		if (texture == 0) {
+-			texture = native_create_texture(snapshot, width, height, stride, config.gdk_memory_format);
++			Config c = config != null ? config : Config.ARGB_8888;
++			texture = native_create_texture(snapshot, width, height, stride, c.gdk_memory_format);
+ 			snapshot = 0;
+ 		}
+ 		return texture;
+@@ -254,11 +257,12 @@ public final class Bitmap implements Parcelable {
+ 	}
+ 
+ 	public void copyPixelsToBuffer(Buffer buffer) {
+-		if (config.gdk_memory_format == -1) {
+-			System.out.println("copyPixelsToBuffer: format " + config.name() + " not implemented");
++		Config c = config != null ? config : Config.ARGB_8888;
++		if (c.gdk_memory_format == -1) {
++			System.out.println("copyPixelsToBuffer: format " + c.name() + " not implemented");
+ 			System.exit(1);
+ 		}
+-		native_copy_to_buffer(getTexture(), buffer, config.gdk_memory_format, getRowBytes());
++		native_copy_to_buffer(getTexture(), buffer, c.gdk_memory_format, getRowBytes());
+ 		buffer.position(buffer.position() + getAllocationByteCount());
+ 	}
+ 
+diff --git a/src/api-impl/android/view/RenderNode.java b/src/api-impl/android/view/RenderNode.java
+index b6d4ee7c..78fea7d4 100644
+--- a/src/api-impl/android/view/RenderNode.java
++++ b/src/api-impl/android/view/RenderNode.java
+@@ -23,6 +23,12 @@ public class RenderNode {
+ 	private float translationX = 0.0f;
+ 	private float translationY = 0.0f;
+ 	private float elevation = 0.0f;
++	private int spotShadowColor = 0;
++	private int ambientShadowColor = 0;
++	private float shadowRadius = 0.0f;
++	private float shadowDx = 0.0f;
++	private float shadowDy = 0.0f;
++	private int shadowColor = 0;
+ 	private float rotation = 0.0f;
+ 	private float rotationX = 0.0f;
+ 	private float rotationY = 0.0f;
+@@ -114,6 +120,43 @@ public class RenderNode {
+ 		return changed;
+ 	}
+ 
++	/* RenderNode shadow/matrix methods were missing;
++	 * apps call them and die with NoSuchMethodError. ATL renders no real shadows,
++	 * so these record the values (matching the setX/getX pattern of this class). */
++	public boolean setSpotShadowColor(int color) {
++		boolean changed = this.spotShadowColor != color;
++		this.spotShadowColor = color;
++		return changed;
++	}
++
++	public int getSpotShadowColor() {
++		return spotShadowColor;
++	}
++
++	public boolean setAmbientShadowColor(int color) {
++		boolean changed = this.ambientShadowColor != color;
++		this.ambientShadowColor = color;
++		return changed;
++	}
++
++	public int getAmbientShadowColor() {
++		return ambientShadowColor;
++	}
++
++	public boolean setShadowLayer(float radius, float dx, float dy, int color) {
++		boolean changed = this.shadowRadius != radius || this.shadowDx != dx ||
++			this.shadowDy != dy || this.shadowColor != color;
++		this.shadowRadius = radius;
++		this.shadowDx = dx;
++		this.shadowDy = dy;
++		this.shadowColor = color;
++		return changed;
++	}
++
++	public boolean setAnimationMatrix(Matrix matrix) {
++		return false;
++	}
++
+ 	public float getRotation() {
+ 		return rotation;
+ 	}
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 9e202b61..efe920a0 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -555,8 +555,14 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	prepare_main_looper(env);
+ 
+ 	/* extract native libraries from apk*/
+-	if (!getenv("ATL_SKIP_NATIVES_EXTRACTION"))
++	if (!getenv("ATL_SKIP_NATIVES_EXTRACTION")) {
+ 		extract_from_apk("lib/" NATIVE_ARCH "/", "lib/");
++		/* fall back to lib/armeabi/ for apps that ship
++		 * native libs only under the legacy ABI dir (e.g. libmmkv.so). extractFromAPK
++		 * skips a target that already exists and is newer than the APK, so the
++		 * armeabi-v7a libs extracted above are never overwritten by armeabi ones. */
++		extract_from_apk("lib/armeabi/", "lib/");
++	}
+ 
+ 	// construct Application
+ 	application_object = (*env)->CallStaticObjectMethod(env, handle_cache.context.class,
+-- 
+2.43.0
+

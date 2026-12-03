@@ -1,0 +1,203 @@
+From 766351194c7543cca6667120aa9a0a92619d88cc Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 11:52:38 +0530
+Subject: [PATCH 1/2] ANativeWindow_lock/unlockAndPost software buffer (VCMI)
+
+---
+ src/libandroid/native_window.c | 117 ++++++++++++++++++++++++++++++++-
+ src/libandroid/native_window.h |   8 +++
+ 2 files changed, 122 insertions(+), 3 deletions(-)
+
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index 914d7a4d..c790a67c 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -52,6 +52,9 @@
+ 
+ // FIXME: put the header in a common place
+ #include "../api-impl-jni/defines.h"
++#include "../api-impl-jni/widgets/android_view_SurfaceView.h"
++
++#include <string.h>
+ 
+ #include "native_window.h"
+ 
+@@ -122,10 +125,12 @@ void ANativeWindow_release(struct ANativeWindow *native_window)
+ {
+ 	/* ANativeWindow_fromSurface can now return NULL (detached
+ 	 * surface); the EGLImpl caller releases unconditionally, so guard here. */
+ 	if (!native_window)
+ 		return;
+ 	native_window->refcount--;
+ 	if (native_window->refcount == 0) {
++		free(native_window->lock_bits);
++		native_window->lock_bits = NULL;
+ 		g_clear_signal_handler(&native_window->resize_handler, native_window->surface_view_widget);
+ 		if (native_window->wayland_display) {
+ 			wl_egl_window_destroy((struct wl_egl_window *)native_window->egl_window);
+@@ -171,6 +176,13 @@ int32_t ANativeWindow_setBuffersGeometry(ANativeWindow *window,
+ {
+ 	/* webosATL fix64 g3 round 3 (a054 Kodi, black window): accept the call as Android does. The EGL path sizes its
+ 	 * buffers from the SurfaceView widget, so the requested size and format are not applied. */
++	/* the software path (ANativeWindow_lock) DOES use the requested
++	 * geometry, so record it; 0 keeps the window's base size in force. */
++	if (window && width > 0 && height > 0) {
++		window->lock_width = width;
++		window->lock_height = height;
++		window->lock_format = format;
++	}
+ 	fprintf(stderr, "ANativeWindow_setBuffersGeometry(%p, %d, %d, %d): accepted, buffers stay %dx%d\n", window, width, height,
+ 	        format, window ? window->width : 0, window ? window->height : 0);
+ 	return 0;
+@@ -187,12 +199,91 @@ int32_t ANativeWindow_setBuffersGeometry(ANativeWindow *window,
+  * \return 0 for success, or a negative value on error.
+  */
+ 
+-typedef void ARect;
++/* AOSP android/native_window.h: ARect is {left, top, right, bottom}. */
++typedef struct {
++	int32_t left;
++	int32_t top;
++	int32_t right;
++	int32_t bottom;
++} ARect;
++
++/* the stubs above returned -1 unconditionally, so any
++ * app that draws with ANativeWindow_lock (SDL software renderer, VCMI's
++ * libvcmiclient, which logs "ANativeWindow_lock() failed! error= -1" forever)
++ * could never paint. lock() hands out a persistent RGBA_8888 CPU buffer;
++ * unlockAndPost() copies it and presents it as a GdkTexture on the
++ * SurfaceViewWidget via the main loop -- the same present primitive the EGL
++ * path (egl.c queue_texture) and MediaCodec use. The buffer format is always
++ * RGBA_8888 (AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM = 1): callers decide how
++ * to write from outBuffer->format, so returning 1 is the contract. */
++struct atl_lock_post {
++	SurfaceViewWidget *widget;
++	GBytes *bytes;
++	int32_t width;
++	int32_t height;
++	int32_t stride;
++};
++
++static gboolean atl_lock_post_idle(gpointer data)
++{
++	struct atl_lock_post *post = data;
++	GdkTexture *texture = gdk_memory_texture_new(post->width, post->height,
++	                                             GDK_MEMORY_R8G8B8A8, post->bytes,
++	                                             (gsize)post->stride * 4);
++	surface_view_widget_set_texture(post->widget, texture, FALSE);
++	g_object_unref(texture);
++	g_object_unref(post->widget);
++	g_bytes_unref(post->bytes);
++	g_free(post);
++	return G_SOURCE_REMOVE;
++}
+ 
+ int32_t ANativeWindow_lock(ANativeWindow *window, ANativeWindow_Buffer *outBuffer,
+                            ARect *inOutDirtyBounds)
+ {
+-	return -1;
++	if (!window || !outBuffer)
++		return -1;
++	int32_t w = window->lock_width > 0 ? window->lock_width : window->width;
++	int32_t h = window->lock_height > 0 ? window->lock_height : window->height;
++	if (w <= 0 || h <= 0) {
++		w = gtk_widget_get_width(window->surface_view_widget);
++		h = gtk_widget_get_height(window->surface_view_widget);
++	}
++	if (w <= 0 || h <= 0 || w > 8192 || h > 8192)
++		return -1;
++	if (window->locked) {
++		/* Already locked: hand back the same buffer. Android leaves this
++		 * undefined and SDL never double-locks; failing here would only
++		 * break a caller that locks once per dirty rect. */
++		outBuffer->width = window->lock_buf_width;
++		outBuffer->height = window->lock_buf_height;
++		outBuffer->stride = window->lock_buf_width;
++		outBuffer->format = 1; /* AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM */
++		outBuffer->bits = window->lock_bits;
++		return 0;
++	}
++	if (!window->lock_bits || window->lock_buf_width != w || window->lock_buf_height != h) {
++		free(window->lock_bits);
++		window->lock_bits = calloc((size_t)w * h, 4);
++		if (!window->lock_bits)
++			return -1;
++		window->lock_buf_width = w;
++		window->lock_buf_height = h;
++	}
++	window->locked = 1;
++	outBuffer->width = w;
++	outBuffer->height = h;
++	outBuffer->stride = w;
++	outBuffer->format = 1; /* AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM */
++	outBuffer->bits = window->lock_bits;
++	if (inOutDirtyBounds) {
++		ARect *r = (ARect *)inOutDirtyBounds;
++		r->left = 0;
++		r->top = 0;
++		r->right = w;
++		r->bottom = h;
++	}
++	return 0;
+ }
+ 
+ /**
+@@ -203,7 +294,24 @@ int32_t ANativeWindow_lock(ANativeWindow *window, ANativeWindow_Buffer *outBuffe
+  */
+ int32_t ANativeWindow_unlockAndPost(ANativeWindow *window)
+ {
+-	return -1;
++	if (!window || !window->locked || !window->lock_bits || !window->surface_view_widget)
++		return -1;
++	window->locked = 0;
++	/* Copy the buffer: the app may rewrite it on the next lock() while GTK
++	 * still holds the texture, so the posted frame needs its own bytes. */
++	size_t size = (size_t)window->lock_buf_width * window->lock_buf_height * 4;
++	void *copy = g_malloc(size);
++	if (!copy)
++		return -1;
++	memcpy(copy, window->lock_bits, size);
++	struct atl_lock_post *post = g_new0(struct atl_lock_post, 1);
++	post->widget = SURFACE_VIEW_WIDGET(g_object_ref(window->surface_view_widget));
++	post->bytes = g_bytes_new_take(copy, size);
++	post->width = window->lock_buf_width;
++	post->height = window->lock_buf_height;
++	post->stride = window->lock_buf_width;
++	g_idle_add_full(G_PRIORITY_DEFAULT, atl_lock_post_idle, post, NULL);
++	return 0;
+ }
+ 
+ int32_t ANativeWindow_setFrameRate(ANativeWindow *window, float frameRate, int8_t compatibility)
+@@ -257,6 +365,9 @@ void wl_registry_global_remove_handler(void *data, struct wl_registry *registry,
+ 
+ static void on_resize(GtkWidget *self, gint width, gint height, ANativeWindow *native_window)
+ {
++	/* keep the window size current for ANativeWindow_lock */
++	native_window->width = width;
++	native_window->height = height;
+ 	if (native_window->wayland_display) {
+ 		wl_egl_window_resize((struct wl_egl_window *)native_window->egl_window, width, height, 0, 0);
+ 	} else if (native_window->x11_display) {
+diff --git a/src/libandroid/native_window.h b/src/libandroid/native_window.h
+index de8186f7..7fe09a1d 100644
+--- a/src/libandroid/native_window.h
++++ b/src/libandroid/native_window.h
+@@ -15,6 +15,14 @@ struct ANativeWindow {
+ 	int refcount;
+ 	int width;
+ 	int height;
++	/* software rendering via ANativeWindow_lock */
++	int32_t lock_format;
++	int32_t lock_width;
++	int32_t lock_height;
++	void *lock_bits;
++	int32_t lock_buf_width;
++	int32_t lock_buf_height;
++	int locked;
+ };
+ 
+ struct ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface);
+-- 
+2.43.0
+

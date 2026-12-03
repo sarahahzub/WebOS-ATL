@@ -1,0 +1,201 @@
+From 4e97d3c4e6f5d46167f0621506e5c69a180b4906 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 00:29:51 +0530
+Subject: [PATCH] peer apps from ATL_PEER_APPS as installed packages; android:banner + AOSP banner API, getLeanbackLaunchIntentForPackage
+
+---
+ .../android/atl/ATLLoadedAppManager.java      | 40 ++++++++++++++++++
+ .../android/content/pm/ComponentInfo.java     | 10 +++++
+ .../android/content/pm/PackageItemInfo.java   |  5 +++
+ .../android/content/pm/PackageManager.java    | 42 +++++++++++++++++++
+ .../android/content/pm/PackageParser.java     |  6 +++
+ 5 files changed, 103 insertions(+)
+
+diff --git a/src/api-impl/android/atl/ATLLoadedAppManager.java b/src/api-impl/android/atl/ATLLoadedAppManager.java
+index df89e142..a28f5496 100644
+--- a/src/api-impl/android/atl/ATLLoadedAppManager.java
++++ b/src/api-impl/android/atl/ATLLoadedAppManager.java
+@@ -270,6 +270,11 @@ public final class ATLLoadedAppManager {
+ 					out.add(p);
+ 			}
+ 		}
++		for (String name : peerApks().keySet()) {
++			PackageParser.Package p = loadPackageUnchecked(name);
++			if (p != null && seen.add(p.packageName))
++				out.add(p);
++		}
+ 		File apksDir = atldApksDir();
+ 		File[] files = apksDir.listFiles();
+ 		Slog.i(TAG, "fixer201 getInstalledPackages apksDir=" + apksDir.getAbsolutePath() + " files=" + (files == null ? "null" : files.length));
+@@ -308,12 +313,47 @@ public final class ATLLoadedAppManager {
+ 		return out;
+ 	}
+ 
++	/* the other apps installed on this device when each app has its
++	 * own data dir (webOS no-root: one wrapper app per APK). The launcher script
++	 * writes the list (one "<package>\t<apk path>" line per app) and names it in
++	 * ATL_PEER_APPS. Read once per process. */
++	private static HashMap<String, File> peer_apks;
++
++	private static HashMap<String, File> peerApks() {
++		synchronized (load_lock) {
++			if (peer_apks != null)
++				return peer_apks;
++			peer_apks = new HashMap<>();
++			String list = System.getenv("ATL_PEER_APPS");
++			if (list == null || list.isEmpty())
++				return peer_apks;
++			try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(list))) {
++				String line;
++				while ((line = r.readLine()) != null) {
++					int tab = line.indexOf('\t');
++					if (tab <= 0)
++						continue;
++					File apk = new File(line.substring(tab + 1));
++					if (apk.isFile())
++						peer_apks.put(line.substring(0, tab), apk);
++				}
++			} catch (IOException e) {
++				Slog.w(TAG, "ATL_PEER_APPS " + list + ": " + e);
++			}
++			Slog.i(TAG, "peer apps: " + peer_apks.keySet());
++			return peer_apks;
++		}
++	}
++
+ 	/* Find the APK file for a package: the registry first, then atld's install dir
+ 	 * (matched by parsed package name). Returns null when not installed. */
+ 	private static File findInstalledApk(String packageName) {
+ 		File direct = new File(ATLPaths.installed_apks_dir, packageName + ".apk");
+ 		if (direct.isFile())
+ 			return direct;
++		File peer = peerApks().get(packageName);
++		if (peer != null)
++			return peer;
+ 		/* the directory holding the primary app's APK
+ 		 * (the twin launches every app directly from that directory). */
+ 		ATLLoadedApp primary = ATLLoadedApp.getPrimaryApplication();
+diff --git a/src/api-impl/android/content/pm/ComponentInfo.java b/src/api-impl/android/content/pm/ComponentInfo.java
+index ad337c80..909cea9b 100644
+--- a/src/api-impl/android/content/pm/ComponentInfo.java
++++ b/src/api-impl/android/content/pm/ComponentInfo.java
+@@ -161,6 +161,16 @@ public class ComponentInfo extends PackageItemInfo {
+ 		return pm.getDefaultActivityIcon();
+ 	}
+ 
++	/**
++	 * @hide
++	 */
++	@Override
++	protected Drawable loadDefaultBanner(PackageManager pm) {
++		/* as AOSP, an activity without a banner shows its application's */
++		ApplicationInfo ai = getApplicationInfo();
++		return ai != null ? ai.loadBanner(pm) : null;
++	}
++
+ 	/**
+ 	 * @hide
+ 	 */
+diff --git a/src/api-impl/android/content/pm/PackageItemInfo.java b/src/api-impl/android/content/pm/PackageItemInfo.java
+index 97da53b0..1da91a4d 100644
+--- a/src/api-impl/android/content/pm/PackageItemInfo.java
++++ b/src/api-impl/android/content/pm/PackageItemInfo.java
+@@ -189,6 +189,11 @@ public class PackageItemInfo {
+ 				return dr;
+ 			}
+ 		}
++		return loadDefaultBanner(pm);
++	}
++
++	/* as AOSP; ComponentInfo falls back to the application banner */
++	protected Drawable loadDefaultBanner(PackageManager pm) {
+ 		return null;
+ 	}
+ 
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 26e61b97..7ee4b82b 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -1538,6 +1538,26 @@ public class PackageManager {
+ 	 * launch the main activity in the package, or null if the package does
+ 	 * not contain such an activity.
+ 	 */
++	/* AOSP: the MAIN + LEANBACK_LAUNCHER activity of the package, or null */
++	public Intent getLeanbackLaunchIntentForPackage(String packageName) {
++		PackageParser.Package pkg = ATLLoadedApp.getPrimaryApplication().pkg;
++		if (!pkg.packageName.equals(packageName))
++			pkg = ATLLoadedAppManager.getPackageFromPackageName(packageName);
++		if (pkg == null)
++			return null;
++		for (PackageParser.Activity activity : pkg.activities) {
++			for (PackageParser.IntentInfo intent : activity.intents) {
++				if (intent.matchAction(Intent.ACTION_MAIN)
++				    && intent.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)) {
++					return new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)
++					    .setComponent(new ComponentName(packageName, activity.className))
++					    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++				}
++			}
++		}
++		return null;
++	}
++
+ 	public Intent getLaunchIntentForPackage(String packageName) {
+ 		PackageParser.Package pkg = ATLLoadedApp.getPrimaryApplication().pkg;
+ 		if (!pkg.packageName.equals(packageName)) {
+@@ -3203,6 +3223,28 @@ public class PackageManager {
+ 	 *
+ 	 * @return Drawable Image of the icon.
+ 	 */
++	/* AOSP banner API (TV launchers); null when no banner is defined */
++	public Drawable getActivityBanner(ComponentName activityName) throws NameNotFoundException {
++		return getActivityInfo(activityName, 0).loadBanner(this);
++	}
++
++	public Drawable getActivityBanner(Intent intent) throws NameNotFoundException {
++		if (intent.getComponent() != null)
++			return getActivityBanner(intent.getComponent());
++		ResolveInfo info = resolveActivity(intent, 0);
++		if (info != null && info.activityInfo != null)
++			return info.activityInfo.loadBanner(this);
++		throw new NameNotFoundException(String.valueOf(intent));
++	}
++
++	public Drawable getApplicationBanner(ApplicationInfo info) {
++		return info.loadBanner(this);
++	}
++
++	public Drawable getApplicationBanner(String packageName) throws NameNotFoundException {
++		return getApplicationBanner(getApplicationInfo(packageName, 0));
++	}
++
+ 	public Drawable getDefaultActivityIcon() {
+ 		/* a component
+ 		 * without its own android:icon inherits the application icon (99260:
+diff --git a/src/api-impl/android/content/pm/PackageParser.java b/src/api-impl/android/content/pm/PackageParser.java
+index 8337e636..f55687ab 100644
+--- a/src/api-impl/android/content/pm/PackageParser.java
++++ b/src/api-impl/android/content/pm/PackageParser.java
+@@ -1927,6 +1927,9 @@ public class PackageParser {
+ 		    com.android.internal.R.styleable.AndroidManifestApplication_icon, 0);
+ 		ai.logo = sa.getResourceId(
+ 		    com.android.internal.R.styleable.AndroidManifestApplication_logo, 0);
++		/* TV launchers draw app tiles from the banner */
++		ai.banner = sa.getResourceId(
++		    com.android.internal.R.styleable.AndroidManifestApplication_banner, 0);
+ 		ai.theme = sa.getResourceId(
+ 		    com.android.internal.R.styleable.AndroidManifestApplication_theme, 0);
+ 		ai.descriptionRes = sa.getResourceId(
+@@ -2384,6 +2387,9 @@ public class PackageParser {
+ 
+ 		a.info.theme = sa.getResourceId(
+ 		    com.android.internal.R.styleable.AndroidManifestActivity_theme, 0);
++		if (!receiver)
++			a.info.banner = sa.getResourceId(
++			    com.android.internal.R.styleable.AndroidManifestActivity_banner, 0);
+ 
+ 		a.info.uiOptions = sa.getInt(
+ 		    com.android.internal.R.styleable.AndroidManifestActivity_uiOptions,
+-- 
+2.43.0
+

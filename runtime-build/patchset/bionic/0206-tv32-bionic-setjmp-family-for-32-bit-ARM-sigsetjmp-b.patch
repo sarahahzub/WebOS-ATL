@@ -1,0 +1,194 @@
+From 34fcef3c57836d3957838763861e50fc67c3618a Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:56:06 +0000
+Subject: [PATCH 206/207] bionic setjmp family for 32-bit ARM; sigsetjmp before the generic dlsym
+
+32-bit ARM only (libc/arch-arm/setjmp.S): bionic's jmp_buf/sigjmp_buf is long[64] = 256 bytes, but app
+setjmp/_setjmp/sigsetjmp resolved to glibc (sigsetjmp via the linker's __sigsetjmp substitution), whose arm
+struct __jmp_buf_tag is 256 bytes of registers + __mask_was_saved at offset 256 + the saved mask at 260. Each
+app setjmp wrote 4 bytes past the jmp_buf, each mask-saving one 12 bytes (stack/heap corruption in any NDK code
+using setjmp: libpng/libjpeg error handling, Lua, emulators). New bionic_setjmp, _setjmp, sigsetjmp, longjmp,
+_longjmp, siglongjmp keep r4-r11, sp, lr, d8-d15, fpscr and the 8-byte kernel mask (rt_sigprocmask) inside 256
+bytes; the linker finds them first as bionic_* overrides. On arm64 glibc's writes fit (192 of 256 bytes), so
+the 64-bit fix (a054 Kodi "[cross-libc-dlopen] FATAL: sigsetjmp", round 2) is only the reorder in linker.c:
+the sigsetjmp -> __sigsetjmp case now runs before dlsym(RTLD_DEFAULT), so a preloaded shim's aborting
+sigsetjmp is not picked; kept for both arches.
+Files: libc/arch-arm/setjmp.S (new), meson.build, linker/linker.c. setjmp.S assembled with clang
+--target=armv7a-linux-gnueabi -mfloat-abi=softfp. Untested.
+---
+ libc/arch-arm/setjmp.S | 119 +++++++++++++++++++++++++++++++++++++++++
+ linker/linker.c        |   6 +++
+ meson.build            |   7 +++
+ 3 files changed, 132 insertions(+)
+ create mode 100644 libc/arch-arm/setjmp.S
+
+diff --git a/libc/arch-arm/setjmp.S b/libc/arch-arm/setjmp.S
+new file mode 100644
+index 0000000..0de3049
+--- /dev/null
++++ b/libc/arch-arm/setjmp.S
+@@ -0,0 +1,119 @@
++/*
++ * webosATL atl32 (32-bit ARM only): setjmp, _setjmp, sigsetjmp, longjmp, _longjmp, siglongjmp for bionic's
++ * jmp_buf / sigjmp_buf.
++ *
++ * bionic's 32-bit ARM jmp_buf is long[64] = 256 bytes. These names used to resolve to glibc (sigsetjmp through the
++ * linker's __sigsetjmp substitution), and glibc's armhf/armel struct __jmp_buf_tag is 256 bytes of registers plus
++ * __mask_was_saved (offset 256) plus the saved signal mask (offset 260, 8 bytes written by the kernel). So every
++ * setjmp of an app wrote 4 bytes past the app's jmp_buf, and every setjmp/sigsetjmp that saves the mask 12 bytes.
++ * On arm64 glibc's writes stay inside bionic's 256 bytes, so this file is not built there.
++ *
++ * Layout inside the 256 bytes (private to these functions; jmp_buf is opaque to apps):
++ *   [0]       non-zero if the signal mask was saved
++ *   [4..11]   the signal mask (kernel sigset, 8 bytes)
++ *   [16..55]  r4-r11, sp, lr
++ *   [56..119] d8-d15 (callee-saved VFP registers, also under the softfp ABI)
++ *   [120]     fpscr
++ * Like bionic, setjmp saves the signal mask and _setjmp does not. sp and lr are stored unmangled.
++ */
++
++	.syntax unified
++	.arch armv7-a
++	.fpu vfpv3-d16
++	.arm
++	.text
++
++#define SIG_BLOCK		0
++#define SIG_SETMASK		2
++#define NR_rt_sigprocmask	175
++#define KERNEL_SIGSET_SIZE	8
++
++	.global bionic_setjmp
++	.type bionic_setjmp, %function
++	.align 2
++bionic_setjmp:
++	mov	r1, #1
++	b	.Lsigsetjmp
++	.size bionic_setjmp, . - bionic_setjmp
++
++	.global bionic__setjmp
++	.type bionic__setjmp, %function
++	.align 2
++bionic__setjmp:
++	mov	r1, #0
++	b	.Lsigsetjmp
++	.size bionic__setjmp, . - bionic__setjmp
++
++	/* int sigsetjmp(sigjmp_buf env, int savemask) */
++	.global bionic_sigsetjmp
++	.type bionic_sigsetjmp, %function
++	.align 2
++bionic_sigsetjmp:
++.Lsigsetjmp:
++	str	r1, [r0]
++	cmp	r1, #0
++	beq	1f
++	/* rt_sigprocmask(SIG_BLOCK, NULL, &env[4], 8); the kernel changes only r0 */
++	mov	r12, r0
++	str	r7, [sp, #-8]!
++	mov	r0, #SIG_BLOCK
++	mov	r1, #0
++	add	r2, r12, #4
++	mov	r3, #KERNEL_SIGSET_SIZE
++	mov	r7, #NR_rt_sigprocmask
++	svc	#0
++	ldr	r7, [sp], #8
++	mov	r0, r12
++1:
++	add	r1, r0, #16
++	mov	r2, sp
++	stmia	r1!, {r4-r11}
++	stmia	r1!, {r2, lr}
++	vstmia	r1!, {d8-d15}
++	vmrs	r2, fpscr
++	str	r2, [r1]
++	mov	r0, #0
++	bx	lr
++	.size bionic_sigsetjmp, . - bionic_sigsetjmp
++
++	/* void siglongjmp(sigjmp_buf env, int value); longjmp and _longjmp are the same: the flag in env says
++	   whether a mask was saved */
++	.global bionic_siglongjmp
++	.type bionic_siglongjmp, %function
++	.global bionic_longjmp
++	.type bionic_longjmp, %function
++	.global bionic__longjmp
++	.type bionic__longjmp, %function
++	.align 2
++bionic_siglongjmp:
++bionic_longjmp:
++bionic__longjmp:
++	/* r4-r11 are restored below, so they are free here */
++	mov	r4, r0
++	mov	r5, r1
++	ldr	r1, [r4]
++	cmp	r1, #0
++	beq	1f
++	/* rt_sigprocmask(SIG_SETMASK, &env[4], NULL, 8) */
++	mov	r0, #SIG_SETMASK
++	add	r1, r4, #4
++	mov	r2, #0
++	mov	r3, #KERNEL_SIGSET_SIZE
++	mov	r7, #NR_rt_sigprocmask
++	svc	#0
++1:
++	add	r12, r4, #16
++	movs	r0, r5
++	moveq	r0, #1
++	ldmia	r12!, {r4-r11}
++	ldmia	r12!, {r2, lr}
++	vldmia	r12!, {d8-d15}
++	ldr	r3, [r12]
++	vmsr	fpscr, r3
++	mov	sp, r2
++	bx	lr
++	.size bionic_siglongjmp, . - bionic_siglongjmp
++	.size bionic_longjmp, . - bionic_siglongjmp
++	.size bionic__longjmp, . - bionic_siglongjmp
++
++	.section .note.GNU-stack, "", %progbits
+diff --git a/linker/linker.c b/linker/linker.c
+index 292c80f..05db1d2 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -1838,6 +1838,12 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+ 				LINKER_DEBUG_PRINTF("%s hooked symbol %s to %p\n", si->name, wrap_sym_name, (void *)sym_addr);
+ 			} else if ((s = apkenv__do_lookup(si, sym_name, &base))) {
+ 				// normal symbol
++#ifdef __GLIBC__
++			} else if (!strcmp(sym_name, "sigsetjmp")) {
++				// checked before dlsym(RTLD_DEFAULT): a preloaded shim (sharun's cross-libc-dlopen.so) exports
++				// a "sigsetjmp" that only aborts, so dlsym would return that one and never reach the case below
++				sym_addr = (uintptr_t)&__sigsetjmp;
++#endif
+ 			} else if ((sym_addr = (uintptr_t)dlsym(RTLD_DEFAULT, sym_name))) {
+ 				if (strstr(sym_name, "pthread_"))
+ 					fprintf(stderr, "symbol may need to be wrapped: %s\n", sym_name);
+diff --git a/meson.build b/meson.build
+index d741726..7c03944 100644
+--- a/meson.build
++++ b/meson.build
+@@ -107,6 +107,12 @@ if (host_machine.cpu_family() == 'arm' or host_machine.cpu_family() == 'x86' or
+ 	libc_bio_hardcoded_symbols += '-Wl,--defsym,__bionic_brk=0x123'
+ endif
+ 
++# bionic's 32-bit ARM setjmp family (glibc's struct __jmp_buf_tag is larger than bionic's jmp_buf)
++c_bio_architecture_sources = []
++if (host_machine.cpu_family() == 'arm')
++	c_bio_architecture_sources += 'libc/arch-arm/setjmp.S'
++endif
++
+ # libc_bio.so - c_bio looks weird, but remember that 'lib' will be prepended automatically
+ c_bio = shared_library('c_bio',
+ 	sources: [
+@@ -119,6 +125,7 @@ c_bio = shared_library('c_bio',
+ 		'libc/libc-stdio.c',
+ 		'libc/libc-sha1.c',
+ 		'libc/libc-open-overrides.c',
++		c_bio_architecture_sources,
+ 	],
+ 	soversion: 0, # we're shimming a stable ABI; this should never need to change
+ 	install: true,
+-- 
+2.50.1
+

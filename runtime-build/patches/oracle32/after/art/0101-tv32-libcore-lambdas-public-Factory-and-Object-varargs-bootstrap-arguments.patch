@@ -1,0 +1,147 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] libcore's own lambdas: public LambdaMetafactory.Factory, Object... bootstrap arguments in ART
+
+DIAGNOSIS.md (64-bit app test 2026-10-30) cause 7, the same in the twin2 32-bit run:
+- call site #92 (java.time DateTimeFormatterBuilder, Weyd, JioSaavn): WebOS-ATL 0101's LambdaMetafactory.build()
+  used MethodHandles.Lookup.IMPL_LOOKUP, which on ART is Lookup(Object.class) and cannot see the package-private
+  Factory: `IllegalAccessException: class is not public: java.lang.Object, from java.lang.Object`. Factory and its
+  single()/create() are now public. (MethodHandles.lookup() is no way out: from java.lang.invoke it throws
+  `IllegalArgumentException: illegal lookupClass`.)
+- call site #125 (Aniyomi, Animiru): `ClassCastException: java.lang.invoke.MethodType cannot be cast to
+  java.lang.Object`. ART's InvokeBootstrapMethod collected variable-arity arguments only when each had exactly the
+  array's component type, and PackCollectorArrayForBootstrapMethod had no Object[] case. altMetafactory takes
+  `Object...` and gets MethodType, MethodHandle, MethodType, int flags, ...: an Object[] collector now takes any
+  argument and boxes primitives, as the JDK does. Other collectors are unchanged.
+- then (Artemis, java.util.stream): `WrongMethodTypeException: Expected (MatchOps$MatchKind, Predicate)Supplier but
+  was (Object, Object)Object`. LambdaMetafactory returns `target.asType(invokedType)`, which on ART only sets the
+  handle's nominal type, and DoInvokeCustom passed the target's real type as the call site type, so
+  MethodHandleInvokeExact saw nominal != call site. DoInvokeCustom now uses the nominal type when there is one (the
+  operands are the call site's, which has that type); the non-exact path then converts the arguments.
+- then: `IllegalArgumentException: Incorrect type: interface java.util.function.Predicate, expected: class
+  java.lang.Object` from Transformers.Collector, which reads with type() (the nominal type) from a frame built with
+  the real type. LambdaMetafactory now wraps the target in Transformers.ExplicitCastArguments(target, invokedType)
+  instead of asType(), so the target's real type is the call site type.
+Arch-independent.
+
+---
+diff --git a/libcore/ojluni/src/lambda/java/java/lang/invoke/LambdaMetafactory.java b/libcore/ojluni/src/lambda/java/java/lang/invoke/LambdaMetafactory.java
+--- a/libcore/ojluni/src/lambda/java/java/lang/invoke/LambdaMetafactory.java	2026-10-30 17:56:19.281219503 +0530
++++ b/libcore/ojluni/src/lambda/java/java/lang/invoke/LambdaMetafactory.java	2026-10-30 17:56:19.286308018 +0530
+@@ -88,11 +88,11 @@
+ 			if (n == 0) { // non-capturing: one shared instance, like the JDK
+ 				f.single = f.create(NO_ARGS);
+ 				MethodHandle single = MethodHandles.Lookup.IMPL_LOOKUP.findVirtual(Factory.class, "single", MethodType.methodType(Object.class));
+-				return new ConstantCallSite(single.bindTo(f).asType(invokedType));
++				return new ConstantCallSite(new Transformers.ExplicitCastArguments(single.bindTo(f), invokedType));
+ 			}
+ 			MethodHandle create = MethodHandles.Lookup.IMPL_LOOKUP.findVirtual(Factory.class, "create",
+ 			                                                          MethodType.methodType(Object.class, Object[].class));
+-			MethodHandle target = create.bindTo(f).asCollector(Object[].class, n).asType(invokedType);
++			MethodHandle target = new Transformers.ExplicitCastArguments(create.bindTo(f).asCollector(Object[].class, n), invokedType);
+ 			return new ConstantCallSite(target);
+ 		} catch (ReflectiveOperationException | RuntimeException e) {
+ 			LambdaConversionException lce = new LambdaConversionException("cannot link lambda for " + iface.getName() + ": " + e);
+@@ -101,7 +101,8 @@
+ 		}
+ 	}
+ 
+-	static final class Factory {
++	// public, so that IMPL_LOOKUP (on ART a Lookup on Object.class) may find single() and create()
++	public static final class Factory {
+ 		final String samName;
+ 		final Class<?> iface;
+ 		final MethodHandle impl;
+@@ -117,11 +118,11 @@
+ 			this.loader = loader;
+ 		}
+ 
+-		Object single() {
++		public Object single() {
+ 			return single;
+ 		}
+ 
+-		Object create(Object[] captured) {
++		public Object create(Object[] captured) {
+ 			return Proxy.newProxyInstance(loader, ifaces, new Handler(this, captured));
+ 		}
+ 	}
+diff --git a/art/runtime/interpreter/interpreter_common.cc b/art/runtime/interpreter/interpreter_common.cc
+--- a/art/runtime/interpreter/interpreter_common.cc	2026-10-30 17:56:19.281707066 +0530
++++ b/art/runtime/interpreter/interpreter_common.cc	2026-10-30 17:56:19.286594380 +0530
+@@ -1158,6 +1158,48 @@
+     COLLECT_REFERENCE_ARRAY(mirror::String, String);
+   } else if (component_type == GetClassRoot<mirror::Class>()) {
+     COLLECT_REFERENCE_ARRAY(mirror::Class, Type);
++  } else if (component_type == GetClassRoot<mirror::Object>(class_roots)) {
++    // Object[] collector: references as they are, primitives boxed
++    Handle<mirror::ObjectArray<mirror::Object>> array =
++        hs.NewHandle(mirror::ObjectArray<mirror::Object>::Alloc(self, array_type, array_length));
++    if (array.IsNull()) {
++      return false;
++    }
++    for (int32_t i = 0; it->HasNext(); it->Next(), ++i) {
++      auto type = it->GetValueType();
++      const JValue encoded_value = ConvertScalarBootstrapArgument(it->GetJavaValue());
++      if (!GetArgumentForBootstrapMethod(self, referrer, type, &encoded_value, &decoded_value)) {
++        return false;
++      }
++      ObjPtr<mirror::Object> o;
++      switch (type) {
++        case EncodedArrayValueIterator::ValueType::kInt:
++          o = BoxPrimitive(Primitive::kPrimInt, decoded_value);
++          break;
++        case EncodedArrayValueIterator::ValueType::kLong:
++          o = BoxPrimitive(Primitive::kPrimLong, decoded_value);
++          break;
++        case EncodedArrayValueIterator::ValueType::kFloat:
++          o = BoxPrimitive(Primitive::kPrimFloat, decoded_value);
++          break;
++        case EncodedArrayValueIterator::ValueType::kDouble:
++          o = BoxPrimitive(Primitive::kPrimDouble, decoded_value);
++          break;
++        default:
++          o = decoded_value.GetL();
++          break;
++      }
++      if (o == nullptr && self->IsExceptionPending()) {
++        return false;
++      }
++      if (Runtime::Current()->IsActiveTransaction()) {
++        array->Set<true>(i, o);
++      } else {
++        array->Set<false>(i, o);
++      }
++    }
++    setter->SetReference(array.Get());
++    return true;
+   } else {
+     UNREACHABLE();
+   }
+@@ -1290,8 +1332,13 @@
+       return nullptr;
+     }
+     // Check all the arguments to be collected match the collector array component type.
++    // an Object[] collector takes any argument (primitives are boxed), as in the JDK
++    // (LambdaMetafactory.altMetafactory(..., Object... args) from libcore's own invokedynamic call sites).
++    const bool collect_objects =
++        collector_array_class->GetComponentType() == GetClassRoot<mirror::Object>(class_linker);
+     for (int i = number_of_bsm_parameters - 1; i < call_site_type->GetNumberOfPTypes(); ++i) {
+-      if (call_site_type->GetPTypes()->Get(i) != collector_array_class->GetComponentType()) {
++      if (!collect_objects &&
++          call_site_type->GetPTypes()->Get(i) != collector_array_class->GetComponentType()) {
+         ThrowClassCastException(collector_array_class->GetComponentType(),
+                                 call_site_type->GetPTypes()->Get(i));
+         return nullptr;
+@@ -1474,7 +1521,11 @@
+ 
+   StackHandleScope<2> hs(self);
+   Handle<mirror::MethodHandle> target = hs.NewHandle(call_site->GetTarget());
+-  Handle<mirror::MethodType> target_method_type = hs.NewHandle(target->GetMethodType());
++  // a target made with asType() (LambdaMetafactory) carries the call site's type as its nominal
++  // type; invoking with the real type as call site type threw WrongMethodTypeException (nominal != real).
++  ObjPtr<mirror::MethodType> nominal_type = target->GetNominalType();
++  Handle<mirror::MethodType> target_method_type =
++      hs.NewHandle(nominal_type != nullptr ? nominal_type : target->GetMethodType());
+   DCHECK_EQ(operands->GetNumberOfOperands(), target_method_type->NumberOfVRegs())
+       << " call_site_idx" << call_site_idx;
+   return MethodHandleInvokeExact(self,

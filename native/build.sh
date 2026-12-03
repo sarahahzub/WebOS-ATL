@@ -1,25 +1,36 @@
 #!/bin/sh
-# build.sh [out-dir]: build the TV-side native helpers (run on an aarch64 Linux host with docker, e.g. an Oracle
-# Ampere VM). Output (default native/out):
-#   xdgshim    32-bit ARM, static        Wayland shim between the Android app and webOS LSM (window, remote keys, pointer)
-#   atlvdec    32-bit ARM soft-float     hardware video decode helper (LG libNDL_directmedia), dynamic glibc <= 2.34
-#   atlfix.so  aarch64, LD_PRELOAD       libpulse protocol fix, line-buffered stdout, crash backtraces
-#   low4g.so   aarch64, LD_PRELOAD       ART low-4GB allocator fix (startup hang on 39-bit VA kernels)
+# build.sh [out-dir]: the TV-side native helpers built with Debian stretch's cross compiler (docker; any host).
+# Output (default native/out):
+#   atlvdec      32-bit ARM soft-float  hardware video decode helper (LG NDL/Starfish) and app launcher (bin/run),
+#                                       dynamic glibc <= 2.24
+#   atlfix32.so  32-bit ARM soft-float  LD_PRELOAD: libpulse protocol fix, line-buffered stdout, crash backtraces
+# build32.sh builds atlimg and atlglprobe in the runtime's build container; atlcbe/build.sh the web engine helper.
 set -e
 S=$(cd "$(dirname "$0")" && pwd)
 O=$(mkdir -p "${1:-$S/out}" && cd "${1:-$S/out}" && pwd)
-[ "$(uname -m)" = aarch64 ] || { echo "build.sh: run on aarch64 (atlfix.so and low4g.so are built natively)" >&2; exit 1; }
-docker run --rm -v "$S":/s:ro -v "$O":/o debian:bookworm-slim sh -c '
+# atlvdec + atlfix32.so (armel, run under the TV's own loader): build against a glibc 2.24 sysroot (Debian stretch).
+# Bookworm (glibc 2.36) binds dlopen/dlsym/dlerror/dladdr to GLIBC_2.34 and fcntl to GLIBC_2.28, which webOS 4.0-8.3
+# TVs (glibc 2.24) do not have: SAM cannot exec bin/run (= atlvdec) at all, and a GLIBC_2.34 atlfix32.so in
+# LD_PRELOAD is FATAL to the system-loader /bin/sh that runs AppRun (a version failure in a preloaded object kills
+# the process; a missing preload file is only a warning). Stretch binds them to GLIBC_2.4 and dlopen/dlsym come
+# from libdl.so.2 (NEEDED), as on 2.24. Stretch is EOL: apt sources are archive.debian.org (already the image
+# default; the sed is a no-op safeguard), Release expiry is ignored, and the stretch-updates 404 is tolerated
+# (update || true; the install below still fails loudly if the main repo is unreachable).
+docker run --rm -v "$S":/s:ro -v "$O":/o debian:stretch-slim sh -c '
 set -e
-apt-get update -qq >/dev/null 2>&1
-apt-get install -y -qq gcc-arm-linux-gnueabihf libc6-dev-armhf-cross gcc-arm-linux-gnueabi libc6-dev-armel-cross >/dev/null 2>&1
-arm-linux-gnueabihf-gcc -O2 -Wall -static -o /o/xdgshim /s/xdgshim/xdgshim.c -lm
-arm-linux-gnueabihf-strip /o/xdgshim
-arm-linux-gnueabi-gcc -O2 -Wall -static-libgcc -rdynamic -o /o/atlvdec /s/atlvdec/atlvdec.c -ldl
+sed -i "s|http://deb.debian.org|http://archive.debian.org|g; s|http://security.debian.org|http://archive.debian.org|g" /etc/apt/sources.list
+apt-get -o Acquire::Check-Valid-Until=false update -qq >/dev/null 2>&1 || true
+apt-get -o Acquire::Check-Valid-Until=false install -y -qq gcc-arm-linux-gnueabi libc6-dev-armel-cross >/dev/null 2>&1
+arm-linux-gnueabi-gcc -O2 -Wall -static-libgcc -rdynamic -o /o/atlvdec /s/atlvdec/atlvdec.c /s/atlvdec/sf.c /s/atlvdec/ssguard.c -ldl -lpthread
 arm-linux-gnueabi-strip /o/atlvdec
 echo "glibc symbols needed by atlvdec:"; arm-linux-gnueabi-objdump -T /o/atlvdec | grep -o "GLIBC_[0-9.]*" | sort -uV | tr "\n" " "; echo
+arm-linux-gnueabi-gcc -O2 -Wall -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=softfp -marm -fno-omit-frame-pointer -shared -fPIC \
+    -fvisibility=hidden -o /o/atlfix32.so /s/atlfix/atlfix.c -ldl
+arm-linux-gnueabi-strip /o/atlfix32.so
+echo "glibc symbols needed by atlfix32.so:"; arm-linux-gnueabi-objdump -T /o/atlfix32.so | grep -o "GLIBC_[0-9.]*" | sort -uV | tr "\n" " "; echo
+# fail loudly if either helper needs a glibc newer than 2.24 (the oldest TV we support)
+for b in atlvdec atlfix32.so; do
+  if arm-linux-gnueabi-objdump -T /o/$b | grep -q "GLIBC_2\.\(2[5-9]\|[3-9][0-9]\)"; then echo "$b needs glibc > 2.24" >&2; exit 1; fi
+done
 chown $(stat -c %u:%g /o) /o/*'
-gcc -O2 -Wall -fno-omit-frame-pointer -shared -fPIC -fvisibility=hidden -o "$O/atlfix.so" "$S/atlfix/atlfix.c" -ldl
-gcc -O2 -Wall -shared -fPIC -o "$O/low4g.so" "$S/low4g/low4g.c" -ldl
-strip "$O/atlfix.so" "$O/low4g.so" 2>/dev/null || true
 file "$O"/* | sed "s#$O/##"

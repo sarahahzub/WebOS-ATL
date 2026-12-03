@@ -1,0 +1,56 @@
+From 49c7913d5a600e29be991e36274028828ab9e91c Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 17:10:55 +0000
+Subject: [PATCH 3/4] AudioRecord without a capture device: getMinBufferSize returns a size, constructor returns 0 (SIGSEGV)
+
+getMinBufferSize ignored a failed snd_pcm_open and passed the unset pcm handle to helper_hw_params_init, which called
+through it: SIGSEGV with pc 0 / 0x150000 right after 'Error calling snd_pcm_open: Connection refused' in the 625-app run
+392 and 471 (Qt Multimedia, gcompris). It now returns ~40 ms of PCM for the format when the microphone is disabled
+(ATL_UGLY_ENABLE_MICROPHONE unset, the constructor already returns 0 then) or the device does not open; the
+constructor returns 0 when the open fails.
+---
+ .../audio/android_media_AudioRecord.c         | 20 +++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl-jni/audio/android_media_AudioRecord.c b/src/api-impl-jni/audio/android_media_AudioRecord.c
+index febf9f3..9c32b44 100644
+--- a/src/api-impl-jni/audio/android_media_AudioRecord.c
++++ b/src/api-impl-jni/audio/android_media_AudioRecord.c
+@@ -18,8 +18,10 @@ JNIEXPORT jlong JNICALL Java_android_media_AudioRecord_native_1constructor(JNIEn
+ 
+ 	/* Open the PCM device in playback mode */
+ 	ret = snd_pcm_open(&pcm_handle, PCM_DEVICE, SND_PCM_STREAM_CAPTURE, 0);
+-	if (ret < 0)
++	if (ret < 0) {
+ 		printf("ERROR: Can't open \"%s\" PCM device. %s\n", PCM_DEVICE, snd_strerror(ret));
++		return 0; /* pcm_handle is unset; same as a disabled microphone */
++	}
+ 
+ 	snd_pcm_hw_params_alloca(&params);
+ 	helper_hw_params_init(pcm_handle, params, rate, channel_config, SND_PCM_FORMAT_S16_LE, &channels);
+@@ -62,9 +64,19 @@ JNIEXPORT jint JNICALL Java_android_media_AudioRecord_getMinBufferSize(JNIEnv *e
+ 	int ret;
+ 	unsigned int num_channels;
+ 
+-	ret = snd_pcm_open(&pcm_handle, PCM_DEVICE, SND_PCM_STREAM_CAPTURE, 0);
+-	if (ret < 0)
+-		printf("Error calling snd_pcm_open: %s\n", snd_strerror(ret));
++	/* without a capture device (webOS, twin: "PulseAudio: Unable to connect"), pcm_handle stayed unset and
++	 * helper_hw_params_init jumped through it: SIGSEGV with pc 0 or garbage (625-app run 392, 471). The microphone
++	 * is off unless ATL_UGLY_ENABLE_MICROPHONE is set, so do not open it then either: return ~40 ms of PCM. */
++	if (!getenv("ATL_UGLY_ENABLE_MICROPHONE") || (ret = snd_pcm_open(&pcm_handle, PCM_DEVICE, SND_PCM_STREAM_CAPTURE, 0)) < 0) {
++		int channels = __builtin_popcount(channelConfig);
++		int bytes = audioFormat == 3 /* ENCODING_PCM_8BIT */ ? 1 : audioFormat == 4 /* ENCODING_PCM_FLOAT */ ? 4 : 2;
++		int min_frames = sampleRateInHz > 0 ? sampleRateInHz / 25 : 1764;
++		if (channels < 1)
++			channels = 1;
++		if (min_frames < 256)
++			min_frames = 256;
++		return min_frames * channels * bytes;
++	}
+ 
+ 	snd_pcm_hw_params_alloca(&params);
+ 	helper_hw_params_init(pcm_handle, params, sampleRateInHz, channelConfig, SND_PCM_FORMAT_S16_LE, &num_channels); // FIXME: a switch?
+-- 
+2.50.1
+

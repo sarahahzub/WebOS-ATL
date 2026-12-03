@@ -1,0 +1,73 @@
+From 926c2cee9f0509b4a9ef98b05b0c19dc2a0b0afe Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 09:43:09 +0000
+Subject: [PATCH] Activity.recreate passes onSaveInstanceState to the new instance's onCreate/onPostCreate
+
+---
+ src/api-impl-jni/app/android_app_Activity.c | 12 ++++++++++--
+ src/api-impl/android/app/Activity.java      | 14 ++++++++++++++
+ 2 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 6b1c020..d77f24d 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -229,7 +229,15 @@ void activity_start(JNIEnv *env, jobject activity_object)
+ 	lifecycle_pre_post(env, activity_object, LC_CREATE, JNI_FALSE);
+ 	if ((*env)->ExceptionCheck(env))
+ 		return;
+-	(*env)->CallVoidMethod(env, activity_object, handle_cache.activity.onCreate, NULL);
++	/* saved state from recreate() (AOSP: the old instance's onSaveInstanceState) */
++	jobject saved_state = _GET_OBJ_FIELD(activity_object, "atl_saved_instance_state", "Landroid/os/Bundle;");
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		saved_state = NULL;
++	}
++	if (saved_state)
++		_SET_OBJ_FIELD(activity_object, "atl_saved_instance_state", "Landroid/os/Bundle;", NULL);
++	(*env)->CallVoidMethod(env, activity_object, handle_cache.activity.onCreate, saved_state);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		/* the next JNI call would abort (CheckJNI) and lose the cause: return with it pending, so that a Java
+ 		 * caller (startActivity -> nativeStartActivity) gets it as Java exception */
+@@ -244,7 +252,7 @@ void activity_start(JNIEnv *env, jobject activity_object)
+ 		return;
+ 	}
+ 
+-	(*env)->CallVoidMethod(env, activity_object, handle_cache.activity.onPostCreate, NULL);
++	(*env)->CallVoidMethod(env, activity_object, handle_cache.activity.onPostCreate, saved_state);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		atl_describe_exception(env, "activity_start: onPostCreate");
+ 		return;
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index f970f77..afc4a52 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -645,11 +645,25 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		return false;
+ 	}
+ 
++	/* read once by activity_start (native) for onCreate/onPostCreate, set by recreate() */
++	public Bundle atl_saved_instance_state;
++
+ 	public void recreate() {
+ 		finishing = true;
+ 		try {
+ 			/* TODO: check if this is a toplevel activity */
+ 			Activity activity = internalCreateActivity(this.getClass().getName(), getWindow().native_window, intent);
++			// AOSP passes the old instance's onSaveInstanceState to the new one's onCreate/onPostCreate; apps
++			// that keep e.g. their applied theme there recreate() forever otherwise (567 Dune: theme changed
++			// from null, applying... -> recreate, weak global reference table overflow)
++			Bundle saved = new Bundle();
++			try {
++				onSaveInstanceState(saved);
++			} catch (Exception e) {
++				Slog.w(TAG, "Activity.recreate: onSaveInstanceState threw " + e);
++				saved = null;
++			}
++			activity.atl_saved_instance_state = saved;
+ 			new Handler().post(new Runnable() {
+ 				@Override
+ 				public void run() {
+-- 
+2.50.1
+

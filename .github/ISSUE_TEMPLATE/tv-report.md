@@ -1,14 +1,15 @@
 ---
 name: TV report
-about: webOS ATL on a TV model that is not in docs/COMPAT.md (works or not)
+about: The manager on a TV model or webOS version (does it install, start, show its page?)
+labels: tv
 ---
 
-**TV model / webOS version:**
+**TV:** model, webOS version, firmware version, region
 
-**`uname -m`** and **RAM** (`grep MemTotal /proc/meminfo`):
+**Manager version:**
 
-**Setup output** (the text shown after pressing Install):
+**What works:** install, the manager window, the page (phone), installing an app, video, WebViews, USB move
 
-**What works / what does not:**
+**What does not:** and the messages or toasts you saw
 
-**Logs** (`/media/developer/webosatl/logs/*`):
+**Logs:** the manager page's "Get report" of an app, or the manager's own log if the page does not open

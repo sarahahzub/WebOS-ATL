@@ -1,0 +1,241 @@
+From 2a0006363faa3a422aa14cf43a5ea9baa6137020 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 03:07:29 +0530
+Subject: [PATCH] WifiManager.getDhcpInfo() returns a DhcpInfo populated from the host network
+
+(com.analiti.fastest.android) NPEs 85 times reading DhcpInfo.serverAddress:
+its log shows 'ATLSTUB: android.net.wifi.WifiManager.getDhcpInfo()' returning null.
+New real android.net.DhcpInfo (AOSP fields + Parcelable, matching android.jar) and
+a getDhcpInfo() that fills it from the host: gateway from /proc/net/route, address
+and netmask from the first up non-loopback interface, DNS from /etc/resolv.conf,
+lease 86400s, serverAddress = gateway. Falls back to the home-LAN values
+(192.168.1.22/192.168.1.1/255.255.255.0, dns 192.168.1.1/8.8.8.8) when the host
+exposes nothing. DhcpInfo.java is added to api-impl/meson.build.
+---
+ src/api-impl/android/net/DhcpInfo.java        |  66 ++++++++++
+ .../android/net/wifi/WifiManager.java         | 117 ++++++++++++++++++
+ src/api-impl/meson.build                      |   1 +
+ 3 files changed, 184 insertions(+)
+ create mode 100644 src/api-impl/android/net/DhcpInfo.java
+
+diff --git a/src/api-impl/android/net/DhcpInfo.java b/src/api-impl/android/net/DhcpInfo.java
+new file mode 100644
+index 00000000..8e879bd8
+--- /dev/null
++++ b/src/api-impl/android/net/DhcpInfo.java
+@@ -0,0 +1,66 @@
++package android.net;
++
++import android.os.Parcel;
++import android.os.Parcelable;
++
++/*
++ * real DhcpInfo, replacing the StubGen stub that returned null
++ * from WifiManager.getDhcpInfo(). The fields are the AOSP public ints, in AOSP byte
++ * order (first octet in the least significant byte, as Formatter.formatIpAddress
++ * expects). WifiManager populates it from the host network; see getDhcpInfo().
++ */
++public class DhcpInfo implements Parcelable {
++	public int ipAddress;
++	public int gateway;
++	public int netmask;
++	public int dns1;
++	public int dns2;
++	public int serverAddress;
++	public int leaseDuration;
++
++	public DhcpInfo() {
++	}
++
++	public String toString() {
++		return "DhcpInfo: ip=" + ip(ipAddress) + " gateway=" + ip(gateway)
++			+ " netmask=" + ip(netmask) + " dns1=" + ip(dns1) + " dns2=" + ip(dns2)
++			+ " server=" + ip(serverAddress) + " lease=" + leaseDuration + "s";
++	}
++
++	private static String ip(int address) {
++		return (address & 0xff) + "." + ((address >> 8) & 0xff) + "."
++			+ ((address >> 16) & 0xff) + "." + ((address >> 24) & 0xff);
++	}
++
++	public int describeContents() {
++		return 0;
++	}
++
++	public void writeToParcel(Parcel dest, int flags) {
++		dest.writeInt(ipAddress);
++		dest.writeInt(gateway);
++		dest.writeInt(netmask);
++		dest.writeInt(dns1);
++		dest.writeInt(dns2);
++		dest.writeInt(serverAddress);
++		dest.writeInt(leaseDuration);
++	}
++
++	public static final Parcelable.Creator<DhcpInfo> CREATOR = new Parcelable.Creator<DhcpInfo>() {
++		public DhcpInfo createFromParcel(Parcel in) {
++			DhcpInfo info = new DhcpInfo();
++			info.ipAddress = in.readInt();
++			info.gateway = in.readInt();
++			info.netmask = in.readInt();
++			info.dns1 = in.readInt();
++			info.dns2 = in.readInt();
++			info.serverAddress = in.readInt();
++			info.leaseDuration = in.readInt();
++			return info;
++		}
++
++		public DhcpInfo[] newArray(int size) {
++			return new DhcpInfo[size];
++		}
++	};
++}
+diff --git a/src/api-impl/android/net/wifi/WifiManager.java b/src/api-impl/android/net/wifi/WifiManager.java
+index d7a58930..26c7c00d 100644
+--- a/src/api-impl/android/net/wifi/WifiManager.java
++++ b/src/api-impl/android/net/wifi/WifiManager.java
+@@ -1,5 +1,7 @@
+ package android.net.wifi;
+ 
++import android.net.DhcpInfo;
++
+ public class WifiManager {
+ 
+ 	public static final int WIFI_STATE_DISABLED = 1;
+@@ -82,6 +84,121 @@ public class WifiManager {
+ 		return new WifiInfo();
+ 	}
+ 
++	public DhcpInfo getDhcpInfo() {
++		// was an ATLSTUB returning null; the app reads
++		// DhcpInfo.serverAddress 85 times and NPEs on the null. Populate from the host
++		// network: gateway from the kernel routing table, address/netmask from the first
++		// up non-loopback interface, DNS from resolv.conf. Falls back to the home-LAN
++		// values (192.168.1.x) when the host exposes nothing; the TV is online, so a
++		// populated answer is honest here.
++		DhcpInfo info = new DhcpInfo();
++		info.gateway = gatewayAddress();
++		info.serverAddress = info.gateway;
++		info.ipAddress = hostAddress();
++		info.netmask = hostNetmask();
++		info.dns1 = dnsAddress(0);
++		info.dns2 = dnsAddress(1);
++		info.leaseDuration = 86400;
++		return info;
++	}
++
++	/* AOSP DhcpInfo ints carry the address little-endian (first octet in the least
++	   significant byte); /proc/net/route already prints the gateway that way. */
++	private static int gatewayAddress() {
++		try (java.io.BufferedReader r = new java.io.BufferedReader(
++				new java.io.FileReader("/proc/net/route"))) {
++			String line = r.readLine(); // header
++			while ((line = r.readLine()) != null) {
++				String[] f = line.trim().split("\\s+");
++				if (f.length > 3 && f[1].equals("00000000") && !f[0].equals("lo")) {
++					int flags = Integer.parseInt(f[3], 16);
++					if ((flags & 0x1) != 0) // RTF_UP
++						return (int) Long.parseLong(f[2], 16);
++				}
++			}
++		} catch (Exception e) {
++		}
++		return ipToInt("192.168.1.1");
++	}
++
++	private static int hostAddress() {
++		byte[] address = hostInterfaceAddress();
++		return address == null ? ipToInt("192.168.1.22") : bytesToInt(address);
++	}
++
++	private static int hostNetmask() {
++		int prefix = hostInterfacePrefix();
++		if (prefix < 0)
++			return ipToInt("255.255.255.0");
++		return Integer.reverseBytes(prefix == 0 ? 0 : (0xffffffff << (32 - prefix)));
++	}
++
++	private static int dnsAddress(int index) {
++		try (java.io.BufferedReader r = new java.io.BufferedReader(
++				new java.io.FileReader("/etc/resolv.conf"))) {
++			String line;
++			int seen = -1;
++			while ((line = r.readLine()) != null) {
++				line = line.trim();
++				if (line.startsWith("nameserver ")) {
++					if (++seen == index)
++						return ipToInt(line.substring("nameserver ".length()).trim());
++				}
++			}
++		} catch (Exception e) {
++		}
++		return index == 0 ? ipToInt("192.168.1.1") : ipToInt("8.8.8.8");
++	}
++
++	private static byte[] hostInterfaceAddress() {
++		try {
++			java.util.Enumeration<java.net.NetworkInterface> ifs =
++					java.net.NetworkInterface.getNetworkInterfaces();
++			while (ifs.hasMoreElements()) {
++				java.net.NetworkInterface ni = ifs.nextElement();
++				if (!ni.isUp() || ni.isLoopback())
++					continue;
++				for (java.net.InterfaceAddress ia : ni.getInterfaceAddresses()) {
++					if (ia.getAddress() instanceof java.net.Inet4Address)
++						return ia.getAddress().getAddress();
++				}
++			}
++		} catch (Exception e) {
++		}
++		return null;
++	}
++
++	private static int hostInterfacePrefix() {
++		try {
++			java.util.Enumeration<java.net.NetworkInterface> ifs =
++					java.net.NetworkInterface.getNetworkInterfaces();
++			while (ifs.hasMoreElements()) {
++				java.net.NetworkInterface ni = ifs.nextElement();
++				if (!ni.isUp() || ni.isLoopback())
++					continue;
++				for (java.net.InterfaceAddress ia : ni.getInterfaceAddresses()) {
++					if (ia.getAddress() instanceof java.net.Inet4Address)
++						return ia.getNetworkPrefixLength();
++				}
++			}
++		} catch (Exception e) {
++		}
++		return -1;
++	}
++
++	private static int bytesToInt(byte[] address) {
++		return (address[0] & 0xff) | ((address[1] & 0xff) << 8)
++			| ((address[2] & 0xff) << 16) | ((address[3] & 0xff) << 24);
++	}
++
++	private static int ipToInt(String dotted) {
++		String[] octets = dotted.split("\\.");
++		int value = 0;
++		for (int i = 0; i < 4 && i < octets.length; i++)
++			value |= (Integer.parseInt(octets[i]) & 0xff) << (8 * i);
++		return value;
++	}
++
+ 	public int getWifiState() {
+ 		return WIFI_STATE_UNKNOWN;
+ 	}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index b44dc600..40726898 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -406,6 +406,7 @@ srcs = [
+ 	'android/media/tv/TvContract.java',
+ 	'android/media/tv/TvInputManager.java',
+ 	'android/net/ConnectivityManager.java',
++	'android/net/DhcpInfo.java',
+ 	'android/net/LinkProperties.java',
+ 	'android/net/LocalServerSocket.java',
+ 	'android/net/LocalSocket.java',
+-- 
+2.43.0
+

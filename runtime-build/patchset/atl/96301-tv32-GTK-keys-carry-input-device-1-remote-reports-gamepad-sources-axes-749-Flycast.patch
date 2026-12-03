@@ -1,0 +1,153 @@
+From 8208390bce5b14d70d4f5ffc4e073d99fc81c4fe Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 21:28:10 +0530
+Subject: [PATCH] GTK keys carry input device 1 (the TV remote), and the remote reports gamepad sources + axes (Flycast)
+
+Flycast 749 renders its game list but no D-pad key ever moves it (twin log: DpadFocus unhandled key 22/0, addFocusables empty). The keys DO reach the activity: BaseGLActivity.onKeyDown exists and forwards to InputDeviceManager.buttonEvent(deviceId, keyCode, down) -- but buttonEvent returns false, so the key falls through to super.onKeyDown (false) and is dropped. Two ATL gaps, both general AOSP behaviour:
+
+1. atl_key_event_set_hw (9206) stamps deviceId 0 on every GTK key. Flycast createDevice() returns false for id 0 outright (apps treat 0 as no device), so onKeyDown drops every key before any mapping runs. The remote is now device 1 (listed in InputDevice.getDeviceIds); AOSP hands real devices non-zero ids.
+
+2. InputDevice.java is still upstream in the r2 merge: getSources() returns only POINTER|TOUCHSCREEN (no BUTTON-class bit, so createDevice fails its sources check even for a non-zero id) and getMotionRanges() builds 32 ranges and returns an empty list. This ports fixer221 98402 (D-pad/gamepad/joystick sources) and fixer233 98641 (return the built ranges + MotionRange getters), which the r2 merge dropped, plus a truthful getId()/getDeviceIds() for the remote.
+
+Verify on 749 (D-pad DOWN must move the game-list focus, OK must open Add Game Folder) plus one other D-pad-dead game with the same symptom where one exists.
+---
+ src/api-impl-jni/widgets/WrapperWidget.c   |  9 ++-
+ src/api-impl/android/view/InputDevice.java | 69 ++++++++++++++++++----
+ 2 files changed, 65 insertions(+), 13 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 11e1fe84..2138cc75 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -578,13 +578,16 @@ void atl_key_trace(JNIEnv *env, const char *where, jobject target, jobject key_e
+ /* a key from GTK is a hardware key (remote/keyboard), not a soft-keyboard key: the KeyEvent
+  * constructor ATL uses sets deviceId KeyCharacterMap.VIRTUAL_KEYBOARD (-1). Flutter treats deviceId -1 as an IME key
+  * and then never switches FocusManager.highlightMode to traditional, so D-pad focus moved invisibly in every Flutter
+- * app (frames re-rendered, screen unchanged). Device 0 (InputDevice.getDeviceIds), source KEYBOARD|DPAD (a TV
+- * remote), scan code = the Linux evdev code. */
++ * app (frames re-rendered, screen unchanged). Source KEYBOARD|DPAD (a TV remote), scan code = the Linux evdev code.
++ * the device id is 1, not 0. Apps treat device 0 as "no device" (Flycast 749:
++ * InputDeviceManager.createDevice returns false for id 0, so BaseGLActivity.onKeyDown drops every D-pad key and
++ * the game list never moves), and AOSP hands real devices non-zero ids. The remote is device 1, listed in
++ * InputDevice.getDeviceIds() (InputDevice.java). */
+ void atl_key_event_set_hw(JNIEnv *env, jobject key_event, guint keycode)
+ {
+ 	if (!key_event)
+ 		return;
+-	_SET_INT_FIELD(key_event, "mDeviceId", 0);
++	_SET_INT_FIELD(key_event, "mDeviceId", 1); /* the TV remote (Flycast rejects id 0) */
+ 	_SET_INT_FIELD(key_event, "mSource", 0x00000101 | 0x00000201); /* SOURCE_KEYBOARD | SOURCE_DPAD */
+ 	_SET_INT_FIELD(key_event, "mScanCode", keycode >= 8 ? (int)keycode - 8 : 0);
+ 	if ((*env)->ExceptionCheck(env))
+diff --git a/src/api-impl/android/view/InputDevice.java b/src/api-impl/android/view/InputDevice.java
+index 535d3b12..adcc5642 100644
+--- a/src/api-impl/android/view/InputDevice.java
++++ b/src/api-impl/android/view/InputDevice.java
+@@ -12,16 +12,29 @@ public class InputDevice {
+ 	public static final int SOURCE_KEYBOARD = 0x00000100 | SOURCE_CLASS_BUTTON;
+ 	public static final int SOURCE_TOUCHSCREEN = 0x00001000 | SOURCE_CLASS_POINTER;
+ 
++	/* the TV remote is input device 1 (atl_key_event_set_hw stamps it on every GTK
++	 * key). Id 0 is kept in the list for compatibility; apps treat id 0 as "no device" (Flycast 749), so the
++	 * remote must be a non-zero, enumerable id. */
+ 	public static int[] getDeviceIds() {
+-		return new int[] {0}; // might work?
++		return new int[] {0, 1};
+ 	}
+ 
+ 	public static InputDevice getDevice(int id) {
+-		return new InputDevice();
++		return new InputDevice(id);
++	}
++
++	private final int mId;
++
++	public InputDevice() {
++		this(0);
++	}
++
++	public InputDevice(int id) {
++		mId = id;
+ 	}
+ 
+ 	public int getId() {
+-		return 0; // might work?
++		return mId;
+ 	}
+ 
+ 	public int getProductId() {
+@@ -44,8 +57,19 @@ public class InputDevice {
+ 		return false;
+ 	}
+ 
++	public static final int SOURCE_DPAD = 0x00000200 | SOURCE_CLASS_BUTTON;
++	public static final int SOURCE_GAMEPAD = 0x00000400 | SOURCE_CLASS_BUTTON;
++	public static final int SOURCE_JOYSTICK = 0x01000000 | SOURCE_CLASS_JOYSTICK;
++
+ 	public int getSources() {
+-		return 2 | 4098 /* SOURCE_CLASS_POINTER | SOURCE_TOUCHSCREEN */; // FIXME
++		/* the webOS remote is a D-pad and ATL delivers its keys as
++		 * gamepad/joystick events too (hasKeys() and supportsSource()
++		 * already claim everything); games that gate on a gamepad read
++		 * these bits (809 Magic Rampage: isGameInputDevice false with
++		 * only POINTER|TOUCHSCREEN), so report the D-pad/gamepad/
++		 * joystick sources the remote actually provides. */
++		return SOURCE_CLASS_POINTER | SOURCE_TOUCHSCREEN
++			| SOURCE_DPAD | SOURCE_GAMEPAD | SOURCE_JOYSTICK;
+ 	}
+ 
+ 	/*
+@@ -61,13 +85,17 @@ public class InputDevice {
+ 	}
+ 
+ 	public List<InputDevice.MotionRange> getMotionRanges() {
+-		MotionRange[] ranges = new MotionRange[32];
+-
+-		for (int i = 0; i < ranges.length; i++) {
+-			ranges[i] = new MotionRange(i);
++		/* the webOS remote is the TV's game controller: engines that gate
++		 * on a gamepad enumerate its axes here (809 Magic Rampage calls
++		 * getMotionRanges/getMotionRange/getSources). The ranges were
++		 * built and then thrown away -- the method returned an empty list,
++		 * so a gamepad device reported no axes at all and engines that
++		 * poll the pad saw no input. Return the ranges that were built. */
++		List<InputDevice.MotionRange> ranges = new ArrayList<InputDevice.MotionRange>();
++		for (int i = 0; i < 32; i++) {
++			ranges.add(new MotionRange(i));
+ 		}
+-
+-		return new ArrayList<InputDevice.MotionRange>();
++		return ranges;
+ 	}
+ 
+ 	public boolean supportsSource(int source) {
+@@ -88,5 +116,26 @@ public class InputDevice {
+ 		public int getAxis() {
+ 			return this.axis;
+ 		}
++
++		public int getSource() {
++			return SOURCE_JOYSTICK;
++		}
++
++		public float getMin() {
++			/* triggers / gas / brake are 0..1, sticks and hat are -1..1 */
++			return (axis == 17 || axis == 18 || axis == 22 || axis == 23) ? 0.0f : -1.0f;
++		}
++
++		public float getMax() {
++			return 1.0f;
++		}
++
++		public float getFlat() {
++			return 0.0f;
++		}
++
++		public float getFuzz() {
++			return 0.0f;
++		}
+ 	};
+ }
+-- 
+2.43.0
+

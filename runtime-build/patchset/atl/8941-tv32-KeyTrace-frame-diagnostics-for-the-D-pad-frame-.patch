@@ -1,0 +1,123 @@
+From a6c1b56b05be9abb2570033e415d6d69523bc133 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 07:04:38 +0000
+Subject: [PATCH] KeyTrace-frame: diagnostics for the D-pad frame (no-input)
+
+Build w3-f15-r2: DpadFocus moves the focus in 465 LetterBox and 470 RUTMath
+(470: 105 moves), but no D-pad frame shows in any step image, while the same
+frame shows in 207 Readify and 218 Nextcloud News. Nothing in the log says why.
+
+KeyTrace-frame lines on stderr (at most 80, ATL_KEY_TRACE=0: off): the overlay
+the frame is put in (or that there is none), and from the frame's tick callback
+each change of target or state (no overlay, target unmapped, no bounds, tiny,
+shown) with the bounds, the frame's mapped/child-visible/opacity and the overlay
+size. The focus KeyTrace line also says whether the frame is requested
+(outline=) and whether the view reports an inner focus (inner=). No behaviour
+change.
+
+[w3 merge: regenerated against the merged series (all earlier wave-3 patches applied); android_view_View.c: f05 6401/7401 changed dpad_tick (global-rect fallback, DPADOUTLINE logs) and the outline-on entry; f15's frame_trace block placed before f05's have_b logic, both logs kept]
+---
+ src/api-impl-jni/views/android_view_View.c | 49 +++++++++++++++++++++-
+ src/api-impl/android/atl/DpadFocus.java    |  3 +-
+ 2 files changed, 50 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 665ddf3..3ee1096 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1,3 +1,5 @@
++#include <stdarg.h>
++#include <stdio.h>
+ #include <assert.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -1392,10 +1394,50 @@ static void dpad_target_gone(gpointer data, GObject *where_the_object_was)
+ 		gtk_widget_set_opacity(dpad_frame, 0);
+ }
+ 
++/* KeyTrace-frame lines (stderr, at most 80; ATL_KEY_TRACE=0: off): what the D-pad frame does, once per change */
++static int frame_trace_left = 80;
++static void frame_trace(const char *fmt, ...) G_GNUC_PRINTF(1, 2);
++static void frame_trace(const char *fmt, ...)
++{
++	static int init;
++	if (!init) {
++		const char *e = getenv("ATL_KEY_TRACE");
++		init = 1;
++		if (e && strcmp(e, "0") == 0)
++			frame_trace_left = 0;
++	}
++	if (frame_trace_left <= 0)
++		return;
++	frame_trace_left--;
++	va_list ap;
++	va_start(ap, fmt);
++	fprintf(stderr, "KeyTrace-frame: ");
++	vfprintf(stderr, fmt, ap);
++	fprintf(stderr, "\n");
++	va_end(ap);
++}
++
+ static gboolean dpad_tick(GtkWidget *frame, GdkFrameClock *clock, gpointer data)
+ {
+ 	GtkWidget *ov = gtk_widget_get_parent(frame);
+ 	graphene_rect_t b;
++	static GtkWidget *traced_target;
++	static int traced_state = -1;
++	{
++		gboolean have = dpad_target && ov && gtk_widget_get_mapped(dpad_target);
++		gboolean bounds = have && gtk_widget_compute_bounds(dpad_target, ov, &b);
++		int state = !dpad_target ? 0 : !ov ? 1 : !gtk_widget_get_mapped(dpad_target) ? 2 : !bounds ? 3 : (b.size.width < 2 || b.size.height < 2) ? 4 : 5;
++		if (dpad_target != traced_target || state != traced_state) {
++			traced_target = dpad_target;
++			traced_state = state;
++			frame_trace("tick target=%s state=%d (0 none 1 no overlay 2 unmapped 3 no bounds 4 tiny 5 shown) bounds=%.0f,%.0f %.0fx%.0f sub=%d "
++			            "frame mapped=%d child-visible=%d opacity=%.2f overlay=%dx%d window=%p",
++			            dpad_target ? G_OBJECT_TYPE_NAME(dpad_target) : "-", state, bounds ? b.origin.x : 0, bounds ? b.origin.y : 0,
++			            bounds ? b.size.width : 0, bounds ? b.size.height : 0, dpad_sub_on, gtk_widget_get_mapped(frame),
++			            gtk_widget_get_child_visible(frame), gtk_widget_get_opacity(frame), ov ? gtk_widget_get_width(ov) : -1,
++			            ov ? gtk_widget_get_height(ov) : -1, ov ? (void *)gtk_widget_get_native(ov) : NULL);
++		}
++	}
+ 	gboolean have_b = dpad_target && ov && gtk_widget_get_mapped(dpad_target) && gtk_widget_compute_bounds(dpad_target, ov, &b)
+ 	                  && b.size.width >= 2 && b.size.height >= 2;
+ 	if (!have_b && dpad_target && ov && dpad_glob_on && dpad_glob_r - dpad_glob_l >= 2 && dpad_glob_b - dpad_glob_t >= 2) {
+@@ -1484,8 +1526,11 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env,
+ 	if (getenv("ATL_DPAD_DEBUG") == NULL || strcmp(getenv("ATL_DPAD_DEBUG"), "0")) /* diagnostics */
+ 		fprintf(stderr, "DPADOUTLINE on %s mapped=%d overlay=%p (%s) root=%s\n", G_OBJECT_TYPE_NAME(w), gtk_widget_get_mapped(w), ov,
+ 		        ov ? G_OBJECT_TYPE_NAME(ov) : "-", gtk_widget_get_root(w) ? G_OBJECT_TYPE_NAME(gtk_widget_get_root(w)) : "-");
+-	if (!ov)
++	if (!ov) {
++		frame_trace("outline on %s: no GtkOverlay ancestor (root %s)", G_OBJECT_TYPE_NAME(w),
++		            gtk_widget_get_root(w) ? G_OBJECT_TYPE_NAME(gtk_widget_get_root(w)) : "none");
+ 		return;
++	}
+ 	if (!dpad_frame) {
+ 		dpad_frame = g_object_ref_sink(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0));
+ 		gtk_widget_add_css_class(dpad_frame, "atl-dpad-frame");
+@@ -1509,6 +1554,8 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env,
+ 	dpad_glob_on = 0;
+ 	dpad_target = w;
+ 	g_object_weak_ref(G_OBJECT(w), dpad_target_gone, NULL);
++	frame_trace("outline on %s (frame in %s %p, window %p, frame clock %p)", G_OBJECT_TYPE_NAME(w), G_OBJECT_TYPE_NAME(ov), (void *)ov,
++	            (void *)gtk_widget_get_native(ov), (void *)gtk_widget_get_frame_clock(dpad_frame));
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutlineGlobal(JNIEnv *env, jobject this, jlong widget_ptr, jint l, jint t, jint r, jint b)
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index cee26cb..ed1c61c 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -441,7 +441,8 @@ public final class DpadFocus {
+ 		if (DEBUG)
+ 			Log.i(TAG, "focus " + old + " -> " + v + (v != null ? " custom=" + v.atlCustomKeys() + " gtk=" + v.atlGtkFocused() + " " + rect(v) : ""));
+ 		if (traceLeft > 0)
+-			trace("focus " + name(old) + " -> " + name(v) + (v != null ? " " + rect(v) + " gtk=" + v.atlGtkFocused() : ""));
++			trace("focus " + name(old) + " -> " + name(v) + (v != null ? " " + rect(v) + " gtk=" + v.atlGtkFocused()
++			      + " outline=" + (OUTLINE && !v.atlCustomKeys()) + " inner=" + v.atlInnerFocus() : ""));
+ 		if (old != null)
+ 			old.atlSetDpadFocused(false, d);
+ 		if (v != null) {
+-- 
+2.50.1
+

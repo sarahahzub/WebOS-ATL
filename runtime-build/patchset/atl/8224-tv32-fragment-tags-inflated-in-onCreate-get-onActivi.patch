@@ -1,0 +1,90 @@
+From e7ac5d170925ab6821e7bea989ed3f222a9d60d9 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 05:42:06 +0000
+Subject: [PATCH 8224/8227] <fragment> tags inflated in onCreate get onActivityCreated after onCreate
+
+AOSP performCreate dispatches onActivityCreated to layout fragments after Activity.onCreate returned; ATL called it during setContentView, before the app set up its action bar (795 Play! NavigationDrawerFragment getSupportActionBar().getThemedContext() NPE).
+
+[w3 merge: regenerated against the merged series (all earlier wave-3 patches applied); context: f07 6603/7601 changed the onStart fragment loop (runPendingTransactions, copy of the list); both kept, activity-created dispatch first]
+---
+ src/api-impl/android/app/Activity.java        | 16 ++++++++++++++++
+ src/api-impl/android/app/FragmentManager.java | 15 +++++++++++----
+ 2 files changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index da29419..e6ca9c5 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -54,6 +54,19 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	private boolean stopped = true;
+ 	private CharSequence title = null;
+ 	List<Fragment> fragments = new ArrayList<>();
++	/* <fragment> tags inflated during onCreate get onActivityCreated after onCreate returns (AOSP performCreate ->
++	 * mFragments.dispatchActivityCreated()), see FragmentManager.onCreateView */
++	boolean atlCreateDone;
++	final List<Fragment> atlPendingActivityCreated = new ArrayList<>();
++
++	final void atlDispatchFragmentsActivityCreated() {
++		atlCreateDone = true;
++		while (!atlPendingActivityCreated.isEmpty()) {
++			Fragment fragment = atlPendingActivityCreated.remove(0);
++			fragment.onActivityCreated(null);
++			fragment.onViewStateRestored(null);
++		}
++	}
+ 	boolean destroyed = false;
+ 	/* how far the fragments were brought (FragmentTransaction brings a fragment added later up to this) */
+ 	static final int FRAGMENTS_CREATED = 1, FRAGMENTS_STARTED = 2, FRAGMENTS_RESUMED = 3;
+@@ -241,6 +254,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 			app.dispatchActivityStarted(this);
+ 		dispatchOwnLifecycle(LC_START, null);
+ 
++		atlDispatchFragmentsActivityCreated(); // in case onCreate was not run through activity_start
+ 		FragmentTransaction.runPendingTransactions(this);
+ 		for (Fragment fragment : new ArrayList<>(fragments)) {
+ 			fragment.onStart();
+@@ -819,6 +833,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	 * AOSP's performCreate/performStart/...: pre events go to the application's callbacks first, post events to the
+ 	 * activity's own first */
+ 	final void atlDispatchLifecycle(int event, boolean post) {
++		if (event == LC_CREATE && post)
++			atlDispatchFragmentsActivityCreated();
+ 		Application app = lifecycleApplication();
+ 		Application.ActivityLifecycleCallbacks[] appCallbacks = app != null ? app.collectActivityLifecycleCallbacks() : new Application.ActivityLifecycleCallbacks[0];
+ 		Application.ActivityLifecycleCallbacks[] own = collectOwnLifecycleCallbacks();
+diff --git a/src/api-impl/android/app/FragmentManager.java b/src/api-impl/android/app/FragmentManager.java
+index 54d030e..278979e 100644
+--- a/src/api-impl/android/app/FragmentManager.java
++++ b/src/api-impl/android/app/FragmentManager.java
+@@ -44,8 +44,8 @@ public class FragmentManager {
+ 	/* a <fragment> layout tag naming an android.app.Fragment (AOSP FragmentManagerImpl.onCreateView, reached from
+ 	 * Activity.onCreateView). Leanback's RowsFragment, androidx.preference.PreferenceFragment and old apps extend
+ 	 * android.app.Fragment; ATL had no tag support, so LayoutInflater tried "android.webkit.fragment" and the app
+-	 * died with ClassNotFoundException. The fragment is created, attached and given a view at once; it gets
+-	 * onStart/onResume from the activity (so one inflated after the activity started misses them). null for
++	 * died with ClassNotFoundException. The fragment is created, attached and given a view at once (onActivityCreated
++	 * waits for the end of the activity's onCreate); it gets onStart/onResume from the activity (so one inflated after the activity started misses them). null for
+ 	 * a class that is not an android.app.Fragment (androidx handles its own fragments in FragmentActivity) */
+ 	View onCreateView(View parent, Context context, AttributeSet attrs) {
+ 		String fname = attrs.getAttributeValue(null, "class");
+@@ -92,8 +92,15 @@ public class FragmentManager {
+ 			view.setTag(tag);
+ 		fragment.mView = view;
+ 		fragment.onViewCreated(view, null);
+-		fragment.onActivityCreated(null);
+-		fragment.onViewStateRestored(null);
++		/* AOSP: a fragment inflated while the activity runs onCreate gets onActivityCreated only after onCreate
++		 * returned (the app sets up its toolbar/action bar after setContentView; 795 Play! NavigationDrawerFragment
++		 * getSupportActionBar().getThemedContext() NPE) */
++		if (activity.atlCreateDone) {
++			fragment.onActivityCreated(null);
++			fragment.onViewStateRestored(null);
++		} else {
++			activity.atlPendingActivityCreated.add(fragment);
++		}
+ 		Slog.i("FragmentManager", "fragment from layout: " + fragment);
+ 		return view;
+ 	}
+-- 
+2.50.1
+

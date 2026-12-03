@@ -1,0 +1,447 @@
+From 793cf50927ee9b723c3a31d760ddd216ef66e511 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:58:04 +0000
+Subject: [PATCH 09/57] android.graphics.ImageDecoder for static images (createSource, decodeBitmap, decodeDrawable)
+
+Port of webosATL fix64 g3 round 4 (a079/p079 Parsec: "ATLSTUB: ImageDecoder.createSource(ByteBuffer)", then
+libmain.so GetObjectClass(null) -> "JNI DETECTED ERROR IN APPLICATION: java_object == null" -> abort).
+createSource for ByteBuffer, byte[], File, ContentResolver+Uri, AssetManager+name, Resources+id,
+Callable<AssetFileDescriptor>; decodeBitmap/decodeDrawable (with OnHeaderDecodedListener) via BitmapFactory with
+setTargetSize, setTargetSampleSize, setCrop, setMutableRequired; failed decodes throw IOException. Java only,
+arch-independent. Files: src/api-impl/android/graphics/ImageDecoder.java (new), src/api-impl/meson.build.
+Untested.
+---
+ .../android/graphics/ImageDecoder.java        | 408 ++++++++++++++++++
+ src/api-impl/meson.build                      |   1 +
+ 2 files changed, 409 insertions(+)
+ create mode 100644 src/api-impl/android/graphics/ImageDecoder.java
+
+diff --git a/src/api-impl/android/graphics/ImageDecoder.java b/src/api-impl/android/graphics/ImageDecoder.java
+new file mode 100644
+index 0000000..ca97ef9
+--- /dev/null
++++ b/src/api-impl/android/graphics/ImageDecoder.java
+@@ -0,0 +1,408 @@
++package android.graphics;
++
++import android.content.ContentResolver;
++import android.content.res.AssetFileDescriptor;
++import android.content.res.AssetManager;
++import android.content.res.Resources;
++import android.graphics.drawable.BitmapDrawable;
++import android.graphics.drawable.Drawable;
++import android.net.Uri;
++import android.util.Size;
++import java.io.ByteArrayOutputStream;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.nio.ByteBuffer;
++import java.util.concurrent.Callable;
++
++/**
++ * webosATL fix64 g3 round 4 (a079 Parsec: createSource(ByteBuffer) and decodeBitmap(Source) were StubGen stubs that
++ * returned null, then libmain.so called GetObjectClass(null) and ART aborted with "JNI DETECTED ERROR IN
++ * APPLICATION: java_object == null"). Decodes through BitmapFactory (the same decoder as decodeByteArray). Static
++ * images only (no animated drawables). setPostProcessor, setOnPartialImageListener and the other members not here
++ * stay StubGen stubs.
++ */
++public final class ImageDecoder implements AutoCloseable {
++
++	public static final int ALLOCATOR_DEFAULT = 0;
++	public static final int ALLOCATOR_SOFTWARE = 1;
++	public static final int ALLOCATOR_SHARED_MEMORY = 2;
++	public static final int ALLOCATOR_HARDWARE = 3;
++	public static final int MEMORY_POLICY_LOW_RAM = 0;
++	public static final int MEMORY_POLICY_DEFAULT = 1;
++
++	public static abstract class Source {
++		Source() {}
++
++		abstract InputStream open() throws IOException;
++
++		Resources getResources() {
++			return null;
++		}
++	}
++
++	private static class ByteArraySource extends Source {
++		private final byte[] data;
++		private final int offset;
++		private final int length;
++
++		ByteArraySource(byte[] data, int offset, int length) {
++			this.data = data;
++			this.offset = offset;
++			this.length = length;
++		}
++
++		@Override
++		InputStream open() {
++			return new java.io.ByteArrayInputStream(data, offset, length);
++		}
++	}
++
++	private static class ByteBufferSource extends Source {
++		private final ByteBuffer buffer;
++
++		ByteBufferSource(ByteBuffer buffer) {
++			this.buffer = buffer;
++		}
++
++		@Override
++		InputStream open() {
++			// as on Android: the bytes from position to limit, the buffer's position is not changed
++			ByteBuffer dup = buffer.slice();
++			if (dup.hasArray())
++				return new java.io.ByteArrayInputStream(dup.array(), dup.arrayOffset(), dup.remaining());
++			byte[] bytes = new byte[dup.remaining()];
++			dup.get(bytes);
++			return new java.io.ByteArrayInputStream(bytes);
++		}
++	}
++
++	private static class FileSource extends Source {
++		private final File file;
++
++		FileSource(File file) {
++			this.file = file;
++		}
++
++		@Override
++		InputStream open() throws IOException {
++			return new FileInputStream(file);
++		}
++	}
++
++	private static class ContentResolverSource extends Source {
++		private final ContentResolver resolver;
++		private final Uri uri;
++
++		ContentResolverSource(ContentResolver resolver, Uri uri) {
++			this.resolver = resolver;
++			this.uri = uri;
++		}
++
++		@Override
++		InputStream open() throws IOException {
++			InputStream is = resolver.openInputStream(uri);
++			if (is == null)
++				throw new java.io.FileNotFoundException(String.valueOf(uri));
++			return is;
++		}
++	}
++
++	private static class AssetSource extends Source {
++		private final AssetManager assets;
++		private final String name;
++
++		AssetSource(AssetManager assets, String name) {
++			this.assets = assets;
++			this.name = name;
++		}
++
++		@Override
++		InputStream open() throws IOException {
++			return assets.open(name);
++		}
++	}
++
++	private static class ResourceSource extends Source {
++		private final Resources res;
++		private final int id;
++
++		ResourceSource(Resources res, int id) {
++			this.res = res;
++			this.id = id;
++		}
++
++		@Override
++		InputStream open() {
++			return res.openRawResource(id);
++		}
++
++		@Override
++		Resources getResources() {
++			return res;
++		}
++	}
++
++	private static class CallableSource extends Source {
++		private final Callable<AssetFileDescriptor> callable;
++
++		CallableSource(Callable<AssetFileDescriptor> callable) {
++			this.callable = callable;
++		}
++
++		@Override
++		InputStream open() throws IOException {
++			try {
++				return callable.call().createInputStream();
++			} catch (IOException e) {
++				throw e;
++			} catch (Exception e) {
++				throw new IOException(e);
++			}
++		}
++	}
++
++	public static class ImageInfo {
++		private final Size size;
++		private final String mimeType;
++
++		ImageInfo(int width, int height, String mimeType) {
++			this.size = new Size(width, height);
++			this.mimeType = mimeType;
++		}
++
++		public Size getSize() {
++			return size;
++		}
++
++		public String getMimeType() {
++			return mimeType;
++		}
++
++		public boolean isAnimated() {
++			return false;
++		}
++
++		public ColorSpace getColorSpace() {
++			return null;
++		}
++	}
++
++	public static interface OnHeaderDecodedListener {
++		public void onHeaderDecoded(ImageDecoder decoder, ImageInfo info, Source source);
++	}
++
++	private int targetWidth;
++	private int targetHeight;
++	private int sampleSize = 1;
++	private Rect crop;
++	private int allocator = ALLOCATOR_DEFAULT;
++	private boolean mutableRequired;
++	private boolean unpremultipliedRequired;
++	private int memorySizePolicy = MEMORY_POLICY_DEFAULT;
++	private boolean decodeAsAlphaMask;
++	private final int width;
++	private final int height;
++
++	private ImageDecoder(int width, int height) {
++		this.width = width;
++		this.height = height;
++		this.targetWidth = width;
++		this.targetHeight = height;
++	}
++
++	public static Source createSource(ByteBuffer buffer) {
++		return new ByteBufferSource(buffer);
++	}
++
++	public static Source createSource(byte[] data) {
++		return createSource(data, 0, data.length);
++	}
++
++	public static Source createSource(byte[] data, int offset, int length) {
++		if (data == null)
++			throw new NullPointerException("null byte[] in createSource!");
++		if (offset < 0 || length < 0 || offset >= data.length || offset + length > data.length)
++			throw new ArrayIndexOutOfBoundsException("invalid offset/length!");
++		return new ByteArraySource(data, offset, length);
++	}
++
++	public static Source createSource(File file) {
++		return new FileSource(file);
++	}
++
++	public static Source createSource(ContentResolver cr, Uri uri) {
++		return new ContentResolverSource(cr, uri);
++	}
++
++	public static Source createSource(AssetManager assets, String fileName) {
++		return new AssetSource(assets, fileName);
++	}
++
++	public static Source createSource(Resources res, int resId) {
++		return new ResourceSource(res, resId);
++	}
++
++	public static Source createSource(Callable<AssetFileDescriptor> callable) {
++		return new CallableSource(callable);
++	}
++
++	public static boolean isMimeTypeSupported(String mimeType) {
++		if (mimeType == null)
++			throw new NullPointerException("mimeType must not be null");
++		switch (mimeType.toLowerCase()) {
++			case "image/png":
++			case "image/jpeg":
++			case "image/webp":
++			case "image/gif":
++			case "image/bmp":
++			case "image/x-ico":
++			case "image/vnd.wap.wbmp":
++				return true;
++			default:
++				return false;
++		}
++	}
++
++	private static String guessMimeType(byte[] b, int n) {
++		if (n >= 8 && (b[0] & 0xff) == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G')
++			return "image/png";
++		if (n >= 3 && (b[0] & 0xff) == 0xff && (b[1] & 0xff) == 0xd8 && (b[2] & 0xff) == 0xff)
++			return "image/jpeg";
++		if (n >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F')
++			return "image/gif";
++		if (n >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P')
++			return "image/webp";
++		if (n >= 2 && b[0] == 'B' && b[1] == 'M')
++			return "image/bmp";
++		if (n >= 12 && b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p')
++			return "image/heif";
++		return "";
++	}
++
++	private static byte[] readAll(InputStream is) throws IOException {
++		try {
++			ByteArrayOutputStream out = new ByteArrayOutputStream();
++			byte[] buf = new byte[16384];
++			int n;
++			while ((n = is.read(buf)) > 0)
++				out.write(buf, 0, n);
++			return out.toByteArray();
++		} finally {
++			is.close();
++		}
++	}
++
++	private static Bitmap decode(Source src, OnHeaderDecodedListener listener) throws IOException {
++		if (src == null)
++			throw new NullPointerException("source must not be null");
++		byte[] data = readAll(src.open());
++		Bitmap bitmap = BitmapFactory.decodeByteArray(data, 0, data.length);
++		if (bitmap == null)
++			throw new IOException("ImageDecoder: could not decode the image (" + data.length + " bytes, type \"" + guessMimeType(data, data.length) + "\")");
++		ImageDecoder decoder = new ImageDecoder(bitmap.getWidth(), bitmap.getHeight());
++		if (listener != null)
++			listener.onHeaderDecoded(decoder, new ImageInfo(decoder.width, decoder.height, guessMimeType(data, data.length)), src);
++		int w = decoder.targetWidth;
++		int h = decoder.targetHeight;
++		if (decoder.sampleSize > 1 && w == decoder.width && h == decoder.height) {
++			w = Math.max(1, decoder.width / decoder.sampleSize);
++			h = Math.max(1, decoder.height / decoder.sampleSize);
++		}
++		if (w != bitmap.getWidth() || h != bitmap.getHeight())
++			bitmap = Bitmap.createScaledBitmap(bitmap, w, h, true);
++		Rect crop = decoder.crop;
++		if (crop != null && !(crop.left == 0 && crop.top == 0 && crop.right == w && crop.bottom == h)) {
++			int l = Math.max(0, crop.left), t = Math.max(0, crop.top);
++			int r = Math.min(w, crop.right), b = Math.min(h, crop.bottom);
++			if (r > l && b > t)
++				bitmap = Bitmap.createBitmap(bitmap, l, t, r - l, b - t);
++		}
++		if (decoder.mutableRequired && !bitmap.isMutable())
++			bitmap = bitmap.copy(bitmap.getConfig(), true);
++		return bitmap;
++	}
++
++	public static Bitmap decodeBitmap(Source src) throws IOException {
++		return decode(src, null);
++	}
++
++	public static Bitmap decodeBitmap(Source src, OnHeaderDecodedListener listener) throws IOException {
++		return decode(src, listener);
++	}
++
++	public static Drawable decodeDrawable(Source src) throws IOException {
++		return new BitmapDrawable(src.getResources(), decode(src, null));
++	}
++
++	public static Drawable decodeDrawable(Source src, OnHeaderDecodedListener listener) throws IOException {
++		return new BitmapDrawable(src.getResources(), decode(src, listener));
++	}
++
++	public void setTargetSize(int width, int height) {
++		if (width <= 0 || height <= 0)
++			throw new IllegalArgumentException("Dimensions must be positive! provided (" + width + ", " + height + ")");
++		targetWidth = width;
++		targetHeight = height;
++	}
++
++	public void setTargetSampleSize(int sampleSize) {
++		if (sampleSize <= 0)
++			throw new IllegalArgumentException("sampleSize must be positive! provided " + sampleSize);
++		this.sampleSize = sampleSize;
++	}
++
++	public void setCrop(Rect subset) {
++		crop = subset;
++	}
++
++	public Rect getCrop() {
++		return crop;
++	}
++
++	public void setAllocator(int allocator) {
++		if (allocator < ALLOCATOR_DEFAULT || allocator > ALLOCATOR_HARDWARE)
++			throw new IllegalArgumentException("invalid allocator " + allocator);
++		this.allocator = allocator;
++	}
++
++	public int getAllocator() {
++		return allocator;
++	}
++
++	public void setMutableRequired(boolean mutable) {
++		mutableRequired = mutable;
++	}
++
++	public boolean isMutableRequired() {
++		return mutableRequired;
++	}
++
++	public void setUnpremultipliedRequired(boolean unpremultipliedRequired) {
++		this.unpremultipliedRequired = unpremultipliedRequired;
++	}
++
++	public boolean isUnpremultipliedRequired() {
++		return unpremultipliedRequired;
++	}
++
++	public void setMemorySizePolicy(int policy) {
++		memorySizePolicy = policy;
++	}
++
++	public int getMemorySizePolicy() {
++		return memorySizePolicy;
++	}
++
++	public void setDecodeAsAlphaMaskEnabled(boolean enabled) {
++		decodeAsAlphaMask = enabled;
++	}
++
++	public boolean isDecodeAsAlphaMaskEnabled() {
++		return decodeAsAlphaMask;
++	}
++
++	@Override
++	public void close() {}
++}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 89a819b..c50f1ce 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -258,6 +258,7 @@ srcs = [
+ 	'android/graphics/DashPathEffect.java',
+ 	'android/graphics/FontFamily.java',
+ 	'android/graphics/HardwareRenderer.java',
++	'android/graphics/ImageDecoder.java',
+ 	'android/graphics/Insets.java',
+ 	'android/graphics/LightingColorFilter.java',
+ 	'android/graphics/LinearGradient.java',
+-- 
+2.50.1
+

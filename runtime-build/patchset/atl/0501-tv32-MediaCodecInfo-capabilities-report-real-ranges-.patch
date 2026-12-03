@@ -1,0 +1,246 @@
+From 1122677701daa5a45707ed848a2d485b6b54b1d5 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:54:46 +0000
+Subject: [PATCH 20/57] MediaCodecInfo capabilities report real ranges (VideoCapabilities, AudioCapabilities)
+
+Error: p012 Apple TV `Range.getUpper()` on null (R15); p028 Plex, p023 Red Bull TV (media stubs, COMPARISON
+"media stubs return null"); 625 run: the media3 `Double.doubleValue()` NPE at player creation (122 Alaraby Plus,
+374 runscenery, 400 Escapepod, 402 URLRadio, 411 Aerial, 483 Kidoodle, 556 ArchiveTune, 608 Lissen).
+Cause: ATL's VideoCapabilities had no getSupportedWidths/Heights/FrameRates/BitrateRange, so StubGen filled them
+with null Range returns; android.util.Range itself (after/atl/0107) is not in api-impl's meson source list and no
+compiled class referenced it, so StubGen's Range (getUpper() == null) shipped.
+Also (note, 64-bit g5): xg02 Moonfin `NullPointerException: profileLevels must not be null`: profileLevels
+and colorFormats are never null now.
+Fix: VideoCapabilities and AudioCapabilities return android.util.Range values (sizes up to 4096 / 4096x2304 px,
+0-960 fps, bit rates); getSupported*For, getAchievableFrameRatesFor, isSizeSupported; CodecCapabilities gets
+colorFormats, getMimeType, isFormatSupported and returns null caps for the other codec kind (as Android);
+MediaCodecInfo gets getCanonicalName/isAlias/isHardwareAccelerated/isSoftwareOnly/isVendor (hardware only for
+AVC/HEVC with ATL_HWDEC=1). Referencing Range here compiles AOSP Range.java into api-impl (javac -sourcepath).
+hwdec profile levels unchanged.
+File: src/api-impl/android/media/MediaCodecInfo.java. Check: single-file javac -sourcepath (ok). Untested.
+---
+ .../android/media/MediaCodecInfo.java         | 151 +++++++++++++++++-
+ 1 file changed, 146 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl/android/media/MediaCodecInfo.java b/src/api-impl/android/media/MediaCodecInfo.java
+index b055b87..6f4dbfb 100644
+--- a/src/api-impl/android/media/MediaCodecInfo.java
++++ b/src/api-impl/android/media/MediaCodecInfo.java
+@@ -1,5 +1,7 @@
+ package android.media;
+ 
++import android.util.Range;
++
+ public class MediaCodecInfo {
+ 
+ 	private String name;
+@@ -18,12 +20,33 @@ public class MediaCodecInfo {
+ 		return false;
+ 	}
+ 
++	/* API 29 queries (media3 MediaCodecUtil/MediaCodecInfo); StubGen gave null/false */
++	public String getCanonicalName() {
++		return name;
++	}
++
++	public boolean isAlias() {
++		return false;
++	}
++
++	public boolean isHardwareAccelerated() {
++		return MediaCodecList.hwdec() && ("video/avc".equals(mime) || "video/hevc".equals(mime));
++	}
++
++	public boolean isSoftwareOnly() {
++		return !isHardwareAccelerated();
++	}
++
++	public boolean isVendor() {
++		return isHardwareAccelerated();
++	}
++
+ 	public String[] getSupportedTypes() {
+ 		return new String[] {mime};
+ 	}
+ 
+ 	public CodecCapabilities getCapabilitiesForType(String type) {
+-		CodecCapabilities caps = new CodecCapabilities();
++		CodecCapabilities caps = new CodecCapabilities(type);
+ 		if ("video/avc".equals(type)) {
+ 			caps.profileLevels = new CodecProfileLevel[] {
+ 				new CodecProfileLevel(CodecProfileLevel.AVCProfileBaseline, CodecProfileLevel.AVCLevel61),
+@@ -46,7 +69,33 @@ public class MediaCodecInfo {
+ 
+ 	public static class CodecCapabilities {
+ 
+-		public CodecProfileLevel[] profileLevels;
++		public static final int COLOR_FormatYUV420Planar = 19;
++		public static final int COLOR_FormatYUV420Flexible = 0x7F420888;
++
++		public CodecProfileLevel[] profileLevels = new CodecProfileLevel[0];
++		public int[] colorFormats;
++		private final String mime;
++
++		public CodecCapabilities() {
++			this(null);
++		}
++
++		CodecCapabilities(String mime) {
++			this.mime = mime;
++			colorFormats = isVideo() ? new int[] {COLOR_FormatYUV420Flexible, COLOR_FormatYUV420Planar} : new int[0];
++		}
++
++		private boolean isVideo() {
++			return mime == null || mime.startsWith("video/");
++		}
++
++		public String getMimeType() {
++			return mime;
++		}
++
++		public boolean isFormatSupported(MediaFormat format) {
++			return true;
++		}
+ 
+ 		public boolean isFeatureSupported(String feature) {
+ 			System.out.println("CodecCapabilities.isFeatureSupported(" + feature + ")");
+@@ -58,12 +107,13 @@ public class MediaCodecInfo {
+ 			return false;
+ 		}
+ 
++		/* as on Android: null for the other kind of codec */
+ 		public AudioCapabilities getAudioCapabilities() {
+-			return new AudioCapabilities();
++			return mime != null && mime.startsWith("video/") ? null : new AudioCapabilities(mime);
+ 		}
+ 
+ 		public VideoCapabilities getVideoCapabilities() {
+-			return new VideoCapabilities();
++			return isVideo() ? new VideoCapabilities(mime) : null;
+ 		}
+ 
+ 		public int getMaxSupportedInstances() {
+@@ -191,8 +241,68 @@ public class MediaCodecInfo {
+ 		public static final int AACObjectXHE = 42;
+ 	}
+ 
++	/* real ranges instead of StubGen's null Range (Apple TV Range.getUpper() on null, p028 Plex,
++	 * media3 track selection). Sizes up to 4096 wide/high and 4096x2304 pixels, 0-960 fps (the AOSP c2.android.*
++	 * decoders' range), alignment 1 as before; bit rate up to 120 Mbit/s for AVC/HEVC, 40 Mbit/s otherwise. */
+ 	public static class VideoCapabilities {
+ 
++		private static final int MAX_WIDTH = 4096;
++		private static final int MAX_HEIGHT = 4096;
++		private static final long MAX_AREA = 4096L * 2304;
++		private static final int MAX_FPS = 960;
++		private final int maxBitrate;
++
++		VideoCapabilities(String mime) {
++			if ("video/hevc".equals(mime) || "video/avc".equals(mime))
++				maxBitrate = 120000000;
++			else
++				maxBitrate = 40000000;
++		}
++
++		public VideoCapabilities() {
++			this(null);
++		}
++
++		public Range<Integer> getBitrateRange() {
++			return Range.create(1, maxBitrate);
++		}
++
++		public Range<Integer> getSupportedWidths() {
++			return Range.create(1, MAX_WIDTH);
++		}
++
++		public Range<Integer> getSupportedHeights() {
++			return Range.create(1, MAX_HEIGHT);
++		}
++
++		public Range<Integer> getSupportedFrameRates() {
++			return Range.create(0, MAX_FPS);
++		}
++
++		public Range<Integer> getSupportedWidthsFor(int height) {
++			if (height < 1 || height > MAX_HEIGHT)
++				throw new IllegalArgumentException("unsupported height");
++			return Range.create(1, (int)Math.min(MAX_WIDTH, MAX_AREA / height));
++		}
++
++		public Range<Integer> getSupportedHeightsFor(int width) {
++			if (width < 1 || width > MAX_WIDTH)
++				throw new IllegalArgumentException("unsupported width");
++			return Range.create(1, (int)Math.min(MAX_HEIGHT, MAX_AREA / width));
++		}
++
++		public Range<Double> getSupportedFrameRatesFor(int width, int height) {
++			if (!isSizeSupported(width, height))
++				throw new IllegalArgumentException("unsupported size");
++			return Range.create(0.0, (double)MAX_FPS);
++		}
++
++		public Range<Double> getAchievableFrameRatesFor(int width, int height) {
++			if (!isSizeSupported(width, height))
++				throw new IllegalArgumentException("unsupported size");
++			return Range.create(1.0, 60.0);
++		}
++
+ 		public int getWidthAlignment() {
+ 			return 1;
+ 		}
+@@ -201,13 +311,35 @@ public class MediaCodecInfo {
+ 			return 1;
+ 		}
+ 
++		public boolean isSizeSupported(int width, int height) {
++			return width > 0 && height > 0 && width <= MAX_WIDTH && height <= MAX_HEIGHT && (long)width * height <= MAX_AREA;
++		}
++
+ 		public boolean areSizeAndRateSupported(int width, int height, double frameRate) {
+-			return width > 0 && height > 0 && frameRate > 0;
++			return isSizeSupported(width, height) && frameRate > 0 && frameRate <= MAX_FPS;
+ 		}
+ 	}
+ 
+ 	public static class AudioCapabilities {
+ 
++		AudioCapabilities(String mime) {}
++
++		public AudioCapabilities() {}
++
++		public Range<Integer> getBitrateRange() {
++			return Range.create(8000, 510000);
++		}
++
++		/* null: any rate in getSupportedSampleRateRanges() (Android's answer for continuous ranges) */
++		public int[] getSupportedSampleRates() {
++			return null;
++		}
++
++		@SuppressWarnings("unchecked")
++		public Range<Integer>[] getSupportedSampleRateRanges() {
++			return new Range[] {Range.create(7350, 192000)};
++		}
++
+ 		public boolean isSampleRateSupported(int sampleRate) {
+ 			return true;
+ 		}
+@@ -215,5 +347,14 @@ public class MediaCodecInfo {
+ 		public int getMaxInputChannelCount() {
+ 			return 2;
+ 		}
++
++		public int getMinInputChannelCount() {
++			return 1;
++		}
++
++		@SuppressWarnings("unchecked")
++		public Range<Integer>[] getInputChannelCountRanges() {
++			return new Range[] {Range.create(1, getMaxInputChannelCount())};
++		}
+ 	}
+ }
+-- 
+2.50.1
+

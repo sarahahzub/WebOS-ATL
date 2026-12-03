@@ -1,0 +1,98 @@
+From 50d6ad352f44b0375615c380b4dafaad93dfa804 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:00:49 +0530
+Subject: [PATCH 2/2] ghax AdvertisingIdClient only fills in for apps that lack their own
+
+ghax.jar is the first element of the app's dex path, so its stub AdvertisingIdClient replaced the app's own
+copy. Apps often ship that library shrunk and renamed by R8: Instagram calls AdvertisingIdClient.A02(), which a
+stub cannot carry, and exited with status 10 after NoSuchMethodError on an executor thread.
+
+ATLPathClassLoader now looks the class (and its nested classes) up in the app's own dex files first and uses
+ghax's copy only when the app has none. The app's real client binds the Advertising ID service, which ATL already
+answers (AtlAdsIdService: zero ID, limit ad tracking false), as on a device with Play services.
+ATL_GHAX_ADSID=1 brings back the ghax copy for every app.
+---
+ .../android/atl/ATLPathClassLoader.java       | 59 +++++++++++++++++++
+ 1 file changed, 59 insertions(+)
+
+diff --git a/src/api-impl/android/atl/ATLPathClassLoader.java b/src/api-impl/android/atl/ATLPathClassLoader.java
+index b85b9a54..accd794e 100644
+--- a/src/api-impl/android/atl/ATLPathClassLoader.java
++++ b/src/api-impl/android/atl/ATLPathClassLoader.java
+@@ -1,7 +1,11 @@
+ package android.atl;
+ 
++import dalvik.system.BaseDexClassLoader;
++import dalvik.system.DexFile;
+ import dalvik.system.PathClassLoader;
+ import java.io.IOException;
++import java.lang.reflect.Field;
++import java.util.ArrayList;
+ import java.net.URL;
+ import java.util.Enumeration;
+ import java.util.Vector;
+@@ -31,6 +35,61 @@ public class ATLPathClassLoader extends PathClassLoader {
+ 		super(dexPath, librarySearchPath, parent);
+ 	}
+ 
++	/* ghax classes that only fill in for an app that lacks them. ghax.jar is the first dex element, so its copy
++	 * always won over the app's own. An app's play-services-ads-identifier copy is often shrunk and renamed by R8:
++	 * Instagram calls AdvertisingIdClient.A02(), which no stub can carry, and died with NoSuchMethodError
++	 * ("System.exit called, status: 10"). The app's own client binds the Advertising ID service, which ATL answers
++	 * (AtlAdsIdService: zero ID), so the app's copy works as it does on Android. ATL_GHAX_ADSID=1 keeps ghax's. */
++	private static final String[] APP_FIRST = {"com.google.android.gms.ads.identifier.AdvertisingIdClient"};
++	private static final boolean GHAX_ADSID = "1".equals(System.getenv("ATL_GHAX_ADSID"));
++
++	private static boolean appFirst(String name) {
++		if (GHAX_ADSID)
++			return false;
++		for (String p : APP_FIRST)
++			if (name.equals(p) || name.startsWith(p + "$"))
++				return true;
++		return false;
++	}
++
++	/* the class from the app's own dex files (every element but ghax.jar), or null */
++	private Class<?> findInAppDex(String name) {
++		try {
++			Field pl = BaseDexClassLoader.class.getDeclaredField("pathList");
++			pl.setAccessible(true);
++			Object pathList = pl.get(this);
++			Field de = pathList.getClass().getDeclaredField("dexElements");
++			de.setAccessible(true);
++			for (Object element : (Object[])de.get(pathList)) {
++				DexFile dex = null;
++				for (Field f : element.getClass().getDeclaredFields()) {
++					if (f.getType() == DexFile.class) {
++						f.setAccessible(true);
++						dex = (DexFile)f.get(element);
++					}
++				}
++				if (dex == null || dex.getName().endsWith("/ghax.jar"))
++					continue;
++				Class<?> c = dex.loadClassBinaryName(name, this, new ArrayList<Throwable>());
++				if (c != null)
++					return c;
++			}
++		} catch (Throwable t) {
++			System.err.println("ATLPathClassLoader: app-first lookup of " + name + " failed: " + t);
++		}
++		return null;
++	}
++
++	@Override
++	protected Class<?> findClass(String name) throws ClassNotFoundException {
++		if (appFirst(name)) {
++			Class<?> c = findInAppDex(name);
++			if (c != null)
++				return c;
++		}
++		return super.findClass(name);
++	}
++
+ 	@Override
+ 	public URL getResource(String name) {
+ 		URL url = findResource(name);
+-- 
+2.43.0
+

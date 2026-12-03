@@ -1,0 +1,583 @@
+From e759f82d1cd5983b5f899a9b36bb842d23df5d95 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 17:40:56 +0000
+Subject: [PATCH] complete android.view.inputmethod (EditorInfo contentMimeTypes + surrounding text + handwriting, public ExtractedText/InputContentInfo, CompletionInfo, delegating InputConnectionWrapper, InputConnection API24-34 default methods, InputMethodManager isActive/update*/handwriting no-ops)
+
+---
+ .../view/inputmethod/CompletionInfo.java      |  40 +++++
+ .../android/view/inputmethod/EditorInfo.java  |  80 +++++++++
+ .../view/inputmethod/ExtractedText.java       |  23 +++
+ .../view/inputmethod/InputConnection.java     |  71 +++++++-
+ .../inputmethod/InputConnectionWrapper.java   | 165 +++++++++++++++++-
+ .../view/inputmethod/InputContentInfo.java    |  47 +++++
+ .../view/inputmethod/InputMethodManager.java  |  19 ++
+ src/api-impl/meson.build                      |   2 +
+ 8 files changed, 443 insertions(+), 4 deletions(-)
+ create mode 100644 src/api-impl/android/view/inputmethod/ExtractedText.java
+ create mode 100644 src/api-impl/android/view/inputmethod/InputContentInfo.java
+
+diff --git a/src/api-impl/android/view/inputmethod/CompletionInfo.java b/src/api-impl/android/view/inputmethod/CompletionInfo.java
+index e5d0fae..d66a59b 100644
+--- a/src/api-impl/android/view/inputmethod/CompletionInfo.java
++++ b/src/api-impl/android/view/inputmethod/CompletionInfo.java
+@@ -1,4 +1,44 @@
+ package android.view.inputmethod;
+ 
+ public final class CompletionInfo {
++	private final long mId;
++	private final int mPosition;
++	private final CharSequence mText;
++	private final CharSequence mLabel;
++
++	public CompletionInfo(long id, int index, CharSequence text) {
++		this(id, index, text, null);
++	}
++
++	public CompletionInfo(long id, int index, CharSequence text, CharSequence label) {
++		mId = id;
++		mPosition = index;
++		mText = text;
++		mLabel = label;
++	}
++
++	public long getId() {
++		return mId;
++	}
++
++	public int getPosition() {
++		return mPosition;
++	}
++
++	public CharSequence getText() {
++		return mText;
++	}
++
++	public CharSequence getLabel() {
++		return mLabel;
++	}
++
++	public int describeContents() {
++		return 0;
++	}
++
++	@Override
++	public String toString() {
++		return "CompletionInfo{#" + mPosition + " \"" + mText + "\" id=" + mId + " label=" + mLabel + "}";
++	}
+ }
+diff --git a/src/api-impl/android/view/inputmethod/EditorInfo.java b/src/api-impl/android/view/inputmethod/EditorInfo.java
+index b65b41e..a77a230 100644
+--- a/src/api-impl/android/view/inputmethod/EditorInfo.java
++++ b/src/api-impl/android/view/inputmethod/EditorInfo.java
+@@ -2,10 +2,16 @@ package android.view.inputmethod;
+ 
+ import android.os.Bundle;
+ import android.os.LocaleList;
++import android.text.TextUtils;
++import java.util.List;
++import java.util.Set;
+ 
+ public class EditorInfo {
+ 	public int actionId = 0;
+ 	public CharSequence actionLabel = null;
++	/* MIME types the editor accepts through InputConnection.commitContent (API 25). Flutter's TextInputPlugin and
++	 * androidx EditorInfoCompat write it in onCreateInputConnection (wger, 434 Piwigo NoSuchFieldError) */
++	public String[] contentMimeTypes = null;
+ 	public Bundle extras = null;
+ 	public int fieldId = 0;
+ 	public String fieldName = null;
+@@ -19,4 +25,78 @@ public class EditorInfo {
+ 	public String packageName = "com.example.FIXME";
+ 	public String privateImeOptions = null;
+ 	public LocaleList hintLocales = null;
++
++	/* initial surrounding text (API 30): kept as given, offsets relative to it */
++	private CharSequence initialSurroundingText = null;
++	private int initialSurroundingOffset = 0;
++	private boolean stylusHandwritingEnabled = false;
++
++	public void setInitialSurroundingText(CharSequence sourceText) {
++		setInitialSurroundingSubText(sourceText, 0);
++	}
++
++	public void setInitialSurroundingSubText(CharSequence subText, int subTextStart) {
++		initialSurroundingText = subText == null ? null : subText.toString();
++		initialSurroundingOffset = subTextStart;
++	}
++
++	private int selStart() {
++		return Math.min(initialSelStart, initialSelEnd) - initialSurroundingOffset;
++	}
++
++	private int selEnd() {
++		return Math.max(initialSelStart, initialSelEnd) - initialSurroundingOffset;
++	}
++
++	public CharSequence getInitialTextBeforeCursor(int length, int flags) {
++		CharSequence t = initialSurroundingText;
++		int a = selStart();
++		if (t == null || a < 0 || a > t.length() || length < 0)
++			return null;
++		return TextUtils.substring(t, Math.max(0, a - length), a);
++	}
++
++	public CharSequence getInitialSelectedText(int flags) {
++		CharSequence t = initialSurroundingText;
++		int a = selStart(), b = selEnd();
++		if (t == null || a < 0 || b > t.length())
++			return null;
++		return TextUtils.substring(t, a, b);
++	}
++
++	public CharSequence getInitialTextAfterCursor(int length, int flags) {
++		CharSequence t = initialSurroundingText;
++		int b = selEnd();
++		if (t == null || b < 0 || b > t.length() || length < 0)
++			return null;
++		return TextUtils.substring(t, b, Math.min(t.length(), b + length));
++	}
++
++	public void setStylusHandwritingEnabled(boolean enabled) {
++		stylusHandwritingEnabled = enabled;
++	}
++
++	public boolean isStylusHandwritingEnabled() {
++		return stylusHandwritingEnabled;
++	}
++
++	/* handwriting gesture declarations (API 34): ATL has no stylus IME, so store the lists and report none */
++	private List supportedHandwritingGestures = null;
++	private Set supportedHandwritingGesturePreviews = null;
++
++	public void setSupportedHandwritingGestures(List gestures) {
++		supportedHandwritingGestures = gestures;
++	}
++
++	public List getSupportedHandwritingGestures() {
++		return supportedHandwritingGestures;
++	}
++
++	public void setSupportedHandwritingGesturePreviews(Set gestures) {
++		supportedHandwritingGesturePreviews = gestures;
++	}
++
++	public Set getSupportedHandwritingGesturePreviews() {
++		return supportedHandwritingGesturePreviews;
++	}
+ }
+diff --git a/src/api-impl/android/view/inputmethod/ExtractedText.java b/src/api-impl/android/view/inputmethod/ExtractedText.java
+new file mode 100644
+index 0000000..67e9e39
+--- /dev/null
++++ b/src/api-impl/android/view/inputmethod/ExtractedText.java
+@@ -0,0 +1,23 @@
++package android.view.inputmethod;
++
++/* public class with the SDK fields (was a package-private placeholder in InputConnection.java, so apps building one in
++ * getExtractedText got IllegalAccessError / NoSuchFieldError) */
++public class ExtractedText {
++	public static final int FLAG_SINGLE_LINE = 0x0001;
++	public static final int FLAG_SELECTING = 0x0002;
++
++	public CharSequence text;
++	public int startOffset;
++	public int partialStartOffset;
++	public int partialEndOffset;
++	public int selectionStart;
++	public int selectionEnd;
++	public int flags;
++	public CharSequence hint;
++
++	public ExtractedText() {}
++
++	public int describeContents() {
++		return 0;
++	}
++}
+diff --git a/src/api-impl/android/view/inputmethod/InputConnection.java b/src/api-impl/android/view/inputmethod/InputConnection.java
+index 180afc9..527f4dc 100644
+--- a/src/api-impl/android/view/inputmethod/InputConnection.java
++++ b/src/api-impl/android/view/inputmethod/InputConnection.java
+@@ -15,10 +15,9 @@
+  */
+ package android.view.inputmethod;
+ import android.os.Bundle;
++import android.os.Handler;
+ import android.view.KeyEvent;
+ 
+-class ExtractedText {}
+-
+ /**
+  * The InputConnection interface is the communication channel from an
+  * {@link InputMethod} back to the application that is receiving its input. It
+@@ -45,6 +44,19 @@ public interface InputConnection {
+ 	 */
+ 	public static final int GET_EXTRACTED_TEXT_MONITOR = 0x0001;
+ 
++	/** Request a single {@link CursorAnchorInfo} update (API 21). */
++	public static final int CURSOR_UPDATE_IMMEDIATE = 1 << 0;
++	/** Request repeated {@link CursorAnchorInfo} updates (API 21). */
++	public static final int CURSOR_UPDATE_MONITOR = 1 << 1;
++	public static final int CURSOR_UPDATE_FILTER_EDITOR_BOUNDS = 1 << 2;
++	public static final int CURSOR_UPDATE_FILTER_CHARACTER_BOUNDS = 1 << 3;
++	public static final int CURSOR_UPDATE_FILTER_INSERTION_MARKER = 1 << 4;
++	public static final int CURSOR_UPDATE_FILTER_VISIBLE_LINE_BOUNDS = 1 << 5;
++	public static final int CURSOR_UPDATE_FILTER_TEXT_APPEARANCE = 1 << 6;
++
++	/** Flag for {@link #commitContent} granting a read permission on the content URI (API 25). */
++	public static final int INPUT_CONTENT_GRANT_READ_URI_PERMISSION = 1 << 0;
++
+ 	/**
+ 	 * Get <var>n</var> characters of text before the current cursor position.
+ 	 *
+@@ -362,4 +374,59 @@ public interface InputConnection {
+ 	 * <p>Note: This does nothing when called from input methods.</p>
+ 	 */
+ 	void closeConnection();
++
++	/**
++	 * Delete <var>beforeLength</var> code points before and <var>afterLength</var> code points after
++	 * the current cursor position (API 24). Default forwards to {@link #deleteSurroundingText} since
++	 * ATL's editors treat the counts as char counts.
++	 */
++	default boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
++		return deleteSurroundingText(beforeLength, afterLength);
++	}
++
++	/**
++	 * Commit content such as a GIF or image the IME provides (API 25). ATL has no IME that sends
++	 * content, so the default reports that nothing was committed.
++	 */
++	default boolean commitContent(InputContentInfo inputContentInfo, int flags, Bundle opts) {
++		return false;
++	}
++
++	/**
++	 * Request {@link CursorAnchorInfo} updates (API 21). ATL does not report cursor geometry, so the
++	 * default declines the request.
++	 */
++	default boolean requestCursorUpdates(int cursorUpdateMode) {
++		return false;
++	}
++
++	/**
++	 * Request filtered {@link CursorAnchorInfo} updates (API 33).
++	 */
++	default boolean requestCursorUpdates(int cursorUpdateMode, int cursorUpdateFilter) {
++		return requestCursorUpdates(cursorUpdateMode | cursorUpdateFilter);
++	}
++
++	/**
++	 * The {@link Handler} on which the editor wants its InputConnection methods invoked (API 24).
++	 * Default of null means the methods run on the UI thread.
++	 */
++	default Handler getHandler() {
++		return null;
++	}
++
++	/**
++	 * Called by the IME to tell the editor whether it is consuming the input (API 33). Default no-op
++	 * that reports failure.
++	 */
++	default boolean setImeConsumesInput(boolean imeConsumesInput) {
++		return false;
++	}
++
++	/**
++	 * Ask the editor to run its spell checker (API 31). Default no-op.
++	 */
++	default boolean performSpellCheck() {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/android/view/inputmethod/InputConnectionWrapper.java b/src/api-impl/android/view/inputmethod/InputConnectionWrapper.java
+index 9f819eb..6c89b52 100644
+--- a/src/api-impl/android/view/inputmethod/InputConnectionWrapper.java
++++ b/src/api-impl/android/view/inputmethod/InputConnectionWrapper.java
+@@ -1,6 +1,167 @@
++/*
++ * Copyright (C) 2010 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License"); you may not
++ * use this file except in compliance with the License. You may obtain a copy of
++ * the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++ * License for the specific language governing permissions and limitations under
++ * the License.
++ */
+ package android.view.inputmethod;
+ 
+-public class InputConnectionWrapper {
++import android.os.Bundle;
++import android.os.Handler;
++import android.view.KeyEvent;
+ 
+-	public InputConnectionWrapper(InputConnection ic, boolean mutable) {}
++/**
++ * Wrapper that forwards every {@link InputConnection} call to a target connection. androidx
++ * (InputConnectionCompat), Flutter and Compose subclass this and expect each method to reach the
++ * wrapped connection; the previous no-op stub silently dropped every call (census: commitContent
++ * 792 apps, deleteSurroundingText 737, performPrivateCommand 669, begin/endBatchEdit 403).
++ */
++public class InputConnectionWrapper implements InputConnection {
++	private InputConnection mTarget;
++	final boolean mMutable;
++
++	public InputConnectionWrapper(InputConnection target, boolean mutable) {
++		mMutable = mutable;
++		mTarget = target;
++	}
++
++	/**
++	 * Change the target the wrapper forwards to. Only allowed when the wrapper was created mutable.
++	 */
++	public void setTarget(InputConnection target) {
++		if (mTarget != null && !mMutable) {
++			throw new SecurityException("not mutable");
++		}
++		mTarget = target;
++	}
++
++	/** @hide */
++	public InputConnection getTarget() {
++		return mTarget;
++	}
++
++	public CharSequence getTextBeforeCursor(int n, int flags) {
++		return mTarget.getTextBeforeCursor(n, flags);
++	}
++
++	public CharSequence getTextAfterCursor(int n, int flags) {
++		return mTarget.getTextAfterCursor(n, flags);
++	}
++
++	public CharSequence getSelectedText(int flags) {
++		return mTarget.getSelectedText(flags);
++	}
++
++	public int getCursorCapsMode(int reqModes) {
++		return mTarget.getCursorCapsMode(reqModes);
++	}
++
++	public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
++		return mTarget.getExtractedText(request, flags);
++	}
++
++	public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
++		return mTarget.deleteSurroundingTextInCodePoints(beforeLength, afterLength);
++	}
++
++	public boolean deleteSurroundingText(int beforeLength, int afterLength) {
++		return mTarget.deleteSurroundingText(beforeLength, afterLength);
++	}
++
++	public boolean setComposingText(CharSequence text, int newCursorPosition) {
++		return mTarget.setComposingText(text, newCursorPosition);
++	}
++
++	public boolean setComposingRegion(int start, int end) {
++		return mTarget.setComposingRegion(start, end);
++	}
++
++	public boolean finishComposingText() {
++		return mTarget.finishComposingText();
++	}
++
++	public boolean commitText(CharSequence text, int newCursorPosition) {
++		return mTarget.commitText(text, newCursorPosition);
++	}
++
++	public boolean commitCompletion(CompletionInfo text) {
++		return mTarget.commitCompletion(text);
++	}
++
++	public boolean commitCorrection(CorrectionInfo correctionInfo) {
++		return mTarget.commitCorrection(correctionInfo);
++	}
++
++	public boolean setSelection(int start, int end) {
++		return mTarget.setSelection(start, end);
++	}
++
++	public boolean performEditorAction(int editorAction) {
++		return mTarget.performEditorAction(editorAction);
++	}
++
++	public boolean performContextMenuAction(int id) {
++		return mTarget.performContextMenuAction(id);
++	}
++
++	public boolean beginBatchEdit() {
++		return mTarget.beginBatchEdit();
++	}
++
++	public boolean endBatchEdit() {
++		return mTarget.endBatchEdit();
++	}
++
++	public boolean sendKeyEvent(KeyEvent event) {
++		return mTarget.sendKeyEvent(event);
++	}
++
++	public boolean clearMetaKeyStates(int states) {
++		return mTarget.clearMetaKeyStates(states);
++	}
++
++	public boolean reportFullscreenMode(boolean enabled) {
++		return mTarget.reportFullscreenMode(enabled);
++	}
++
++	public boolean performSpellCheck() {
++		return mTarget.performSpellCheck();
++	}
++
++	public boolean performPrivateCommand(String action, Bundle data) {
++		return mTarget.performPrivateCommand(action, data);
++	}
++
++	public boolean requestCursorUpdates(int cursorUpdateMode) {
++		return mTarget.requestCursorUpdates(cursorUpdateMode);
++	}
++
++	public boolean requestCursorUpdates(int cursorUpdateMode, int cursorUpdateFilter) {
++		return mTarget.requestCursorUpdates(cursorUpdateMode, cursorUpdateFilter);
++	}
++
++	public Handler getHandler() {
++		return mTarget.getHandler();
++	}
++
++	public void closeConnection() {
++		mTarget.closeConnection();
++	}
++
++	public boolean commitContent(InputContentInfo inputContentInfo, int flags, Bundle opts) {
++		return mTarget.commitContent(inputContentInfo, flags, opts);
++	}
++
++	public boolean setImeConsumesInput(boolean imeConsumesInput) {
++		return mTarget.setImeConsumesInput(imeConsumesInput);
++	}
+ }
+diff --git a/src/api-impl/android/view/inputmethod/InputContentInfo.java b/src/api-impl/android/view/inputmethod/InputContentInfo.java
+new file mode 100644
+index 0000000..68b3c7e
+--- /dev/null
++++ b/src/api-impl/android/view/inputmethod/InputContentInfo.java
+@@ -0,0 +1,47 @@
++package android.view.inputmethod;
++
++import android.content.ClipDescription;
++import android.net.Uri;
++
++/* content (image, GIF) an IME commits through InputConnection.commitContent; there is no IME that sends any, but
++ * androidx InputConnectionCompat / Flutter / Compose build and unwrap these */
++public final class InputContentInfo {
++	private final Uri mContentUri;
++	private final ClipDescription mDescription;
++	private final Uri mLinkUri;
++
++	public InputContentInfo(Uri contentUri, ClipDescription description) {
++		this(contentUri, description, null);
++	}
++
++	public InputContentInfo(Uri contentUri, ClipDescription description, Uri linkUri) {
++		if (contentUri == null)
++			throw new NullPointerException("contentUri");
++		if (description == null)
++			throw new NullPointerException("description");
++		mContentUri = contentUri;
++		mDescription = description;
++		mLinkUri = linkUri;
++	}
++
++	public Uri getContentUri() {
++		return mContentUri;
++	}
++
++	public ClipDescription getDescription() {
++		return mDescription;
++	}
++
++	public Uri getLinkUri() {
++		return mLinkUri;
++	}
++
++	/* no URI permissions in ATL: every app can read what it was given */
++	public void requestPermission() {}
++
++	public void releasePermission() {}
++
++	public int describeContents() {
++		return 0;
++	}
++}
+diff --git a/src/api-impl/android/view/inputmethod/InputMethodManager.java b/src/api-impl/android/view/inputmethod/InputMethodManager.java
+index 684c73c..7377cf2 100644
+--- a/src/api-impl/android/view/inputmethod/InputMethodManager.java
++++ b/src/api-impl/android/view/inputmethod/InputMethodManager.java
+@@ -1,6 +1,7 @@
+ package android.view.inputmethod;
+ 
+ import android.os.IBinder;
++import android.view.KeyEvent;
+ import android.view.View;
+ import java.util.ArrayList;
+ import java.util.List;
+@@ -41,6 +42,15 @@ public class InputMethodManager {
+ 		return activeView == view;
+ 	}
+ 
++	/* true when any view currently holds the input connection (census: 774 apps) */
++	public boolean isActive() {
++		return activeView != null;
++	}
++
++	public boolean isAcceptingText() {
++		return activeView != null;
++	}
++
+ 	public List<InputMethodInfo> getEnabledInputMethodList() {
+ 		return input_method_list;
+ 	}
+@@ -53,6 +63,15 @@ public class InputMethodManager {
+ 
+ 	public void updateSelection(View view, int selStart, int selEnd, int candidatesStart, int candidatesEnd) {}
+ 
++	/* ATL has no IME that consumes these reports; accept them as no-ops so editors do not NPE on a StubGen stub */
++	public void updateCursorAnchorInfo(View view, CursorAnchorInfo cursorAnchorInfo) {}
++
++	public void updateExtractedText(View view, int token, ExtractedText text) {}
++
++	public void startStylusHandwriting(View view) {}
++
++	public void dispatchKeyEventFromInputMethod(View targetView, KeyEvent event) {}
++
+ 	public InputMethodSubtype getCurrentInputMethodSubtype() {
+ 		return new InputMethodSubtype();
+ 	}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index dda789c..0ea6e48 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -713,10 +713,12 @@ srcs = [
+ 	'android/view/inputmethod/CorrectionInfo.java',
+ 	'android/view/inputmethod/CursorAnchorInfo.java',
+ 	'android/view/inputmethod/EditorInfo.java',
++	'android/view/inputmethod/ExtractedText.java',
+ 	'android/view/inputmethod/ExtractedTextRequest.java',
+ 	'android/view/inputmethod/InputBinding.java',
+ 	'android/view/inputmethod/InputConnection.java',
+ 	'android/view/inputmethod/InputConnectionWrapper.java',
++	'android/view/inputmethod/InputContentInfo.java',
+ 	'android/view/inputmethod/InputMethod.java',
+ 	'android/view/inputmethod/InputMethodInfo.java',
+ 	'android/view/inputmethod/InputMethodManager.java',
+-- 
+2.50.1
+

@@ -1,0 +1,129 @@
+From 98c480961e424554a6464e06f0f24f1948759337 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 23:57:51 +0530
+Subject: [PATCH] Dialogs measure+layout a 0-size decor, ANativeWindow honors buffer geometry, AudioTrack rejects bad rates
+
+---
+ .../audio/android_media_AudioTrack.c          | 13 ++++++--
+ src/api-impl/android/app/Dialog.java          | 18 +++++++++++
+ src/api-impl/android/app/Presentation.java    |  7 +++++
+ src/libandroid/native_window.c                | 30 +++++++++++++++++--
+ src/libandroid/native_window.h                |  1 +
+ 5 files changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+index cd348f73..cd809000 100644
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -256,5 +256,11 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_getMinBufferSize(JNIEnv *en
+ {
++	/* AOSP returns ERROR_BAD_VALUE for an invalid sample rate. ATL passed the
++	 * jint straight into helper_hw_params_init's unsigned rate (-1 -> 4294967295), ALSA refused it, and
++	 * the uninitialised period size came back as garbage - the caller fed it to NewByteArray and ART
++	 * aborted on a negative array length. Validate up front, and never return an uninitialised size. */
++	if (sampleRateInHz <= 0)
++		return -2; // ERROR_BAD_VALUE
+ 	snd_pcm_t *pcm_handle;
+ 	snd_pcm_hw_params_t *params;
+-	snd_pcm_uframes_t frames;
++	snd_pcm_uframes_t frames = 0;
+ 	int ret;
+@@ -274,4 +280,7 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_getMinBufferSize(JNIEnv *en
+ 	ret = snd_pcm_hw_params_get_period_size(params, &frames, 0);
+-	if (ret < 0)
++	if (ret < 0) {
+ 		printf("Error calling snd_pcm_hw_params_get_period_size: %s\n", snd_strerror(ret));
++		snd_pcm_close(pcm_handle);
++		return -2; // ERROR_BAD_VALUE
++	}
+ 
+diff --git a/src/api-impl/android/app/Dialog.java b/src/api-impl/android/app/Dialog.java
+index 7da453d8..19cd1e91 100644
+--- a/src/api-impl/android/app/Dialog.java
++++ b/src/api-impl/android/app/Dialog.java
+@@ -185,2 +185,20 @@ public class Dialog implements Window.Callback, DialogInterface {
+ 				nativeShow(nativePtr);
++				/* a Dialog has no measure/layout driver. Activities get EXACTLY specs
++				 * from the window allocation (layoutInternal), but a Dialog only ever gets the AT_MOST specs
++				 * above, so a content tree with no intrinsic size (a bare SurfaceView measures 0x0) stays 0x0:
++				 * the SurfaceView never realizes, surfaceCreated/surfaceChanged never fire, and a video app
++				 * that puts its surface on a Presentation logs "Invalid surface size" forever. If the trial
++				 * measure comes out 0, re-measure EXACTLY at the display frame and lay out, so the subtree gets
++				 * a real size (the cached specs become EXACTLY too, so GTK sizes the window/card to the display
++				 * frame on its own next pass). Only the 0 case is touched: dialogs with real content measure
++				 * exactly as before. */
++				View decorView = getWindow().getDecorView();
++				decorView.measure(widthMeasureSpec, heightMeasureSpec);
++				if (decorView.getMeasuredWidth() == 0 || decorView.getMeasuredHeight() == 0) {
++					int w = displayFrame.width();
++					int h = displayFrame.height();
++					decorView.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
++					                  View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
++					decorView.layout(0, 0, w, h);
++				}
+ 				if (onShowListener != null)
+diff --git a/src/api-impl/android/app/Presentation.java b/src/api-impl/android/app/Presentation.java
+index d3f8cade..75555c55 100644
+--- a/src/api-impl/android/app/Presentation.java
++++ b/src/api-impl/android/app/Presentation.java
+@@ -38,2 +38,9 @@ public class Presentation extends Dialog {
+ 	}
++
++	/* StubGen gap-filled a getResources() returning null on this class, so any
++	 * code reading resources through the Presentation got null. A Presentation's resources are its
++	 * display context's (Dialog itself has no getResources; the context does). */
++	public android.content.res.Resources getResources() {
++		return getContext().getResources();
++	}
+ }
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index e1e5c0b9..e4c09059 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -157,2 +157,5 @@ int32_t ANativeWindow_getFormat(ANativeWindow *window)
+ {
++	/* report the format setBuffersGeometry was last given; -1 when unset, as before. */
++	if (window && window->format != 0)
++		return window->format;
+ 	return -1;
+@@ -189,4 +192,27 @@ int32_t ANativeWindow_setBuffersGeometry(ANativeWindow *window,
+ 	}
+-	fprintf(stderr, "ANativeWindow_setBuffersGeometry(%p, %d, %d, %d): accepted, buffers stay %dx%d\n", window, width, height,
+-	        format, window ? window->width : 0, window ? window->height : 0);
++	/* the EGL path ALSO needs the requested geometry: egl.c sizes its surface
++	 * from window->width/height, which fromSurface filled from the then-tiny widget, so a video client
++	 * could never get its requested buffers (libvlc: "requested 3 got 1"). Honor it here: per the NDK
++	 * doc width/height are both zero (base value comes back in force: the live widget size) or both
++	 * non-zero; a 0 format likewise reverts to unset. The platform EGL window follows the new size,
++	 * as on_resize does for widget resizes. */
++	if (!window)
++		return 0;
++	if (width < 0 || height < 0 || (width == 0) != (height == 0))
++		return -1;
++	if (width == 0) {
++		window->width = gtk_widget_get_width(window->surface_view_widget);
++		window->height = gtk_widget_get_height(window->surface_view_widget);
++		window->format = 0;
++	} else {
++		window->width = width;
++		window->height = height;
++		window->format = format;
++	}
++	if (window->wayland_display && window->egl_window)
++		wl_egl_window_resize((struct wl_egl_window *)window->egl_window, window->width, window->height, 0, 0);
++	else if (window->x11_display && window->egl_window)
++		XResizeWindow(window->x11_display, (Window)window->egl_window, window->width, window->height);
++	fprintf(stderr, "ANativeWindow_setBuffersGeometry(%p, %d, %d, %d): buffers now %dx%d\n", window, width, height,
++	        format, window->width, window->height);
+ 	return 0;
+diff --git a/src/libandroid/native_window.h b/src/libandroid/native_window.h
+index 7fe09a1d..328e760c 100644
+--- a/src/libandroid/native_window.h
++++ b/src/libandroid/native_window.h
+@@ -25,2 +25,3 @@ struct ANativeWindow {
+ 	int locked;
++	int format; /* last ANativeWindow_setBuffersGeometry format, 0 = unset */
+ };
+-- 
+2.43.0
+

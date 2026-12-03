@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 17:00:00 +0000
+Subject: [PATCH] PackageManager.getActivityInfo forwards GET_META_DATA; activity <meta-data> lands on info.metaData
+
+YouTube TV crashes in onCreate on opus-merged-r2:
+MainActivity.w reads its own activity <meta-data> cobalt.APP_URL via
+getActivityInfo(component, GET_META_DATA).metaData.getString(), but ATL
+returned an empty Bundle, so Uri.parse(null) throws NPE "uriString"
+(reproduced 3/3: apptest + 2 manual launches, run 43733196234).
+
+Two compounding ATL gaps, both general (AOSP-faithful):
+
+1. getActivityInfo() called getPackageInfo(pkg, GET_ACTIVITIES),
+   dropping the caller's flags. With GET_META_DATA dropped,
+   PackageParser.generateActivityInfo() takes the no-copy path and
+   returns ActivityInfo.metaData as the empty Bundle the
+   PackageItemInfo constructor creates. Forward GET_META_DATA (as
+   AOSP does) so the copy path attaches the parsed Bundle.
+
+2. parseActivity()/parseActivityAlias() parsed <meta-data> into
+   a.metaData (the component object) but never assigned it to
+   a.info.metaData -- providers and services already do this
+   assignment. Without it the no-copy path is wrong even with
+   correct flags. Both call sites fixed.
+
+Verified: patch applies to base; fix image retest of on twinb
+pending (see fixer323 REPORT.md).
+---
+ src/api-impl/android/content/pm/PackageManager.java | 9 ++++++++-
+ src/api-impl/android/content/pm/PackageParser.java  | 12 ++++++++++++
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index a121ad3..9dbd0d6 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -1638,7 +1638,15 @@ public class PackageManager {
+ 	public ActivityInfo getActivityInfo(ComponentName component,
+ 	                                    int flags) throws NameNotFoundException {
+ 
+-		PackageInfo packageInfo = getPackageInfo(component.getPackageName(), PackageManager.GET_ACTIVITIES);
++		/* forward the caller's flags (notably
++		 * GET_META_DATA) to getPackageInfo, as AOSP does. Dropping
++		 * them made generateActivityInfo() take the no-copy path and
++		 * return ActivityInfo.metaData as the empty Bundle from the
++		 * PackageItemInfo constructor, so apps reading their own
++		 * activity <meta-data> (YouTube TV's cobalt.APP_URL) got null
++		 * and crashed in onCreate (Uri.parse(null)). */
++		PackageInfo packageInfo = getPackageInfo(component.getPackageName(),
++		                                        PackageManager.GET_ACTIVITIES | (flags & PackageManager.GET_META_DATA));
+ 		for (ActivityInfo info : packageInfo.activities) {
+ 			if (info.name.equals(component.getClassName())) {
+ 				/* Breeze Weather tries to override the night mode setting, but we don't implement configuration overriding yet.
+diff --git a/src/api-impl/android/content/pm/PackageParser.java b/src/api-impl/android/content/pm/PackageParser.java
+index 8f61752..552bafa 100644
+--- a/src/api-impl/android/content/pm/PackageParser.java
++++ b/src/api-impl/android/content/pm/PackageParser.java
+@@ -2540,6 +2540,12 @@ public class PackageParser {
+ 				    == null) {
+ 					return null;
+ 				}
++				/* the parsed <meta-data> was kept only on
++				 * the component object, never on info.metaData (providers
++				 * and services already do this assignment). Without it,
++				 * the no-copy path in generateActivityInfo() returns the
++				 * empty Bundle from the PackageItemInfo constructor. */
++				a.info.metaData = a.metaData;
+ 			} else {
+ 				if (!RIGID_PARSER) {
+ 					Slog.w(TAG, "Problem in package " + mArchiveSourcePath + ":");
+@@ -2708,6 +2714,12 @@ public class PackageParser {
+ 				    == null) {
+ 					return null;
+ 				}
++				/* the parsed <meta-data> was kept only on
++				 * the component object, never on info.metaData (providers
++				 * and services already do this assignment). Without it,
++				 * the no-copy path in generateActivityInfo() returns the
++				 * empty Bundle from the PackageItemInfo constructor. */
++				a.info.metaData = a.metaData;
+ 			} else {
+ 				if (!RIGID_PARSER) {
+ 					Slog.w(TAG, "Unknown element under <activity-alias>: " + parser.getName() + " at " + mArchiveSourcePath + " " + parser.getPositionDescription());
+
+-- 
+2.43.0

@@ -1,0 +1,185 @@
+From 667844c785360866fcb3e95e810892717d2bd32b Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 05:44:20 +0000
+Subject: [PATCH 8226/8227] android.net.SSLCertificateSocketFactory extends SSLSocketFactory (AOSP API)
+
+The empty class did not extend javax.net.ssl.SSLSocketFactory: 734 IP Cam Viewer SslUtils$MySSLSocketFactory (extends SSLCertificateSocketFactory) failed verification, VerifyError + JNI abort in onCreate. Checked: dex class_def superclass of SslUtils$MySSLSocketFactory = Landroid/net/SSLCertificateSocketFactory;
+---
+ .../net/SSLCertificateSocketFactory.java      | 164 +++++++++++++++++-
+ 1 file changed, 163 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/net/SSLCertificateSocketFactory.java b/src/api-impl/android/net/SSLCertificateSocketFactory.java
+index 8d8cf85..ec5e3e3 100644
+--- a/src/api-impl/android/net/SSLCertificateSocketFactory.java
++++ b/src/api-impl/android/net/SSLCertificateSocketFactory.java
+@@ -1,4 +1,166 @@
+ package android.net;
+ 
+-public class SSLCertificateSocketFactory {
++import java.io.IOException;
++import java.net.InetAddress;
++import java.net.Socket;
++import java.security.KeyManagementException;
++import java.security.NoSuchAlgorithmException;
++import java.security.cert.X509Certificate;
++import javax.net.SocketFactory;
++import javax.net.ssl.HttpsURLConnection;
++import javax.net.ssl.KeyManager;
++import javax.net.ssl.SSLContext;
++import javax.net.ssl.SSLSocket;
++import javax.net.ssl.SSLSocketFactory;
++import javax.net.ssl.TrustManager;
++import javax.net.ssl.X509TrustManager;
++
++/* android.net.SSLCertificateSocketFactory after AOSP: an SSLSocketFactory with settable trust/key managers and
++ * an insecure variant. It was an empty class that did not extend javax.net.ssl.SSLSocketFactory, so an app subclass
++ * used as SSLSocketFactory failed verification (734 IP Cam Viewer: VerifyError in SslUtils, JNI abort in onCreate).
++ * NPN/ALPN/session tickets/hostname/handshake timeout are accepted and ignored. */
++public class SSLCertificateSocketFactory extends SSLSocketFactory {
++	private static final TrustManager[] INSECURE_TRUST_MANAGER = new TrustManager[] {new X509TrustManager() {
++		public X509Certificate[] getAcceptedIssuers() { return null; }
++		public void checkClientTrusted(X509Certificate[] certs, String authType) {}
++		public void checkServerTrusted(X509Certificate[] certs, String authType) {}
++	}};
++
++	private final int mHandshakeTimeoutMillis;
++	private final boolean mSecure;
++	private TrustManager[] mTrustManagers = null;
++	private KeyManager[] mKeyManagers = null;
++	private SSLSocketFactory mInsecureFactory = null;
++	private SSLSocketFactory mSecureFactory = null;
++
++	@Deprecated
++	public SSLCertificateSocketFactory(int handshakeTimeoutMillis) {
++		this(handshakeTimeoutMillis, null, true);
++	}
++
++	private SSLCertificateSocketFactory(int handshakeTimeoutMillis, SSLSessionCache cache, boolean secure) {
++		mHandshakeTimeoutMillis = handshakeTimeoutMillis;
++		mSecure = secure;
++	}
++
++	public static SocketFactory getDefault(int handshakeTimeoutMillis) {
++		return new SSLCertificateSocketFactory(handshakeTimeoutMillis, null, true);
++	}
++
++	public static SSLSocketFactory getDefault(int handshakeTimeoutMillis, SSLSessionCache cache) {
++		return new SSLCertificateSocketFactory(handshakeTimeoutMillis, cache, true);
++	}
++
++	public static SSLSocketFactory getInsecure(int handshakeTimeoutMillis, SSLSessionCache cache) {
++		return new SSLCertificateSocketFactory(handshakeTimeoutMillis, cache, false);
++	}
++
++	public static void verifyHostname(Socket socket, String hostname) throws IOException {
++		if (!(socket instanceof SSLSocket))
++			throw new IllegalArgumentException("Attempt to verify non-SSL socket");
++		SSLSocket ssl = (SSLSocket)socket;
++		ssl.startHandshake();
++		if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(hostname, ssl.getSession()))
++			throw new javax.net.ssl.SSLPeerUnverifiedException("Cannot verify hostname: " + hostname);
++	}
++
++	private SSLSocketFactory makeSocketFactory(KeyManager[] keyManagers, TrustManager[] trustManagers) {
++		try {
++			SSLContext context = SSLContext.getInstance("TLS");
++			context.init(keyManagers, trustManagers, null);
++			return context.getSocketFactory();
++		} catch (NoSuchAlgorithmException | KeyManagementException e) {
++			return (SSLSocketFactory)SSLSocketFactory.getDefault();
++		}
++	}
++
++	private synchronized SSLSocketFactory getDelegate() {
++		if (!mSecure) {
++			if (mInsecureFactory == null)
++				mInsecureFactory = makeSocketFactory(mKeyManagers, INSECURE_TRUST_MANAGER);
++			return mInsecureFactory;
++		} else {
++			if (mSecureFactory == null)
++				mSecureFactory = makeSocketFactory(mKeyManagers, mTrustManagers);
++			return mSecureFactory;
++		}
++	}
++
++	public void setTrustManagers(TrustManager[] trustManager) {
++		mTrustManagers = trustManager;
++		mSecureFactory = null;
++	}
++
++	public void setKeyManagers(KeyManager[] keyManagers) {
++		mKeyManagers = keyManagers;
++		mSecureFactory = null;
++		mInsecureFactory = null;
++	}
++
++	public void setNpnProtocols(byte[][] npnProtocols) {}
++
++	public void setAlpnProtocols(byte[][] protocols) {}
++
++	public byte[] getNpnSelectedProtocol(Socket socket) {
++		return null;
++	}
++
++	public byte[] getAlpnSelectedProtocol(Socket socket) {
++		return null;
++	}
++
++	public void setUseSessionTickets(Socket socket, boolean useSessionTickets) {}
++
++	public void setHostname(Socket socket, String hostName) {}
++
++	public void setSoWriteTimeout(Socket socket, int writeTimeoutMilliseconds) throws java.net.SocketException {}
++
++	@Override
++	public Socket createSocket(Socket k, String host, int port, boolean close) throws IOException {
++		Socket s = getDelegate().createSocket(k, host, port, close);
++		if (mSecure && s instanceof SSLSocket)
++			verifyHostname(s, host);
++		return s;
++	}
++
++	@Override
++	public Socket createSocket() throws IOException {
++		return getDelegate().createSocket();
++	}
++
++	@Override
++	public Socket createSocket(InetAddress addr, int port, InetAddress localAddr, int localPort) throws IOException {
++		return getDelegate().createSocket(addr, port, localAddr, localPort);
++	}
++
++	@Override
++	public Socket createSocket(InetAddress addr, int port) throws IOException {
++		return getDelegate().createSocket(addr, port);
++	}
++
++	@Override
++	public Socket createSocket(String host, int port, InetAddress localAddr, int localPort) throws IOException {
++		Socket s = getDelegate().createSocket(host, port, localAddr, localPort);
++		if (mSecure)
++			verifyHostname(s, host);
++		return s;
++	}
++
++	@Override
++	public Socket createSocket(String host, int port) throws IOException {
++		Socket s = getDelegate().createSocket(host, port);
++		if (mSecure)
++			verifyHostname(s, host);
++		return s;
++	}
++
++	@Override
++	public String[] getDefaultCipherSuites() {
++		return getDelegate().getDefaultCipherSuites();
++	}
++
++	@Override
++	public String[] getSupportedCipherSuites() {
++		return getDelegate().getSupportedCipherSuites();
++	}
+ }
+-- 
+2.50.1
+

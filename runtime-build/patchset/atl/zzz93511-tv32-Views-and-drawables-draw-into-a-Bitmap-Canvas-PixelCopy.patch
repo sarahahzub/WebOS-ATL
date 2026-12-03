@@ -1,0 +1,350 @@
+From de362dbebd966a30d6a94e256cf3c22556c4d705 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 05:31:32 +0530
+Subject: [PATCH 2/4] Views and drawables draw into a Bitmap's Canvas; PixelCopy
+
+View.draw()/Drawable.draw() drew their GTK-drawn parts only on the on-screen GskCanvas. On a Bitmap's Canvas:
+
+- a paintable-backed drawable (BitmapDrawable, NinePatchDrawable, InsetDrawable, ...) drew nothing:
+  drawable-to-bitmap helpers, Palette, icon composition and image loaders got transparent bitmaps;
+- a view drew only its Java onDraw() parts: no background, no native content, no child views. Screenshots, blur
+  views, share images and "view to bitmap" helpers got empty or partial bitmaps.
+
+Canvas.atl_gsk_canvas() returns the GskCanvas behind a Bitmap's Canvas (with the Bitmap's current snapshot). The
+Drawable base draws its paintable into it; View and ViewGroup draw background, content and children into it on the
+main thread (GTK is not thread-safe; other threads keep the old behaviour). GTK only snapshots allocated widgets,
+so a view drawn into a Bitmap outside a frame and outside a layout pass is laid out at its current place first
+(after a setText the tree is unallocated until the next frame: "Trying to snapshot ... without a current
+allocation" and nothing drawn).
+
+WrapperWidget: a view can be snapshotted again while its draw() runs (it draws the window it is in into a Bitmap).
+The nested snapshot now hands the view's canvas back its outer snapshot; before, the rest of the outer draw() went
+into the Bitmap.
+
+android.view.PixelCopy was missing (generated stub, the listener was never called). request(Window, ...) draws the
+window's decor view into the Bitmap on the main thread (srcRect scaled to the Bitmap) and reports SUCCESS on the
+listener's handler. SurfaceView and Surface sources report ERROR_SOURCE_NO_DATA / ERROR_SOURCE_INVALID: their GL or
+video frames cannot be read back here.
+
+Checked on the headless harness (compatprobe): drawable-to-bitmap ff00ff00, view-to-bitmap background and child
+colours, PixelCopy result 0 with the child colour.
+---
+ src/api-impl-jni/widgets/WrapperWidget.c      |  13 ++-
+ src/api-impl/android/graphics/Canvas.java     |  16 +++
+ .../android/graphics/drawable/Drawable.java   |   8 +-
+ src/api-impl/android/view/PixelCopy.java      | 106 ++++++++++++++++++
+ src/api-impl/android/view/View.java           |  65 +++++++++--
+ src/api-impl/android/view/ViewGroup.java      |   5 +-
+ src/api-impl/meson.build                      |   1 +
+ 7 files changed, 198 insertions(+), 16 deletions(-)
+ create mode 100644 src/api-impl/android/view/PixelCopy.java
+
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 6c51875e..c1c1fa33 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -233,10 +233,21 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 		 * background and the D-pad frame were visible on the merged image) */
+ 	} else if (wrapper->draw_method) {
+ 		JNIEnv *env = get_jni_env();
++		/* the view can be snapshotted again while its draw() runs: it draws the window into a Bitmap (blur
++		 * views, screenshots, PixelCopy) and the window contains the view. The nested call must hand the canvas
++		 * back its outer snapshot, or the rest of the outer draw() went into the Bitmap's snapshot. */
++		jlong outer_snapshot = _GET_LONG_FIELD(wrapper->canvas, "snapshot");
+ 		_SET_LONG_FIELD(wrapper->canvas, "snapshot", _INTPTR(snapshot));
+ 		(*env)->CallVoidMethod(env, wrapper->jobj, wrapper->draw_method, wrapper->canvas);
+-		if ((*env)->ExceptionCheck(env))
++		jthrowable exception = (*env)->ExceptionOccurred(env);
++		if (exception)
++			(*env)->ExceptionClear(env);
++		_SET_LONG_FIELD(wrapper->canvas, "snapshot", outer_snapshot);
++		if (exception) {
++			(*env)->Throw(env, exception);
++			(*env)->DeleteLocalRef(env, exception);
+ 			atl_describe_exception(env, __func__);
++		}
+ 	} else {
+ 		GtkWidget *widget = &wrapper->parent_instance;
+ 		GtkWidget *child = gtk_widget_get_first_child(widget);
+diff --git a/src/api-impl/android/graphics/Canvas.java b/src/api-impl/android/graphics/Canvas.java
+index b63536a2..ccef63c2 100644
+--- a/src/api-impl/android/graphics/Canvas.java
++++ b/src/api-impl/android/graphics/Canvas.java
+@@ -25,6 +25,22 @@ public class Canvas {
+ 		gsk_canvas = new GskCanvas(bmp.getSnapshot());
+ 	}
+ 
++	/**
++	 * ATL: the GskCanvas this canvas draws through, with the current snapshot of its Bitmap, or null when it has no
++	 * Bitmap. GTK-drawn parts (a view's background, native content and child widgets, a drawable's paintable) are
++	 * drawn into that snapshot, so View.draw()/Drawable.draw() on a Bitmap's Canvas draw what the screen shows.
++	 */
++	public GskCanvas atl_gsk_canvas() {
++		if (this instanceof GskCanvas)
++			return (GskCanvas)this;
++		if (bitmap == null || gsk_canvas == null)
++			return null;
++		synchronized (bitmap) {
++			gsk_canvas.snapshot = bitmap.getSnapshot();
++			return gsk_canvas;
++		}
++	}
++
+ 	public int save() {
+ 		synchronized (bitmap) {
+ 			gsk_canvas.snapshot = bitmap.getSnapshot();
+diff --git a/src/api-impl/android/graphics/drawable/Drawable.java b/src/api-impl/android/graphics/drawable/Drawable.java
+index 994e5463..19a1befd 100644
+--- a/src/api-impl/android/graphics/drawable/Drawable.java
++++ b/src/api-impl/android/graphics/drawable/Drawable.java
+@@ -121,11 +121,15 @@ public class Drawable {
+ 		return mBounds;
+ 	}
+ 
++	/* The on-screen GskCanvas, or the one behind a Bitmap's Canvas: drawable.draw(new Canvas(bitmap)) (drawable to
++	 * bitmap helpers, Palette, image loaders, icon composition) drew nothing for paintable-backed drawables. */
+ 	public void draw(Canvas canvas) {
+-		if (canvas instanceof GskCanvas) {
++		if (canvas.atl_gsk_canvas() != null) {
+ 			if (mBounds.left != 0 || mBounds.top != 0)
+ 				canvas.translate(mBounds.left, mBounds.top);
+-			native_draw(paintable, ((GskCanvas)canvas).snapshot, mBounds.width(), mBounds.height());
++			GskCanvas gsk = canvas.atl_gsk_canvas();
++			if (gsk != null)
++				native_draw(paintable, gsk.snapshot, mBounds.width(), mBounds.height());
+ 			if (mBounds.left != 0 || mBounds.top != 0)
+ 				canvas.translate(-mBounds.left, -mBounds.top);
+ 		}
+diff --git a/src/api-impl/android/view/PixelCopy.java b/src/api-impl/android/view/PixelCopy.java
+new file mode 100644
+index 00000000..c4ea8a12
+--- /dev/null
++++ b/src/api-impl/android/view/PixelCopy.java
+@@ -0,0 +1,106 @@
++package android.view;
++
++import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.graphics.Rect;
++import android.os.Handler;
++import android.os.Looper;
++
++/**
++ * Copies what a window shows into a Bitmap. ATL draws the window's view tree into the Bitmap on the main thread
++ * (View.draw on a Bitmap's Canvas draws the GTK-drawn parts too) and reports the result on the listener's thread.
++ * SurfaceView and Surface content (GL, video) cannot be read back here: those requests report
++ * ERROR_SOURCE_NO_DATA / ERROR_SOURCE_INVALID, as Android does for a source without a frame.
++ */
++public final class PixelCopy {
++	public static final int SUCCESS = 0;
++	public static final int ERROR_UNKNOWN = 1;
++	public static final int ERROR_TIMEOUT = 2;
++	public static final int ERROR_SOURCE_NO_DATA = 3;
++	public static final int ERROR_SOURCE_INVALID = 4;
++	public static final int ERROR_DESTINATION_INVALID = 5;
++
++	public interface OnPixelCopyFinishedListener {
++		void onPixelCopyFinished(int copyResult);
++	}
++
++	private PixelCopy() {}
++
++	public static void request(Window source, Bitmap dest, OnPixelCopyFinishedListener listener, Handler listenerThread) {
++		request(source, null, dest, listener, listenerThread);
++	}
++
++	public static void request(final Window source, final Rect srcRect, final Bitmap dest,
++	                           final OnPixelCopyFinishedListener listener, final Handler listenerThread) {
++		validate(dest, listener, listenerThread);
++		if (source == null)
++			throw new IllegalArgumentException("source is null");
++		new Handler(Looper.getMainLooper()).post(new Runnable() {
++			@Override
++			public void run() {
++				int result;
++				try {
++					result = copy(source.peekDecorView(), srcRect, dest);
++				} catch (RuntimeException e) {
++					e.printStackTrace();
++					result = ERROR_UNKNOWN;
++				}
++				finish(listener, listenerThread, result);
++			}
++		});
++	}
++
++	public static void request(SurfaceView source, Bitmap dest, OnPixelCopyFinishedListener listener, Handler listenerThread) {
++		request(source, null, dest, listener, listenerThread);
++	}
++
++	public static void request(SurfaceView source, Rect srcRect, Bitmap dest, OnPixelCopyFinishedListener listener, Handler listenerThread) {
++		validate(dest, listener, listenerThread);
++		finish(listener, listenerThread, ERROR_SOURCE_NO_DATA);
++	}
++
++	public static void request(Surface source, Bitmap dest, OnPixelCopyFinishedListener listener, Handler listenerThread) {
++		request(source, null, dest, listener, listenerThread);
++	}
++
++	public static void request(Surface source, Rect srcRect, Bitmap dest, OnPixelCopyFinishedListener listener, Handler listenerThread) {
++		validate(dest, listener, listenerThread);
++		finish(listener, listenerThread, ERROR_SOURCE_INVALID);
++	}
++
++	private static void validate(Bitmap dest, OnPixelCopyFinishedListener listener, Handler listenerThread) {
++		if (dest == null)
++			throw new IllegalArgumentException("dest is null");
++		if (dest.isRecycled())
++			throw new IllegalArgumentException("Bitmap is recycled");
++		if (listener == null || listenerThread == null)
++			throw new IllegalArgumentException("listener and listenerThread must not be null");
++	}
++
++	private static void finish(final OnPixelCopyFinishedListener listener, Handler listenerThread, final int result) {
++		listenerThread.post(new Runnable() {
++			@Override
++			public void run() {
++				listener.onPixelCopyFinished(result);
++			}
++		});
++	}
++
++	/* main thread: the decor view (srcRect of it, scaled to the Bitmap) drawn into dest */
++	static int copy(View decor, Rect srcRect, Bitmap dest) {
++		if (decor == null)
++			return ERROR_SOURCE_INVALID;
++		int w = decor.getWidth(), h = decor.getHeight();
++		if (w <= 0 || h <= 0)
++			return ERROR_SOURCE_NO_DATA;
++		Rect src = srcRect != null && !srcRect.isEmpty() ? new Rect(srcRect) : new Rect(0, 0, w, h);
++		if (!src.intersect(0, 0, w, h))
++			return ERROR_SOURCE_INVALID;
++		dest.eraseColor(0);
++		Canvas canvas = new Canvas(dest);
++		canvas.scale(dest.getWidth() / (float)src.width(), dest.getHeight() / (float)src.height());
++		canvas.translate(-src.left, -src.top);
++		decor.draw(canvas);
++		return SUCCESS;
++	}
++}
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 936a28f1..2ba358ed 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1196,24 +1196,58 @@ public class View implements Drawable.Callback {
+ 			return null;
+ 	}
+ 
+-	public void onDraw(Canvas canvas) {
++	/* The snapshot GTK-drawn parts of a view go to: the on-screen GskCanvas, or on the main thread the GskCanvas
++	 * behind a Bitmap's Canvas. view.draw(new Canvas(bitmap)) (screenshots, blur views, share images) drew only the
++	 * Java onDraw() parts before: no background, no native content, no child views. 0: nothing to draw into. */
++	static long atl_snapshot(Canvas canvas) {
+ 		if (canvas instanceof GskCanvas)
+-			native_drawContent(widget, ((GskCanvas)canvas).snapshot);
++			return ((GskCanvas)canvas).snapshot;
++		if (Looper.myLooper() != Looper.getMainLooper())
++			return 0;
++		GskCanvas gsk = canvas.atl_gsk_canvas();
++		return gsk != null ? gsk.snapshot : 0;
++	}
++
++	public void onDraw(Canvas canvas) {
++		long snapshot = atl_snapshot(canvas);
++		if (snapshot != 0)
++			native_drawContent(widget, snapshot);
+ 	}
+ 
+ 	protected void dispatchDraw(Canvas canvas) {
+-		if (canvas instanceof GskCanvas)
+-			native_drawChildren(widget, ((GskCanvas)canvas).snapshot);
++		long snapshot = atl_snapshot(canvas);
++		if (snapshot != 0)
++			native_drawChildren(widget, snapshot);
+ 	}
++	/* on-screen draws (GTK snapshot) and layout passes running on the main thread */
++	private static int atl_screen_draws = 0;
++	private static int atl_layouts = 0;
++
+ 	public void draw(Canvas canvas) {
+-		if (canvas instanceof GskCanvas)
+-			native_drawBackground(widget, ((GskCanvas)canvas).snapshot);
+-		onDraw(canvas);
+-		// HACK: catch non critical exceptions happening in some composeUI apps
++		boolean on_screen = canvas instanceof GskCanvas;
++		if (on_screen)
++			atl_screen_draws++;
+ 		try {
+-			dispatchDraw(canvas);
+-		} catch (IllegalArgumentException e) {
+-			e.printStackTrace();
++			long snapshot = atl_snapshot(canvas);
++			/* into a Bitmap outside a frame: GTK snapshots only allocated widgets ("Trying to snapshot ... without a
++			 * current allocation", nothing drawn) and a resize queued since the last frame (a setText) leaves the
++			 * tree unallocated until the next one. Lay the view out at its current place first, as the frame would. */
++			if (!on_screen && snapshot != 0 && atl_screen_draws == 0 && atl_layouts == 0 && right > left && bottom > top)
++				layout(left, top, right, bottom);
++			if (snapshot != 0)
++				snapshot = atl_snapshot(canvas);
++			if (snapshot != 0)
++				native_drawBackground(widget, snapshot);
++			onDraw(canvas);
++			// HACK: catch non critical exceptions happening in some composeUI apps
++			try {
++				dispatchDraw(canvas);
++			} catch (IllegalArgumentException e) {
++				e.printStackTrace();
++			}
++		} finally {
++			if (on_screen)
++				atl_screen_draws--;
+ 		}
+ 	}
+ 
+@@ -1826,6 +1860,15 @@ public class View implements Drawable.Callback {
+ 	/** Helper function to be called from GTKs LayoutManager via JNI */
+ 	private void layoutInternal(int width, int height) {
+ 		in_layout = true;
++		atl_layouts++;
++		try {
++			layoutInternalBody(width, height);
++		} finally {
++			atl_layouts--;
++		}
++	}
++
++	private void layoutInternalBody(int width, int height) {
+ 		// if the layout is triggered from a native widget, we might not have measured yet
+ 		if (!(parent instanceof ViewGroup) && (width != getMeasuredWidth() || height != getMeasuredHeight())) {
+ 			requestLayout();
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 71f5b932..4db7069c 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -587,8 +587,9 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 	}
+ 
+ 	public boolean drawChild(Canvas canvas, View child, long drawingTime) {
+-		if (canvas instanceof GskCanvas)
+-			native_drawChild(widget, child.widget, ((GskCanvas)canvas).snapshot);
++		long snapshot = atl_snapshot(canvas);
++		if (snapshot != 0)
++			native_drawChild(widget, child.widget, snapshot);
+ 		return false;
+ 	}
+ 
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 69f2c7a6..993632bc 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -760,6 +760,7 @@ srcs = [
+ 	'android/view/MenuItem.java',
+ 	'android/view/MotionEvent.java',
+ 	'android/view/OrientationEventListener.java',
++	'android/view/PixelCopy.java',
+ 	'android/view/PointerIcon.java',
+ 	'android/view/RenderNode.java',
+ 	'android/view/ScaleGestureDetector.java',
+-- 
+2.43.0
+

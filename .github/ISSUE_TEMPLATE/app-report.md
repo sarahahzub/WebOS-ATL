@@ -1,14 +1,16 @@
 ---
 name: App report
-about: An Android app works, half-works or fails
+about: An Android app that does not work (or works) on ATL WebOS
+labels: app
 ---
 
-**App** (name, package, version, where the APK is from):
+**App:** name, package (e.g. `org.example.app`), version, where the APK came from
 
-**TV** (model, webOS version, webOS ATL version from the Status page):
+**TV:** model, webOS version (Settings > General > TV information), manager version
 
-**What happens** (does it start? video/sound? remote?):
+**What happens:** what you did and what you saw (blank screen, crash, keys do nothing, no sound, ...)
 
-**App log** (webOS ATL → Android apps → the app → App log; attach as a file):
+**What you expected:**
 
-**Compat report** (http://<tv-ip>:8790/ → compat):
+**Report:** on the manager page, open the app's card, tap "Extra logging", start the app and repeat the problem,
+then tap "Get report" and attach the zip (or paste "Copy summary"). Step by step: REPORTING.md.

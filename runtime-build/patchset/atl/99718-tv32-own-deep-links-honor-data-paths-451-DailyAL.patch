@@ -1,0 +1,124 @@
+From ff086bbedf0c8ae07f2b60ee1a5f6bb4ec5bb7c0 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 21:31:34 +0530
+Subject: [PATCH] own deep links honor intent-filter data paths (DailyAL)
+
+fixer331, branch ps/fixer331-intent-path, patch 99718, run 43725654584.
+
+DailyAL (451-io.github.jica98) fires a Chrome Custom Tabs VIEW intent for https://myanimelist.net/v1/oauth2/authorize, whose path matches none of MainActivitys declared pathPatterns (/anime/.*, /manga/.*, ...). resolveOwnActivity (1013, extended by 99713) matched scheme+host only, so the authorize URL resolved to the app itself: the app restarted into a corrupted black frame and never recovered. IntentFilter.addDataPath was a no-op stub upstream, so no path check was possible.
+
+This implements addDataPath (storing PatternMatcher entries), parses android:path / pathPrefix / pathPattern in PackageParser.parseIntent, and requires atlMatchesPath in resolveOwnActivity. A scheme+host match with a path mismatch is not a match and is not recorded as a scheme-only candidate (that fallback stays for filters that do not claim the host at all, protecting the 101 deep-link case). Filters with no declared paths match any path, as in AOSP.
+
+Numbering note: assigned block was 96600-96619, but 96600 sorts before 99713 in the builds lexicographic patch order, and 99713 owns resolveOwnActivity (its hunk covers the whole method), so a 96600 patch authored against the final state cannot apply and an earlier-sorting patch cannot touch that method without breaking 99713. 99718 is free in patchset/atl, sorts immediately after 99713, and lies outside both coordinators round blocks (96000-96799), so no round collision.
+---
+ src/api-impl/android/app/ContextImpl.java     | 16 +++++++++----
+ .../android/content/IntentFilter.java         | 24 ++++++++++++++++++-
+ .../android/content/pm/PackageParser.java     | 11 +++++++++
+ 3 files changed, 46 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index 7dc7a20b..029a1305 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -483,13 +483,14 @@ public final class ContextImpl extends Context {
+ 		return false;
+ 	}
+ 
+-	/* the app's own activity whose intent filter matches the action and, for an intent with data, the data scheme
+-	 * (deep links into the app itself, e.g. a splash screen starting myapp://home); null if there is none */
++	/* the app's own activity whose intent filter matches the action and, for an intent with data, the data scheme,
++	 * host and path (deep links into the app itself, e.g. a splash screen starting myapp://home); null if there is none */
+ 	static String resolveOwnActivity(PackageParser.Package pkg, Intent intent) {
+ 		if (pkg == null || intent.getAction() == null)
+ 			return null;
+ 		String scheme = intent.getData() != null ? intent.getData().getScheme() : null;
+ 		String host = intent.getData() != null ? intent.getData().getHost() : null;
++		String path = intent.getData() != null ? intent.getData().getPath() : null;
+ 		String schemeOnly = null; /* a filter with the scheme but another host: only if no filter has the host */
+ 		for (PackageParser.Activity activity : pkg.activities) {
+ 			for (PackageParser.IntentInfo intentInfo : activity.intents) {
+@@ -502,8 +503,15 @@ public final class ContextImpl extends Context {
+ 				}
+ 				if (!intentInfo.hasDataScheme(scheme))
+ 					continue;
+-				if (intentInfo.atlMatchesHost(host))
+-					return activity.className;
++				if (intentInfo.atlMatchesHost(host)) {
++					if (intentInfo.atlMatchesPath(path))
++						return activity.className;
++					/* the filter claims this host but the path matches none of its
++					 * declared paths (e.g. an OAuth authorize URL against a filter that only covers
++					 * /anime/.*): not a match, and not a scheme-only candidate either -- that fallback
++					 * is only for filters that do not claim the host at all */
++					continue;
++				}
+ 				if (schemeOnly == null)
+ 					schemeOnly = activity.className;
+ 			}
+diff --git a/src/api-impl/android/content/IntentFilter.java b/src/api-impl/android/content/IntentFilter.java
+index 6c7b2fbc..adf435ed 100644
+--- a/src/api-impl/android/content/IntentFilter.java
++++ b/src/api-impl/android/content/IntentFilter.java
+@@ -1,6 +1,7 @@
+ package android.content;
+ 
+ import android.net.Uri;
++import android.os.PatternMatcher;
+ import java.util.ArrayList;
+ import java.util.HashSet;
+ import java.util.Iterator;
+@@ -77,7 +78,28 @@ public class IntentFilter {
+ 		return false;
+ 	}
+ 
+-	public void addDataPath(String path, int type) {}
++	/* data paths are kept for matching an app's own deep links
++	 * (ContextImpl.resolveOwnActivity): a filter that declares android:path /
++	 * pathPrefix / pathPattern only matches a URI whose path matches one of them */
++	private List<PatternMatcher> dataPaths = new ArrayList<>();
++
++	public void addDataPath(String path, int type) {
++		if (path != null)
++			dataPaths.add(new PatternMatcher(path, type));
++	}
++
++	/** @hide true when the filter declares no path, or one of its paths matches this one */
++	public boolean atlMatchesPath(String path) {
++		if (dataPaths.isEmpty())
++			return true;
++		if (path == null)
++			return false;
++		for (PatternMatcher p : dataPaths) {
++			if (p.match(path))
++				return true;
++		}
++		return false;
++	}
+ 
+ 	public final void addDataSchemeSpecificPart(String ssp, int type) {
+ 		/* FIXME */
+diff --git a/src/api-impl/android/content/pm/PackageParser.java b/src/api-impl/android/content/pm/PackageParser.java
+index 45f6ed94..7bbd2889 100644
+--- a/src/api-impl/android/content/pm/PackageParser.java
++++ b/src/api-impl/android/content/pm/PackageParser.java
+@@ -2317,6 +2317,17 @@ public class PackageParser {
+ 				String host = dataAttr(res, attrs, "host");
+ 				if (!TextUtils.isEmpty(host))
+ 					outInfo.addDataAuthority(host, dataAttr(res, attrs, "port"));
++				/* data paths were dropped by the addDataPath no-op stub, so a filter
++				 * that only covers /anime/.* also claimed /v1/oauth2/authorize; keep them (451 DailyAL) */
++				String path = dataAttr(res, attrs, "path");
++				if (!TextUtils.isEmpty(path))
++					outInfo.addDataPath(path, android.os.PatternMatcher.PATTERN_LITERAL);
++				String pathPrefix = dataAttr(res, attrs, "pathPrefix");
++				if (!TextUtils.isEmpty(pathPrefix))
++					outInfo.addDataPath(pathPrefix, android.os.PatternMatcher.PATTERN_PREFIX);
++				String pathPattern = dataAttr(res, attrs, "pathPattern");
++				if (!TextUtils.isEmpty(pathPattern))
++					outInfo.addDataPath(pathPattern, android.os.PatternMatcher.PATTERN_SIMPLE_GLOB);
+ 				XmlUtils.skipCurrentTag(parser);
+ 			} else if (!RIGID_PARSER) {
+ 				Slog.w(TAG, "Unknown element under <intent-filter>: "
+-- 
+2.43.0
+

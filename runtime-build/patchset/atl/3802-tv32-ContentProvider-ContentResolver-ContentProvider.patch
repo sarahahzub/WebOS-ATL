@@ -1,0 +1,144 @@
+From 98fc0cad45f3ecc6a8cac109d4658194aaec7923 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 17:44:37 +0000
+Subject: [PATCH 3802/3805] ContentProvider/ContentResolver/ContentProviderClient call(), bulkInsert, query(Bundle)+CancellationSignal delegation
+
+---
+ .../android/content/ContentProvider.java      | 32 +++++++++++++++++++
+ .../content/ContentProviderClient.java        | 13 ++++++++
+ .../android/content/ContentResolver.java      | 29 ++++++++++++++++-
+ 3 files changed, 73 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/content/ContentProvider.java b/src/api-impl/android/content/ContentProvider.java
+index cd52ed8..0fc1003 100644
+--- a/src/api-impl/android/content/ContentProvider.java
++++ b/src/api-impl/android/content/ContentProvider.java
+@@ -63,8 +63,40 @@ public abstract class ContentProvider {
+ 
+ 	public abstract Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder);
+ 
++	public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder, android.os.CancellationSignal cancellationSignal) {
++		return query(uri, projection, selection, selectionArgs, sortOrder);
++	}
++
++	/* API 26+ overload; default extracts the SQL args from the Bundle like AOSP's ContentProvider.query(Bundle).
++	 * Room, Paging and MediaStore reach providers through this; StubGen returned null and lost the result set. */
++	public Cursor query(Uri uri, String[] projection, android.os.Bundle queryArgs, android.os.CancellationSignal cancellationSignal) {
++		String selection = queryArgs == null ? null : queryArgs.getString(ContentResolver.QUERY_ARG_SQL_SELECTION);
++		String[] selectionArgs = queryArgs == null ? null : queryArgs.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS);
++		String sortOrder = queryArgs == null ? null : queryArgs.getString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER);
++		return query(uri, projection, selection, selectionArgs, sortOrder, cancellationSignal);
++	}
++
+ 	public abstract Uri insert(Uri uri, ContentValues values);
+ 
++	public int bulkInsert(Uri uri, ContentValues[] values) {
++		int inserted = 0;
++		for (ContentValues value : values) {
++			if (insert(uri, value) != null)
++				inserted++;
++		}
++		return inserted;
++	}
++
++	/* call() is how apps reach a provider for RPC-style work (e.g. androidx SavedState, GMS). Default returns
++	 * null and is overridden by the provider; the authority overload (API 29) delegates to the 3-arg one. */
++	public android.os.Bundle call(String method, String arg, android.os.Bundle extras) {
++		return null;
++	}
++
++	public android.os.Bundle call(String authority, String method, String arg, android.os.Bundle extras) {
++		return call(method, arg, extras);
++	}
++
+ 	public abstract int update(Uri uri, ContentValues values, String selection, String[] selectionArgs);
+ 
+ 	public abstract int delete(Uri uri, String selection, String[] selectionArgs);
+diff --git a/src/api-impl/android/content/ContentProviderClient.java b/src/api-impl/android/content/ContentProviderClient.java
+index b3be679..6d06523 100644
+--- a/src/api-impl/android/content/ContentProviderClient.java
++++ b/src/api-impl/android/content/ContentProviderClient.java
+@@ -3,6 +3,7 @@ package android.content;
+ import android.content.res.AssetFileDescriptor;
+ import android.database.Cursor;
+ import android.net.Uri;
++import android.os.Bundle;
+ import android.os.ParcelFileDescriptor;
+ import android.os.RemoteException;
+ import java.io.FileNotFoundException;
+@@ -24,6 +25,18 @@ public class ContentProviderClient implements AutoCloseable {
+ 		return contentProvider.query(url, projection, selection, selectionArgs, sortOrder);
+ 	}
+ 
++	public Cursor query(Uri url, String[] projection, String selection, String[] selectionArgs, String sortOrder, android.os.CancellationSignal cancellationSignal) throws RemoteException {
++		return contentProvider.query(url, projection, selection, selectionArgs, sortOrder, cancellationSignal);
++	}
++
++	public Bundle call(String method, String arg, Bundle extras) throws RemoteException {
++		return contentProvider.call(method, arg, extras);
++	}
++
++	public Bundle call(String authority, String method, String arg, Bundle extras) throws RemoteException {
++		return contentProvider.call(authority, method, arg, extras);
++	}
++
+ 	public String getType(Uri url) throws RemoteException {
+ 		return contentProvider.getType(url);
+ 	}
+diff --git a/src/api-impl/android/content/ContentResolver.java b/src/api-impl/android/content/ContentResolver.java
+index 8061311..d893996 100644
+--- a/src/api-impl/android/content/ContentResolver.java
++++ b/src/api-impl/android/content/ContentResolver.java
+@@ -21,6 +21,10 @@ public class ContentResolver {
+ 
+ 	public static final String SYNC_EXTRAS_IGNORE_SETTINGS = "ignore_settings";
+ 
++	public static final String QUERY_ARG_SQL_SELECTION = "android:query-arg-sql-selection";
++	public static final String QUERY_ARG_SQL_SELECTION_ARGS = "android:query-arg-sql-selection-args";
++	public static final String QUERY_ARG_SQL_SORT_ORDER = "android:query-arg-sql-sort-order";
++
+ 	public final void registerContentObserver(Uri uri, boolean notifyForDescendants, ContentObserver observer) {
+ 	}
+ 	public final void unregisterContentObserver(ContentObserver observer) {
+@@ -85,7 +89,10 @@ public class ContentResolver {
+ 	}
+ 
+ 	public Cursor query(Uri uri, String[] projection, Bundle queryArgs, CancellationSignal cancellationSignal) {
+-		if ("file".equals(uri.getScheme())) {
++		ContentProvider provider = ContentProvider.atl_get_content_provider(uri.getAuthority());
++		if (provider != null) {
++			return provider.query(uri, projection, queryArgs, cancellationSignal);
++		} else if ("file".equals(uri.getScheme())) {
+ 			MatrixCursor cursor = new MatrixCursor(projection);
+ 			Object[] row = new Object[projection.length];
+ 			native_query_file_info(uri.getPath(), projection, row);
+@@ -149,6 +156,26 @@ public class ContentResolver {
+ 			return 0;
+ 	}
+ 
++	public final Bundle call(Uri uri, String method, String arg, Bundle extras) {
++		return call(uri.getAuthority(), method, arg, extras);
++	}
++
++	public final Bundle call(String authority, String method, String arg, Bundle extras) {
++		ContentProvider provider = ContentProvider.atl_get_content_provider(authority);
++		return provider != null ? provider.call(authority, method, arg, extras) : null;
++	}
++
++	public final int bulkInsert(Uri uri, ContentValues[] values) {
++		ContentProvider provider = ContentProvider.atl_get_content_provider(uri.getAuthority());
++		return provider != null ? provider.bulkInsert(uri, values) : 0;
++	}
++
++	public void takePersistableUriPermission(Uri uri, int modeFlags) {
++	}
++
++	public void releasePersistableUriPermission(Uri uri, int modeFlags) {
++	}
++
+ 	public List getPersistedUriPermissions() {
+ 		return Collections.emptyList();
+ 	}
+-- 
+2.50.1
+

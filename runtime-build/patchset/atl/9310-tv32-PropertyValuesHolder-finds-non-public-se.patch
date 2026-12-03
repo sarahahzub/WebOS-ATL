@@ -1,0 +1,60 @@
+From cd02f94aed05f4bc21357b3b84464828dd3479d9 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 12:23:48 +0000
+Subject: [PATCH] PropertyValuesHolder finds non-public setters and looks a getter up only when it needs one
+
+AOSP finds Float/Int property setters through JNI, which ignores access; ATL used Class.getMethod only, so androidx AnimatedVectorDrawableCompat animators on package-private VFullPath setters failed (NoSuchMethodException setTrimPathEnd [float]). The getter was looked up for every animator although only a single-value animator needs it (NoSuchMethodException getGuidelinePercent, getBackgroundColor).
+---
+ .../animation/PropertyValuesHolder.java       | 29 +++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/animation/PropertyValuesHolder.java b/src/api-impl/android/animation/PropertyValuesHolder.java
+index b1fe692..9bd9361 100644
+--- a/src/api-impl/android/animation/PropertyValuesHolder.java
++++ b/src/api-impl/android/animation/PropertyValuesHolder.java
+@@ -200,6 +200,25 @@ public class PropertyValuesHolder {
+ 		return propertyValuesHolder;
+ 	}
+ 
++	/* AOSP's Float/IntPropertyValuesHolder find the setter through JNI (GetMethodID), which ignores
++	 * access; androidx VectorDrawableCompat's VFullPath/VGroup setters are package-private (NoSuchMethodException
++	 * setTrimPathEnd [float] with Class.getMethod). Fall back to a declared method of the class or a superclass. */
++	private static Method findMethod(Class<?> cls, String name, Class<?>... params) throws NoSuchMethodException {
++		try {
++			return cls.getMethod(name, params);
++		} catch (NoSuchMethodException e) {
++			for (Class<?> c = cls; c != null; c = c.getSuperclass()) {
++				try {
++					Method m = c.getDeclaredMethod(name, params);
++					m.setAccessible(true);
++					return m;
++				} catch (NoSuchMethodException ignored) {
++				}
++			}
++			throw e;
++		}
++	}
++
+ 	public void setupSetterAndGetter(Object target) {
+ 		if (property != null) {
+ 			setter = null;
+@@ -224,8 +243,14 @@ public class PropertyValuesHolder {
+ 			} else {
+ 				clazz = values_object[0].getClass();
+ 			}
+-			setter = target.getClass().getMethod("set" + property_name.substring(0, 1).toUpperCase() + property_name.substring(1), clazz);
+-			Method getter = target.getClass().getMethod("get" + property_name.substring(0, 1).toUpperCase() + property_name.substring(1));
++			String suffix = property_name.substring(0, 1).toUpperCase() + property_name.substring(1);
++			setter = findMethod(target.getClass(), "set" + suffix, clazz);
++			/* the getter only supplies a missing start value (AOSP: setupStartValue); looking it up
++			 * always failed animations of write-only properties (ConstraintLayout Guideline guidelinePercent,
++			 * View backgroundColor: NoSuchMethodException getBackgroundColor) */
++			boolean needGetter = (values_int != null && values_int.length == 1) || (values_float != null && values_float.length == 1)
++			                     || (values_object != null && values_object.length == 1);
++			Method getter = needGetter ? findMethod(target.getClass(), "get" + suffix) : null;
+ 			if (values_int != null && values_int.length == 1) {
+ 				values_int = new int[] {(Integer)getter.invoke(target), values_int[0]};
+ 			} else if (values_float != null && values_float.length == 1) {
+-- 
+2.50.1
+

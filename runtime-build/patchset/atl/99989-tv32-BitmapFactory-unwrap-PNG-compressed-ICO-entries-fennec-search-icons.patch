@@ -1,0 +1,149 @@
+From 8a02625a565f4a40749ebbd75bef354a5caf2f12 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 11:09:39 +0530
+Subject: [PATCH] BitmapFactory: unwrap PNG-compressed ICO entries before native decode (Fennec search icons)
+
+---
+ .../android/graphics/BitmapFactory.java       | 112 ++++++++++++++++++
+ 1 file changed, 112 insertions(+)
+
+diff --git a/src/api-impl/android/graphics/BitmapFactory.java b/src/api-impl/android/graphics/BitmapFactory.java
+index e56972aa..3246f2bb 100644
+--- a/src/api-impl/android/graphics/BitmapFactory.java
++++ b/src/api-impl/android/graphics/BitmapFactory.java
+@@ -22,7 +22,10 @@ import android.os.Trace;
+ import android.util.DisplayMetrics;
+ import android.util.Log;
+ import android.util.TypedValue;
++import java.io.BufferedInputStream;
+ import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.SequenceInputStream;
+ import java.io.FileDescriptor;
+ import java.io.FileInputStream;
+ import java.io.IOException;
+@@ -590,12 +593,121 @@ public class BitmapFactory {
+ 		return bm;
+ 	}
+ 
++	/**
++	 * ICO files whose entries are PNG-compressed ("Vista" icons): gdk-pixbuf's ICO
++	 * loader skips compressed entries, so the native decoder fails and BitmapFactory
++	 * returns null — while real Android decodes them (Skia's ICO codec). That null
++	 * breaks callers that require a bitmap, e.g. Fennec's SearchEngineReader, whose
++	 * DuckDuckGo/Wikipedia search icons are PNG-in-ICO (NPE -> no default
++	 * engine -> exit 10). Unwrap: if the stream is an ICO file whose LARGEST entry
++	 * is PNG, feed just that entry's PNG bytes to the decoder. ICOs whose largest
++	 * entry is BMP/DIB pass through unchanged (gdk-pixbuf decodes those). Any parse
++	 * failure or oversize input falls back to the original bytes, so non-ICO data
++	 * and BMP-entry ICOs behave exactly as before.
++	 */
++	private static final int ICO_MAX_BYTES = 1024 * 1024;
++
++	private static InputStream unwrapIcoPngEntry(InputStream is) {
++		try {
++			if (!is.markSupported())
++				is = new BufferedInputStream(is);
++			is.mark(4);
++			byte[] magic = new byte[4];
++			int n = 0;
++			while (n < 4) {
++				int r = is.read(magic, n, 4 - n);
++				if (r < 0)
++					break;
++				n += r;
++			}
++			if (n < 4 || magic[0] != 0 || magic[1] != 0
++					|| (magic[2] != 1 && magic[2] != 2) || magic[3] != 0) {
++				is.reset();
++				return is;
++			}
++			// ICO header confirmed: read the rest (cap: ICOs are small; over the
++			// cap, rebuild the original stream untouched and let the native
++			// decoder handle it as before).
++			ByteArrayOutputStream buf = new ByteArrayOutputStream();
++			buf.write(magic, 0, n);
++			byte[] tmp = new byte[8192];
++			int total = n;
++			boolean overCap = false;
++			while (true) {
++				int r = is.read(tmp);
++				if (r < 0)
++					break;
++				total += r;
++				if (total > ICO_MAX_BYTES) {
++					overCap = true;
++					buf.write(tmp, 0, r);
++					break;
++				}
++				buf.write(tmp, 0, r);
++			}
++			if (overCap)
++				return new SequenceInputStream(new ByteArrayInputStream(buf.toByteArray()), is);
++			byte[] data = buf.toByteArray();
++			byte[] png = largestIcoPngEntry(data);
++			if (png != null)
++				return new ByteArrayInputStream(png);
++			return new ByteArrayInputStream(data);
++		} catch (IOException e) {
++			try {
++				is.reset();
++			} catch (IOException ignored) {
++				// stream already consumed past its mark; fall through with it
++			}
++			return is;
++		}
++	}
++
++	/** Returns the largest entry's bytes if it is a PNG image, else null. */
++	private static byte[] largestIcoPngEntry(byte[] data) {
++		if (data.length < 6)
++			return null;
++		int count = (data[4] & 0xff) | ((data[5] & 0xff) << 8);
++		if (count < 1 || count > 256 || 6 + count * 16 > data.length)
++			return null;
++		int bestOff = -1, bestSize = 0, bestArea = -1;
++		for (int i = 0; i < count; i++) {
++			int off = 6 + i * 16;
++			int w = data[off] & 0xff;
++			int h = data[off + 1] & 0xff;
++			if (w == 0)
++				w = 256;
++			if (h == 0)
++				h = 256;
++			int size = (data[off + 8] & 0xff) | ((data[off + 9] & 0xff) << 8)
++					| ((data[off + 10] & 0xff) << 16) | ((data[off + 11] & 0xff) << 24);
++			int imgOff = (data[off + 12] & 0xff) | ((data[off + 13] & 0xff) << 8)
++					| ((data[off + 14] & 0xff) << 16) | ((data[off + 15] & 0xff) << 24);
++			if (size <= 0 || imgOff < 0 || imgOff + size > data.length)
++				continue;
++			int area = w * h;
++			if (area > bestArea || (area == bestArea && size > bestSize)) {
++				bestArea = area;
++				bestSize = size;
++				bestOff = imgOff;
++			}
++		}
++		if (bestOff < 0 || bestSize < 4)
++			return null;
++		if (data[bestOff] != (byte) 0x89 || data[bestOff + 1] != (byte) 'P'
++				|| data[bestOff + 2] != (byte) 'N' || data[bestOff + 3] != (byte) 'G')
++			return null;
++		byte[] png = new byte[bestSize];
++		System.arraycopy(data, bestOff, png, 0, bestSize);
++		return png;
++	}
++
+ 	/**
+ 	 * Private helper function for decoding an InputStream natively. Buffers the input enough to
+ 	 * do a rewind as needed, and supplies temporary storage if necessary. is MUST NOT be null.
+ 	 */
+ 	private static Bitmap decodeStreamInternal(InputStream is, Rect outPadding, Options opts) {
+ 		// ASSERT(is != null);
++		is = unwrapIcoPngEntry(is);
+ 		byte[] tempStorage = null;
+ 		if (opts != null)
+ 			tempStorage = opts.inTempStorage;
+-- 
+2.43.0
+

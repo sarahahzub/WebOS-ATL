@@ -1,0 +1,50 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] linker: REL relocations (32-bit ARM) keep their implicit addend
+
+R_ARM_RELATIVE was applied as `*reloc = base + get_addend(rel)`, and get_addend() returns 0 without RELA, so every
+relative pointer in an armeabi-v7a library became the library's load address (its ELF header). Android's linker
+adds the word at the target for REL (get_addend_rel). Seen in twin2: Spotify's JNI_OnLoad registered a method
+named "\x7fELF..." (NoSuchMethodError ...ELFELF), TiviMate jumped to its library base (SIGILL at a page-aligned pc).
+Same for R_GENERIC_TLS_DTPREL. JUMP_SLOT/GLOB_DAT keep addend 0 (bionic's get_addend_norel). No change with RELA
+(aarch64, x86_64).
+
+---
+diff --git a/linker/linker.c b/linker/linker.c
+index 7824cc1..29e017c 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -1792,6 +1792,18 @@ static inline ElfW(Addr) get_addend(REL_TYPE *rel) {
+ #endif
+ }
+ 
++/* The addend of the relocation types that add to the target (RELATIVE, TLS_DTPREL; bionic's get_addend_rel()).
++ * REL (32-bit ARM, i386) has no r_addend field: the addend is the word already stored at the target. Returning 0
++ * there made every R_ARM_RELATIVE target the load base itself, so pointers in a library's data (JNI method tables,
++ * vtables, function pointers) all pointed at its ELF header. */
++static inline ElfW(Addr) get_addend_rel(REL_TYPE *rel, ElfW(Addr) reloc) {
++#if defined(USE_RELA)
++	return rel->r_addend;
++#else
++	return *((ElfW(Addr) *)reloc);
++#endif
++}
++
+ static bool die_because_of_missing_symbols = false;
+ 
+ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+@@ -1965,13 +1977,13 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+ 			}
+ 			TRACE_TYPE(RELO, "RELO RELATIVE %p <- +%p\n", (void *)reloc,
+ 				   (void *)si->base);
+-			*((ElfW(Addr) *)reloc) = si->base + get_addend(rel);
++			*((ElfW(Addr) *)reloc) = si->base + get_addend_rel(rel, reloc);
+ 			break;
+ 		case R_GENERIC_TLS_DTPMOD:
+ 			*((ElfW(Addr) *)reloc) = si->tls_slot_id;
+ 			break;
+ 		case R_GENERIC_TLS_DTPREL:
+-			*((ElfW(Addr) *)reloc) = sym_addr + get_addend(rel);
++			*((ElfW(Addr) *)reloc) = sym_addr + get_addend_rel(rel, reloc);
+ 			break;
+ #if defined(__aarch64__)
+ 		case R_AARCH64_ABS64:

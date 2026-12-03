@@ -1,0 +1,33 @@
+const { chromium } = require('playwright');
+const SUM = 'ATL WebOS 0.2.107 summary\napp: Zoomi (com.vixi.zoomi)\nlast run: exit 0 after 41 s\nline with <tags> & quotes "x"\n';
+(async () => {
+  const b = await chromium.launch();
+  for (const mode of ['secure', 'plain-http']) {
+    const ctx = await b.newContext({ viewport: { width: 420, height: 900 } });
+    await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'http://127.0.0.1:8765' });
+    const p = await ctx.newPage();
+    if (mode === 'plain-http') await p.addInitScript(() => Object.defineProperty(window, 'isSecureContext', { get: () => false }));
+    const errs = []; p.on('pageerror', e => errs.push(e.message));
+    await p.goto('http://127.0.0.1:8765/');
+    await p.waitForSelector('.app .head');
+    await p.click('.app .head');
+    await p.click('text=Copy summary');
+    await p.waitForFunction(() => !document.getElementById('sumwrap').hidden);
+    await p.waitForTimeout(300);
+    const r1 = await p.evaluate(() => ({ msg: document.getElementById('rmsg').textContent, title: document.getElementById('sumtitle').textContent,
+      box: document.getElementById('sumbox').value }));
+    await p.evaluate(() => navigator.clipboard.writeText('cleared'));
+    await p.click('#sumcopy');
+    await p.waitForTimeout(300);
+    const btn = await p.textContent('#sumcopy');
+    const clip = await p.evaluate(() => navigator.clipboard.readText());
+    console.log(mode, '| msg:', r1.msg, '| title:', r1.title, '| box ok:', r1.box === SUM, '| after Copy tap button:', btn, '| clipboard ok:', clip === SUM, '| errors:', errs.length);
+    await p.waitForTimeout(2700);
+    console.log(mode, '| button text later:', await p.textContent('#sumcopy'));
+    if (mode === 'plain-http') { await (await p.$('#sumwrap')).scrollIntoViewIfNeeded(); await p.screenshot({ path: 'shot.png' }); }
+    await p.click('text=Hide');
+    console.log(mode, '| hidden after Hide:', await p.evaluate(() => document.getElementById('sumwrap').hidden));
+    await ctx.close();
+  }
+  await b.close();
+})().catch(e => { console.error('TEST ERROR', e.message); process.exit(1); });

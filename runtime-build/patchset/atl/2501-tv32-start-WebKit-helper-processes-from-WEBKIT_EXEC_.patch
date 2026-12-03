@@ -1,0 +1,90 @@
+From 0d80d8651798de0fecb22a3c15d084a4a46b41ed Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 16:44:42 +0000
+Subject: [PATCH] start WebKit helper processes from WEBKIT_EXEC_PATH when the compiled-in libexec dir is missing
+
+libwebkitgtk-6.0 (Debian armel) spawns WebKitNetworkProcess/WebKitWebProcess/WebKitGPUProcess from its compiled-in
+PKGLIBEXECDIR /usr/lib/arm-linux-gnueabi/webkitgtk-6.0 and ignores WEBKIT_EXEC_PATH (not a developer-mode build).
+The runtime32 image ships them in atl/sys/lib/webkitgtk-6.0 (AppRun exports WEBKIT_EXEC_PATH there), so every
+WebView aborted: "Unable to spawn a new child process: Failed to spawn child process
+/usr/lib/arm-linux-gnueabi/webkitgtk-6.0/WebKitNetworkProcess (No such file or directory)", SIGTRAP.
+The executable (-rdynamic) now interposes g_subprocess_launcher_spawnv: a missing .../webkitgtk-6.0/WebKit* argv[0]
+is replaced by $WEBKIT_EXEC_PATH/<name> when that exists; every other spawn is passed to GIO unchanged.
+---
+ meson.build                            |  1 +
+ src/main-executable/webkit_exec_path.c | 51 ++++++++++++++++++++++++++
+ 2 files changed, 52 insertions(+)
+ create mode 100644 src/main-executable/webkit_exec_path.c
+
+diff --git a/meson.build b/meson.build
+index 8eb2083..2875b78 100644
+--- a/meson.build
++++ b/meson.build
+@@ -209,6 +209,7 @@ executable('android-translation-layer', [
+                                         	'src/main-executable/libc_bio_path_overrides.c',
+                                         	'src/main-executable/cmdline_override.c',
+                                         	'src/main-executable/bionic_pthread_exit.c',
++                                        	'src/main-executable/webkit_exec_path.c',
+                                         	resources
+                                         ],
+                                         install: true,
+diff --git a/src/main-executable/webkit_exec_path.c b/src/main-executable/webkit_exec_path.c
+new file mode 100644
+index 0000000..6a34a30
+--- /dev/null
++++ b/src/main-executable/webkit_exec_path.c
+@@ -0,0 +1,51 @@
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <stddef.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <gio/gio.h>
++
++/* WebKitGTK starts its helper processes (WebKitNetworkProcess, WebKitWebProcess, WebKitGPUProcess) from the
++ * PKGLIBEXECDIR compiled into libwebkitgtk-6.0 (Debian armel: /usr/lib/arm-linux-gnueabi/webkitgtk-6.0); a release
++ * build ignores WEBKIT_EXEC_PATH. A relocated runtime (the runtime32 image ships them in atl/sys/lib/webkitgtk-6.0
++ * and AppRun points WEBKIT_EXEC_PATH there) has no such directory on the TV, so every WebView aborted with
++ * "Unable to spawn a new child process: Failed to spawn child process .../WebKitNetworkProcess (No such file or
++ * directory)" (g_error, SIGTRAP). WebKit spawns them with g_subprocess_launcher_spawnv(); the executable is linked
++ * with -rdynamic, so this definition interposes GIO's for libwebkitgtk. Only when argv[0] is a missing
++ * .../webkitgtk-6.0/WebKit* program and $WEBKIT_EXEC_PATH has a program of that name is argv[0] replaced;
++ * everything else goes to GIO unchanged. */
++GSubprocess *g_subprocess_launcher_spawnv(GSubprocessLauncher *self, const gchar *const *argv, GError **error)
++{
++	static GSubprocess *(*real)(GSubprocessLauncher *, const gchar *const *, GError **);
++	if (!real)
++		real = (GSubprocess * (*)(GSubprocessLauncher *, const gchar *const *, GError **))dlsym(RTLD_NEXT, "g_subprocess_launcher_spawnv");
++	if (!real) {
++		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "atl: g_subprocess_launcher_spawnv not found");
++		return NULL;
++	}
++
++	const char *dir = getenv("WEBKIT_EXEC_PATH");
++	const char *base = (argv && argv[0]) ? strrchr(argv[0], '/') : NULL;
++	static const char libexec[] = "/webkitgtk-6.0";
++	size_t n = sizeof(libexec) - 1;
++	if (!dir || !*dir || !base || base - argv[0] < (ptrdiff_t)n || strncmp(base - n, libexec, n) ||
++	    strncmp(base + 1, "WebKit", 6) || !access(argv[0], X_OK))
++		return real(self, argv, error);
++
++	char *path = g_build_filename(dir, base + 1, NULL);
++	if (access(path, X_OK)) {
++		g_free(path);
++		return real(self, argv, error);
++	}
++	guint argc = g_strv_length((gchar **)argv);
++	const gchar **args = g_new(const gchar *, argc + 1);
++	memcpy(args, argv, (argc + 1) * sizeof(*args));
++	args[0] = path;
++	g_debug("atl: WebKit helper %s -> %s (WEBKIT_EXEC_PATH)", argv[0], path);
++	GSubprocess *process = real(self, args, error);
++	g_free(args);
++	g_free(path);
++	return process;
++}
+-- 
+2.50.1
+

@@ -1,0 +1,1474 @@
+From 4b928e13e14474d09d26359def257f99429314ca Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 10:17:58 +0530
+Subject: [PATCH] NDK AMediaCodec hardware decode via atlvdec
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+AMediaCodec_createDecoderByType/createCodecByName were stubs returning NULL,
+so every NDK MediaCodec user (VLC: MediaCodec NDK init failed) fell back to
+its software decoder — on the real TV that decoder faults (SIGBUS, unaligned
+access) and the app dies before a frame. Wire the NDK door to the existing
+atlvdec hardware-decode helper, the same backend the Java MediaCodec JNI path
+uses: same unix-socket protocol (OPEN/FEED/AREA/FLUSH/CLOSE/DUE), same queue
+model (24 AUs / 8 MB, 4-frame output window, EOS token), same hole-punch +
+video-area tracking on the SurfaceView. AMediaFormat is a real key/value store
+now. Video decoders only (h264/hevc/vp9); audio/VP8/encoders/crypto still
+report unsupported so apps take their software path. No app names in the
+fix logic.
+---
+ src/libandroid/media.c | 1318 +++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 1245 insertions(+), 73 deletions(-)
+
+diff --git a/src/libandroid/media.c b/src/libandroid/media.c
+index f2d37ebb..00dc068b 100644
+--- a/src/libandroid/media.c
++++ b/src/libandroid/media.c
+@@ -5,2 +5,25 @@
+ #include <stdlib.h>
++#include <errno.h>
++#include <ctype.h>
++#include <string.h>
++#include <strings.h>
++#include <inttypes.h>
++#include <poll.h>
++#include <unistd.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <glib.h>
++#include <gtk/gtk.h>
++
++/* the NDK MediaCodec below is real, backed by the atlvdec
++ * hardware-decode helper — the same backend the Java MediaCodec JNI path uses
++ * (src/api-impl-jni/media/android_media_MediaCodec.c). ANativeWindow carries
++ * the SurfaceView widget (native_window.h); the hole-punch field lives in the
++ * SurfaceView widget struct. libandroid.so already links gtk4/glib. */
++#include "native_window.h"
++#include "../api-impl-jni/widgets/android_view_SurfaceView.h"
++
++/* NDK-style name for ATL's native window struct (replaces the old
++ * `typedef void ANativeWindow;` the stubs relied on). */
++typedef struct ANativeWindow ANativeWindow;
+ 
+@@ -62,7 +85,39 @@ typedef enum {
+ 
+-struct AMediaFormat;
++/* AMediaFormat is a real key/value store now (it was a
++ * stub returning NULL/false). Entries are copied on set; getters return
++ * pointers owned by the format, valid until the entry changes or the format
++ * is deleted. Only the types the NDK defines are stored. */
++enum {
++	AFMT_I32 = 0,
++	AFMT_I64 = 1,
++	AFMT_FLOAT = 2,
++	AFMT_STRING = 3,
++	AFMT_BUFFER = 4,
++};
++
++struct AMediaFormat_entry {
++	char *name;
++	int type;
++	int32_t i32;
++	int64_t i64;
++	float f;
++	char *str;
++	uint8_t *buf;
++	size_t buf_len;
++};
++
++struct AMediaFormat {
++	struct AMediaFormat_entry *entries;
++	int n, cap;
++	char *str_cache; /* toString */
++};
+ typedef struct AMediaFormat AMediaFormat;
+ 
+-AMediaFormat *AMediaFormat_new()
++static struct AMediaFormat_entry *afmt_find(AMediaFormat *fmt, const char *name)
+ {
++	if (!fmt || !name)
++		return NULL;
++	for (int i = 0; i < fmt->n; i++)
++		if (!strcmp(fmt->entries[i].name, name))
++			return &fmt->entries[i];
+ 	return NULL;
+@@ -70,5 +125,43 @@ AMediaFormat *AMediaFormat_new()
+ 
+-media_status_t AMediaFormat_delete(AMediaFormat *)
++static struct AMediaFormat_entry *afmt_put(AMediaFormat *fmt, const char *name, int type)
+ {
+-	return AMEDIA_ERROR_UNKNOWN;
++	struct AMediaFormat_entry *e = afmt_find(fmt, name);
++	if (e) {
++		free(e->str);
++		free(e->buf);
++		e->str = NULL;
++		e->buf = NULL;
++		e->buf_len = 0;
++		e->type = type;
++		return e;
++	}
++	if (fmt->n == fmt->cap) {
++		fmt->cap = fmt->cap ? fmt->cap * 2 : 16;
++		fmt->entries = realloc(fmt->entries, fmt->cap * sizeof(*fmt->entries));
++	}
++	e = &fmt->entries[fmt->n++];
++	memset(e, 0, sizeof(*e));
++	e->name = strdup(name);
++	e->type = type;
++	return e;
++}
++
++AMediaFormat *AMediaFormat_new()
++{
++	return calloc(1, sizeof(AMediaFormat));
++}
++
++media_status_t AMediaFormat_delete(AMediaFormat *fmt)
++{
++	if (!fmt)
++		return AMEDIA_ERROR_INVALID_OBJECT;
++	for (int i = 0; i < fmt->n; i++) {
++		free(fmt->entries[i].name);
++		free(fmt->entries[i].str);
++		free(fmt->entries[i].buf);
++	}
++	free(fmt->entries);
++	free(fmt->str_cache);
++	free(fmt);
++	return AMEDIA_OK;
+ }
+@@ -79,20 +172,62 @@ media_status_t AMediaFormat_delete(AMediaFormat *)
+  */
+-const char *AMediaFormat_toString(AMediaFormat *)
+-{
+-	return NULL;
++const char *AMediaFormat_toString(AMediaFormat *fmt)
++{
++	if (!fmt)
++		return NULL;
++	size_t cap = 256, len = 0;
++	free(fmt->str_cache);
++	fmt->str_cache = malloc(cap);
++	len = (size_t)snprintf(fmt->str_cache, cap, "{");
++	for (int i = 0; i < fmt->n; i++) {
++		struct AMediaFormat_entry *e = &fmt->entries[i];
++		char tmp[96];
++		switch (e->type) {
++			case AFMT_I32: snprintf(tmp, sizeof(tmp), "%s=%" PRId32, e->name, e->i32); break;
++			case AFMT_I64: snprintf(tmp, sizeof(tmp), "%s=%" PRId64, e->name, e->i64); break;
++			case AFMT_FLOAT: snprintf(tmp, sizeof(tmp), "%s=%g", e->name, (double)e->f); break;
++			case AFMT_STRING: snprintf(tmp, sizeof(tmp), "%s=%s", e->name, e->str ? e->str : ""); break;
++			default: snprintf(tmp, sizeof(tmp), "%s=(%zu bytes)", e->name, e->buf_len); break;
++		}
++		size_t tl = strlen(tmp) + (i ? 2 : 0) + 1;
++		if (len + tl + 1 > cap) {
++			while (len + tl + 1 > cap)
++				cap *= 2;
++			fmt->str_cache = realloc(fmt->str_cache, cap);
++		}
++		if (i)
++			len += (size_t)snprintf(fmt->str_cache + len, cap - len, ", ");
++		len += (size_t)snprintf(fmt->str_cache + len, cap - len, "%s", tmp);
++	}
++	snprintf(fmt->str_cache + len, cap - len, "}");
++	return fmt->str_cache;
+ }
+ 
+-bool AMediaFormat_getInt32(AMediaFormat *, const char *name, int32_t *out)
++bool AMediaFormat_getInt32(AMediaFormat *fmt, const char *name, int32_t *out)
+ {
+-	return false;
++	struct AMediaFormat_entry *e = afmt_find(fmt, name);
++	if (!e || e->type != AFMT_I32)
++		return false;
++	if (out)
++		*out = e->i32;
++	return true;
+ }
+ 
+-bool AMediaFormat_getInt64(AMediaFormat *, const char *name, int64_t *out)
++bool AMediaFormat_getInt64(AMediaFormat *fmt, const char *name, int64_t *out)
+ {
+-	return false;
++	struct AMediaFormat_entry *e = afmt_find(fmt, name);
++	if (!e || e->type != AFMT_I64)
++		return false;
++	if (out)
++		*out = e->i64;
++	return true;
+ }
+ 
+-bool AMediaFormat_getFloat(AMediaFormat *, const char *name, float *out)
++bool AMediaFormat_getFloat(AMediaFormat *fmt, const char *name, float *out)
+ {
+-	return false;
++	struct AMediaFormat_entry *e = afmt_find(fmt, name);
++	if (!e || e->type != AFMT_FLOAT)
++		return false;
++	if (out)
++		*out = e->f;
++	return true;
+ }
+@@ -103,5 +238,12 @@ bool AMediaFormat_getFloat(AMediaFormat *, const char *name, float *out)
+  */
+-bool AMediaFormat_getBuffer(AMediaFormat *, const char *name, void **data, size_t *size)
++bool AMediaFormat_getBuffer(AMediaFormat *fmt, const char *name, void **data, size_t *size)
+ {
+-	return false;
++	struct AMediaFormat_entry *e = afmt_find(fmt, name);
++	if (!e || e->type != AFMT_BUFFER)
++		return false;
++	if (data)
++		*data = e->buf;
++	if (size)
++		*size = e->buf_len;
++	return true;
+ }
+@@ -112,10 +254,33 @@ bool AMediaFormat_getBuffer(AMediaFormat *, const char *name, void **data, size_
+  */
+-bool AMediaFormat_getString(AMediaFormat *, const char *name, const char **out)
++bool AMediaFormat_getString(AMediaFormat *fmt, const char *name, const char **out)
+ {
+-	return false;
++	struct AMediaFormat_entry *e = afmt_find(fmt, name);
++	if (!e || e->type != AFMT_STRING)
++		return false;
++	if (out)
++		*out = e->str;
++	return true;
++}
++
++void AMediaFormat_setInt32(AMediaFormat *fmt, const char *name, int32_t value)
++{
++	if (!fmt || !name)
++		return;
++	afmt_put(fmt, name, AFMT_I32)->i32 = value;
++}
++
++void AMediaFormat_setInt64(AMediaFormat *fmt, const char *name, int64_t value)
++{
++	if (!fmt || !name)
++		return;
++	afmt_put(fmt, name, AFMT_I64)->i64 = value;
++}
++
++void AMediaFormat_setFloat(AMediaFormat *fmt, const char *name, float value)
++{
++	if (!fmt || !name)
++		return;
++	afmt_put(fmt, name, AFMT_FLOAT)->f = value;
+ }
+ 
+-void AMediaFormat_setInt32(AMediaFormat *, const char *name, int32_t value) {}
+-void AMediaFormat_setInt64(AMediaFormat *, const char *name, int64_t value) {}
+-void AMediaFormat_setFloat(AMediaFormat *, const char *name, float value) {}
+ /**
+@@ -123,3 +288,11 @@ void AMediaFormat_setFloat(AMediaFormat *, const char *name, float value) {}
+  */
+-void AMediaFormat_setString(AMediaFormat *, const char *name, const char *value) {}
++void AMediaFormat_setString(AMediaFormat *fmt, const char *name, const char *value)
++{
++	struct AMediaFormat_entry *e;
++	if (!fmt || !name)
++		return;
++	e = afmt_put(fmt, name, AFMT_STRING);
++	e->str = value ? strdup(value) : NULL;
++}
++
+ /**
+@@ -127,3 +300,33 @@ void AMediaFormat_setString(AMediaFormat *, const char *name, const char *value)
+  */
+-void AMediaFormat_setBuffer(AMediaFormat *, const char *name, void *data, size_t size) {}
++void AMediaFormat_setBuffer(AMediaFormat *fmt, const char *name, void *data, size_t size)
++{
++	struct AMediaFormat_entry *e;
++	if (!fmt || !name)
++		return;
++	e = afmt_put(fmt, name, AFMT_BUFFER);
++	if (data && size) {
++		e->buf = malloc(size);
++		memcpy(e->buf, data, size);
++		e->buf_len = size;
++	}
++}
++
++/* copy a format (configure keeps its own copy: the caller may delete theirs) */
++static AMediaFormat *afmt_dup(const AMediaFormat *src)
++{
++	AMediaFormat *dst = AMediaFormat_new();
++	if (!src)
++		return dst;
++	for (int i = 0; i < src->n; i++) {
++		struct AMediaFormat_entry *e = &src->entries[i];
++		switch (e->type) {
++			case AFMT_I32: AMediaFormat_setInt32(dst, e->name, e->i32); break;
++			case AFMT_I64: AMediaFormat_setInt64(dst, e->name, e->i64); break;
++			case AFMT_FLOAT: AMediaFormat_setFloat(dst, e->name, e->f); break;
++			case AFMT_STRING: AMediaFormat_setString(dst, e->name, e->str); break;
++			case AFMT_BUFFER: AMediaFormat_setBuffer(dst, e->name, e->buf, e->buf_len); break;
++		}
++	}
++	return dst;
++}
+ 
+@@ -208,2 +411,630 @@ enum {
+ 
++/* ---------------- tv32 (vlc-hwdecode): NDK hardware decode via the atlvdec helper ----------------
++ * The same backend the Java MediaCodec JNI path uses
++ * (src/api-impl-jni/media/android_media_MediaCodec.c, struct hwdec): the app feeds
++ * access units over a unix socket (ATL_HWDEC_SOCK, gated by ATL_HWDEC=1, both set
++ * per-app by the nr launcher) and the helper decodes on the TV's video hardware
++ * (Realtek VDEC on the real TV) and shows the frames in the SurfaceView's video
++ * plane. The protocol client below is a copy of the JNI one, adapted to the NDK
++ * buffer model (input/output buffer pools instead of NIO ByteBuffers); keep the
++ * two in sync when the protocol changes. No new decoder, no new OMX client.
++ * Memory discipline (the real TV has ~48 MB free while watching): bounded
++ * queues (24 AUs / 8 MB), 16-byte output tokens, no per-frame big buffers.
++ * Alignment: every multi-byte value read out of a buffer goes through memcpy —
++ * the TV's CPU faults on unaligned accesses (VLC's software decoder SIGBUS)
++ * and this code must never be the next one to do it.
++ * Threading: the caller (e.g. VLC's decoder thread) drives queue/dequeue/
++ * release; GTK work (hole punch, widget geometry) runs on the main thread via
++ * g_idle_add, exactly like the JNI path. The mutex guards the socket and the
++ * queues; the condition wakes threads waiting for a free input slot or an
++ * output token. Deleting a codec while another thread is blocked inside it
++ * is undefined (same contract as AOSP) — stop the decoder thread first. */
++
++struct ndk_hwdec;
++
++struct AMediaCodec {
++	char *name; /* codec name as created */
++	int codec_id; /* 1 h264, 2 hevc, 3 vp9 */
++	AMediaFormat *format; /* owned copy of the configured format */
++	int width, height, fps_milli, standard, transfer, range;
++	uint8_t hdr[25];
++	int hdr_len;
++	size_t in_cap; /* input slot size: "max-input-size", else 1 MB */
++	struct ANativeWindow *window; /* not owned; set at configure */
++	struct ndk_hwdec *hw; /* NULL until the helper session is open */
++	int state; /* 0 created, 1 configured, 2 started, 3 stopped */
++};
++
++struct ndk_avd_hdr {
++	uint32_t type;
++	uint32_t len;
++	int64_t pts_us;
++};
++enum { NDK_AVD_OPEN = 1, NDK_AVD_FEED = 2, NDK_AVD_AREA = 3, NDK_AVD_FLUSH = 4, NDK_AVD_CLOSE = 5, NDK_AVD_DUE = 6, NDK_AVD_HELLO = 8, NDK_AVD_RESULT = 16 };
++
++/* protocol 2 OPEN (native/atlvdec/proto.h struct avd_open, 56 bytes); a protocol-1 helper reads the first 12 */
++struct ndk_avd_open2 {
++	uint32_t codec, width, height, flags, fps_milli;
++	uint8_t transfer, primaries, matrix, full_range, has_mastering, has_light_level, pad[2];
++	uint16_t primaries_xy[3][2], white_xy[2];
++	uint32_t max_luminance, min_luminance;
++	uint16_t max_cll, max_fall;
++};
++_Static_assert(sizeof(struct ndk_avd_open2) == 56, "ndk avd_open layout");
++
++#define NDK_HW_WINDOW 4
++#define NDK_HW_MAX_AUS 24
++#define NDK_HW_MAX_BYTES (8 << 20)
++#define NDK_IN_SLOTS 8
++#define NDK_IN_MAX_ONE (8 << 20)
++#define NDK_OUT_SLOTS 16
++#define NDK_WIN_MAX (NDK_HW_MAX_AUS + NDK_HW_WINDOW + 8)
++
++struct ndk_in_slot {
++	uint8_t *data;
++	size_t cap;
++	int in_use;
++};
++
++struct ndk_out_slot {
++	int in_use;
++	uint8_t tok[16]; /* int64 token + int64 pts, memcpy'd */
++};
++
++struct ndk_au {
++	uint8_t *data;
++	size_t len;
++	int64_t pts;
++	int64_t idx;
++};
++
++struct ndk_hwdec {
++	gint refs;
++	GMutex lock; /* socket writes + queues: codec thread + main thread (AREA) */
++	GCond cond; /* a free input slot, or an output token, appeared */
++	int fd;
++	gboolean dead, closed, debug;
++	gboolean hevc, vp9, ahead;
++	struct ndk_in_slot in[NDK_IN_SLOTS];
++	struct ndk_au *aus; /* unsent, decode order (non-ahead mode) */
++	int n_aus, cap_aus;
++	size_t bytes;
++	int64_t next_idx;
++	struct {
++		int64_t pts, idx;
++	} win[NDK_WIN_MAX]; /* not yet handed out as tokens */
++	int n_win;
++	gboolean eos, eos_sent;
++	uint8_t *csd;
++	size_t csd_len;
++	gboolean need_csd;
++	uint8_t *prefix; /* non-VCL input (config) waiting for the next picture */
++	size_t prefix_len;
++	SurfaceViewWidget *widget;
++	int area[4];
++	gint64 last_area;
++	unsigned long fed;
++	unsigned long n_rel, n_drop, n_timed; /* releaseOutputBuffer calls: all, render=false, with a release time */
++	int64_t early_sum, early_max; /* how far ahead of now the release times were (ns) */
++	struct ndk_out_slot out[NDK_OUT_SLOTS];
++};
++
++static void ndk_hwdec_unref(struct ndk_hwdec *hw)
++{
++	if (!g_atomic_int_dec_and_test(&hw->refs))
++		return;
++	for (int i = 0; i < NDK_IN_SLOTS; i++)
++		free(hw->in[i].data);
++	for (int i = 0; i < hw->n_aus; i++)
++		free(hw->aus[i].data);
++	free(hw->aus);
++	free(hw->csd);
++	free(hw->prefix);
++	if (hw->widget)
++		g_object_unref(hw->widget);
++	g_mutex_clear(&hw->lock);
++	g_cond_clear(&hw->cond);
++	free(hw);
++}
++
++static int ndk_hw_write_all(int fd, const void *p, size_t n)
++{
++	const char *c = p;
++	while (n) {
++		ssize_t r = send(fd, c, n, MSG_NOSIGNAL);
++		if (r < 0 && errno == EINTR)
++			continue;
++		if (r <= 0)
++			return -1;
++		c += r;
++		n -= r;
++	}
++	return 0;
++}
++
++/* lock must be held */
++static void ndk_hw_send_locked(struct ndk_hwdec *hw, uint32_t type, const void *a, size_t alen, const void *b, size_t blen, int64_t pts)
++{
++	if (!hw->dead && hw->fd >= 0) {
++		struct ndk_avd_hdr h = {type, alen + blen, pts};
++		if (ndk_hw_write_all(hw->fd, &h, sizeof(h)) || (alen && ndk_hw_write_all(hw->fd, a, alen)) || (blen && ndk_hw_write_all(hw->fd, b, blen))) {
++			fprintf(stderr, "ATL_HWDEC_NDK: helper connection lost (%s); video stops\n", strerror(errno));
++			hw->dead = TRUE;
++		} else if (hw->debug) {
++			fprintf(stderr, "ATL_HWDEC_NDK: -> type %u len %zu pts %" PRId64 "\n", type, alen + blen, pts);
++		}
++	}
++}
++
++/* does this Annex-B buffer contain a picture (VCL NAL)? (no start code at all: assume yes) */
++static gboolean ndk_hw_has_vcl(const uint8_t *b, size_t n, gboolean hevc)
++{
++	gboolean sc = FALSE;
++	for (size_t i = 0; i + 3 < n; i++) {
++		if (b[i] || b[i + 1] || b[i + 2] != 1)
++			continue;
++		sc = TRUE;
++		int t = hevc ? (b[i + 3] >> 1) & 0x3f : b[i + 3] & 0x1f;
++		if (hevc ? t < 32 : (t >= 1 && t <= 5))
++			return TRUE;
++		i += 2;
++	}
++	return !sc;
++}
++
++/* main thread: hole punch on, and the video plane follows the SurfaceView rect */
++static gboolean ndk_hwdec_area_idle(gpointer p)
++{
++	struct ndk_hwdec *hw = p;
++	if (!hw->closed && !hw->dead && hw->widget) {
++		GtkWidget *w = GTK_WIDGET(hw->widget);
++		if (!hw->widget->hole_punch) {
++			hw->widget->hole_punch = TRUE;
++			gtk_widget_queue_draw(w);
++		}
++		GtkNative *native = gtk_widget_get_native(w);
++		graphene_point_t pos;
++		if (native && gtk_widget_get_mapped(w) && gtk_widget_compute_point(w, GTK_WIDGET(native), &GRAPHENE_POINT_INIT(0, 0), &pos)) {
++			int ww = gtk_widget_get_width(GTK_WIDGET(native)), wh = gtk_widget_get_height(GTK_WIDGET(native));
++			if (ww > 0 && wh > 0) {
++				int r[4] = {
++				    (int)(pos.x * 1920 / ww), (int)(pos.y * 1080 / wh),
++				    (int)(gtk_widget_get_width(w) * 1920.0 / ww), (int)(gtk_widget_get_height(w) * 1080.0 / wh)};
++				if (r[2] > 0 && r[3] > 0 && memcmp(r, hw->area, sizeof(r))) {
++					memcpy(hw->area, r, sizeof(r));
++					int32_t a[4] = {r[0], r[1], r[2], r[3]};
++					fprintf(stderr, "ATL_HWDEC_NDK: video area %d,%d %dx%d (window %dx%d)\n", r[0], r[1], r[2], r[3], ww, wh);
++					g_mutex_lock(&hw->lock);
++					ndk_hw_send_locked(hw, NDK_AVD_AREA, a, sizeof(a), NULL, 0, 0);
++					g_mutex_unlock(&hw->lock);
++				}
++			}
++		}
++	}
++	ndk_hwdec_unref(hw);
++	return G_SOURCE_REMOVE;
++}
++
++/* main thread, after release: hole off; drops the codec's reference */
++static gboolean ndk_hwdec_close_idle(gpointer p)
++{
++	struct ndk_hwdec *hw = p;
++	if (hw->widget && hw->widget->hole_punch) {
++		hw->widget->hole_punch = FALSE;
++		gtk_widget_queue_draw(GTK_WIDGET(hw->widget));
++	}
++	ndk_hwdec_unref(hw);
++	return G_SOURCE_REMOVE;
++}
++
++static void ndk_hwdec_check_area(struct ndk_hwdec *hw)
++{
++	gint64 now = g_get_monotonic_time();
++	if (now - hw->last_area < 500000)
++		return;
++	hw->last_area = now;
++	g_atomic_int_inc(&hw->refs);
++	g_idle_add(ndk_hwdec_area_idle, hw);
++}
++
++/* lock must be held; frees queued AUs/prefix, resets the token window and EOS */
++static void ndk_hwdec_clear_locked(struct ndk_hwdec *hw)
++{
++	for (int i = 0; i < hw->n_aus; i++)
++		free(hw->aus[i].data);
++	hw->n_aus = 0;
++	hw->bytes = 0;
++	hw->n_win = 0;
++	free(hw->prefix);
++	hw->prefix = NULL;
++	hw->prefix_len = 0;
++	hw->eos = hw->eos_sent = FALSE;
++	hw->need_csd = hw->csd_len > 0;
++}
++
++/* the helper's AVD_RESULT within timeout_ms: status (msg filled), or -1000 without a reply */
++static int ndk_hw_result(int fd, int timeout_ms, char *msg, size_t n)
++{
++	struct {
++		struct ndk_avd_hdr h;
++		int32_t status;
++		char msg[60];
++	} r = {0};
++	size_t got = 0;
++	gint64 end = g_get_monotonic_time() + timeout_ms * 1000LL;
++	while (got < sizeof(r)) {
++		int left = (int)((end - g_get_monotonic_time()) / 1000);
++		struct pollfd p = {fd, POLLIN, 0};
++		if (left <= 0 || poll(&p, 1, left) <= 0)
++			break;
++		ssize_t k = read(fd, (char *)&r + got, sizeof(r) - got);
++		if (k <= 0)
++			break;
++		got += k;
++	}
++	r.msg[sizeof(r.msg) - 1] = 0;
++	snprintf(msg, n, "%s", got < sizeof(r) ? "no reply" : r.msg);
++	return got < sizeof(r) || r.h.type != NDK_AVD_RESULT ? -1000 : r.status;
++}
++
++/* MediaFormat COLOR_STANDARD / COLOR_TRANSFER / COLOR_RANGE / HDR_STATIC_INFO -> the helper's OPEN (ITU-T H.273) */
++static void ndk_hw_colour(const struct AMediaCodec *c, struct ndk_avd_open2 *o)
++{
++	switch (c->standard) {
++		case 1: o->primaries = 1, o->matrix = 1; break; /* BT709 */
++		case 2: o->primaries = 5, o->matrix = 5; break; /* BT601_PAL */
++		case 4: o->primaries = 6, o->matrix = 6; break; /* BT601_NTSC */
++		case 6: o->primaries = 9, o->matrix = 9; break; /* BT2020 */
++	}
++	switch (c->transfer) {
++		case 1: o->transfer = 8; break;  /* LINEAR */
++		case 3: o->transfer = 1; break;  /* SDR_VIDEO */
++		case 6: o->transfer = 16; break; /* ST2084 (PQ, HDR10) */
++		case 7: o->transfer = 18; break; /* HLG */
++	}
++	o->full_range = c->range == 1;
++	if (c->hdr_len == 25 && c->hdr[0] == 0) { /* type 0: ST 2086 + CTA-861.3, little-endian uint16 */
++		uint16_t v[12];
++		memcpy(v, c->hdr + 1, sizeof(v));
++		for (int i = 0; i < 3; i++)
++			o->primaries_xy[i][0] = v[2 * i], o->primaries_xy[i][1] = v[2 * i + 1];
++		o->white_xy[0] = v[6], o->white_xy[1] = v[7];
++		o->max_luminance = v[8], o->min_luminance = v[9];
++		o->max_cll = v[10], o->max_fall = v[11];
++		o->has_mastering = v[8] || v[0] || v[6];
++		o->has_light_level = v[10] || v[11];
++	}
++}
++
++static const char *ndk_codec_name(int id)
++{
++	return id == 1 ? "h264" : id == 2 ? "hevc" : id == 3 ? "vp9" : NULL;
++}
++
++static const char *ndk_codec_mime(int id)
++{
++	return id == 1 ? "video/avc" : id == 2 ? "video/hevc" : id == 3 ? "video/x-vnd.on2.vp9" : NULL;
++}
++
++/* 1 h264, 2 hevc, 3 vp9, 0 unsupported. Names come from MediaCodecList
++ * ("h264"/"hevc"/"vp9"); OMX-style names from other apps map the same way. */
++static int ndk_codec_for_name(const char *name)
++{
++	char lower[64];
++	size_t i;
++	if (!name)
++		return 0;
++	for (i = 0; i + 1 < sizeof(lower) && name[i]; i++)
++		lower[i] = (char)tolower((unsigned char)name[i]);
++	lower[i] = 0;
++	if (!strcmp(lower, "h264") || strstr(lower, "avc"))
++		return 1;
++	if (!strcmp(lower, "hevc") || !strcmp(lower, "h265") || strstr(lower, "hevc") || strstr(lower, "h265"))
++		return 2;
++	if (!strcmp(lower, "vp9") || strstr(lower, "vp9"))
++		return 3;
++	return 0;
++}
++
++static int ndk_codec_for_mime(const char *mime)
++{
++	if (!mime)
++		return 0;
++	if (!strcmp(mime, "video/avc"))
++		return 1;
++	if (!strcmp(mime, "video/hevc"))
++		return 2;
++	if (!strcmp(mime, "video/x-vnd.on2.vp9"))
++		return 3;
++	return 0;
++}
++
++/* open the helper session for a configured codec; 0 ok, -1 no hardware path */
++static int ndk_hwdec_open(struct AMediaCodec *c, SurfaceViewWidget *widget)
++{
++	const char *gate = getenv("ATL_HWDEC");
++	if (!gate || strcmp(gate, "1"))
++		return -1;
++	const char *path = getenv("ATL_HWDEC_SOCK");
++	if (!widget || !path || !*path) {
++		fprintf(stderr, "ATL_HWDEC_NDK: %s, no hardware decode\n", !widget ? "no SurfaceView" : "ATL_HWDEC_SOCK not set");
++		return -1;
++	}
++	struct sockaddr_un a = {.sun_family = AF_UNIX};
++	snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
++	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++	if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof(a))) {
++		fprintf(stderr, "ATL_HWDEC_NDK: helper %s not reachable (%s), no hardware decode\n", path, strerror(errno));
++		if (fd >= 0)
++			close(fd);
++		return -1;
++	}
++	char rmsg[64];
++	if (c->codec_id == 3) { /* only a protocol-2 helper whose decoder takes VP9 (an old one would load an H.264 decoder for it) */
++		struct ndk_avd_hdr hh = {NDK_AVD_HELLO, 0, 0};
++		int st = ndk_hw_write_all(fd, &hh, sizeof(hh)) ? -1000 : ndk_hw_result(fd, 300, rmsg, sizeof(rmsg));
++		if (st != 0 || !strstr(rmsg, " starfish ") || !strstr(rmsg, "vp9")) {
++			fprintf(stderr, "ATL_HWDEC_NDK: helper has no VP9 decoder (%s), no hardware decode\n", st == -1000 ? "no reply: old helper" : rmsg);
++			close(fd);
++			return -1;
++		}
++	}
++	const char *ah = getenv("ATL_HWDEC_AHEAD");
++	struct {
++		struct ndk_avd_hdr h;
++		struct ndk_avd_open2 o;
++	} o;
++	memset(&o, 0, sizeof(o));
++	o.h.type = NDK_AVD_OPEN;
++	o.h.len = sizeof(o.o);
++	o.o.codec = (uint32_t)c->codec_id;
++	o.o.width = (uint32_t)c->width;
++	o.o.height = (uint32_t)c->height;
++	o.o.flags = ah && !strcmp(ah, "0") ? 0 : 1 /* AVD_OPEN_AHEAD */;
++	o.o.fps_milli = (uint32_t)c->fps_milli;
++	ndk_hw_colour(c, &o.o);
++	/* NDL load takes ~2 s on the TV */
++	int status = ndk_hw_write_all(fd, &o, sizeof(o)) ? -1000 : ndk_hw_result(fd, 10000, rmsg, sizeof(rmsg));
++	if (status != 0) {
++		fprintf(stderr, "ATL_HWDEC_NDK: helper OPEN failed (%s), no hardware decode\n", rmsg);
++		close(fd);
++		return -1;
++	}
++	struct ndk_hwdec *hw = calloc(1, sizeof(struct ndk_hwdec));
++	hw->refs = 1;
++	g_mutex_init(&hw->lock);
++	g_cond_init(&hw->cond);
++	hw->fd = fd;
++	hw->hevc = c->codec_id == 2;
++	hw->vp9 = c->codec_id == 3;
++	hw->ahead = strstr(rmsg, " ahead") != NULL;
++	hw->debug = getenv("ATL_HWDEC_DEBUG") && !strcmp(getenv("ATL_HWDEC_DEBUG"), "1");
++	if (c->format) {
++		void *csd0 = NULL, *csd1 = NULL;
++		size_t n0 = 0, n1 = 0;
++		AMediaFormat_getBuffer(c->format, "csd-0", &csd0, &n0);
++		AMediaFormat_getBuffer(c->format, "csd-1", &csd1, &n1);
++		if (n0 + n1) {
++			hw->csd = malloc(n0 + n1);
++			if (n0)
++				memcpy(hw->csd, csd0, n0);
++			if (n1)
++				memcpy(hw->csd + n0, csd1, n1);
++			hw->csd_len = n0 + n1;
++			hw->need_csd = TRUE;
++		}
++	}
++	hw->widget = g_object_ref(widget);
++	hw->last_area = -1000000000;
++	c->hw = hw;
++	fprintf(stderr, "ATL_HWDEC_NDK: hardware decode active: %s %dx%d %.3f fps via %s (%s: %s)\n", ndk_codec_name(c->codec_id),
++	        c->width, c->height, c->fps_milli / 1000.0, path, hw->ahead ? "AUs at queue time" : "AUs at release time", rmsg);
++	ndk_hwdec_check_area(hw);
++	return 0;
++}
++
++/* CLOSE the helper session and drop the codec's reference; the struct is freed
++ * by the last idle callback. The codec must not touch hw afterwards. */
++static void ndk_hwdec_shutdown(struct AMediaCodec *c)
++{
++	struct ndk_hwdec *hw = c->hw;
++	if (!hw)
++		return;
++	c->hw = NULL;
++	g_mutex_lock(&hw->lock);
++	hw->closed = TRUE;
++	if (hw->fd >= 0) {
++		ndk_hw_send_locked(hw, NDK_AVD_CLOSE, NULL, 0, NULL, 0, 0);
++		close(hw->fd);
++		hw->fd = -1;
++	}
++	g_cond_broadcast(&hw->cond);
++	g_mutex_unlock(&hw->lock);
++	fprintf(stderr, "ATL_HWDEC_NDK: released (%lu AUs fed)\n", hw->fed);
++	g_idle_add(ndk_hwdec_close_idle, hw); /* consumes the codec's reference */
++}
++
++/* lock must be held; assemble one access unit from the caller's bytes and
++ * either feed it now (ahead) or queue it (release feeds it). 1 = full. */
++static int ndk_hwdec_queue_locked(struct ndk_hwdec *hw, const uint8_t *data, size_t len, int64_t pts)
++{
++	if (hw->ahead ? hw->n_win >= NDK_WIN_MAX : (hw->n_aus >= NDK_HW_MAX_AUS || hw->bytes > NDK_HW_MAX_BYTES))
++		return 1; /* full: the caller retries on the next dequeueInputBuffer */
++	if (hw->vp9)
++		hw->need_csd = FALSE; /* VP9 codec-private data is not part of the frames */
++	size_t pre = (hw->need_csd ? hw->csd_len : 0) + hw->prefix_len;
++	uint8_t *au = malloc(pre + len + 1);
++	size_t off = 0;
++	if (hw->need_csd) {
++		memcpy(au, hw->csd, hw->csd_len);
++		off = hw->csd_len;
++	}
++	if (hw->prefix_len) {
++		memcpy(au + off, hw->prefix, hw->prefix_len);
++		off += hw->prefix_len;
++	}
++	if (len)
++		memcpy(au + off, data, len);
++	if (!hw->vp9 && !ndk_hw_has_vcl(au + pre, len, hw->hevc)) { /* config only: goes in front of the next picture */
++		free(hw->prefix);
++		hw->prefix = au;
++		hw->prefix_len = pre + len;
++		hw->need_csd = FALSE;
++		return 0;
++	}
++	free(hw->prefix);
++	hw->prefix = NULL;
++	hw->prefix_len = 0;
++	hw->need_csd = FALSE;
++	if (hw->n_aus == hw->cap_aus) {
++		hw->cap_aus = hw->cap_aus ? hw->cap_aus * 2 : 32;
++		hw->aus = realloc(hw->aus, hw->cap_aus * sizeof(*hw->aus));
++	}
++	if (hw->ahead) { /* the helper's pipeline schedules it by pts */
++		ndk_hw_send_locked(hw, NDK_AVD_FEED, au, pre + len, NULL, 0, pts);
++		if (hw->fed++ < 3 || hw->fed % 600 == 0)
++			fprintf(stderr, "ATL_HWDEC_NDK: fed AU #%lu ahead (%zu bytes, pts %" PRId64 ")\n", hw->fed, pre + len, pts);
++		free(au);
++	} else {
++		hw->aus[hw->n_aus++] = (struct ndk_au){au, pre + len, pts, hw->next_idx};
++		hw->bytes += pre + len;
++	}
++	if (hw->n_win < NDK_WIN_MAX) {
++		hw->win[hw->n_win].pts = pts;
++		hw->win[hw->n_win].idx = hw->next_idx;
++		hw->n_win++;
++	}
++	hw->next_idx++;
++	return 0;
++}
++
++/* lock must be held; pop the earliest-pts token into a free output slot.
++ * Returns the slot index, or -1 when no token is ready / no slot is free.
++ * A token of INT64_MAX is the end-of-stream marker. */
++static int ndk_hwdec_pop_token_locked(struct ndk_hwdec *hw, AMediaCodecBufferInfo *info)
++{
++	int64_t token, tok_pts = 0;
++	int32_t flags = 0;
++	int m = -1, slot = -1;
++	if (hw->n_win > NDK_HW_WINDOW || (hw->eos && hw->n_win > 0)) {
++		m = 0;
++		for (int i = 1; i < hw->n_win; i++)
++			if (hw->win[i].pts < hw->win[m].pts)
++				m = i;
++		token = hw->win[m].idx;
++		tok_pts = hw->win[m].pts;
++		flags = 0;
++	} else if (hw->eos && !hw->eos_sent) {
++		token = INT64_MAX;
++		tok_pts = 0;
++		flags = AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM;
++	} else {
++		return -1; /* INFO_TRY_AGAIN_LATER */
++	}
++	for (int i = 0; i < NDK_OUT_SLOTS; i++)
++		if (!hw->out[i].in_use) {
++			slot = i;
++			break;
++		}
++	if (slot < 0)
++		return -1; /* token stays queued; the caller retries */
++	if (m >= 0)
++		hw->win[m] = hw->win[--hw->n_win];
++	else
++		hw->eos_sent = TRUE;
++	hw->out[slot].in_use = 1;
++	memcpy(hw->out[slot].tok, &token, sizeof(token));
++	memcpy(hw->out[slot].tok + 8, &tok_pts, sizeof(tok_pts));
++	info->flags = flags;
++	info->presentationTimeUs = tok_pts;
++	info->offset = 0;
++	info->size = sizeof(token);
++	return slot;
++}
++
++/* lock must be held; release one output token: feed due AUs and tell the
++ * helper when to show the frame. due_ns 0 = now. */
++static void ndk_hwdec_release_locked(struct ndk_hwdec *hw, int64_t token, int64_t tok_pts, int render, int64_t due_ns)
++{
++	int64_t due = render && due_ns > 0 ? due_ns : 0;
++	hw->n_rel++;
++	if (!render)
++		hw->n_drop++;
++	if (due) {
++		int64_t e = due - g_get_monotonic_time() * 1000;
++		hw->n_timed++;
++		hw->early_sum += e;
++		if (e > hw->early_max)
++			hw->early_max = e;
++	}
++	if (hw->n_rel % 600 == 0) {
++		fprintf(stderr, "ATL_HWDEC_NDK: releases %lu: %lu dropped (render=false), %lu timed, release time ahead avg %.1f max %.1f ms\n",
++		        hw->n_rel, hw->n_drop, hw->n_timed, hw->n_timed ? hw->early_sum / 1e6 / hw->n_timed : 0.0, hw->early_max / 1e6);
++		hw->n_drop = hw->n_timed = 0;
++		hw->early_sum = hw->early_max = 0;
++	}
++	if (token == INT64_MAX)
++		return;
++	if (hw->ahead) {
++		ndk_hw_send_locked(hw, NDK_AVD_DUE, &due, sizeof(due), NULL, 0, tok_pts);
++		return;
++	}
++	if (hw->n_aus)
++		ndk_hw_send_locked(hw, NDK_AVD_DUE, &due, sizeof(due), NULL, 0, 0);
++	int n = 0;
++	while (n < hw->n_aus && (n == 0 || hw->aus[n].idx <= token)) {
++		struct ndk_au *au = &hw->aus[n];
++		ndk_hw_send_locked(hw, NDK_AVD_FEED, au->data, au->len, NULL, 0, au->pts);
++		if (hw->fed++ < 3 || hw->fed % 600 == 0)
++			fprintf(stderr, "ATL_HWDEC_NDK: fed AU #%lu (%zu bytes, pts %" PRId64 ")\n", hw->fed, au->len, au->pts);
++		hw->bytes -= au->len;
++		free(au->data);
++		n++;
++	}
++	if (n) {
++		hw->n_aus -= n;
++		memmove(hw->aus, hw->aus + n, hw->n_aus * sizeof(*hw->aus));
++	}
++}
++
++/* main thread: setOutputSurface - hole punch and video area move to the new SurfaceView (the decoder keeps going) */
++struct ndk_hw_retarget {
++	struct ndk_hwdec *hw;
++	SurfaceViewWidget *widget; /* NULL: no SurfaceView (detached / placeholder Surface) */
++};
++
++static gboolean ndk_hwdec_retarget_idle(gpointer p)
++{
++	struct ndk_hw_retarget *rt = p;
++	struct ndk_hwdec *hw = rt->hw;
++	if (hw->widget != rt->widget) {
++		if (hw->widget) {
++			if (hw->widget->hole_punch) {
++				hw->widget->hole_punch = FALSE;
++				gtk_widget_queue_draw(GTK_WIDGET(hw->widget));
++			}
++			g_object_unref(hw->widget);
++		}
++		hw->widget = rt->widget; /* takes the reference */
++		rt->widget = NULL;
++		memset(hw->area, 0, sizeof(hw->area)); /* AREA is sent again for the new rect */
++		fprintf(stderr, "ATL_HWDEC_NDK: output surface changed (%s)\n", hw->widget ? "new SurfaceView" : "no SurfaceView");
++	}
++	if (rt->widget)
++		g_object_unref(rt->widget);
++	free(rt);
++	return ndk_hwdec_area_idle(hw); /* drops the reference taken in setOutputSurface */
++}
++
++static void ndk_hwdec_retarget(struct ndk_hwdec *hw, SurfaceViewWidget *widget)
++{
++	struct ndk_hw_retarget *rt = calloc(1, sizeof(*rt));
++	rt->hw = hw;
++	rt->widget = widget; /* takes the reference (or NULL) */
++	g_atomic_int_inc(&hw->refs);
++	hw->last_area = g_get_monotonic_time(); /* the retarget does this area update */
++	fprintf(stderr, "ATL_HWDEC_NDK: setOutputSurface(%s)\n", rt->widget ? "SurfaceView" : "no SurfaceView");
++	g_idle_add(ndk_hwdec_retarget_idle, rt);
++}
++
+ /**
+@@ -215,3 +1046,10 @@ AMediaCodec *AMediaCodec_createCodecByName(const char *name)
+ {
+-	return 0;
++	int id = ndk_codec_for_name(name);
++	AMediaCodec *c;
++	if (!id)
++		return NULL; /* audio, VP8, encoders and unknown names: no NDK hardware path */
++	c = calloc(1, sizeof(*c));
++	c->name = strdup(name);
++	c->codec_id = id;
++	return c;
+ }
+@@ -224,3 +1062,10 @@ AMediaCodec *AMediaCodec_createDecoderByType(const char *mime_type)
+ {
+-	return 0;
++	int id = ndk_codec_for_mime(mime_type);
++	AMediaCodec *c;
++	if (!id)
++		return NULL;
++	c = calloc(1, sizeof(*c));
++	c->name = strdup(ndk_codec_name(id));
++	c->codec_id = id;
++	return c;
+ }
+@@ -232,3 +1077,4 @@ AMediaCodec *AMediaCodec_createEncoderByType(const char *mime_type)
+ {
+-	return -0;
++	(void)mime_type;
++	return NULL; /* no NDK encoder in ATL */
+ }
+@@ -238,5 +1084,11 @@ AMediaCodec *AMediaCodec_createEncoderByType(const char *mime_type)
+  */
+-media_status_t AMediaCodec_delete(AMediaCodec *)
++media_status_t AMediaCodec_delete(AMediaCodec *c)
+ {
+-	return -1;
++	if (!c)
++		return AMEDIA_ERROR_INVALID_OBJECT;
++	ndk_hwdec_shutdown(c);
++	AMediaFormat_delete(c->format);
++	free(c->name);
++	free(c);
++	return AMEDIA_OK;
+ }
+@@ -244,3 +1096,2 @@ media_status_t AMediaCodec_delete(AMediaCodec *)
+ typedef void AMediaCrypto;
+-typedef void ANativeWindow;
+ 
+@@ -250,3 +1101,3 @@ typedef void ANativeWindow;
+ media_status_t AMediaCodec_configure(
+-    AMediaCodec *,
++    AMediaCodec *c,
+     const AMediaFormat *format,
+@@ -256,3 +1107,59 @@ media_status_t AMediaCodec_configure(
+ {
+-	return -1;
++	const char *mime = NULL;
++	SurfaceViewWidget *widget = NULL;
++	int32_t v;
++	void *hdr = NULL;
++	size_t hdr_len = 0;
++	if (!c)
++		return AMEDIA_ERROR_INVALID_OBJECT;
++	if (!format)
++		return AMEDIA_ERROR_INVALID_PARAMETER;
++	if (crypto)
++		return AMEDIA_ERROR_UNSUPPORTED; /* no DRM in ATL */
++	if (flags & AMEDIACODEC_CONFIGURE_FLAG_ENCODE)
++		return AMEDIA_ERROR_UNSUPPORTED; /* decoders only */
++	if (c->state == 2)
++		return AMEDIA_ERROR_INVALID_OPERATION; /* started: stop first */
++	AMediaFormat_getString((AMediaFormat *)format, "mime", &mime);
++	if (mime) {
++		int id = ndk_codec_for_mime(mime);
++		if (!id || id != c->codec_id)
++			return AMEDIA_ERROR_INVALID_PARAMETER;
++	}
++	if (surface && surface->surface_view_widget && SURFACE_VIEW_IS_WIDGET(surface->surface_view_widget))
++		widget = SURFACE_VIEW_WIDGET(surface->surface_view_widget);
++	/* a previous session (re-configure after stop) goes away first */
++	ndk_hwdec_shutdown(c);
++	AMediaFormat_delete(c->format);
++	c->format = afmt_dup(format);
++	c->width = c->height = c->fps_milli = c->standard = c->transfer = c->range = 0;
++	c->hdr_len = 0;
++	c->in_cap = 1 << 20; /* AOSP input buffers are ~1 MB unless the format says otherwise */
++	if (AMediaFormat_getInt32(c->format, "width", &v))
++		c->width = v;
++	if (AMediaFormat_getInt32(c->format, "height", &v))
++		c->height = v;
++	if (AMediaFormat_getInt32(c->format, "frame-rate", &v))
++		c->fps_milli = v * 1000;
++	if (AMediaFormat_getInt32(c->format, "color-standard", &v))
++		c->standard = v;
++	if (AMediaFormat_getInt32(c->format, "color-transfer", &v))
++		c->transfer = v;
++	if (AMediaFormat_getInt32(c->format, "color-range", &v))
++		c->range = v;
++	if (AMediaFormat_getInt32(c->format, "max-input-size", &v) && v > 0)
++		c->in_cap = (size_t)v < NDK_IN_MAX_ONE ? (size_t)v : NDK_IN_MAX_ONE;
++	if (AMediaFormat_getBuffer(c->format, "hdr-static-info", &hdr, &hdr_len) && hdr_len >= 25) {
++		memcpy(c->hdr, hdr, 25);
++		c->hdr_len = 25;
++	}
++	c->window = surface;
++	if (ndk_hwdec_open(c, widget) != 0) {
++		/* no SurfaceView, no helper, or OPEN failed: the app falls back to
++		 * its own software decoder, exactly as it did when this was a stub */
++		c->window = NULL;
++		return AMEDIA_ERROR_UNSUPPORTED;
++	}
++	c->state = 1;
++	return AMEDIA_OK;
+ }
+@@ -263,5 +1170,18 @@ media_status_t AMediaCodec_configure(
+  */
+-media_status_t AMediaCodec_start(AMediaCodec *)
+-{
+-	return -1;
++media_status_t AMediaCodec_start(AMediaCodec *c)
++{
++	if (!c)
++		return AMEDIA_ERROR_INVALID_OBJECT;
++	if (c->state != 1 && c->state != 3)
++		return AMEDIA_ERROR_INVALID_OPERATION;
++	if (!c->hw) {
++		/* defensive: a stop that shut the session down; re-open from the stored format/surface */
++		SurfaceViewWidget *widget = NULL;
++		if (c->window && c->window->surface_view_widget && SURFACE_VIEW_IS_WIDGET(c->window->surface_view_widget))
++			widget = SURFACE_VIEW_WIDGET(c->window->surface_view_widget);
++		if (ndk_hwdec_open(c, widget) != 0)
++			return AMEDIA_ERROR_UNSUPPORTED;
++	}
++	c->state = 2;
++	return AMEDIA_OK;
+ }
+@@ -271,5 +1191,23 @@ media_status_t AMediaCodec_start(AMediaCodec *)
+  */
+-media_status_t AMediaCodec_stop(AMediaCodec *)
+-{
+-	return -1;
++media_status_t AMediaCodec_stop(AMediaCodec *c)
++{
++	struct ndk_hwdec *hw;
++	if (!c)
++		return AMEDIA_ERROR_INVALID_OBJECT;
++	if (c->state != 2)
++		return AMEDIA_ERROR_INVALID_OPERATION;
++	hw = c->hw;
++	if (hw) {
++		g_mutex_lock(&hw->lock);
++		ndk_hwdec_clear_locked(hw);
++		ndk_hw_send_locked(hw, NDK_AVD_FLUSH, NULL, 0, NULL, 0, 0);
++		for (int i = 0; i < NDK_IN_SLOTS; i++)
++			hw->in[i].in_use = 0;
++		for (int i = 0; i < NDK_OUT_SLOTS; i++)
++			hw->out[i].in_use = 0;
++		g_cond_broadcast(&hw->cond);
++		g_mutex_unlock(&hw->lock);
++	}
++	c->state = 3;
++	return AMEDIA_OK;
+ }
+@@ -280,5 +1218,20 @@ media_status_t AMediaCodec_stop(AMediaCodec *)
+  */
+-media_status_t AMediaCodec_flush(AMediaCodec *)
+-{
+-	return -1;
++media_status_t AMediaCodec_flush(AMediaCodec *c)
++{
++	struct ndk_hwdec *hw;
++	if (!c)
++		return AMEDIA_ERROR_INVALID_OBJECT;
++	hw = c->hw;
++	if (!hw)
++		return AMEDIA_ERROR_INVALID_OPERATION;
++	g_mutex_lock(&hw->lock);
++	ndk_hwdec_clear_locked(hw);
++	ndk_hw_send_locked(hw, NDK_AVD_FLUSH, NULL, 0, NULL, 0, 0);
++	for (int i = 0; i < NDK_IN_SLOTS; i++)
++		hw->in[i].in_use = 0;
++	for (int i = 0; i < NDK_OUT_SLOTS; i++)
++		hw->out[i].in_use = 0;
++	g_cond_broadcast(&hw->cond);
++	g_mutex_unlock(&hw->lock);
++	return AMEDIA_OK;
+ }
+@@ -289,5 +1242,21 @@ media_status_t AMediaCodec_flush(AMediaCodec *)
+  */
+-uint8_t *AMediaCodec_getInputBuffer(AMediaCodec *x, size_t idx, size_t *out_size)
+-{
+-	return -0;
++uint8_t *AMediaCodec_getInputBuffer(AMediaCodec *c, size_t idx, size_t *out_size)
++{
++	struct ndk_hwdec *hw;
++	uint8_t *p = NULL;
++	size_t cap = 0;
++	if (!c || !(hw = c->hw) || idx >= NDK_IN_SLOTS) {
++		if (out_size)
++			*out_size = 0;
++		return NULL;
++	}
++	g_mutex_lock(&hw->lock);
++	if (hw->in[idx].in_use) {
++		p = hw->in[idx].data;
++		cap = hw->in[idx].cap;
++	}
++	g_mutex_unlock(&hw->lock);
++	if (out_size)
++		*out_size = cap;
++	return p;
+ }
+@@ -298,5 +1267,18 @@ uint8_t *AMediaCodec_getInputBuffer(AMediaCodec *x, size_t idx, size_t *out_size
+  */
+-uint8_t *AMediaCodec_getOutputBuffer(AMediaCodec *, size_t idx, size_t *out_size)
+-{
+-	return -0;
++uint8_t *AMediaCodec_getOutputBuffer(AMediaCodec *c, size_t idx, size_t *out_size)
++{
++	struct ndk_hwdec *hw;
++	uint8_t *p = NULL;
++	if (!c || !(hw = c->hw) || idx >= NDK_OUT_SLOTS) {
++		if (out_size)
++			*out_size = 0;
++		return NULL;
++	}
++	g_mutex_lock(&hw->lock);
++	if (hw->out[idx].in_use)
++		p = hw->out[idx].tok; /* 16 bytes: int64 token + int64 pts */
++	g_mutex_unlock(&hw->lock);
++	if (out_size)
++		*out_size = p ? 16 : 0;
++	return p;
+ }
+@@ -308,5 +1290,38 @@ uint8_t *AMediaCodec_getOutputBuffer(AMediaCodec *, size_t idx, size_t *out_size
+  */
+-ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec *x, int64_t timeoutUs)
++ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec *c, int64_t timeoutUs)
+ {
+-	return -1;
++	struct ndk_hwdec *hw;
++	gint64 end;
++	if (!c || !(hw = c->hw) || c->state != 2)
++		return -1;
++	end = timeoutUs > 0 ? g_get_monotonic_time() + timeoutUs : 0;
++	g_mutex_lock(&hw->lock);
++	for (;;) {
++		int i;
++		if (hw->closed) {
++			g_mutex_unlock(&hw->lock);
++			return -1;
++		}
++		for (i = 0; i < NDK_IN_SLOTS; i++) {
++			if (!hw->in[i].in_use && (hw->ahead || (hw->n_aus < NDK_HW_MAX_AUS && hw->bytes <= NDK_HW_MAX_BYTES))) {
++				if (!hw->in[i].data) {
++					hw->in[i].data = malloc(c->in_cap);
++					hw->in[i].cap = c->in_cap;
++				}
++				hw->in[i].in_use = 1;
++				g_mutex_unlock(&hw->lock);
++				return i;
++			}
++		}
++		if (timeoutUs == 0) {
++			g_mutex_unlock(&hw->lock);
++			return -1;
++		}
++		if (timeoutUs < 0)
++			g_cond_wait(&hw->cond, &hw->lock);
++		else if (!g_cond_wait_until(&hw->cond, &hw->lock, end)) {
++			g_mutex_unlock(&hw->lock);
++			return -1;
++		}
++	}
+ }
+@@ -316,6 +1331,42 @@ ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec *x, int64_t timeoutUs)
+  */
+-media_status_t AMediaCodec_queueInputBuffer(AMediaCodec *,
++media_status_t AMediaCodec_queueInputBuffer(AMediaCodec *c,
+                                             size_t idx, off_t offset, size_t size, uint64_t time, uint32_t flags)
+ {
+-	return -1;
++	struct ndk_hwdec *hw;
++	int full;
++	if (!c || !(hw = c->hw))
++		return AMEDIA_ERROR_INVALID_OBJECT;
++	if (c->state != 2)
++		return AMEDIA_ERROR_INVALID_OPERATION;
++	if (idx >= NDK_IN_SLOTS || offset < 0)
++		return AMEDIA_ERROR_INVALID_PARAMETER;
++	g_mutex_lock(&hw->lock);
++	if (hw->closed || !hw->in[idx].in_use) {
++		g_mutex_unlock(&hw->lock);
++		return AMEDIA_ERROR_INVALID_OPERATION;
++	}
++	if (flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)
++		hw->eos = TRUE;
++	if (size > 0) {
++		if ((size_t)offset + size > hw->in[idx].cap) {
++			/* the caller wrote past the advertised capacity: grow (content preserved) */
++			uint8_t *nb = realloc(hw->in[idx].data, (size_t)offset + size);
++			if (!nb) {
++				g_mutex_unlock(&hw->lock);
++				return AMEDIA_ERROR_UNKNOWN;
++			}
++			hw->in[idx].data = nb;
++			hw->in[idx].cap = (size_t)offset + size;
++		}
++		full = ndk_hwdec_queue_locked(hw, hw->in[idx].data + offset, size, (int64_t)time);
++		if (full) {
++			/* not consumed: keep the slot in use so the data survives a retry */
++			g_mutex_unlock(&hw->lock);
++			return AMEDIA_ERROR_UNKNOWN;
++		}
++	}
++	hw->in[idx].in_use = 0;
++	g_cond_broadcast(&hw->cond);
++	g_mutex_unlock(&hw->lock);
++	return AMEDIA_OK;
+ }
+@@ -325,6 +1376,12 @@ media_status_t AMediaCodec_queueInputBuffer(AMediaCodec *,
+  */
+-media_status_t AMediaCodec_queueSecureInputBuffer(AMediaCodec *,
+-                                                  size_t idx, off_t offset, AMediaCodecCryptoInfo *, uint64_t time, uint32_t flags)
++media_status_t AMediaCodec_queueSecureInputBuffer(AMediaCodec *c,
++                                                  size_t idx, off_t offset, AMediaCodecCryptoInfo *info, uint64_t time, uint32_t flags)
+ {
+-	return -1;
++	(void)c;
++	(void)idx;
++	(void)offset;
++	(void)info;
++	(void)time;
++	(void)flags;
++	return AMEDIA_ERROR_UNSUPPORTED; /* no DRM in ATL */
+ }
+@@ -334,10 +1391,78 @@ media_status_t AMediaCodec_queueSecureInputBuffer(AMediaCodec *,
+  */
+-ssize_t AMediaCodec_dequeueOutputBuffer(AMediaCodec *, AMediaCodecBufferInfo *info,
++ssize_t AMediaCodec_dequeueOutputBuffer(AMediaCodec *c, AMediaCodecBufferInfo *info,
+                                         int64_t timeoutUs)
+ {
+-	return -1;
++	struct ndk_hwdec *hw;
++	gint64 end;
++	if (!c || !(hw = c->hw) || !info || c->state != 2)
++		return -1;
++	ndk_hwdec_check_area(hw);
++	end = timeoutUs > 0 ? g_get_monotonic_time() + timeoutUs : 0;
++	g_mutex_lock(&hw->lock);
++	for (;;) {
++		int slot;
++		if (hw->closed) {
++			g_mutex_unlock(&hw->lock);
++			return -1;
++		}
++		slot = ndk_hwdec_pop_token_locked(hw, info);
++		if (slot >= 0) {
++			g_mutex_unlock(&hw->lock);
++			return slot;
++		}
++		if (timeoutUs == 0) {
++			g_mutex_unlock(&hw->lock);
++			return -1;
++		}
++		if (timeoutUs < 0)
++			g_cond_wait(&hw->cond, &hw->lock);
++		else if (!g_cond_wait_until(&hw->cond, &hw->lock, end)) {
++			g_mutex_unlock(&hw->lock);
++			return -1;
++		}
++	}
+ }
+-AMediaFormat *AMediaCodec_getOutputFormat(AMediaCodec *)
+-{
+-	return -0;
++
++AMediaFormat *AMediaCodec_getOutputFormat(AMediaCodec *c)
++{
++	AMediaFormat *fmt;
++	if (!c)
++		return NULL;
++	/* a fresh object per call: the caller owns it and deletes it */
++	fmt = AMediaFormat_new();
++	AMediaFormat_setString(fmt, "mime", ndk_codec_mime(c->codec_id));
++	AMediaFormat_setInt32(fmt, "width", c->width);
++	AMediaFormat_setInt32(fmt, "height", c->height);
++	AMediaFormat_setInt32(fmt, "stride", c->width);
++	AMediaFormat_setInt32(fmt, "slice-height", c->height);
++	AMediaFormat_setInt32(fmt, "crop-left", 0);
++	AMediaFormat_setInt32(fmt, "crop-top", 0);
++	AMediaFormat_setInt32(fmt, "crop-right", c->width > 0 ? c->width - 1 : 0);
++	AMediaFormat_setInt32(fmt, "crop-bottom", c->height > 0 ? c->height - 1 : 0);
++	AMediaFormat_setInt32(fmt, "color-format", 0x7F000789); /* COLOR_FormatSurface */
++	if (c->fps_milli > 0)
++		AMediaFormat_setInt32(fmt, "frame-rate", c->fps_milli / 1000);
++	return fmt;
++}
++
++static media_status_t ndk_release(AMediaCodec *c, size_t idx, int render, int64_t timestampNs)
++{
++	struct ndk_hwdec *hw;
++	int64_t token, tok_pts;
++	if (!c || !(hw = c->hw))
++		return AMEDIA_ERROR_INVALID_OBJECT;
++	if (idx >= NDK_OUT_SLOTS)
++		return AMEDIA_ERROR_INVALID_PARAMETER;
++	g_mutex_lock(&hw->lock);
++	if (!hw->out[idx].in_use || hw->closed) {
++		g_mutex_unlock(&hw->lock);
++		return AMEDIA_ERROR_INVALID_OPERATION;
++	}
++	memcpy(&token, hw->out[idx].tok, sizeof(token));
++	memcpy(&tok_pts, hw->out[idx].tok + 8, sizeof(tok_pts));
++	hw->out[idx].in_use = 0;
++	ndk_hwdec_release_locked(hw, token, tok_pts, render, timestampNs);
++	g_cond_broadcast(&hw->cond);
++	g_mutex_unlock(&hw->lock);
++	return AMEDIA_OK;
+ }
+@@ -349,5 +1474,5 @@ AMediaFormat *AMediaCodec_getOutputFormat(AMediaCodec *)
+  */
+-media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec *, size_t idx, bool render)
++media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec *c, size_t idx, bool render)
+ {
+-	return -1;
++	return ndk_release(c, idx, render ? 1 : 0, 0);
+ }
+@@ -364,5 +1489,16 @@ media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec *, size_t idx, bool r
+  */
+-media_status_t AMediaCodec_setOutputSurface(AMediaCodec *, ANativeWindow *surface)
+-{
+-	return -1;
++media_status_t AMediaCodec_setOutputSurface(AMediaCodec *c, ANativeWindow *surface)
++{
++	SurfaceViewWidget *widget = NULL;
++	if (!c)
++		return AMEDIA_ERROR_INVALID_OBJECT;
++	if (surface && surface->surface_view_widget && SURFACE_VIEW_IS_WIDGET(surface->surface_view_widget))
++		widget = SURFACE_VIEW_WIDGET(surface->surface_view_widget);
++	c->window = surface;
++	if (c->hw) {
++		if (widget)
++			g_object_ref(widget); /* retarget takes the reference */
++		ndk_hwdec_retarget(c->hw, widget);
++	}
++	return AMEDIA_OK;
+ }
+@@ -378,5 +1514,5 @@ media_status_t AMediaCodec_setOutputSurface(AMediaCodec *, ANativeWindow *surfac
+ media_status_t AMediaCodec_releaseOutputBufferAtTime(
+-    AMediaCodec *mData, size_t idx, int64_t timestampNs)
++    AMediaCodec *c, size_t idx, int64_t timestampNs)
+ {
+-	return -1;
++	return ndk_release(c, idx, 1, timestampNs);
+ }
+@@ -450,5 +1586,7 @@ media_status_t AMediaCodec_setInputSurface(
+ media_status_t AMediaCodec_setParameters(
+-    AMediaCodec *mData, const AMediaFormat *params)
++    AMediaCodec *c, const AMediaFormat *params)
+ {
+-	return -1;
++	(void)c;
++	(void)params;
++	return AMEDIA_OK; /* no settable parameters on the helper path; ignore */
+ }
+@@ -469,5 +1607,14 @@ media_status_t AMediaCodec_setParameters(
+  */
+-media_status_t AMediaCodec_signalEndOfInputStream(AMediaCodec *mData)
++media_status_t AMediaCodec_signalEndOfInputStream(AMediaCodec *c)
+ {
+-	return -1;
++	struct ndk_hwdec *hw;
++	if (!c || !(hw = c->hw))
++		return AMEDIA_ERROR_INVALID_OBJECT;
++	if (c->state != 2)
++		return AMEDIA_ERROR_INVALID_OPERATION;
++	g_mutex_lock(&hw->lock);
++	hw->eos = TRUE;
++	g_cond_broadcast(&hw->cond);
++	g_mutex_unlock(&hw->lock);
++	return AMEDIA_OK;
+ }
+@@ -586,7 +1733,8 @@ void *AMediaExtractor_new(void)
+  * AMediaCrypto_new). ATL's AMediaCodec is a stub (createDecoderByType returns NULL), so these report "no codec/crypto". */
+-media_status_t AMediaCodec_getName(AMediaCodec *codec, char **out_name)
++media_status_t AMediaCodec_getName(AMediaCodec *c, char **out_name)
+ {
+-	if (out_name)
+-		*out_name = NULL;
+-	return AMEDIA_ERROR_UNSUPPORTED;
++	if (!c || !out_name)
++		return AMEDIA_ERROR_INVALID_OBJECT;
++	*out_name = strdup(c->name ? c->name : "");
++	return AMEDIA_OK;
+ }
+@@ -845,3 +1993,27 @@ bool AMediaFormat_getRect(AMediaFormat *format, const char *name, int32_t *left,
+ {
+-	return false;
++	char key[128];
++	int32_t l, t, r, b;
++	if (!format || !name)
++		return false;
++	snprintf(key, sizeof(key), "%s-left", name);
++	if (!AMediaFormat_getInt32(format, key, &l))
++		return false;
++	snprintf(key, sizeof(key), "%s-top", name);
++	if (!AMediaFormat_getInt32(format, key, &t))
++		return false;
++	snprintf(key, sizeof(key), "%s-right", name);
++	if (!AMediaFormat_getInt32(format, key, &r))
++		return false;
++	snprintf(key, sizeof(key), "%s-bottom", name);
++	if (!AMediaFormat_getInt32(format, key, &b))
++		return false;
++	if (left)
++		*left = l;
++	if (top)
++		*top = t;
++	if (right)
++		*right = r;
++	if (bottom)
++		*bottom = b;
++	return true;
+ }
+-- 
+2.43.0
+

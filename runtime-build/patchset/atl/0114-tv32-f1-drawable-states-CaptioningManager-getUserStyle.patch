@@ -1,0 +1,326 @@
+From 9769e009d9d66f03cbe228afeb2abc90bf94f1e7 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 09:05:29 +0000
+Subject: [PATCH 03/57] drawable states as AOSP, View.<init> no onCreateDrawableState(0), CaptioningManager.getUserStyle() = CaptionStyle.DEFAULT (64-bit g5 ATL 0049 parts, from f4)
+
+- View/ViewGroup/TextView/ImageView: onCreateDrawableState, mergeDrawableStates, drawableStateChanged, setSelected,
+  setActivated as AOSP. No visible key reaction: g064 LibreTube, xg16 Selene TV, xg21 Alder, p018 Twitch.
+- View.<init> no longer calls onCreateDrawableState(0) before subclass fields exist: g112 StreamFlix
+  `lateinit property itemData has not been initialized`.
+- CaptioningManager.getUserStyle() returns CaptionStyle.DEFAULT (StubGen: null): p059 Just Player NPE
+  `CaptionStyle.hasForegroundColor`; 125 com.tvappagency.z5.tv Weyyak `NoSuchFieldError CaptionStyle.foregroundColor`.
+Files: android/view/View.java, ViewGroup.java, accessibility/CaptioningManager.java, android/widget/TextView.java,
+ImageView.java. Patch note from f4 (CROSS.md). Java only, untested on apps.
+---
+ src/api-impl/android/view/View.java           | 91 +++++++++++++++----
+ src/api-impl/android/view/ViewGroup.java      | 12 +++
+ .../view/accessibility/CaptioningManager.java | 65 ++++++++++++-
+ src/api-impl/android/widget/ImageView.java    |  7 ++
+ src/api-impl/android/widget/TextView.java     |  7 ++
+ 5 files changed, 161 insertions(+), 21 deletions(-)
+
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index de1e042..bac2f9a 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1130,17 +1130,37 @@ public class View implements Drawable.Callback {
+ 			setStateListAnimator(AnimatorInflater.loadStateListAnimator(context, resId));
+ 		}
+ 		a.recycle();
+-		onCreateDrawableState(0);
+ 	}
+ 
++	/* as in AOSP: the view's own states, with extraSpace free (0) slots at the end for subclasses
++	 * (mergeDrawableStates) */
+ 	protected int[] onCreateDrawableState(int extraSpace) {
+-		return new int[0];
++		int[] state = baseDrawableState();
++		return extraSpace == 0 ? state : java.util.Arrays.copyOf(state, state.length + extraSpace);
+ 	}
+ 
+-	protected static int[] mergeDrawableStates(int[] curState, int[] newState) {
+-		return new int[0];
++	protected static int[] mergeDrawableStates(int[] baseState, int[] additionalState) {
++		int i = baseState.length - 1;
++		while (i >= 0 && baseState[i] == 0)
++			i--;
++		System.arraycopy(additionalState, 0, baseState, i + 1, additionalState.length);
++		return baseState;
+ 	}
+ 
++	/* as in AOSP: tells the stateful drawables about the current state; subclasses override it (and call super) to
++	 * update their own state-dependent looks */
++	protected void drawableStateChanged() {
++		if (background != null && background.isStateful() && background.setState(getDrawableState()))
++			invalidate();
++	}
++
++	private boolean selected = false;
++	private boolean activated = false;
++	private boolean drawable_state_warned = false;
++
++	protected void dispatchSetSelected(boolean selected) {}
++	protected void dispatchSetActivated(boolean activated) {}
++
+ 	public View findViewById(int id) {
+ 		if (this.id == id)
+ 			return this;
+@@ -1354,12 +1374,18 @@ public class View implements Drawable.Callback {
+ 		Slog.w(TAG, "calling setPressed on " + this + " with value: " + pressed);
+ 		if (this.pressed != pressed) {
+ 			this.pressed = pressed;
+-			if (background != null && background.isStateful())
+-				background.setState(getDrawableState());
++			refreshDrawableState();
+ 		}
+ 	}
+ 
+-	public void setSelected(boolean selected) {}
++	public void setSelected(boolean selected) {
++		if (this.selected != selected) {
++			this.selected = selected;
++			invalidate();
++			refreshDrawableState();
++			dispatchSetSelected(selected);
++		}
++	}
+ 
+ 	public native Window native_get_window(long widget);
+ 	public ViewTreeObserver getViewTreeObserver() {
+@@ -1554,6 +1580,7 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public void refreshDrawableState() {
++		drawableStateChanged();
+ 	}
+ 
+ 	public void setDescendantFocusability(int value) {}
+@@ -1865,7 +1892,7 @@ public class View implements Drawable.Callback {
+ 			on_layout_change_listeners.remove(listener);
+ 	}
+ 
+-	public boolean isSelected() { return false; }
++	public boolean isSelected() { return selected; }
+ 
+ 	public void sendAccessibilityEvent(int eventType) {}
+ 
+@@ -1876,9 +1903,16 @@ public class View implements Drawable.Callback {
+ 		this.minWidth = minWidth;
+ 	}
+ 
+-	public void setActivated(boolean activated) {}
++	public void setActivated(boolean activated) {
++		if (this.activated != activated) {
++			this.activated = activated;
++			invalidate();
++			refreshDrawableState();
++			dispatchSetActivated(activated);
++		}
++	}
+ 
+-	public boolean isActivated() { return false; }
++	public boolean isActivated() { return activated; }
+ 
+ 	public int getVisibility() { return visibility; }
+ 
+@@ -1895,15 +1929,33 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public final int[] getDrawableState() {
+-		int[] state = new int[3];
+-		state[0] = R.attr.state_enabled;
+-		if (pressed) {
+-			state[1] = R.attr.state_pressed;
+-		}
+-		if (atl_dpad_focused) {
+-			state[2] = R.attr.state_focused;
++		try {
++			return onCreateDrawableState(0);
++		} catch (RuntimeException e) {
++			// an app override that runs before its own fields are set (Kotlin lateinit): use the view's own state
++			if (!drawable_state_warned) {
++				drawable_state_warned = true;
++				Slog.w(TAG, "onCreateDrawableState of " + this + " failed: " + e);
++			}
++			return baseDrawableState();
+ 		}
+-		return state;
++	}
++
++	private int[] baseDrawableState() {
++		int[] tmp = new int[6];
++		int n = 0;
++		if (atl_enabled)
++			tmp[n++] = R.attr.state_enabled;
++		if (atl_dpad_focused)
++			tmp[n++] = R.attr.state_focused;
++		if (pressed)
++			tmp[n++] = R.attr.state_pressed;
++		if (selected)
++			tmp[n++] = R.attr.state_selected;
++		if (activated)
++			tmp[n++] = R.attr.state_activated;
++		tmp[n++] = R.attr.state_window_focused;
++		return java.util.Arrays.copyOf(tmp, n);
+ 	}
+ 
+ 	public float getRotation() { return 0.f; }
+@@ -2534,8 +2586,7 @@ public class View implements Drawable.Callback {
+ 		if (atl_dpad_focused == focused)
+ 			return;
+ 		atl_dpad_focused = focused;
+-		if (background != null && background.isStateful())
+-			background.setState(getDrawableState());
++		refreshDrawableState();
+ 		if (!focused || (android.atl.DpadFocus.OUTLINE && !atlCustomKeys()))
+ 			nativeSetDpadOutline(widget, focused);
+ 		invalidate();
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 611481f..9a9d087 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -269,6 +269,18 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 	 * @return a positive integer representing the number of children in
+ 	 *         the group
+ 	 */
++	@Override
++	protected void dispatchSetSelected(boolean selected) {
++		for (int i = 0; i < getChildCount(); i++)
++			getChildAt(i).setSelected(selected);
++	}
++
++	@Override
++	protected void dispatchSetActivated(boolean activated) {
++		for (int i = 0; i < getChildCount(); i++)
++			getChildAt(i).setActivated(activated);
++	}
++
+ 	public int getChildCount() {
+ 		return children.size();
+ 	}
+diff --git a/src/api-impl/android/view/accessibility/CaptioningManager.java b/src/api-impl/android/view/accessibility/CaptioningManager.java
+index e37719f..94e4636 100644
+--- a/src/api-impl/android/view/accessibility/CaptioningManager.java
++++ b/src/api-impl/android/view/accessibility/CaptioningManager.java
+@@ -1,5 +1,7 @@
+ package android.view.accessibility;
+ 
++import android.graphics.Color;
++import android.graphics.Typeface;
+ import java.util.Locale;
+ 
+ public class CaptioningManager {
+@@ -12,7 +14,66 @@ public class CaptioningManager {
+ 		return 1.0f;
+ 	}
+ 
+-	public static final class CaptionStyle {}
++	public Locale getLocale() {
++		return null;
++	}
++
++	public CaptionStyle getUserStyle() {
++		return CaptionStyle.DEFAULT;
++	}
++
++	public static final class CaptionStyle {
++		private static final int COLOR_NONE_OPAQUE = 0x000000FF;
++		private static final int COLOR_UNSPECIFIED = 0x00FFFFFF;
++
++		public static final int EDGE_TYPE_UNSPECIFIED = -1;
++		public static final int EDGE_TYPE_NONE = 0;
++		public static final int EDGE_TYPE_OUTLINE = 1;
++		public static final int EDGE_TYPE_DROP_SHADOW = 2;
++		public static final int EDGE_TYPE_RAISED = 3;
++		public static final int EDGE_TYPE_DEPRESSED = 4;
++
++		/* AOSP's default caption style: white text on black, no edge, no window */
++		public static final CaptionStyle DEFAULT = new CaptionStyle(Color.WHITE, Color.BLACK, EDGE_TYPE_NONE, Color.BLACK, COLOR_NONE_OPAQUE);
++
++		public final int foregroundColor;
++		public final int backgroundColor;
++		public final int edgeType;
++		public final int edgeColor;
++		public final int windowColor;
++
++		private CaptionStyle(int foregroundColor, int backgroundColor, int edgeType, int edgeColor, int windowColor) {
++			this.foregroundColor = foregroundColor;
++			this.backgroundColor = backgroundColor;
++			this.edgeType = edgeType;
++			this.edgeColor = edgeColor;
++			this.windowColor = windowColor;
++		}
++
++		public boolean hasBackgroundColor() {
++			return backgroundColor != COLOR_UNSPECIFIED;
++		}
++
++		public boolean hasForegroundColor() {
++			return foregroundColor != COLOR_UNSPECIFIED;
++		}
++
++		public boolean hasEdgeType() {
++			return edgeType != EDGE_TYPE_UNSPECIFIED;
++		}
++
++		public boolean hasEdgeColor() {
++			return edgeColor != COLOR_UNSPECIFIED;
++		}
++
++		public boolean hasWindowColor() {
++			return windowColor != COLOR_UNSPECIFIED;
++		}
++
++		public Typeface getTypeface() {
++			return null;
++		}
++	}
+ 
+ 	public static abstract class CaptioningChangeListener {
+ 		public void onEnabledChanged(boolean enabled) {}
+@@ -24,4 +85,6 @@ public class CaptioningManager {
+ 	}
+ 
+ 	public void addCaptioningChangeListener(CaptioningChangeListener listener) {}
++
++	public void removeCaptioningChangeListener(CaptioningChangeListener listener) {}
+ }
+diff --git a/src/api-impl/android/widget/ImageView.java b/src/api-impl/android/widget/ImageView.java
+index a9ce79f..bbe39ac 100644
+--- a/src/api-impl/android/widget/ImageView.java
++++ b/src/api-impl/android/widget/ImageView.java
+@@ -119,6 +119,13 @@ public class ImageView extends View {
+ 		native_setDrawable(widget, drawable != null ? drawable.paintable : 0);
+ 	}
+ 
++	@Override
++	protected void drawableStateChanged() {
++		super.drawableStateChanged();
++		if (drawable != null && drawable.isStateful() && drawable.setState(getDrawableState()))
++			invalidate();
++	}
++
+ 	public void setImageMatrix(Matrix matrix) {}
+ 
+ 	public void setImageBitmap(Bitmap bitmap) {
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index a9a1369..b76e0e2 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -147,6 +147,13 @@ public class TextView extends View {
+ 	public void setTextColor(int color) {
+ 		native_setTextColor(color);
+ 	}
++	@Override
++	protected void drawableStateChanged() {
++		super.drawableStateChanged();
++		if (colors != null && colors.isStateful())
++			native_setTextColor(colors.getColorForState(getDrawableState(), colors.getDefaultColor()));
++	}
++
+ 	public void setTextColor(ColorStateList colors) {
+ 		if (colors != null) {
+ 			this.colors = colors;
+-- 
+2.50.1
+

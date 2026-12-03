@@ -1,0 +1,372 @@
+From f47857fff4c5871472e69d90f9afa4b707c372c3 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 14:54:37 +0530
+Subject: [PATCH] close the video hole when a SurfaceView goes away; deliver surfaceDestroyed
+
+Back out of playback left the video on screen under a see-through library: the hole (and the helper Starfish stream) lived only as long as the codec, and nothing closed it when the SurfaceView went away.
+
+(a) A SurfaceViewWidget unrealize now closes every live hardware-decode session bound to it (NDK AMediaCodec in src/libandroid/media.c, Java MediaCodec in android_media_MediaCodec.c, same pattern): the helper gets CLOSE, blocked dequeues wake, the hole flag clears. A dispose backstop clears a hole left open on a finalized widget, and the area idle only re-punches a mapped widget, so a stale update cannot re-open the hole. The Java dequeue/queue refuse a closed session, like the NDK ones.
+
+(b) SurfaceView now delivers surfaceDestroyed (GTK unrealize -> idle -> Java callback, mirroring surfaceCreated) and SurfaceHolder.removeCallback works again, so players that tear their decoder down on surfaceDestroyed do so. Stop/flush/delete log ATL_HWDEC_NDK lines, so a decoder that stops between flush and delete can be told apart from one that never flushed.
+
+General: no app names, no package checks. The twin cannot open an NDK codec session (atlvdec hangs in SDL_Init there), so end-to-end hole-punch proof is TV-only; surfaceDestroyed delivery in logs is twin-checkable.
+---
+ src/api-impl-jni/handle_cache.c               |  1 +
+ src/api-impl-jni/handle_cache.h               |  1 +
+ .../media/android_media_MediaCodec.c          | 81 ++++++++++++++++-
+ .../widgets/android_view_SurfaceView.c        | 44 +++++++++
+ .../widgets/android_view_SurfaceView.h        | 10 +++
+ src/api-impl/android/view/SurfaceView.java    | 21 ++++-
+ src/libandroid/media.c                        | 89 ++++++++++++++++++-
+ 7 files changed, 242 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl-jni/handle_cache.c b/src/api-impl-jni/handle_cache.c
+index 75ec4b03..18d6f430 100644
+--- a/src/api-impl-jni/handle_cache.c
++++ b/src/api-impl-jni/handle_cache.c
+@@ -55,2 +55,3 @@ void set_up_handle_cache(JNIEnv *env)
+ 	handle_cache.surface_view.surfaceChanged = _METHOD(handle_cache.surface_view.class, "surfaceChanged", "(III)V");
++	handle_cache.surface_view.surfaceDestroyed = _METHOD(handle_cache.surface_view.class, "surfaceDestroyed", "()V");
+ 
+diff --git a/src/api-impl-jni/handle_cache.h b/src/api-impl-jni/handle_cache.h
+index cdf05e85..3584b7a9 100644
+--- a/src/api-impl-jni/handle_cache.h
++++ b/src/api-impl-jni/handle_cache.h
+@@ -57,2 +57,3 @@ struct handle_cache {
+ 		jmethodID surfaceChanged;
++		jmethodID surfaceDestroyed;
+ 	} surface_view;
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index bde095ff..b9bda303 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -123,4 +123,22 @@ struct hwdec {
+ 
++/* live Java MediaCodec hardware-decode sessions, so a
++ * SurfaceView going away can close the sessions bound to it
++ * (atl_hwdec_close_for_widget, below; the NDK path has the same function in
++ * src/libandroid/media.c). The list holds no reference; entries are removed
++ * in hwdec_unref on the last reference. */
++static GMutex hwdec_live_lock;
++static GList *hwdec_live; /* struct hwdec * */
++
+ static void hwdec_unref(struct hwdec *hw)
+ {
++	/* remove from the live list only on the last reference: unref also runs
++	 * for every area/close idle callback, and a session that left the list
++	 * early could never be closed by the detach path. The refs==1 test is
++	 * under the list lock, so it is exact against a concurrent walker (a
++	 * walker takes a reference under the same lock first). All unrefs run on
++	 * the main thread today; the lock keeps it exact if that ever changes. */
++	g_mutex_lock(&hwdec_live_lock);
++	if (g_atomic_int_get(&hw->refs) == 1)
++		hwdec_live = g_list_remove(hwdec_live, hw);
++	g_mutex_unlock(&hwdec_live_lock);
+ 	if (!g_atomic_int_dec_and_test(&hw->refs))
+@@ -185,3 +203,6 @@ static gboolean hwdec_area_idle(gpointer p)
+ 		GtkWidget *w = GTK_WIDGET(hw->widget);
+-		if (!hw->widget->hole_punch) {
++		/* only punch the hole while the SurfaceView is actually mapped: a
++		 * stale area update after the view went away must not re-open a hole
++		 * the detach path just closed (vlc-fix-b1) */
++		if (!hw->widget->hole_punch && gtk_widget_get_mapped(w)) {
+ 			hw->widget->hole_punch = TRUE;
+@@ -222,2 +243,53 @@ static gboolean hwdec_close_idle(gpointer p)
+ 
++/* live Java MediaCodec hardware-decode sessions, so a
++ * SurfaceView going away can close the sessions bound to it. Same contract
++ * as the NDK path's atl_ndk_hwdec_close_for_widget in src/libandroid/media.c
++ * (list holds no reference; entries are removed in hwdec_unref on the
++ * last reference; a walker takes a reference on each match under the
++ * lock). Called on the main thread from the SurfaceView widget's unrealize
++ * path. The helper gets CLOSE (its Starfish stream unloads, so the video
++ * plane is muted) and the hole closes, so a caller that never releases its
++ * codec still stops decoding. The codec context is left alone: a later
++ * native_release finds the session already closed (fd -1, CLOSE already
++ * sent) and drops the codec's reference as usual. Idempotent. */
++void atl_hwdec_close_for_widget(SurfaceViewWidget *widget)
++{
++	GList *targets = NULL;
++	if (!widget)
++		return;
++	g_mutex_lock(&hwdec_live_lock);
++	for (GList *l = hwdec_live; l; l = l->next) {
++		struct hwdec *hw = l->data;
++		if (hw->widget == widget) {
++			g_atomic_int_inc(&hw->refs);
++			targets = g_list_prepend(targets, hw);
++		}
++	}
++	g_mutex_unlock(&hwdec_live_lock);
++	for (GList *l = targets; l; l = l->next) {
++		struct hwdec *hw = l->data;
++		hw_send(hw, AVD_CLOSE, NULL, 0, NULL, 0, 0);
++		pthread_mutex_lock(&hw->lock);
++		if (!hw->closed) {
++			hw->closed = TRUE;
++			if (hw->fd >= 0) {
++				close(hw->fd);
++				hw->fd = -1;
++			}
++			fprintf(stderr, "ATL_HWDEC: SurfaceView detached, session closed (hole off)\n");
++		}
++		pthread_mutex_unlock(&hw->lock);
++		if (hw->widget == widget) {
++			if (hw->widget->hole_punch) {
++				hw->widget->hole_punch = FALSE;
++				gtk_widget_queue_draw(GTK_WIDGET(hw->widget));
++			}
++			g_object_unref(hw->widget);
++			hw->widget = NULL;
++		}
++		hwdec_unref(hw);
++	}
++	g_list_free(targets);
++}
++
+ static void hwdec_check_area(struct hwdec *hw)
+@@ -357,2 +429,5 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 	hw->refs = 1;
++	g_mutex_lock(&hwdec_live_lock);
++	hwdec_live = g_list_prepend(hwdec_live, hw);
++	g_mutex_unlock(&hwdec_live_lock);
+ 	pthread_mutex_init(&hw->lock, NULL);
+@@ -380,2 +455,4 @@ static int hwdec_queue(JNIEnv *env, struct hwdec *hw, jobject buffer, jlong pts)
+ {
++	if (hw->closed)
++		return 1; /* detached: no decoder left to feed, like a full queue */
+ 	if (!buffer) {
+@@ -444,2 +521,4 @@ static jint hwdec_dequeue(JNIEnv *env, struct hwdec *hw, jobject buffer, jobject
+ 	int64_t token, tok_pts = 0;
++	if (hw->closed)
++		return -1; /* INFO_TRY_AGAIN_LATER: the SurfaceView went away */
+ 	hwdec_check_area(hw);
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index 51e6dbb7..dd801f36 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -87,2 +87,13 @@ static void surface_view_widget_dispose(GObject *object)
+ 	}
++	/* last-chance visual close. If the widget is finalized
++	 * with the video hole still open (its SurfaceView went away without the
++	 * codec ever being deleted, so no CLOSE ever reached the helper), the hole
++	 * flag must not survive on the disposed widget: the next snapshot would
++	 * punch the hole again over whatever the app draws next. No queue_draw:
++	 * the widget is being torn down and the window repaints anyway. The
++	 * session itself is closed by the unrealize path, which runs first. */
++	if (surface_view_widget->hole_punch) {
++		surface_view_widget->hole_punch = FALSE;
++		fprintf(stderr, "ATL_HWDEC: SurfaceView disposed with video hole still open, closing it\n");
++	}
+ 	G_OBJECT_CLASS(surface_view_widget_parent_class)->dispose(object);
+@@ -175,2 +186,3 @@ struct jni_callback_data {
+ 	jclass this_class;
++	GtkWidget *widget; /* the dummy SurfaceViewWidget, for the unrealize path (vlc-fix-b1) */
+ 	gint resize_width;
+@@ -215,2 +227,32 @@ static void on_realize(GtkWidget *self, struct jni_callback_data *d)
+ 
++static gboolean on_unrealize_delayed(struct jni_callback_data *d)
++{
++	/* AOSP delivers SurfaceHolder.Callback.surfaceDestroyed
++	 * when the view's surface goes away (detach / window destroy); ATL never
++	 * did, so a player that tears its decoder down on surfaceDestroyed kept
++	 * decoding into a hole that was never closed (Back out of playback left
++	 * the video on screen under a see-through library). Close the hardware
++	 * sessions bound to this SurfaceView first (hole off, helper CLOSE), then
++	 * deliver surfaceDestroyed so the app can run its own teardown. Deferred
++	 * to idle like surfaceCreated, so no app code runs while GTK is
++	 * mid-unrealize. */
++	if (d->widget && SURFACE_VIEW_IS_WIDGET(d->widget)) {
++		SurfaceViewWidget *w = SURFACE_VIEW_WIDGET(d->widget);
++		atl_ndk_hwdec_close_for_widget(w);
++		atl_hwdec_close_for_widget(w);
++	}
++	JNIEnv *env;
++	(*d->jvm)->GetEnv(d->jvm, (void **)&env, JNI_VERSION_1_6);
++
++	// NOTE: we want to call the private method of android.view.SurfaceView, not the related method with this name in the API
++	(*env)->CallVoidMethod(env, d->this, handle_cache.surface_view.surfaceDestroyed);
++
++	return G_SOURCE_REMOVE;
++}
++
++static void on_unrealize(GtkWidget *self, struct jni_callback_data *d)
++{
++	g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, G_SOURCE_FUNC(on_unrealize_delayed), d, NULL);
++}
++
+ JNIEXPORT jlong JNICALL Java_android_view_SurfaceView_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+@@ -234,2 +276,3 @@ JNIEXPORT jlong JNICALL Java_android_view_SurfaceView_native_1constructor(JNIEnv
+ 	callback_data->this_class = _REF((*env)->FindClass(env, "android/view/SurfaceView"));
++	callback_data->widget = dummy;
+ 
+@@ -237,2 +280,3 @@ JNIEXPORT jlong JNICALL Java_android_view_SurfaceView_native_1constructor(JNIEnv
+ 	g_signal_connect(dummy, "realize", G_CALLBACK(on_realize), callback_data);
++	g_signal_connect(dummy, "unrealize", G_CALLBACK(on_unrealize), callback_data);
+ 
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.h b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+index aa02e6f9..8c10d8c3 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.h
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+@@ -18 +18,11 @@ struct _SurfaceViewWidgetClass {
+ void surface_view_widget_set_texture(SurfaceViewWidget *surface_view_widget, GdkTexture *texture, gboolean needs_flip);
++
++/* close every live hardware-decode session bound to a
++ * SurfaceView that is going away (helper gets CLOSE, video hole closes), so a
++ * caller that never deletes/releases its codec still stops decoding. The NDK
++ * one lives in src/libandroid/media.c (libandroid.so); the Java one in
++ * src/api-impl-jni/media/android_media_MediaCodec.c (same library as the
++ * widget). Both are no-ops when no session is bound to the widget, and both
++ * are idempotent. Called on the main thread when the widget unrealizes. */
++void atl_ndk_hwdec_close_for_widget(SurfaceViewWidget *surface_view_widget);
++void atl_hwdec_close_for_widget(SurfaceViewWidget *surface_view_widget);
+diff --git a/src/api-impl/android/view/SurfaceView.java b/src/api-impl/android/view/SurfaceView.java
+index 2a7b7ec0..9b41bc5d 100644
+--- a/src/api-impl/android/view/SurfaceView.java
++++ b/src/api-impl/android/view/SurfaceView.java
+@@ -43,2 +43,13 @@ public class SurfaceView extends View {
+ 
++	/* AOSP calls this when the view's surface is destroyed
++	 * (detach / window destroy). ATL never delivered it, so players that tear
++	 * their decoder down on surfaceDestroyed kept decoding into a hole that
++	 * was never closed. Delivered from the GTK unrealize path
++	 * (android_view_SurfaceView.c), mirroring surfaceCreated. */
++	private void surfaceDestroyed() {
++		for (SurfaceHolder.Callback c : mCallbacks) {
++			c.surfaceDestroyed(mSurfaceHolder);
++		}
++	}
++
+ 	@Override
+@@ -75,5 +86,9 @@ public class SurfaceView extends View {
+ 		public void removeCallback(Callback callback) {
+-			/*		synchronized (mCallbacks) {
+-					mCallbacks.remove(callback);
+-					}*/
++			/* was a stub (commented out), so a player could
++			 * never unregister its surface callback; restore the AOSP
++			 * behaviour, so surfaceDestroyed is not delivered to a callback
++			 * the app already dropped. */
++			synchronized (mCallbacks) {
++				mCallbacks.remove(callback);
++			}
+ 		}
+diff --git a/src/libandroid/media.c b/src/libandroid/media.c
+index a37e138a..c6423840 100644
+--- a/src/libandroid/media.c
++++ b/src/libandroid/media.c
+@@ -530,4 +530,24 @@ struct ndk_hwdec {
+ 
++/* live NDK hardware-decode sessions, so a SurfaceView going
++ * away can close the sessions bound to it (atl_ndk_hwdec_close_for_widget).
++ * Entries are added in ndk_hwdec_open and removed in ndk_hwdec_unref on the
++ * last reference; the list itself holds no reference. A walker takes a
++ * reference on each match under the lock, so the session cannot be freed
++ * under it; unref removes the entry before dec_and_test, so a session being
++ * freed is never handed to a new walker. */
++static GMutex ndk_hwdec_live_lock;
++static GList *ndk_hwdec_live; /* struct ndk_hwdec * */
++
+ static void ndk_hwdec_unref(struct ndk_hwdec *hw)
+ {
++	/* remove from the live list only on the last reference: unref also runs
++	 * for every area/close idle callback, and a session that left the list
++	 * early could never be closed by the detach path. The refs==1 test is
++	 * under the list lock, so it is exact against a concurrent walker (a
++	 * walker takes a reference under the same lock first). All unrefs run on
++	 * the main thread today; the lock keeps it exact if that ever changes. */
++	g_mutex_lock(&ndk_hwdec_live_lock);
++	if (g_atomic_int_get(&hw->refs) == 1)
++		ndk_hwdec_live = g_list_remove(ndk_hwdec_live, hw);
++	g_mutex_unlock(&ndk_hwdec_live_lock);
+ 	if (!g_atomic_int_dec_and_test(&hw->refs))
+@@ -599,3 +619,6 @@ static gboolean ndk_hwdec_area_idle(gpointer p)
+ 		GtkWidget *w = GTK_WIDGET(hw->widget);
+-		if (!hw->widget->hole_punch) {
++		/* only punch the hole while the SurfaceView is actually mapped: a
++		 * stale area update after the view went away must not re-open a hole
++		 * the detach path just closed (vlc-fix-b1) */
++		if (!hw->widget->hole_punch && gtk_widget_get_mapped(w)) {
+ 			hw->widget->hole_punch = TRUE;
+@@ -638,2 +661,57 @@ static gboolean ndk_hwdec_close_idle(gpointer p)
+ 
++/* close every live NDK session bound to a SurfaceView that
++ * is going away, and close its video hole. Called on the main thread from the
++ * SurfaceView widget's unrealize path (android_view_SurfaceView.c); the Java
++ * MediaCodec path has the same function in android_media_MediaCodec.c.
++ * The helper gets CLOSE (its Starfish stream unloads, so the video plane is
++ * muted) and blocked dequeues wake with closed set, so a caller that never
++ * deletes its codec still stops decoding. The codec object itself is left
++ * alone: a later AMediaCodec_delete runs ndk_hwdec_shutdown, which finds the
++ * session already closed (fd -1, CLOSE already sent) and drops the codec's
++ * reference as usual. Idempotent: a second call finds closed set and drops
++ * nothing. The session's widget reference is dropped here so the
++ * disposed widget can finalize; hw->widget is main-thread-affine (open sets
++ * it before the session is shared, every other mutation is a main-thread idle
++ * callback), so no lock is needed for the widget half. */
++void atl_ndk_hwdec_close_for_widget(SurfaceViewWidget *widget)
++{
++	GList *targets = NULL;
++	if (!widget)
++		return;
++	g_mutex_lock(&ndk_hwdec_live_lock);
++	for (GList *l = ndk_hwdec_live; l; l = l->next) {
++		struct ndk_hwdec *hw = l->data;
++		if (hw->widget == widget) {
++			g_atomic_int_inc(&hw->refs);
++			targets = g_list_prepend(targets, hw);
++		}
++	}
++	g_mutex_unlock(&ndk_hwdec_live_lock);
++	for (GList *l = targets; l; l = l->next) {
++		struct ndk_hwdec *hw = l->data;
++		g_mutex_lock(&hw->lock);
++		if (!hw->closed) {
++			hw->closed = TRUE;
++			ndk_hw_send_locked(hw, NDK_AVD_CLOSE, NULL, 0, NULL, 0, 0);
++			if (hw->fd >= 0) {
++				close(hw->fd);
++				hw->fd = -1;
++			}
++			fprintf(stderr, "ATL_HWDEC_NDK: SurfaceView detached, session closed (hole off)\n");
++		}
++		g_cond_broadcast(&hw->cond);
++		g_mutex_unlock(&hw->lock);
++		if (hw->widget == widget) {
++			if (hw->widget->hole_punch) {
++				hw->widget->hole_punch = FALSE;
++				gtk_widget_queue_draw(GTK_WIDGET(hw->widget));
++			}
++			g_object_unref(hw->widget);
++			hw->widget = NULL;
++		}
++		ndk_hwdec_unref(hw);
++	}
++	g_list_free(targets);
++}
++
+ static void ndk_hwdec_check_area(struct ndk_hwdec *hw)
+@@ -813,2 +891,5 @@ static int ndk_hwdec_open(struct AMediaCodec *c, SurfaceViewWidget *widget)
+ 	hw->refs = 1;
++	g_mutex_lock(&ndk_hwdec_live_lock);
++	ndk_hwdec_live = g_list_prepend(ndk_hwdec_live, hw);
++	g_mutex_unlock(&ndk_hwdec_live_lock);
+ 	g_mutex_init(&hw->lock);
+@@ -1113,2 +1194,6 @@ media_status_t AMediaCodec_delete(AMediaCodec *c)
+ 		return AMEDIA_ERROR_INVALID_OBJECT;
++	/* stop/flush/delete were silent, so a decoder that
++	 * stops between flush and delete (VLC after Back: one FLUSH, no CLOSE)
++	 * could not be told apart from one that never flushed at all */
++	fprintf(stderr, "ATL_HWDEC_NDK: delete(%s)\n", c->name ? c->name : "?");
+ 	ndk_hwdec_shutdown(c);
+@@ -1242,2 +1327,3 @@ media_status_t AMediaCodec_stop(AMediaCodec *c)
+ 		return AMEDIA_ERROR_INVALID_OBJECT;
++	fprintf(stderr, "ATL_HWDEC_NDK: stop(%s)\n", c->name ? c->name : "?");
+ 	if (c->state != 2)
+@@ -1269,2 +1355,3 @@ media_status_t AMediaCodec_flush(AMediaCodec *c)
+ 		return AMEDIA_ERROR_INVALID_OBJECT;
++	fprintf(stderr, "ATL_HWDEC_NDK: flush(%s)\n", c->name ? c->name : "?");
+ 	hw = c->hw;
+-- 
+2.43.0
+

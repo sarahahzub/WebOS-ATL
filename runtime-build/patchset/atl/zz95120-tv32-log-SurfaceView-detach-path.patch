@@ -1,0 +1,98 @@
+From 033e34fc333d8b8ed09f5c1cb8e88e05b12e180a Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 16:22:16 +0530
+Subject: [PATCH] log the SurfaceView detach path so the twin can observe it
+
+Iteration 1 closes the video hole and delivers surfaceDestroyed
+on unrealize, but the twin could not observe either: the close functions
+only log when a live hardware session exists, which the twin never has.
+Log the firing itself (unrealize, unrealize idle, surfaceDestroyed
+delivery + throw) and log every close call, including the no-live-session
+case, with session + widget pointers so the verifier can correlate them.
+Always on, one line per event, same ATL_HWDEC(_NDK): style. No behaviour
+change except clearing a pending JNI exception if surfaceDestroyed throws.
+---
+ .../media/android_media_MediaCodec.c             |  9 +++++++--
+ .../widgets/android_view_SurfaceView.c           | 16 ++++++++++++++--
+ src/libandroid/media.c                           |  9 +++++++--
+ 3 files changed, 28 insertions(+), 6 deletions(-)
+
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index b9bda303..dff4ba80 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -253,3 +253,6 @@ static gboolean hwdec_close_idle(gpointer p)
+  * native_release finds the session already closed (fd -1, CLOSE already
+- * sent) and drops the codec's reference as usual. Idempotent. */
++ * sent) and drops the codec's reference as usual. Idempotent. Logs every
++ * call: one line per session closed (session + widget pointers), and one line
++ * when no live session is bound, so the detach path is observable even where
++ * no hardware session can exist (twin). */
+ void atl_hwdec_close_for_widget(SurfaceViewWidget *widget)
+@@ -268,2 +271,4 @@ void atl_hwdec_close_for_widget(SurfaceViewWidget *widget)
+ 	g_mutex_unlock(&hwdec_live_lock);
++	if (!targets)
++		fprintf(stderr, "ATL_HWDEC: SurfaceView detached, no live session for widget %p\n", (void *)widget);
+ 	for (GList *l = targets; l; l = l->next) {
+@@ -278,3 +283,3 @@ void atl_hwdec_close_for_widget(SurfaceViewWidget *widget)
+ 			}
+-			fprintf(stderr, "ATL_HWDEC: SurfaceView detached, session closed (hole off)\n");
++			fprintf(stderr, "ATL_HWDEC: SurfaceView detached, session %p closed (hole off), widget %p\n", (void *)hw, (void *)widget);
+ 		}
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index dd801f36..32e754a6 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -96,3 +96,3 @@ static void surface_view_widget_dispose(GObject *object)
+ 		surface_view_widget->hole_punch = FALSE;
+-		fprintf(stderr, "ATL_HWDEC: SurfaceView disposed with video hole still open, closing it\n");
++		fprintf(stderr, "ATL_HWDEC: SurfaceView disposed with video hole still open, closing it (widget %p)\n", (void *)surface_view_widget);
+ 	}
+@@ -237,3 +237,5 @@ static gboolean on_unrealize_delayed(struct jni_callback_data *d)
+ 	 * to idle like surfaceCreated, so no app code runs while GTK is
+-	 * mid-unrealize. */
++	 * mid-unrealize. Each step logs (unrealize idle, session close, delivery)
++	 * so the path is observable on the twin, where no live session exists. */
++	fprintf(stderr, "ATL_HWDEC: SurfaceView unrealize idle, widget %p, closing sessions\n", (void *)d->widget);
+ 	if (d->widget && SURFACE_VIEW_IS_WIDGET(d->widget)) {
+@@ -248,2 +250,7 @@ static gboolean on_unrealize_delayed(struct jni_callback_data *d)
+ 	(*env)->CallVoidMethod(env, d->this, handle_cache.surface_view.surfaceDestroyed);
++	fprintf(stderr, "ATL_HWDEC: SurfaceView surfaceDestroyed delivered, widget %p\n", (void *)d->widget);
++	if ((*env)->ExceptionCheck(env)) {
++		fprintf(stderr, "ATL_HWDEC: SurfaceView surfaceDestroyed threw, widget %p\n", (void *)d->widget);
++		(*env)->ExceptionClear(env);
++	}
+ 
+@@ -254,2 +261,7 @@ static void on_unrealize(GtkWidget *self, struct jni_callback_data *d)
+ {
++	/* log the firing itself. The close functions
++	 * below only log when a live hardware session exists, which the twin
++	 * never has, so without this line the unrealize path is unobservable
++	 * there in either direction. One line per unrealize, always on. */
++	fprintf(stderr, "ATL_HWDEC: SurfaceView unrealize, widget %p\n", (void *)self);
+ 	g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, G_SOURCE_FUNC(on_unrealize_delayed), d, NULL);
+diff --git a/src/libandroid/media.c b/src/libandroid/media.c
+index c6423840..b6cc2fca 100644
+--- a/src/libandroid/media.c
++++ b/src/libandroid/media.c
+@@ -674,3 +674,6 @@ static gboolean ndk_hwdec_close_idle(gpointer p)
+  * it before the session is shared, every other mutation is a main-thread idle
+- * callback), so no lock is needed for the widget half. */
++ * callback), so no lock is needed for the widget half. Logs every call: one
++ * line per session closed (session + widget pointers), and one line when no
++ * live session is bound, so the detach path is observable even where no
++ * hardware session can exist (twin). */
+ void atl_ndk_hwdec_close_for_widget(SurfaceViewWidget *widget)
+@@ -689,2 +692,4 @@ void atl_ndk_hwdec_close_for_widget(SurfaceViewWidget *widget)
+ 	g_mutex_unlock(&ndk_hwdec_live_lock);
++	if (!targets)
++		fprintf(stderr, "ATL_HWDEC_NDK: SurfaceView detached, no live session for widget %p\n", (void *)widget);
+ 	for (GList *l = targets; l; l = l->next) {
+@@ -699,3 +704,3 @@ void atl_ndk_hwdec_close_for_widget(SurfaceViewWidget *widget)
+ 			}
+-			fprintf(stderr, "ATL_HWDEC_NDK: SurfaceView detached, session closed (hole off)\n");
++			fprintf(stderr, "ATL_HWDEC_NDK: SurfaceView detached, session %p closed (hole off), widget %p\n", (void *)hw, (void *)widget);
+ 		}
+-- 
+2.43.0
+

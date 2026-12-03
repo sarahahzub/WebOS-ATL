@@ -1,0 +1,529 @@
+From f280635c430a9c66d6df7ae0a05cf162092653b6 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 17:47:25 +0000
+Subject: [PATCH 3803/3805] working Loader/AsyncTaskLoader/CursorLoader/LoaderManager + Activity.getLoaderManager (Readify 207)
+
+---
+ src/api-impl/android/app/Activity.java        |   8 +
+ src/api-impl/android/app/LoaderManager.java   | 113 ++++++++++++
+ .../android/content/AsyncTaskLoader.java      |  68 +++++++
+ .../android/content/CursorLoader.java         | 114 ++++++++++++
+ src/api-impl/android/content/Loader.java      | 169 +++++++++++++++++-
+ 5 files changed, 469 insertions(+), 3 deletions(-)
+ create mode 100644 src/api-impl/android/app/LoaderManager.java
+ create mode 100644 src/api-impl/android/content/AsyncTaskLoader.java
+ create mode 100644 src/api-impl/android/content/CursorLoader.java
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 813adb3..55c3596 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -493,6 +493,14 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		return new FragmentManager(this);
+ 	}
+ 
++	private LoaderManager loaderManager;
++
++	public LoaderManager getLoaderManager() {
++		if (loaderManager == null)
++			loaderManager = new LoaderManager(this);
++		return loaderManager;
++	}
++
+ 	public LayoutInflater getLayoutInflater() {
+ 		return (LayoutInflater)getSystemService("layout_inflater");
+ 	}
+diff --git a/src/api-impl/android/app/LoaderManager.java b/src/api-impl/android/app/LoaderManager.java
+new file mode 100644
+index 0000000..56494bc
+--- /dev/null
++++ b/src/api-impl/android/app/LoaderManager.java
+@@ -0,0 +1,113 @@
++package android.app;
++
++import android.content.Context;
++import android.content.Loader;
++import android.os.Bundle;
++import android.util.SparseArray;
++import java.io.FileDescriptor;
++import java.io.PrintWriter;
++
++/**
++ * Working port of the framework LoaderManager. ATL had no implementation, so
++ * Activity.getLoaderManager() returned a StubGen null and apps that drive their
++ * data through loaders (e.g. Readify) crashed with an NPE.
++ */
++public class LoaderManager {
++
++	public interface LoaderCallbacks<D> {
++		Loader<D> onCreateLoader(int id, Bundle args);
++		void onLoadFinished(Loader<D> loader, D data);
++		void onLoaderReset(Loader<D> loader);
++	}
++
++	private final Context context;
++	private final SparseArray<LoaderInfo> loaders = new SparseArray<LoaderInfo>();
++
++	LoaderManager(Context context) {
++		this.context = context;
++	}
++
++	private class LoaderInfo implements Loader.OnLoadCompleteListener {
++		final int id;
++		Bundle args;
++		LoaderCallbacks callbacks;
++		Loader loader;
++
++		LoaderInfo(int id, Bundle args, LoaderCallbacks callbacks) {
++			this.id = id;
++			this.args = args;
++			this.callbacks = callbacks;
++		}
++
++		void start() {
++			loader = callbacks.onCreateLoader(id, args);
++			if (loader != null) {
++				loader.registerListener(id, this);
++				loader.startLoading();
++			}
++		}
++
++		@Override
++		public void onLoadComplete(Loader loader, Object data) {
++			callbacks.onLoadFinished(loader, data);
++		}
++
++		void destroy() {
++			if (loader != null) {
++				loader.unregisterListener(this);
++				loader.stopLoading();
++				loader.reset();
++			}
++			if (callbacks != null)
++				callbacks.onLoaderReset(loader);
++		}
++	}
++
++	public <D> Loader<D> initLoader(int id, Bundle args, LoaderCallbacks<D> callback) {
++		LoaderInfo info = loaders.get(id);
++		if (info == null) {
++			info = new LoaderInfo(id, args, callback);
++			loaders.put(id, info);
++			info.start();
++		} else {
++			info.callbacks = callback;
++		}
++		return info.loader;
++	}
++
++	public <D> Loader<D> restartLoader(int id, Bundle args, LoaderCallbacks<D> callback) {
++		LoaderInfo old = loaders.get(id);
++		if (old != null)
++			old.destroy();
++		LoaderInfo info = new LoaderInfo(id, args, callback);
++		loaders.put(id, info);
++		info.start();
++		return info.loader;
++	}
++
++	public void destroyLoader(int id) {
++		LoaderInfo info = loaders.get(id);
++		if (info != null) {
++			info.destroy();
++			loaders.delete(id);
++		}
++	}
++
++	public <D> Loader<D> getLoader(int id) {
++		LoaderInfo info = loaders.get(id);
++		return info != null ? info.loader : null;
++	}
++
++	public boolean hasRunningLoaders() {
++		for (int i = 0; i < loaders.size(); i++) {
++			Loader loader = loaders.valueAt(i).loader;
++			if (loader != null && loader.isStarted())
++				return true;
++		}
++		return false;
++	}
++
++	public void dump(String prefix, FileDescriptor fd, PrintWriter writer, String[] args) {}
++
++	public static void enableDebugLogging(boolean enabled) {}
++}
+diff --git a/src/api-impl/android/content/AsyncTaskLoader.java b/src/api-impl/android/content/AsyncTaskLoader.java
+new file mode 100644
+index 0000000..63e56f1
+--- /dev/null
++++ b/src/api-impl/android/content/AsyncTaskLoader.java
+@@ -0,0 +1,68 @@
++package android.content;
++
++import android.os.Handler;
++import android.os.Looper;
++
++/**
++ * A Loader that runs loadInBackground() on a worker thread and delivers the
++ * result back on the main thread. ATL stubbed forceLoad() to a no-op, so
++ * loaders built on it never produced data.
++ */
++public abstract class AsyncTaskLoader<D> extends Loader<D> {
++
++	private volatile boolean mCancelled = false;
++	private final Handler mHandler = new Handler(Looper.getMainLooper());
++
++	public AsyncTaskLoader(Context context) {
++		super(context);
++	}
++
++	public abstract D loadInBackground();
++
++	protected D onLoadInBackground() {
++		return loadInBackground();
++	}
++
++	@Override
++	protected void onForceLoad() {
++		mCancelled = false;
++		Thread worker = new Thread(new Runnable() {
++			@Override
++			public void run() {
++				final D data;
++				try {
++					data = onLoadInBackground();
++				} catch (Throwable t) {
++					return;
++				}
++				mHandler.post(new Runnable() {
++					@Override
++					public void run() {
++						if (mCancelled) {
++							onCanceled(data);
++						} else {
++							deliverResult(data);
++						}
++					}
++				});
++			}
++		}, "AsyncTaskLoader");
++		worker.start();
++	}
++
++	@Override
++	protected boolean onCancelLoad() {
++		mCancelled = true;
++		return true;
++	}
++
++	public void cancelLoadInBackground() {}
++
++	public boolean isLoadInBackgroundCanceled() {
++		return mCancelled;
++	}
++
++	public void onCanceled(D data) {}
++
++	public void setUpdateThrottle(long delayMS) {}
++}
+diff --git a/src/api-impl/android/content/CursorLoader.java b/src/api-impl/android/content/CursorLoader.java
+new file mode 100644
+index 0000000..d7da12f
+--- /dev/null
++++ b/src/api-impl/android/content/CursorLoader.java
+@@ -0,0 +1,114 @@
++package android.content;
++
++import android.database.Cursor;
++import android.net.Uri;
++import android.os.CancellationSignal;
++
++/**
++ * An AsyncTaskLoader that queries a ContentResolver and returns a Cursor.
++ */
++public class CursorLoader extends AsyncTaskLoader<Cursor> {
++
++	private Uri mUri;
++	private String[] mProjection;
++	private String mSelection;
++	private String[] mSelectionArgs;
++	private String mSortOrder;
++	private Cursor mCursor;
++	private CancellationSignal mCancellationSignal;
++
++	public CursorLoader(Context context) {
++		super(context);
++	}
++
++	public CursorLoader(Context context, Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
++		super(context);
++		mUri = uri;
++		mProjection = projection;
++		mSelection = selection;
++		mSelectionArgs = selectionArgs;
++		mSortOrder = sortOrder;
++	}
++
++	@Override
++	public Cursor loadInBackground() {
++		synchronized (this) {
++			mCancellationSignal = new CancellationSignal();
++		}
++		try {
++			Cursor cursor = getContext().getContentResolver().query(mUri, mProjection, mSelection, mSelectionArgs, mSortOrder, mCancellationSignal);
++			if (cursor != null) {
++				/* ensure the window is filled */
++				cursor.getCount();
++			}
++			return cursor;
++		} finally {
++			synchronized (this) {
++				mCancellationSignal = null;
++			}
++		}
++	}
++
++	@Override
++	public void cancelLoadInBackground() {
++		super.cancelLoadInBackground();
++		synchronized (this) {
++			if (mCancellationSignal != null)
++				mCancellationSignal.cancel();
++		}
++	}
++
++	@Override
++	public void deliverResult(Cursor cursor) {
++		if (isReset()) {
++			if (cursor != null && !cursor.isClosed())
++				cursor.close();
++			return;
++		}
++		Cursor oldCursor = mCursor;
++		mCursor = cursor;
++		if (isStarted())
++			super.deliverResult(cursor);
++		if (oldCursor != null && oldCursor != cursor && !oldCursor.isClosed())
++			oldCursor.close();
++	}
++
++	@Override
++	protected void onStartLoading() {
++		if (mCursor != null)
++			deliverResult(mCursor);
++		if (takeContentChanged() || mCursor == null)
++			forceLoad();
++	}
++
++	@Override
++	protected void onStopLoading() {
++		cancelLoad();
++	}
++
++	@Override
++	public void onCanceled(Cursor cursor) {
++		if (cursor != null && !cursor.isClosed())
++			cursor.close();
++	}
++
++	@Override
++	protected void onReset() {
++		super.onReset();
++		onStopLoading();
++		if (mCursor != null && !mCursor.isClosed())
++			mCursor.close();
++		mCursor = null;
++	}
++
++	public Uri getUri() { return mUri; }
++	public void setUri(Uri uri) { mUri = uri; }
++	public String[] getProjection() { return mProjection; }
++	public void setProjection(String[] projection) { mProjection = projection; }
++	public String getSelection() { return mSelection; }
++	public void setSelection(String selection) { mSelection = selection; }
++	public String[] getSelectionArgs() { return mSelectionArgs; }
++	public void setSelectionArgs(String[] selectionArgs) { mSelectionArgs = selectionArgs; }
++	public String getSortOrder() { return mSortOrder; }
++	public void setSortOrder(String sortOrder) { mSortOrder = sortOrder; }
++}
+diff --git a/src/api-impl/android/content/Loader.java b/src/api-impl/android/content/Loader.java
+index 48f4fb8..0d563ce 100644
+--- a/src/api-impl/android/content/Loader.java
++++ b/src/api-impl/android/content/Loader.java
+@@ -1,7 +1,170 @@
+ package android.content;
+ 
+-public class Loader<T> {
+-	interface OnLoadCompleteListener<D> {
+-		void onLoadComplete(Loader<D> completedLoader, D data);
++import java.io.FileDescriptor;
++import java.io.PrintWriter;
++
++/**
++ * Minimal but working port of the framework Loader. ATL only had the empty
++ * OnLoadCompleteListener interface, so getLoaderManager()/initLoader() apps
++ * (e.g. the Readify RSS reader) got a null manager and crashed.
++ */
++public class Loader<D> {
++
++	int mId;
++	OnLoadCompleteListener<D> mListener;
++	OnLoadCanceledListener<D> mOnLoadCanceledListener;
++	Context mContext;
++	boolean mStarted = false;
++	boolean mAbandoned = false;
++	boolean mReset = true;
++	boolean mContentChanged = false;
++	boolean mProcessingChange = false;
++
++	public interface OnLoadCompleteListener<D> {
++		void onLoadComplete(Loader<D> loader, D data);
++	}
++
++	public interface OnLoadCanceledListener<D> {
++		void onLoadCanceled(Loader<D> loader);
++	}
++
++	public Loader(Context context) {
++		mContext = context != null ? context.getApplicationContext() : null;
++	}
++
++	public void deliverResult(D data) {
++		if (mListener != null)
++			mListener.onLoadComplete(this, data);
++	}
++
++	public void deliverCancellation() {
++		if (mOnLoadCanceledListener != null)
++			mOnLoadCanceledListener.onLoadCanceled(this);
++	}
++
++	public Context getContext() {
++		return mContext;
++	}
++
++	public int getId() {
++		return mId;
+ 	}
++
++	public void registerListener(int id, OnLoadCompleteListener<D> listener) {
++		if (mListener != null)
++			throw new IllegalStateException("There is already a listener registered");
++		mListener = listener;
++		mId = id;
++	}
++
++	public void unregisterListener(OnLoadCompleteListener<D> listener) {
++		if (mListener == null)
++			throw new IllegalStateException("No listener register");
++		if (mListener != listener)
++			throw new IllegalArgumentException("Attempting to unregister the wrong listener");
++		mListener = null;
++	}
++
++	public void registerOnLoadCanceledListener(OnLoadCanceledListener<D> listener) {
++		if (mOnLoadCanceledListener != null)
++			throw new IllegalStateException("There is already a listener registered");
++		mOnLoadCanceledListener = listener;
++	}
++
++	public void unregisterOnLoadCanceledListener(OnLoadCanceledListener<D> listener) {
++		if (mOnLoadCanceledListener == null)
++			throw new IllegalStateException("No listener register");
++		if (mOnLoadCanceledListener != listener)
++			throw new IllegalArgumentException("Attempting to unregister the wrong listener");
++		mOnLoadCanceledListener = null;
++	}
++
++	public boolean isStarted() {
++		return mStarted;
++	}
++
++	public boolean isAbandoned() {
++		return mAbandoned;
++	}
++
++	public boolean isReset() {
++		return mReset;
++	}
++
++	public final void startLoading() {
++		mStarted = true;
++		mReset = false;
++		mAbandoned = false;
++		onStartLoading();
++	}
++
++	protected void onStartLoading() {}
++
++	public boolean cancelLoad() {
++		return onCancelLoad();
++	}
++
++	protected boolean onCancelLoad() {
++		return false;
++	}
++
++	public void forceLoad() {
++		onForceLoad();
++	}
++
++	protected void onForceLoad() {}
++
++	public void stopLoading() {
++		mStarted = false;
++		onStopLoading();
++	}
++
++	protected void onStopLoading() {}
++
++	public void abandon() {
++		mAbandoned = true;
++		onAbandon();
++	}
++
++	protected void onAbandon() {}
++
++	public void reset() {
++		onReset();
++		mReset = true;
++		mStarted = false;
++		mAbandoned = false;
++		mContentChanged = false;
++		mProcessingChange = false;
++	}
++
++	protected void onReset() {}
++
++	public boolean takeContentChanged() {
++		boolean res = mContentChanged;
++		mContentChanged = false;
++		mProcessingChange |= res;
++		return res;
++	}
++
++	public void commitContentChanged() {
++		mProcessingChange = false;
++	}
++
++	public void rollbackContentChanged() {
++		if (mProcessingChange)
++			mContentChanged = true;
++	}
++
++	public void onContentChanged() {
++		if (mStarted)
++			forceLoad();
++		else
++			mContentChanged = true;
++	}
++
++	public String dataToString(D data) {
++		return String.valueOf(data);
++	}
++
++	public void dump(String prefix, FileDescriptor fd, PrintWriter writer, String[] args) {}
+ }
+-- 
+2.50.1
+

@@ -1,0 +1,173 @@
+From d5193fbdc3bc4b507ad726cb97f347f464e1cc53 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 11:26:33 +0000
+Subject: [PATCH] main loop watchdog samples a main thread spinning in user mode
+
+Diagnostic: 7 apps (Compose/Kotlin) never get a window; the watchdog reports the main thread blocked with syscall 'running' and ART cannot suspend it (Runnable), so the spinning code is native without a suspend check. When a block lasts 8/16/30 s and the thread is in user mode, a SIGRTMIN+11 handler on the main thread copies pc/lr/sp and the stack top; the watchdog prints the maps entry and dladdr symbol of pc, lr and of every stack word pointing into an executable mapping. Blocked syscalls are never interrupted.
+---
+ src/api-impl-jni/android_os_MessageQueue.c | 134 +++++++++++++++++++++
+ 1 file changed, 134 insertions(+)
+
+diff --git a/src/api-impl-jni/android_os_MessageQueue.c b/src/api-impl-jni/android_os_MessageQueue.c
+index 22551e0..3df6623 100644
+--- a/src/api-impl-jni/android_os_MessageQueue.c
++++ b/src/api-impl-jni/android_os_MessageQueue.c
+@@ -1,3 +1,6 @@
++// dladdr in the main loop watchdog sampler
++#define _GNU_SOURCE
++
+ #include "defines.h"
+ #include "util.h"
+ 
+@@ -58,10 +61,129 @@ static void wd_read_proc(const char *name, char *buf, size_t len)
+ 	buf[strcspn(buf, "\n")] = 0;
+ }
+ 
++#ifdef __arm__
++/* a main thread that stays blocked (Runnable, user mode, GC cannot suspend it) gets sampled: a signal
++ * handler on the main thread copies pc/lr/sp and the top of its stack, the watchdog thread prints the
++ * /proc/self/maps entry (and dladdr symbol) of pc, lr and of every stack word that points into an executable
++ * mapping. Diagnostic only. */
++#include <dlfcn.h>
++#include <signal.h>
++#include <sys/syscall.h>
++#include <ucontext.h>
++#define WD_STACK_WORDS 2048
++static volatile int wd_sample_done;
++static uintptr_t wd_pc, wd_lr, wd_sp, wd_stack_end;
++static uintptr_t wd_stack[WD_STACK_WORDS];
++static int wd_stack_n;
++
++static void wd_sample_handler(int sig, siginfo_t *info, void *uc_)
++{
++	ucontext_t *uc = uc_;
++	wd_pc = uc->uc_mcontext.arm_pc;
++	wd_lr = uc->uc_mcontext.arm_lr;
++	wd_sp = uc->uc_mcontext.arm_sp;
++	int n = 0;
++	if (wd_stack_end > wd_sp) {
++		n = (wd_stack_end - wd_sp) / sizeof(uintptr_t);
++		if (n > WD_STACK_WORDS)
++			n = WD_STACK_WORDS;
++		memcpy(wd_stack, (void *)wd_sp, n * sizeof(uintptr_t));
++	}
++	wd_stack_n = n;
++	__atomic_store_n(&wd_sample_done, 1, __ATOMIC_RELEASE);
++}
++
++struct wd_map { uintptr_t start, end, off; char perm[5]; char path[96]; };
++static struct wd_map wd_maps[1024];
++static int wd_nmaps;
++
++static void wd_load_maps(void)
++{
++	FILE *f = fopen("/proc/self/maps", "r");
++	char line[512];
++	wd_nmaps = 0;
++	wd_stack_end = 0;
++	if (!f)
++		return;
++	while (fgets(line, sizeof(line), f) && wd_nmaps < 1024) {
++		struct wd_map *m = &wd_maps[wd_nmaps];
++		unsigned long s, e, o;
++		char perm[8], path[400] = "";
++		if (sscanf(line, "%lx-%lx %7s %lx %*s %*s %399[^\n]", &s, &e, perm, &o, path) < 4)
++			continue;
++		m->start = s; m->end = e; m->off = o;
++		snprintf(m->perm, sizeof(m->perm), "%s", perm);
++		const char *p = strrchr(path, '/');
++		snprintf(m->path, sizeof(m->path), "%s", p ? p + 1 : (path[0] ? path : "[anon]"));
++		if (strstr(path, "[stack]"))
++			wd_stack_end = e;
++		wd_nmaps++;
++	}
++	fclose(f);
++}
++
++static const struct wd_map *wd_find(uintptr_t a)
++{
++	for (int i = 0; i < wd_nmaps; i++)
++		if (a >= wd_maps[i].start && a < wd_maps[i].end)
++			return &wd_maps[i];
++	return NULL;
++}
++
++static void wd_print_addr(const char *what, uintptr_t a)
++{
++	const struct wd_map *m = wd_find(a);
++	Dl_info di = {0};
++	const char *sym = (dladdr((void *)a, &di) && di.dli_sname) ? di.dli_sname : "?";
++	uintptr_t symoff = di.dli_saddr ? a - (uintptr_t)di.dli_saddr : 0;
++	if (m)
++		fprintf(stderr, "main loop watchdog sample:   %s 0x%08lx %s +0x%lx (%s) %s+0x%lx\n", what, (unsigned long)a, m->path,
++		        (unsigned long)(a - m->start + m->off), m->perm, sym, (unsigned long)symoff);
++	else
++		fprintf(stderr, "main loop watchdog sample:   %s 0x%08lx (unmapped)\n", what, (unsigned long)a);
++}
++
++static void wd_sample_main_thread(int k)
++{
++	static int installed;
++	if (!installed) {
++		struct sigaction sa = {0};
++		sa.sa_sigaction = wd_sample_handler;
++		sa.sa_flags = SA_SIGINFO | SA_RESTART;
++		sigemptyset(&sa.sa_mask);
++		sigaction(SIGRTMIN + 11, &sa, NULL);
++		installed = 1;
++	}
++	wd_load_maps();
++	__atomic_store_n(&wd_sample_done, 0, __ATOMIC_RELEASE);
++	syscall(SYS_tgkill, getpid(), getpid(), SIGRTMIN + 11);
++	for (int i = 0; i < 100 && !__atomic_load_n(&wd_sample_done, __ATOMIC_ACQUIRE); i++)
++		g_usleep(10000);
++	if (!wd_sample_done) {
++		fprintf(stderr, "main loop watchdog sample %d: main thread did not take the signal\n", k);
++		return;
++	}
++	fprintf(stderr, "main loop watchdog sample %d of the main thread:\n", k);
++	wd_print_addr("pc", wd_pc);
++	wd_print_addr("lr", wd_lr);
++	int shown = 0;
++	for (int i = 0; i < wd_stack_n && shown < 48; i++) {
++		const struct wd_map *m = wd_find(wd_stack[i]);
++		if (m && m->perm[2] == 'x') {
++			char what[16];
++			snprintf(what, sizeof(what), "sp+%d", i * 4);
++			wd_print_addr(what, wd_stack[i]);
++			shown++;
++		}
++	}
++}
++#endif
++
+ static gpointer wd_thread(gpointer data)
+ {
+ 	int lines = 0, state = 0; /* 0 ok, 1 blocked, 2 starved */
+ 	gint64 since = 0;
++	int samples = 0;
+ 	while (lines < 24) {
+ 		g_usleep(1000000);
+ 		gint64 now = g_get_monotonic_time();
+@@ -69,6 +191,18 @@ static gpointer wd_thread(gpointer data)
+ 		gint64 idle = __atomic_load_n(&wd_idle_us, __ATOMIC_RELAXED);
+ 		gint64 java = __atomic_load_n(&wd_java_enter_us, __ATOMIC_RELAXED);
+ 		int new_state = now - def > 3000000 ? 1 : now - idle > 3000000 ? 2 : 0;
++#ifdef __arm__
++		/* samples at 8, 16 and 30 s of one block */
++		if (state == 1 && new_state == 1 && samples < 3 && now - def > (gint64[]){8000000, 16000000, 30000000}[samples]) {
++			char sc[160];
++			wd_read_proc("syscall", sc, sizeof(sc));
++			if (!strncmp(sc, "running", 7)) /* only a thread spinning in user mode: never interrupt a blocked syscall */
++				wd_sample_main_thread(++samples);
++			continue;
++		}
++		if (new_state != 1)
++			samples = samples ? 3 : 0; /* one sampled block per process */
++#endif
+ 		if (new_state == state)
+ 			continue;
+ 		char syscall[160], wchan[64];
+-- 
+2.50.1
+

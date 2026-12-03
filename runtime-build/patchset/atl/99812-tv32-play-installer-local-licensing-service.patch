@@ -1,0 +1,146 @@
+From dd44932f1de5ff33dcd187261f757e2a42105195 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 8 Nov 2026 22:13:09 +0530
+Subject: [PATCH] Google Play as the installer, in-process Play licensing services (pairip licensecheck, Play LVL)
+
+Apps wrapped with the Play pairip licensecheck (55 apps of the 1043-app test fail only on it: Something went wrong. Check that Google Play is enabled) read the installer, then bind com.android.vending ILicensingService (newer builds also IBackgroundLicensingService). getInstallSourceInfo and getInstallerPackageName now name com.android.vending, so from SDK 30 the local installer check passes and the client sends only report auto-verified license (code 3), which an in-process stub acknowledges on either service. The signed checkLicenseV2 (code 2) is declined as before. No signature is forged. atld runs apps with pairip at SDK_INT 30. Details: zips webosATL/gms-licensecheck.
+---
+ src/api-impl/android/app/ContextImpl.java     | 40 +++++++++++++++++++
+ .../android/content/pm/InstallSourceInfo.java | 36 +++++++++++++++++
+ .../android/content/pm/PackageManager.java    |  8 +++-
+ src/api-impl/meson.build                      |  1 +
+ 4 files changed, 84 insertions(+), 1 deletion(-)
+ create mode 100644 src/api-impl/android/content/pm/InstallSourceInfo.java
+
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index 7fa2e6f2..075158d6 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -286,6 +286,13 @@ public final class ContextImpl extends Context {
+ 
+ 	@Override
+ 	public boolean bindService(Intent intent, ServiceConnection serviceConnection, int flags) {
++		// Google Play licensing (com.android.vending ILicensingService), bound by pairip licensecheck and the
++		// Play LVL. No Play Store on the TV: an in-process stub (AtlLicensingService) answers instead.
++		if (LICENSING_SERVICE.equals(intent.getAction()) || BACKGROUND_LICENSING_SERVICE.equals(intent.getAction())) {
++			serviceConnection.onServiceConnected(new ComponentName("com.android.vending", intent.getAction()),
++			                                     new AtlLicensingService(intent.getAction()));
++			return true;
++		}
+ 		// Two way Messenger interface for GCM. Request and response are send over Messenger.
+ 		// Wrap it on top of the old intent interface for compatibility with our gcm_service
+ 		if ("com.google.android.c2dm.intent.REGISTER".equals(intent.getAction())) {
+@@ -519,4 +526,37 @@ public final class ContextImpl extends Context {
+ 	public ATLLoadedApp get_atl_loaded_app() {
+ 		return atl_loaded_app;
+ 	}
++
++	private static final String LICENSING_SERVICE = "com.android.vending.licensing.ILicensingService";
++	/* newer pairip builds send the report (code 3) to this one once the local check has passed */
++	private static final String BACKGROUND_LICENSING_SERVICE = "com.android.vending.licensing.IBackgroundLicensingService";
++
++	/* stand-in for the Play ILicensingService. With getInstallSourceInfo reporting Play, the pairip local check
++	 * passes and the client only sends "report auto-verified license" (code 3): acknowledged here, the app goes on.
++	 * The signed checkLicenseV2 (code 2) needs the Google key: declined, as before (no change for apps that send it). */
++	private static final class AtlLicensingService extends Binder {
++		private final String descriptor;
++
++		AtlLicensingService(String descriptor) {
++			this.descriptor = descriptor;
++			attachInterface(null, descriptor);
++		}
++
++		@Override
++		public String getInterfaceDescriptor() {
++			return descriptor;
++		}
++
++		@Override
++		protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
++			if (code == INTERFACE_TRANSACTION || code == PING_TRANSACTION || code == DUMP_TRANSACTION)
++				return super.onTransact(code, data, reply, flags);
++			if (code == 3) {
++				if (reply != null)
++					reply.writeNoException();
++				return true;
++			}
++			return false;
++		}
++	}
+ }
+diff --git a/src/api-impl/android/content/pm/InstallSourceInfo.java b/src/api-impl/android/content/pm/InstallSourceInfo.java
+new file mode 100644
+index 00000000..c712f5a9
+--- /dev/null
++++ b/src/api-impl/android/content/pm/InstallSourceInfo.java
+@@ -0,0 +1,36 @@
++package android.content.pm;
++
++/*
++ * webOS ATL has no Play Store, but apps that check where they were installed from (Play licensing, the pairip
++ * "licensecheck" anti-tamper layer) refuse to run unless the installer is Google Play. ATL presents every app as
++ * installed from "com.android.vending" (PackageManager.getInstallSourceInfo / getInstallerPackageName), so
++ * pairip's local installer check passes without a signed Play response (see the gms-licensecheck patch note).
++ * Only the fields apps actually read are carried.
++ */
++public class InstallSourceInfo {
++	private final String installingPackageName;
++
++	public InstallSourceInfo(String installingPackageName) {
++		this.installingPackageName = installingPackageName;
++	}
++
++	public String getInstallingPackageName() {
++		return installingPackageName;
++	}
++
++	public String getInitiatingPackageName() {
++		return installingPackageName;
++	}
++
++	public String getOriginatingPackageName() {
++		return null;
++	}
++
++	public android.content.pm.SigningInfo getInitiatingPackageSigningInfo() {
++		return null;
++	}
++
++	public int getPackageSource() {
++		return 0;
++	}
++}
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index a121ad31..ba3b0d28 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -3314,7 +3314,13 @@ public class PackageManager {
+ 	 * @param packageName The name of the package to query
+ 	 */
+ 	public String getInstallerPackageName(String packageName) {
+-		return "com.example.installer";
++		/* every app looks installed from Google Play. Apps that gate on the installer (Play licensing, the
++		 * pairip licensecheck) refuse to start otherwise (webosATL/gms-licensecheck). */
++		return "com.android.vending";
++	}
++
++	public InstallSourceInfo getInstallSourceInfo(String packageName) {
++		return new InstallSourceInfo("com.android.vending");
+ 	}
+ 
+ 	/**
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index bd0c0048..b44dc600 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -153,6 +153,7 @@ srcs = [
+ 	'android/content/pm/ConfigurationInfo.java',
+ 	'android/content/pm/FeatureGroupInfo.java',
+ 	'android/content/pm/FeatureInfo.java',
++	'android/content/pm/InstallSourceInfo.java',
+ 	'android/content/pm/InstrumentationInfo.java',
+ 	'android/content/pm/LabeledIntent.java',
+ 	'android/content/pm/LauncherApps.java',
+-- 
+2.43.0
+

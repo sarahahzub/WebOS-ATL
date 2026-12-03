@@ -1,0 +1,143 @@
+From 379829f9a6ce04b3b271d852bf0418899803030e Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 09:19:23 +0530
+Subject: [PATCH] AlertDialog.getListView() + route native item clicks through it (SendFilesToTV DirChooser)
+
+Builder.setItems/setAdapter/setSingleChoiceItems only fed the native GTK
+list; getListView() did not exist (ATLSTUB -> null), so apps that drive the
+list through getListView() (SendFilesToTV DirChooser:
+setOnItemClickListener for directory navigation) NPE'd at startup.
+
+Adds a Java-only ListView (like messageView/titleView) returned by
+getListView() (and findViewById(android.R.id.list)), keeps the app's adapter
+on it for setAdapter, and routes native item clicks through a dispatcher:
+an app-set OnItemClickListener wins and the dialog does not dismiss (AOSP
+semantics); otherwise the builder's listener runs and a plain-items list
+dismisses afterwards.
+---
+ src/api-impl/android/app/AlertDialog.java | 69 +++++++++++++++++++----
+ 1 file changed, 57 insertions(+), 12 deletions(-)
+
+diff --git a/src/api-impl/android/app/AlertDialog.java b/src/api-impl/android/app/AlertDialog.java
+index c2d8762d..78dc79b1 100644
+--- a/src/api-impl/android/app/AlertDialog.java
++++ b/src/api-impl/android/app/AlertDialog.java
+@@ -72,6 +72,16 @@ public class AlertDialog extends Dialog implements DialogInterface {
+ 	private CharSequence title;
+ 	private android.widget.TextView titleView;
+ 
++	/* the dialog's list. Builder.setItems/setAdapter/
++	 * setSingleChoiceItems only fed the native GTK list; getListView() did not exist (ATLSTUB
++	 * -> null), so apps that drive the list through getListView() (DirChooser: setOnItemClick-
++	 * Listener for directory navigation) NPE'd. The Java ListView is Java-only (like messageView
++	 * /titleView): the visible list stays the GTK one, but native item clicks are routed through
++	 * here, so an app-set OnItemClickListener wins over the builder's listener and the dialog
++	 * does not dismiss. */
++	private android.widget.ListView listView;
++	private android.widget.ListAdapter listAdapter;
++
+ 	@Override
+ 	public View findViewById(int id) {
+ 		View v = super.findViewById(id);
+@@ -101,6 +111,8 @@ public class AlertDialog extends Dialog implements DialogInterface {
+ 			return getButton(DialogInterface.BUTTON_NEGATIVE);
+ 		if (id == android.R.id.button3)
+ 			return getButton(DialogInterface.BUTTON_NEUTRAL);
++		if (id == android.R.id.list)
++			return getListView();
+ 		return null;
+ 	}
+ 
+@@ -125,6 +137,16 @@ public class AlertDialog extends Dialog implements DialogInterface {
+ 		return buttons[-1 - whichButton];
+ 	}
+ 
++	public android.widget.ListView getListView() {
++		if (listView == null) {
++			listView = new android.widget.ListView(getContext());
++			listView.setVisibility(View.GONE);
++			if (listAdapter != null)
++				listView.setAdapter(listAdapter);
++		}
++		return listView;
++	}
++
+ 	public void setView(View view) {
+ 		// the view goes into the decor, and the decor into the content box after the list (title/message/buttons stay)
+ 		getWindow().setContentView(view);
+@@ -229,14 +251,17 @@ public class AlertDialog extends Dialog implements DialogInterface {
+ 
+ 		/* single choice: as on AOSP the click does not dismiss the dialog (the app's listener does) */
+ 		public AlertDialog.Builder setSingleChoiceItems(CharSequence[] items, int checkedItem, final DialogInterface.OnClickListener listener) {
+-			return setListItems(items, listener);
++			return setListItems(items, listener, false);
+ 		}
+ 
+ 		public AlertDialog.Builder setSingleChoiceItems(int itemsId, int checkedItem, final DialogInterface.OnClickListener listener) {
+-			return setListItems(dialog.getContext().getResources().getTextArray(itemsId), listener);
++			return setListItems(dialog.getContext().getResources().getTextArray(itemsId), listener, false);
+ 		}
+ 
+ 		public AlertDialog.Builder setAdapter(ListAdapter adapter, final DialogInterface.OnClickListener listener) {
++			/* keep the app's adapter: getListView().getAdapter() must return it (its getItem() returns
++			 * the app's objects, e.g. Files for a dir chooser), not the String adapter built for the GTK list */
++			dialog.listAdapter = adapter;
+ 			CharSequence[] items = new CharSequence[adapter.getCount()];
+ 			for (int i = 0; i < items.length; i++)
+ 				items[i] = String.valueOf(adapter.getItem(i));
+@@ -246,22 +271,42 @@ public class AlertDialog extends Dialog implements DialogInterface {
+ 		/* a plain item list dismisses the dialog after the click, as on AOSP (Readify: the welcome
+ 		 * dialog stayed over the topics page and took every key) */
+ 		public AlertDialog.Builder setItems(CharSequence[] items, final DialogInterface.OnClickListener listener) {
+-			return setListItems(items, new DialogInterface.OnClickListener() {
+-				@Override
+-				public void onClick(DialogInterface d, int which) {
+-					if (listener != null)
+-						listener.onClick(d, which);
+-					dialog.dismiss();
+-				}
+-			});
++			return setListItems(items, listener, true);
+ 		}
+ 
+-		private AlertDialog.Builder setListItems(CharSequence[] items, final DialogInterface.OnClickListener listener) {
++		/* native item clicks are routed through a dispatcher. If the app overrode
++		 * the click handling via getListView().setOnItemClickListener (DirChooser: directory navigation),
++		 * the override wins and the dialog does not dismiss (AOSP semantics); otherwise the builder's
++		 * listener runs and a plain-items list dismisses afterwards. */
++		private AlertDialog.Builder setListItems(CharSequence[] items, final DialogInterface.OnClickListener listener, final boolean dismissAfterClick) {
+ 			String[] stringItems = new String[items.length];
+ 			for (int i = 0; i < items.length; i++) {
+ 				stringItems[i] = String.valueOf(items[i]);
+ 			}
+-			dialog.nativeSetItems(dialog.nativePtr, stringItems, listener);
++			android.widget.ListAdapter adapter = dialog.listAdapter;
++			if (adapter == null && dialog.listView != null)
++				adapter = dialog.listView.getAdapter();
++			if (adapter == null)
++				adapter = new android.widget.ArrayAdapter<String>(dialog.getContext(), android.R.layout.simple_list_item_1, stringItems);
++			dialog.listAdapter = adapter;
++			if (dialog.listView != null)
++				dialog.listView.setAdapter(adapter);
++			final DialogInterface.OnClickListener builderListener = listener;
++			DialogInterface.OnClickListener dispatcher = new DialogInterface.OnClickListener() {
++				@Override
++				public void onClick(DialogInterface d, int which) {
++					android.widget.ListView lv = dialog.listView;
++					if (lv != null && lv.getOnItemClickListener() != null) {
++						lv.performItemClick(null, which, which);
++						return;
++					}
++					if (builderListener != null)
++						builderListener.onClick(d, which);
++					if (dismissAfterClick)
++						dialog.dismiss();
++				}
++			};
++			dialog.nativeSetItems(dialog.nativePtr, stringItems, dispatcher);
+ 			return this;
+ 		}
+ 
+-- 
+2.43.0
+

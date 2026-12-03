@@ -1,0 +1,84 @@
+diff --git a/src/api-impl/android/atl/ATLChimeraContentProvider.java b/src/api-impl/android/atl/ATLChimeraContentProvider.java
+index fdcaca22..b76ceb47 100644
+--- a/src/api-impl/android/atl/ATLChimeraContentProvider.java
++++ b/src/api-impl/android/atl/ATLChimeraContentProvider.java
+@@ -11,9 +11,19 @@ import android.os.ParcelFileDescriptor;
+ import android.util.Slog;
+ import java.io.FileNotFoundException;
+ 
+-/* GMS dynamic service resolution (ServiceBindIntentUtils / Dynamite) acquires a ContentProviderClient
+- * for content://com.google.android.gms.chimera and calls call("serviceIntentCall", <action>, ...)
++/* GMS dynamic service resolution (ServiceBindIntentUtils) acquires a ContentProviderClient
++ * for content://com.google.android.gms.chimera and calls call("serviceIntentCall", null, extras)
+  * expecting a Bundle holding the resolved service Intent under "serviceResponseIntentKey".
++ * THE ACTION IS IN THE EXTRAS, NOT IN arg: GMS builds extras = new Bundle() and puts the
++ * action under "serviceActionBundleKey", then calls client.call("serviceIntentCall", null, extras)
++ * (arg is null — verified by dex disassembly of 139's ServiceBindIntentUtils Ltbk;.a: the
++ * invoke-virtual registers decode as this=v5 (client), method=v4 ("serviceIntentCall"),
++ * arg=v2 (const/4 #0 = null), extras=v3 (the Bundle with serviceActionBundleKey)). 99694 read
++ * only arg, so it always saw null and silently returned the empty Bundle — routing never
++ * fired on 139 or 424 despite the provider being live (no ATLChimera log lines at all, and
++ * GMS still logged "Dynamic lookup for intent failed"). 99695 reads the action from
++ * extras.getString("serviceActionBundleKey") first and falls back to arg (older GMS versions
++ * pass the action as arg — fixer20 verified that against the 133 APK), so both are covered.
+  * ATL has no GMS, so there is no service to resolve. Before this provider existed,
+  * acquireContentProviderClient returned null and GMS threw RemoteException("Failed to acquire
+  * ContentProviderClient"), wedging app init (ThaiTV3 133: main thread stuck, GC churn, never paints;
+@@ -21,9 +31,8 @@ import java.io.FileNotFoundException;
+  * System.exit(0) after ~32s). Returning an empty, non-null Bundle lets GMS log "Dynamic lookup for
+  * intent failed" and fall back to its package-restricted intent instead of throwing. A null return
+  * would NPE in GMS Bundle.getParcelable("serviceResponseIntentKey"), so call() must never return
+- * null. Verified against the 133 APK: the chimera Uri is built in the GMS class static initializer
+- * (scheme "content", authority "com.google.android.gms.chimera") and the client calls
+- * call("serviceIntentCall", ...) then getParcelable("serviceResponseIntentKey").
++ * null. The chimera Uri is built in the GMS class static initializer (scheme "content", authority
++ * "com.google.android.gms.chimera").
+  *
+  * for actions the stub knows,
+  * serviceIntentCall now returns an EXPLICIT Intent to the stub service (ComponentName taken from
+@@ -36,13 +45,14 @@ public class ATLChimeraContentProvider extends ContentProvider {
+ 
+ 	private static final String TAG = "ATLChimera";
+ 	private static final String SERVICE_INTENT_CALL = "serviceIntentCall";
++	private static final String SERVICE_ACTION_BUNDLE_KEY = "serviceActionBundleKey";
+ 	private static final String SERVICE_RESPONSE_INTENT_KEY = "serviceResponseIntentKey";
+ 
+ 	@Override
+ 	public Bundle call(String method, String arg, Bundle extras) {
+ 		try {
+ 			if (SERVICE_INTENT_CALL.equals(method))
+-				return serviceIntentCall(arg);
++				return serviceIntentCall(arg, extras);
+ 			/* Unknown method (e.g. a Dynamite module-version query): empty Bundle
+ 			 * + a log line naming it, so testers can see what GMS asked for.
+ 			 * Never invent a reply for a method that has not been observed. */
+@@ -57,14 +67,28 @@ public class ATLChimeraContentProvider extends ContentProvider {
+ 	}
+ 
+ 	/* Route a Chimera serviceIntentCall to the stub service for the action.
++	 * The action comes in extras under "serviceActionBundleKey" (this GMS
++	 * version passes arg=null); fall back to arg for older GMS versions.
+ 	 * Known action -> Bundle with serviceResponseIntentKey = explicit Intent.
+ 	 * Unknown action -> empty non-null Bundle (fallback: GMS falls back
+ 	 * to its package-restricted intent, which fails fast at "no matching
+ 	 * service" until glue declares the service). */
+-	private Bundle serviceIntentCall(String action) {
++	private Bundle serviceIntentCall(String arg, Bundle extras) {
+ 		Bundle out = new Bundle();
++		String action = null;
++		if (extras != null) {
++			try {
++				action = extras.getString(SERVICE_ACTION_BUNDLE_KEY);
++			} catch (Throwable t) {
++				/* A malformed extras Bundle must not break the call. */
++			}
++		}
+ 		if (action == null)
++			action = arg;
++		if (action == null) {
++			Slog.i(TAG, "serviceIntentCall: no action (arg and serviceActionBundleKey both null), empty Bundle");
+ 			return out;
++		}
+ 		String[] route = ATLGStub.resolveGmsService(action);
+ 		if (route == null) {
+ 			Slog.i(TAG, "serviceIntentCall: no route for " + action + ", empty Bundle (99931 fallback)");

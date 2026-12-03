@@ -1,0 +1,241 @@
+From 0eab7956a444bc8696e63e7c9ae0fa875d30343d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniels=20=C5=A0atcs?= <dev@dshatz.com>
+Date: Sat, 31 Oct 2026 21:00:53 +0200
+Subject: [PATCH 12/23] api-impl: run sync adapters on requestSync
+
+This is roughly what aosp does. Automatic and periodic syncs are not
+supported and are stubbed.
+---
+ .../content/AbstractThreadedSyncAdapter.java  | 36 ++++++++++-
+ .../android/content/ContentResolver.java      | 59 ++++++++++++++++++-
+ src/api-impl/android/content/SyncResult.java  | 33 +++++++++++
+ src/api-impl/android/content/SyncStats.java   | 20 +++++++
+ src/api-impl/meson.build                      |  2 +
+ 5 files changed, 148 insertions(+), 2 deletions(-)
+ create mode 100644 src/api-impl/android/content/SyncResult.java
+ create mode 100644 src/api-impl/android/content/SyncStats.java
+
+diff --git a/src/api-impl/android/content/AbstractThreadedSyncAdapter.java b/src/api-impl/android/content/AbstractThreadedSyncAdapter.java
+index 11e78cdb..87d60079 100644
+--- a/src/api-impl/android/content/AbstractThreadedSyncAdapter.java
++++ b/src/api-impl/android/content/AbstractThreadedSyncAdapter.java
+@@ -1,4 +1,38 @@
+ package android.content;
+ 
+-public class AbstractThreadedSyncAdapter {
++import android.accounts.Account;
++import android.os.Binder;
++import android.os.Bundle;
++import android.os.IBinder;
++
++public abstract class AbstractThreadedSyncAdapter {
++	private final Context context;
++	private final SyncAdapterBinder binder = new SyncAdapterBinder();
++
++	public AbstractThreadedSyncAdapter(Context context, boolean autoInitialize) {
++		this(context, autoInitialize, false);
++	}
++
++	public AbstractThreadedSyncAdapter(Context context, boolean autoInitialize, boolean allowParallelSyncs) {
++		this.context = context;
++	}
++
++	public Context getContext() {
++		return context;
++	}
++
++	public final IBinder getSyncAdapterBinder() {
++		return binder;
++	}
++
++	public abstract void onPerformSync(Account account, Bundle extras, String authority, ContentProviderClient provider, SyncResult syncResult);
++
++	public void onSyncCanceled() {}
++
++	/* returned from the sync adapter service's onBind, so ContentResolver.requestSync can get to the adapter */
++	class SyncAdapterBinder extends Binder {
++		AbstractThreadedSyncAdapter getSyncAdapter() {
++			return AbstractThreadedSyncAdapter.this;
++		}
++	}
+ }
+diff --git a/src/api-impl/android/content/ContentResolver.java b/src/api-impl/android/content/ContentResolver.java
+index 962ac341..05b64c50 100644
+--- a/src/api-impl/android/content/ContentResolver.java
++++ b/src/api-impl/android/content/ContentResolver.java
+@@ -1,6 +1,7 @@
+ package android.content;
+ 
+ import android.accounts.Account;
++import android.atl.ATLLoadedApp;
+ import android.content.res.AssetFileDescriptor;
+ import android.database.ContentObserver;
+ import android.database.Cursor;
+@@ -8,7 +9,9 @@ import android.database.MatrixCursor;
+ import android.net.Uri;
+ import android.os.Bundle;
+ import android.os.CancellationSignal;
++import android.os.IBinder;
+ import android.os.ParcelFileDescriptor;
++import android.util.Log;
+ import java.io.File;
+ import java.io.FileNotFoundException;
+ import java.io.InputStream;
+@@ -33,6 +36,9 @@ public class ContentResolver {
+ 	}
+ 	public void notifyChange(Uri uri, ContentObserver observer) {
+ 	}
++	public void notifyChange(Uri uri, ContentObserver observer, boolean syncToNetwork) {
++		notifyChange(uri, observer);
++	}
+ 	public int getUserId() {
+ 		return 0;
+ 	}
+@@ -244,7 +250,37 @@ public class ContentResolver {
+ 		return acquireContentProviderClient(name);
+ 	}
+ 
+-	public static void requestSync(Account account, String authority, Bundle extras) {
++	public static void requestSync(final Account account, final String authority, final Bundle extras) {
++		// bind the app's sync adapter service and run the sync on a separate thread, like the SyncManager would
++		ATLLoadedApp app = ATLLoadedApp.getPrimaryApplication();
++		Intent intent = new Intent("android.content.SyncAdapter");
++		intent.setPackage(app.pkg.packageName);
++		ComponentName component = app.startOrBindService(intent, new ServiceConnection() {
++			@Override
++			public void onServiceConnected(ComponentName name, IBinder service) {
++				if (!(service instanceof AbstractThreadedSyncAdapter.SyncAdapterBinder)) {
++					Log.w("ContentResolver", "requestSync: sync adapter service returned " + service);
++					return;
++				}
++				final AbstractThreadedSyncAdapter adapter = ((AbstractThreadedSyncAdapter.SyncAdapterBinder)service).getSyncAdapter();
++				new Thread(new Runnable() {
++					@Override
++					public void run() {
++						ContentProvider provider = ContentProvider.atl_get_content_provider(authority);
++						SyncResult syncResult = new SyncResult();
++						try {
++							adapter.onPerformSync(account, extras != null ? extras : new Bundle(), authority,
++							                      provider != null ? new ContentProviderClient(provider) : null, syncResult);
++							Log.i("ContentResolver", "requestSync: sync for " + authority + " finished: " + syncResult);
++						} catch (Throwable t) {
++							Log.e("ContentResolver", "requestSync: sync for " + authority + " failed", t);
++						}
++					}
++				}, "SyncAdapterThread").start();
++			}
++		});
++		if (component == null)
++			Log.w("ContentResolver", "requestSync: no sync adapter service found in " + app.pkg.packageName);
+ 	}
+ 
+ 	public static void cancelSync(Account account, String authority) {
+@@ -253,6 +289,27 @@ public class ContentResolver {
+ 	public static void setMasterSyncAutomatically(boolean sync) {
+ 	}
+ 
++	public static boolean getMasterSyncAutomatically() {
++		return true;
++	}
++
++	public static int getIsSyncable(Account account, String authority) {
++		return 1;
++	}
++
++	public static boolean getSyncAutomatically(Account account, String authority) {
++		return false;
++	}
++
++	public static void setSyncAutomatically(Account account, String authority, boolean sync) {
++	}
++
++	public static void addPeriodicSync(Account account, String authority, Bundle extras, long pollFrequency) {
++	}
++
++	public static void setIsSyncable(Account account, String authority, int syncable) {
++	}
++
+ 	public static boolean isSyncActive(Account account, String authority) {
+ 		return false;
+ 	}
+diff --git a/src/api-impl/android/content/SyncResult.java b/src/api-impl/android/content/SyncResult.java
+new file mode 100644
+index 00000000..ad51921b
+--- /dev/null
++++ b/src/api-impl/android/content/SyncResult.java
+@@ -0,0 +1,33 @@
++package android.content;
++
++public final class SyncResult {
++	public final SyncStats stats = new SyncStats();
++	public boolean syncAlreadyInProgress;
++	public boolean tooManyDeletions;
++	public boolean tooManyRetries;
++	public boolean databaseError;
++	public boolean fullSyncRequested;
++	public boolean partialSyncUnavailable;
++	public boolean moreRecordsToGet;
++	public long delayUntil;
++
++	public boolean hasHardError() {
++		return stats.numParseExceptions > 0 || stats.numConflictDetectedExceptions > 0 || stats.numAuthExceptions > 0
++		    || tooManyDeletions || tooManyRetries || databaseError;
++	}
++
++	public boolean hasSoftError() {
++		return syncAlreadyInProgress || stats.numIoExceptions > 0;
++	}
++
++	public boolean hasError() {
++		return hasSoftError() || hasHardError();
++	}
++
++	@Override
++	public String toString() {
++		return "SyncResult{" + stats + ", tooManyDeletions=" + tooManyDeletions + ", tooManyRetries=" + tooManyRetries
++		     + ", databaseError=" + databaseError + ", fullSyncRequested=" + fullSyncRequested
++		     + ", moreRecordsToGet=" + moreRecordsToGet + ", delayUntil=" + delayUntil + "}";
++	}
++}
+diff --git a/src/api-impl/android/content/SyncStats.java b/src/api-impl/android/content/SyncStats.java
+new file mode 100644
+index 00000000..9a56806d
+--- /dev/null
++++ b/src/api-impl/android/content/SyncStats.java
+@@ -0,0 +1,20 @@
++package android.content;
++
++public class SyncStats {
++	public long numAuthExceptions;
++	public long numIoExceptions;
++	public long numParseExceptions;
++	public long numConflictDetectedExceptions;
++	public long numInserts;
++	public long numUpdates;
++	public long numDeletes;
++	public long numEntries;
++	public long numSkippedEntries;
++
++	@Override
++	public String toString() {
++		return "SyncStats{auth=" + numAuthExceptions + ", io=" + numIoExceptions + ", parse=" + numParseExceptions
++		     + ", conflict=" + numConflictDetectedExceptions + ", inserts=" + numInserts + ", updates=" + numUpdates
++		     + ", deletes=" + numDeletes + ", entries=" + numEntries + ", skipped=" + numSkippedEntries + "}";
++	}
++}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 3b6ad5fc..0037297c 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -158,6 +158,8 @@ srcs = [
+ 	'android/content/SearchRecentSuggestionsProvider.java',
+ 	'android/content/ServiceConnection.java',
+ 	'android/content/SharedPreferences.java',
++	'android/content/SyncResult.java',
++	'android/content/SyncStats.java',
+ 	'android/content/UriMatcher.java',
+ 	'android/content/pm/ActivityInfo.java',
+ 	'android/content/pm/ApplicationInfo.java',
+-- 
+2.43.0
+

@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 15 Nov 2026 14:00:00 +0530
+Subject: [PATCH] clamp rounded-rect corner radii to fit, like Skia
+
+Skia (SkRRect::setRectRadii) scales all corner radii down by the
+smallest factor that makes every edge fit. GSK does not clamp: an
+oversized radius makes gsk_path_builder_add_rounded_rect (and the
+rounded clip/border in GskCanvas) draw a degenerate bowtie/lens
+instead of a capsule. 664 DuckDuckGo's "Let's get started!" CTA is a
+pill button whose radius exceeds half its height: it renders as a
+gold lens with black wedges instead of a rounded rect, while the
+large welcome card (small radius) renders fine. Clamp both rounded
+rect funnels to AOSP behaviour.
+
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index 64ba00e..d580d7c 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -153,6 +153,23 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawRoundRect(JNIEnv *
+ {
+ 	GdkSnapshot *snapshot = (GdkSnapshot *)_PTR(snapshot_ptr);
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
++	/* Skia clamps rounded-rect radii to fit the rect (SkRRect::setRectRadii):
++	 * GSK does not, so a pill button whose radius exceeds half its height
++	 * draws a degenerate bowtie/lens instead of a capsule (664 DuckDuckGo
++	 * CTA). Scale the radii down to AOSP behaviour. */
++	if (rx < 0.0f)
++		rx = 0.0f;
++	if (ry < 0.0f)
++		ry = 0.0f;
++	{
++		float width = right - left, height = bottom - top, scale = 1.0f;
++		if (width > 0.0f && 2.0f * rx > width && width / (2.0f * rx) < scale)
++			scale = width / (2.0f * rx);
++		if (height > 0.0f && 2.0f * ry > height && height / (2.0f * ry) < scale)
++			scale = height / (2.0f * ry);
++		rx *= scale;
++		ry *= scale;
++	}
+ 	GdkRGBA gdk_color[4];
+ 	for (int i = 0; i < 4; i++) {
+ 		gdk_color[i].red = paint->color.red;
+diff --git a/src/api-impl-jni/graphics/android_graphics_Path.c b/src/api-impl-jni/graphics/android_graphics_Path.c
+index e79beb7..097fe9a 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Path.c
++++ b/src/api-impl-jni/graphics/android_graphics_Path.c
+@@ -203,9 +203,39 @@ JNIEXPORT void JNICALL Java_android_graphics_Path_native_1add_1rect(JNIEnv *env,
+ JNIEXPORT void JNICALL Java_android_graphics_Path_native_1add_1round_1rect(JNIEnv *env, jclass this, jlong builder_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom, jfloatArray radii_jobj)
+ {
+ 	jfloat *radii = (*env)->GetFloatArrayElements(env, radii_jobj, NULL);
++	/* Skia (SkRRect::setRectRadii) scales all corner radii down by the
++	 * smallest factor that makes every edge fit: top TL.rx+TR.rx and
++	 * bottom BR.rx+BL.rx against the width, left TL.ry+BL.ry and right
++	 * TR.ry+BR.ry against the height. GSK does not clamp, so an oversized
++	 * radius makes gsk_path_builder_add_rounded_rect draw a degenerate
++	 * bowtie/lens instead of a capsule (664 DuckDuckGo CTA: a pill button
++	 * whose radius exceeds half its height rendered as a gold lens with
++	 * black wedges, while the large card with a small radius was fine).
++	 * Clamp to AOSP behaviour here. */
++	float r[8];
++	float width = right - left, height = bottom - top, scale = 1.0f, sum;
++	for (int i = 0; i < 8; i++)
++		r[i] = radii[i] > 0.0f ? radii[i] : 0.0f;
++	if (width > 0.0f && height > 0.0f) {
++		sum = r[0] + r[2];
++		if (sum > width && width / sum < scale)
++			scale = width / sum;
++		sum = r[4] + r[6];
++		if (sum > width && width / sum < scale)
++			scale = width / sum;
++		sum = r[1] + r[7];
++		if (sum > height && height / sum < scale)
++			scale = height / sum;
++		sum = r[3] + r[5];
++		if (sum > height && height / sum < scale)
++			scale = height / sum;
++		if (scale < 1.0f)
++			for (int i = 0; i < 8; i++)
++				r[i] *= scale;
++	}
+ 	GskRoundedRect round_rect = {
+ 		.bounds = GRAPHENE_RECT_INIT(left, top, right - left, bottom - top),
+-		.corner = {{radii[0], radii[1]}, {radii[2], radii[3]}, {radii[4], radii[5]}, {radii[6], radii[7]}},
++		.corner = {{r[0], r[1]}, {r[2], r[3]}, {r[4], r[5]}, {r[6], r[7]}},
+ 	};
+ 	(*env)->ReleaseFloatArrayElements(env, radii_jobj, radii, 0);
+ 	gsk_path_builder_add_rounded_rect(_PTR(builder_ptr), &round_rect);

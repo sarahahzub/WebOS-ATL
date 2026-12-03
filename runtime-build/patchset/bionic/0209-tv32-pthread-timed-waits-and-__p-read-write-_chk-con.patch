@@ -1,0 +1,174 @@
+From 5c6bf8051c2f867675cb393080847ce50c4da1fb Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 09:08:39 +0000
+Subject: [PATCH 209/213] pthread timed waits and __p{read,write}_chk convert bionic's 32-bit time/off layouts
+
+Same _TIME_BITS=64 / _FILE_OFFSET_BITS=64 mismatch as the stat/sigset fix, in functions that take a struct timespec
+or an off_t by value from the app:
+
+- bionic's 32-bit struct timespec is {long tv_sec; long tv_nsec} (8 bytes); glibc's here is 16 bytes (int64 tv_sec).
+  bionic_sem_timedwait, pthread_cond_timedwait / _clockwait / _timedwait_relative_np / _monotonic(_np) passed the app
+  struct straight to glibc, which read tv_nsec as the high half of tv_sec: timed waits never expire or fail EINVAL.
+  Added timespec_from_bionic() and converted every path (the relative/monotonic helpers now add the converted value
+  to a glibc clock_gettime result and go through the glibc-timespec cond_timedwait).
+- bionic's 32-bit off_t is 32 bits; with _FILE_OFFSET_BITS=64 the off_t parameter of __pread_chk/__pwrite_chk took an
+  aligned 64-bit slot and shifted buf_size. Use a 32-bit bionic_off_t on the 32-bit build.
+
+Helps Flutter apps whose Dart VM / Skia worker threads use cond timed waits and FFmpeg/media readers that use the
+_chk pread/pwrite (the flutter-worker and plugin crashes in the 625 run: 109, 228, 297, 479, 540, 574 and the
+black-window set). Checked: gcc -fsyntax-only of both files (LP64 branch). Untested on apps.
+---
+ libc/libc-chk.c              | 12 ++++++--
+ pthread_wrapper/libpthread.c | 60 +++++++++++++++++++++++++++++-------
+ 2 files changed, 59 insertions(+), 13 deletions(-)
+
+diff --git a/libc/libc-chk.c b/libc/libc-chk.c
+index 20e9be0..7e75a96 100644
+--- a/libc/libc-chk.c
++++ b/libc/libc-chk.c
+@@ -262,7 +262,15 @@ char *bionic___strncpy_chk2(char *__restrict dst, const char *__restrict src,
+ 
+ /* _chk functions that NDK libraries of TV apps reference and that were missing
+  * (twin2: Dolphin __pwrite_chk, TizenTube __pwrite64_chk, Apple TV __memchr_chk). Checks removed, as above. */
+-ssize_t bionic___pread_chk(int fd, void *buf, size_t count, off_t offset, size_t buf_size)
++/* bionic's 32-bit off_t is 32 bits; this file is built with _FILE_OFFSET_BITS=64, where off_t would take an aligned
++ * register pair and shift buf_size. */
++#ifndef __LP64__
++typedef long bionic_off_t;
++#else
++typedef off_t bionic_off_t;
++#endif
++
++ssize_t bionic___pread_chk(int fd, void *buf, size_t count, bionic_off_t offset, size_t buf_size)
+ {
+ 	return pread(fd, buf, count, offset);
+ }
+@@ -272,7 +280,7 @@ ssize_t bionic___pread64_chk(int fd, void *buf, size_t count, off64_t offset, si
+ 	return pread64(fd, buf, count, offset);
+ }
+ 
+-ssize_t bionic___pwrite_chk(int fd, const void *buf, size_t count, off_t offset, size_t buf_size)
++ssize_t bionic___pwrite_chk(int fd, const void *buf, size_t count, bionic_off_t offset, size_t buf_size)
+ {
+ 	return pwrite(fd, buf, count, offset);
+ }
+diff --git a/pthread_wrapper/libpthread.c b/pthread_wrapper/libpthread.c
+index c69b179..6877946 100644
+--- a/pthread_wrapper/libpthread.c
++++ b/pthread_wrapper/libpthread.c
+@@ -242,11 +242,38 @@ int bionic_sem_trywait(bionic_sem_t *sem)
+ 	return sem_trywait(sem->glibc);
+ }
+ 
++/* bionic's 32-bit struct timespec is {long tv_sec; long tv_nsec;} (8 bytes). The 32-bit runtime is built with
++ * _TIME_BITS=64 (Debian trixie default), so glibc's is {int64 tv_sec; long tv_nsec; pad} (16 bytes): passed through,
++ * glibc read tv_nsec into the high word of tv_sec and the next stack word as tv_nsec (timed waits that never time out
++ * or fail with EINVAL). Convert app timespecs before they reach glibc. */
++#ifndef __LP64__
++struct bionic_timespec32 {
++	long tv_sec;
++	long tv_nsec;
++};
++
++static const struct timespec *timespec_from_bionic(const void *bionic_ts, struct timespec *ts)
++{
++	const struct bionic_timespec32 *b = bionic_ts;
++	if (!b)
++		return NULL;
++	ts->tv_sec = b->tv_sec;
++	ts->tv_nsec = b->tv_nsec;
++	return ts;
++}
++#else
++static const struct timespec *timespec_from_bionic(const void *bionic_ts, struct timespec *ts)
++{
++	return bionic_ts;
++}
++#endif
++
+ int bionic_sem_timedwait(bionic_sem_t *sem, const struct timespec *abs_timeout)
+ {
+ 	assert(sem && abs_timeout);
+ 	INIT_IF_NOT_MAPPED(sem, default_sem_init);
+-	return sem_timedwait(sem->glibc, abs_timeout);
++	struct timespec ts;
++	return sem_timedwait(sem->glibc, timespec_from_bionic(abs_timeout, &ts));
+ }
+ 
+ /* ---------------------------------------------------------------------------------------------- *
+@@ -602,10 +629,12 @@ bionic_pthread_cond_wait(bionic_cond_t *cond, bionic_mutex_t *mutex) {
+ 	return pthread_cond_wait(cond->glibc, mutex->glibc);
+ }
+ 
+-int bionic_pthread_cond_clockwait(bionic_cond_t *cond, bionic_mutex_t *mutex, clockid_t clock_id, const struct timespec *abs_timeout) {
++int bionic_pthread_cond_clockwait(bionic_cond_t *cond, bionic_mutex_t *mutex, clockid_t clock_id, const struct timespec *bionic_abs_timeout) {
+ 	assert(cond && mutex);
+ 	INIT_IF_NOT_MAPPED(cond, default_pthread_cond_init);
+ 	INIT_IF_NOT_MAPPED(mutex, default_pthread_mutex_init);
++	struct timespec ts;
++	const struct timespec *abs_timeout = timespec_from_bionic(bionic_abs_timeout, &ts);
+ #ifdef __GLIBC__
+ 	return pthread_cond_clockwait(cond->glibc, mutex->glibc, clock_id, abs_timeout);
+ #else /* musl */
+@@ -622,7 +651,8 @@ int bionic_pthread_cond_clockwait(bionic_cond_t *cond, bionic_mutex_t *mutex, cl
+ #endif
+ }
+ 
+-int bionic_pthread_cond_timedwait(bionic_cond_t *cond, bionic_mutex_t *mutex, const struct timespec *abs_timeout)
++/* abs_timeout is a glibc timespec */
++static int cond_timedwait(bionic_cond_t *cond, bionic_mutex_t *mutex, const struct timespec *abs_timeout)
+ {
+ 	assert(cond && mutex);
+ 	INIT_IF_NOT_MAPPED(cond, default_pthread_cond_init);
+@@ -630,32 +660,40 @@ int bionic_pthread_cond_timedwait(bionic_cond_t *cond, bionic_mutex_t *mutex, co
+ 	return pthread_cond_timedwait(cond->glibc, mutex->glibc, abs_timeout);
+ }
+ 
++int bionic_pthread_cond_timedwait(bionic_cond_t *cond, bionic_mutex_t *mutex, const struct timespec *abs_timeout)
++{
++	struct timespec ts;
++	return cond_timedwait(cond, mutex, timespec_from_bionic(abs_timeout, &ts));
++}
++
+ int bionic_pthread_cond_timedwait_relative_np(bionic_cond_t *cond, bionic_mutex_t *mutex, const struct timespec *reltime)
+ {
+ 	assert(cond && mutex && reltime);
+-	struct timespec tv;
++	struct timespec tv, rel;
++	timespec_from_bionic(reltime, &rel);
+ 	clock_gettime(CLOCK_REALTIME, &tv);
+-	tv.tv_sec += reltime->tv_sec;
+-	tv.tv_nsec += reltime->tv_nsec;
++	tv.tv_sec += rel.tv_sec;
++	tv.tv_nsec += rel.tv_nsec;
+ 	if (tv.tv_nsec >= 1000000000) {
+ 		++tv.tv_sec;
+ 		tv.tv_nsec -= 1000000000;
+ 	}
+-	return bionic_pthread_cond_timedwait(cond, mutex, &tv);
++	return cond_timedwait(cond, mutex, &tv);
+ }
+ 
+ int bionic_pthread_cond_timedwait_monotonic_np(bionic_cond_t *cond, bionic_mutex_t *mutex, const struct timespec *abstime)
+ {
+ 	assert(cond && mutex && abstime);
+-	struct timespec tv;
++	struct timespec tv, abs;
++	timespec_from_bionic(abstime, &abs);
+ 	clock_gettime(CLOCK_MONOTONIC, &tv);
+-	tv.tv_sec += abstime->tv_sec;
+-	tv.tv_nsec += abstime->tv_nsec;
++	tv.tv_sec += abs.tv_sec;
++	tv.tv_nsec += abs.tv_nsec;
+ 	if (tv.tv_nsec >= 1000000000) {
+ 		++tv.tv_sec;
+ 		tv.tv_nsec -= 1000000000;
+ 	}
+-	return bionic_pthread_cond_timedwait(cond, mutex, &tv);
++	return cond_timedwait(cond, mutex, &tv);
+ }
+ 
+ int bionic_pthread_cond_timedwait_monotonic(bionic_cond_t *cond, bionic_mutex_t *mutex, const struct timespec *abstime)
+-- 
+2.50.1
+

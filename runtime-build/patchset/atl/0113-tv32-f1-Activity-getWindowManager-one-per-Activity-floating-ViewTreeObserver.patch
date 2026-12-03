@@ -1,0 +1,295 @@
+From 2ba6e2b00e83181dd260eb8ca0122c0992a9a0d0 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:51:43 +0000
+Subject: [PATCH 02/57] Activity.getWindowManager() is one object per Activity; View keeps one floating ViewTreeObserver until attach (64-bit g4 ATL 0048 parts, from f3)
+
+- Activity.getWindowManager() returned a new WindowManagerImpl per call. Tauri/wry finds its activity by equals()
+  on that object: xg12 Extreme InfiniTV panics `no available activity` (mod.rs:177).
+- View.getViewTreeObserver() made a new floating observer per call before attach, so listeners added through
+  earlier calls were lost: p024 Kanopy keeps the androidx compat splash over the content
+  (`native_set_have_predraw_listeners: no window`). Now one per view until attach, as AOSP;
+  ViewTreeObserver.merge logs how many predraw listeners it moved.
+
+Files: src/api-impl/android/app/Activity.java, android/view/View.java, android/view/ViewTreeObserver.java.
+Patch note from f3 (CROSS.md). Java only, untested on apps.
+---
+ ...-fix-groups-g1-g2-ATL-0045-0046-to-r.patch | 216 ++++++++++++++++++
+ src/api-impl/android/app/Activity.java        |   7 +-
+ src/api-impl/android/view/View.java           |   6 +-
+ .../android/view/ViewTreeObserver.java        |   1 +
+ 4 files changed, 228 insertions(+), 2 deletions(-)
+ create mode 100644 out/0001-tv32-port-64-bit-fix-groups-g1-g2-ATL-0045-0046-to-r.patch
+
+diff --git a/out/0001-tv32-port-64-bit-fix-groups-g1-g2-ATL-0045-0046-to-r.patch b/out/0001-tv32-port-64-bit-fix-groups-g1-g2-ATL-0045-0046-to-r.patch
+new file mode 100644
+index 0000000..8d1c3ed
+--- /dev/null
++++ b/out/0001-tv32-port-64-bit-fix-groups-g1-g2-ATL-0045-0046-to-r.patch
+@@ -0,0 +1,216 @@
++From a7142ad177c27c03f92129836132c62e8ceb48d3 Mon Sep 17 00:00:00 2001
++From: Kiro Agent <kiro-agent@users.noreply.github.com>
++Date: Sat, 31 Oct 2026 06:21:58 +0000
++Subject: [PATCH] tv32: port 64-bit fix groups g1+g2 (ATL 0045/0046) to
++ runtime32: StubGen null returns, insets listener,
++ Range/WindowMetrics/NsdServiceInfo compiled
++
++The 32-bit series already carries most of 64-bit g1/g2 (after/atl 0105, 0106, 0107 were their source). Missing on
++runtime32, added here (Java, api-impl.jar; arch-independent, same code as 64-bit ATL 0045/0046):
++
++- meson.build: android/util/Range.java, android/view/WindowMetrics.java and android/net/nsd/NsdServiceInfo.java were
++  added by after/0106/0107 but not listed in srcs, so they were never compiled into hax.jar and StubGen generated
++  null-returning versions (media3 Range.getUpper() = null -> `Double.doubleValue()` NPE, xg15 BT Bilibili, xg23 Exo
++  AirPlay RX; `WindowMetrics.getWindowInsets()` NPE, a038 Sun NXT; `ATLSTUB: NsdServiceInfo.<init>`, p091).
++- Drawable.getOpticalInsets() returns Insets.NONE (StubGen: null; AppCompat DrawableUtils.getOpticalBounds reads
++  insets.left: p061 mpv, p023 Red Bull TV, xg17 Ghosten Player).
++- GradientDrawable.getColors() returns a copy of the colours (StubGen: empty array; p085 Projectivy
++  ArrayIndexOutOfBoundsException length=0 index=0 in DpadFocus).
++- Context.getMainExecutor() posts to the main looper, Context.getDisplay() returns a Display (StubGen: null;
++  p023, xg17 blank first screen); Context.startForegroundService() calls startService (StubGen: null, xg26 PhairPlay
++  "Receiver stopped").
++- View.setOnApplyWindowInsetsListener stores the listener and dispatchApplyWindowInsets calls it;
++  requestApplyInsets posts one coalesced zero-insets dispatch from the root; the OnApplyWindowInsetsListener
++  interface gets its method; ViewGroup keeps the incoming insets when a listener returns null (Compose
++  InsetsListener, Flutter FlutterView: p023, p058 Findroid, xg17 blank screens).
++
++Untested on apps.
++---
++ src/api-impl/android/content/Context.java     | 24 ++++++++++++++++
++ .../android/graphics/drawable/Drawable.java   |  5 ++++
++ .../graphics/drawable/GradientDrawable.java   |  5 ++++
++ src/api-impl/android/view/View.java           | 28 +++++++++++++++++--
++ src/api-impl/android/view/ViewGroup.java      |  4 ++-
++ src/api-impl/meson.build                      |  3 ++
++ 6 files changed, 65 insertions(+), 4 deletions(-)
++
++diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
++index 5cc4000..a2d58f5 100644
++--- a/src/api-impl/android/content/Context.java
+++++ b/src/api-impl/android/content/Context.java
++@@ -187,6 +187,25 @@ public abstract class Context {
++ 		return Looper.getMainLooper();
++ 	}
++ 
+++	// StubGen returned null; ContextCompat.getMainExecutor() returns it as is on API 28+
+++	private static java.util.concurrent.Executor mainExecutor;
+++	public java.util.concurrent.Executor getMainExecutor() {
+++		if (mainExecutor == null) {
+++			final android.os.Handler h = new android.os.Handler(Looper.getMainLooper());
+++			mainExecutor = new java.util.concurrent.Executor() {
+++				public void execute(Runnable r) {
+++					if (r == null) throw new NullPointerException();
+++					if (!h.post(r)) throw new java.util.concurrent.RejectedExecutionException(h + " is shutting down");
+++				}
+++			};
+++		}
+++		return mainExecutor;
+++	}
+++
+++	public android.view.Display getDisplay() {
+++		return new android.view.Display();
+++	}
+++
++ 	public String getPackageName() {
++ 		return getApplicationInfo().packageName;
++ 	}
++@@ -383,6 +402,11 @@ public abstract class Context {
++ 
++ 	public abstract ComponentName startService(Intent intent);
++ 
+++	// webosATL fix64 g2: no foreground/background distinction in ATL; StubGen returned null without starting it (PhairPlay)
+++	public ComponentName startForegroundService(Intent service) {
+++		return startService(service);
+++	}
+++
++ 	// TODO: do these both work? make them look more alike
++ 	public FileInputStream openFileInput(String name) throws FileNotFoundException {
++ 		Slog.v(TAG, "openFileInput called for: '" + name + "'");
++diff --git a/src/api-impl/android/graphics/drawable/Drawable.java b/src/api-impl/android/graphics/drawable/Drawable.java
++index 392415c..0f9ab2b 100644
++--- a/src/api-impl/android/graphics/drawable/Drawable.java
+++++ b/src/api-impl/android/graphics/drawable/Drawable.java
++@@ -30,6 +30,11 @@ import org.xmlpull.v1.XmlPullParser;
++ import org.xmlpull.v1.XmlPullParserException;
++ 
++ public class Drawable {
+++	// AOSP default; StubGen returned null and AppCompat DrawableUtils.getOpticalBounds read insets.left (p061 mpv)
+++	public android.graphics.Insets getOpticalInsets() {
+++		return android.graphics.Insets.NONE;
+++	}
+++
++ 	public static interface Callback {
++ 		public void invalidateDrawable(Drawable drawable);
++ 		public void scheduleDrawable(Drawable drawable, Runnable runnable, long time);
++diff --git a/src/api-impl/android/graphics/drawable/GradientDrawable.java b/src/api-impl/android/graphics/drawable/GradientDrawable.java
++index 0edb257..f3af395 100644
++--- a/src/api-impl/android/graphics/drawable/GradientDrawable.java
+++++ b/src/api-impl/android/graphics/drawable/GradientDrawable.java
++@@ -440,6 +440,11 @@ public class GradientDrawable extends Drawable {
++ 		invalidateSelf();
++ 	}
++ 
+++	// StubGen returned an empty array; Projectivy reads [0] (AOSP returns a copy, or null when no gradient is set)
+++	public int[] getColors() {
+++		return mGradientState.mColors == null ? null : mGradientState.mColors.clone();
+++	}
+++
++ 	@Override
++ 	public void draw(Canvas canvas) {
++ 		if (!ensureValidRect()) {
++diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
++index 929f0b2..deb902a 100644
++--- a/src/api-impl/android/view/View.java
+++++ b/src/api-impl/android/view/View.java
++@@ -717,7 +717,7 @@ public class View implements Drawable.Callback {
++ 	}
++ 
++ 	public interface OnApplyWindowInsetsListener {
++-		// TODO
+++		WindowInsets onApplyWindowInsets(View v, WindowInsets insets);
++ 	}
++ 
++ 	public interface OnLayoutChangeListener {
++@@ -2076,7 +2076,10 @@ public class View implements Drawable.Callback {
++ 
++ 	public boolean getFitsSystemWindows() { return true; }
++ 
++-	public void setOnApplyWindowInsetsListener(View.OnApplyWindowInsetsListener l) {}
+++	private View.OnApplyWindowInsetsListener onApplyWindowInsetsListener;
+++	public void setOnApplyWindowInsetsListener(View.OnApplyWindowInsetsListener l) {
+++		onApplyWindowInsetsListener = l;
+++	}
++ 
++ 	public final boolean isFocusable() { return atl_focusable; }
++ 	public boolean isClickable() { return true; }
++@@ -2123,7 +2126,24 @@ public class View implements Drawable.Callback {
++ 		return nativeIsAttachedToWindow(widget);
++ 	}
++ 
++-	public void requestApplyInsets() {}
+++	private static boolean applyInsetsPending;
+++	/* AOSP: ViewRootImpl dispatches the window insets from the root on the next traversal. ATL has no traversal, so
+++	 * post one dispatch from the root (coalesced). All ATL insets are zero. */
+++	public void requestApplyInsets() {
+++		if (applyInsetsPending)
+++			return;
+++		applyInsetsPending = true;
+++		new Handler(Looper.getMainLooper()).post(new Runnable() {
+++			public void run() {
+++				// requests made by listeners during this dispatch are dropped (no dispatch loop)
+++				try {
+++					getRootView().dispatchApplyWindowInsets(new WindowInsets());
+++				} finally {
+++					applyInsetsPending = false;
+++				}
+++			}
+++		});
+++	}
++ 
++ 	public View getRootView() {
++ 		View view = this;
++@@ -2734,6 +2754,8 @@ public class View implements Drawable.Callback {
++ 	}
++ 
++ 	public WindowInsets dispatchApplyWindowInsets(WindowInsets insets) {
+++		if (onApplyWindowInsetsListener != null)
+++			return onApplyWindowInsetsListener.onApplyWindowInsets(this, insets);
++ 		return onApplyWindowInsets(insets);
++ 	}
++ 
++diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
++index 554052d..611481f 100644
++--- a/src/api-impl/android/view/ViewGroup.java
+++++ b/src/api-impl/android/view/ViewGroup.java
++@@ -729,7 +729,9 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
++ 
++ 	@Override
++ 	public WindowInsets dispatchApplyWindowInsets(WindowInsets insets) {
++-		insets = super.dispatchApplyWindowInsets(insets);
+++		WindowInsets result = super.dispatchApplyWindowInsets(insets);
+++		if (result != null)
+++			insets = result;
++ 		for (int i = 0; i < getChildCount(); i++)
++ 			getChildAt(i).dispatchApplyWindowInsets(insets);
++ 		return insets;
++diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
++index 8cc3339..89a819b 100644
++--- a/src/api-impl/meson.build
+++++ b/src/api-impl/meson.build
++@@ -392,6 +392,7 @@ srcs = [
++ 	'android/net/UrlQuerySanitizer.java',
++ 	'android/net/http/X509TrustManagerExtensions.java',
++ 	'android/net/nsd/NsdManager.java',
+++	'android/net/nsd/NsdServiceInfo.java',
++ 	'android/net/ssl/SSLSockets.java',
++ 	'android/net/wifi/WifiInfo.java',
++ 	'android/net/wifi/WifiManager.java',
++@@ -599,6 +600,7 @@ srcs = [
++ 	'android/util/PrefixPrinter.java',
++ 	'android/util/Printer.java',
++ 	'android/util/Property.java',
+++	'android/util/Range.java',
++ 	'android/util/Rational.java',
++ 	'android/util/Size.java',
++ 	'android/util/SizeF.java',
++@@ -669,6 +671,7 @@ srcs = [
++ 	'android/view/WindowManager.java',
++ 	'android/view/WindowManagerGlobal.java',
++ 	'android/view/WindowManagerImpl.java',
+++	'android/view/WindowMetrics.java',
++ 	'android/view/accessibility/AccessibilityManager.java',
++ 	'android/view/accessibility/AccessibilityNodeInfo.java',
++ 	'android/view/accessibility/AccessibilityNodeProvider.java',
++-- 
++2.50.1
++
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index aa1c326..7835abf 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -124,8 +124,13 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		return (Application)getApplicationContext();
+ 	}
+ 
++	private WindowManager windowManager;
++
++	/* one per Activity, as on Android: Tauri/wry finds its activity by equals() on this object */
+ 	public WindowManager getWindowManager() {
+-		return new WindowManagerImpl();
++		if (windowManager == null)
++			windowManager = new WindowManagerImpl();
++		return windowManager;
+ 	}
+ 
+ 	public String getCallingPackage() {
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index deb902a..de1e042 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1369,7 +1369,11 @@ public class View implements Drawable.Callback {
+ 				window.view_tree_observer = new ViewTreeObserver(window);
+ 			return window.view_tree_observer;
+ 		} else {
+-			floating_observer = new ViewTreeObserver(null);
++			/* as AOSP: one floating observer per view until it is attached, merged in onAttachedToWindow.
++			 * A new one per call lost the listeners added through earlier calls (androidx SplashScreen
++			 * predraw listener, so the compat splash view stayed over the content: Kanopy) */
++			if (floating_observer == null || !floating_observer.isAlive())
++				floating_observer = new ViewTreeObserver(null);
+ 			return floating_observer;
+ 		}
+ 	}
+diff --git a/src/api-impl/android/view/ViewTreeObserver.java b/src/api-impl/android/view/ViewTreeObserver.java
+index 67c52a3..2b95426 100644
+--- a/src/api-impl/android/view/ViewTreeObserver.java
++++ b/src/api-impl/android/view/ViewTreeObserver.java
+@@ -352,6 +352,7 @@ public final class ViewTreeObserver {
+ 		}
+ 
+ 		if (observer.mOnPreDrawListeners != null && observer.mOnPreDrawListeners.size() > 0) {
++			System.err.println("ViewTreeObserver: " + observer.mOnPreDrawListeners.size() + " predraw listener(s) moved to the window observer");
+ 			if (mOnPreDrawListeners == null || mOnPreDrawListeners.size() == 0)
+ 				native_set_have_predraw_listeners(true);
+ 
+-- 
+2.50.1
+

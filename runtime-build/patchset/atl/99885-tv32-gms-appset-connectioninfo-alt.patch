@@ -1,0 +1,500 @@
+diff --git a/src/gstub/com/google/android/gms/appset/internal/AtlAppSetBinder.java b/src/gstub/com/google/android/gms/appset/internal/AtlAppSetBinder.java
+index bea51e79..21d94c9f 100644
+--- a/src/gstub/com/google/android/gms/appset/internal/AtlAppSetBinder.java
++++ b/src/gstub/com/google/android/gms/appset/internal/AtlAppSetBinder.java
+@@ -38,6 +38,49 @@ import java.lang.reflect.Method;
+  * process, same JVM — a plain Java call). Both paths are attempted; the
+  * callback is invoked at most once.
+  *
++ * Broker handshake + ConnectionInfo (99687 — the 99698 PARTIAL root cause,
++ * reverse-engineered from the 424 APK dex, 2026-11-13):
++ * the App Set client is a GmsClient (BaseGmsClient). After onServiceConnected
++ * it does NOT call getAppSetIdInfo directly: its ServiceConnection wraps the
++ * binder as an IGmsServiceBroker and getRemoteService calls
++ * IGmsServiceBroker.getService with transact code 46 (token
++ * IGmsServiceBroker, the IGmsCallbacks binder, int 1 + the GetServiceRequest
++ * SafeParcel). The broker MUST answer by invoking a callback on that
++ * callbacks binder — only then does BaseGmsClient consider itself connected
++ * and hand the client the IAppSetService, which is when getAppSetIdInfo
++ * (code 1) is finally called. 99684 answered code 46 with a silent
++ * writeNoException and never invoked the callback, so the client waited
++ * forever and the ID was never issued (0/6 apps, no appset_id file).
++ * A code-1 onPostInit reply is NOT enough either: it carries only a Bundle,
++ * so the connection advertises NO available features, and GoogleApiManager
++ * refuses the App Set call — "jh8 could not execute call because it requires
++ * feature (app_set_id, 1)". The available features come from the
++ * ConnectionInfo (zzj, Lcom/google/android/gms/common/internal/zzj)
++ * delivered via IGmsCallbacks.onPostInitCompleteWithConnectionInfo (transact
++ * code 3: int statusCode, service binder, zzj via CREATOR; the client stores
++ * it and getAvailableFeatures() returns zzj.b). The required feature is
++ * declared by the App Set API itself (appset/zze: new Feature("app_set_id",
++ * 1L)). This binder therefore answers 46 with code 3 carrying a zzj whose
++ * Feature[] is exactly [Feature("app_set_id", 1)] — code 3 REPLACES code 1
++ * (the client enforces "onPostInitComplete can be called only once per call
++ * to getRemoteService", and code 3 is the superset: it passes zzj.a to the
++ * same handler code 1 calls with its Bundle).
++ * Parcel layouts derived from the dex: zzj fields 1 Bundle / 2 Feature[] /
++ * 3 int / 4 telemetry / 5 throttling / 6 String (only field 2 written; a
++ * null Bundle is the normal no-connection-hint case); Feature fields 1 name
++ * / 2 int b (-1) / 3 long c (version; U() returns c when c != -1) /
++ * 4 boolean d (false), all four written explicitly.
++ * Encoding choice (deliberate, differs from the 99699 attempt): this patch
++ * uses ONLY short-form SafeParcel field headers ((size << 16) | fieldId),
++ * with every size computed exactly (the only variable part is the feature
++ * name string, measured on a scratch parcel). No long-form header
++ * (0xFFFF0000 | fieldId + size int) appears anywhere, so the fix does not
++ * depend on the client's SafeParcelReader accepting the long form.
++ * Typed-array element presence is one byte: ATL's Parcel.createTypedArray
++ * reads it with readBoolean (Parcel.java:609-615), and writeBoolean is one
++ * byte (DataOutputStream.writeBoolean) — verified against the ATL source,
++ * not assumed from AOSP.
++ *
+  * The binder never throws and never blocks: a malformed request still gets
+  * writeNoException() and the Task fails fast on the client only if the
+  * callback itself cannot be reached.
+@@ -48,7 +91,21 @@ public class AtlAppSetBinder implements IBinder {
+ 	    "com.google.android.gms.appset.internal.IAppSetService";
+ 	public static final String CALLBACK_DESCRIPTOR =
+ 	    "com.google.android.gms.appset.internal.IAppSetIdCallback";
+-
++	/* IGmsServiceBroker.getService (BaseGmsClient handshake) and its reply
++	 * IGmsCallbacks.onPostInitCompleteWithConnectionInfo — transact codes
++	 * dex-verified, see header. */
++	public static final String BROKER_DESCRIPTOR =
++	    "com.google.android.gms.common.internal.IGmsServiceBroker";
++	public static final String CALLBACKS_DESCRIPTOR =
++	    "com.google.android.gms.common.internal.IGmsCallbacks";
++	private static final int TRANSACTION_GET_SERVICE = 46;
++	/* IGmsCallbacks.onPostInitCompleteWithConnectionInfo (code 3) REPLACES
++	 * onPostInit (code 1) — see header. The advertised feature is the one
++	 * the App Set API itself declares (appset/zze.<clinit>). */
++	private static final int TRANSACTION_ON_POST_INIT_COMPLETE_WITH_CONNECTION_INFO = 3;
++	private static final int CONNECTION_SUCCESS = 0;
++	private static final String FEATURE_APP_SET_ID = "app_set_id";
++	private static final long FEATURE_APP_SET_ID_VERSION = 1L;
+ 	private static final String TAG = "AtlAppSet";
+ 	private static final int TRANSACTION_GET_APP_SET_ID_INFO = 1;
+ 	private static final int TRANSACTION_ON_APP_SET_ID_INFO = 1;
+@@ -73,11 +130,17 @@ public class AtlAppSetBinder implements IBinder {
+ 		/* The app's AIDL Proxy writes the request and calls transact without
+ 		 * resetting the parcel position, so reset it here before reading. */
+ 		data.setDataPosition(0);
++		/* Diagnostic: log every transact code the client sends, so a
++		 * future hang shows whether the client even probes the binder. */
++		Slog.i(TAG, "transact code=" + code);
+ 		if (code == INTERFACE_TRANSACTION) {
+ 			reply.writeString(DESCRIPTOR);
+ 			reply.setDataPosition(0);
+ 			return true;
+ 		}
++		if (code == TRANSACTION_GET_SERVICE) {
++			return handleGetService(data, reply);
++		}
+ 		if (code != TRANSACTION_GET_APP_SET_ID_INFO) {
+ 			if (reply != null) {
+ 				reply.writeNoException();
+@@ -116,6 +179,71 @@ public class AtlAppSetBinder implements IBinder {
+ 		return true;
+ 	}
+ 
++	/* IGmsServiceBroker.getService: parse the IGmsCallbacks binder out of
++	 * the request (token, callbacks binder, int 1 + GetServiceRequest) and
++	 * answer by invoking onPostInitCompleteWithConnectionInfo(SUCCESS, this
++	 * binder, ConnectionInfo[app_set_id:1]) on it. The requested service is
++	 * this binder by construction (the client bound the App Set action), so
++	 * the GetServiceRequest itself is not parsed. The getService reply itself
++	 * is void (writeNoException). */
++	private boolean handleGetService(Parcel data, Parcel reply) {
++		IBinder callbacks = null;
++		try {
++			data.enforceInterface(BROKER_DESCRIPTOR);
++			callbacks = data.readStrongBinder();
++		} catch (RuntimeException e) {
++			Slog.w(TAG, "getService: could not parse request", e);
++		}
++		if (callbacks != null) {
++			Slog.i(TAG, "getService: replying onPostInitCompleteWithConnectionInfo(SUCCESS, App Set binder, features=[app_set_id:1])");
++			invokeOnPostInitWithConnectionInfo(callbacks);
++		} else {
++			Slog.w(TAG, "getService: no callbacks binder in request");
++		}
++		if (reply != null) {
++			reply.writeNoException();
++			reply.setDataPosition(0);
++		}
++		return true;
++	}
++
++	/* IGmsCallbacks.onPostInitCompleteWithConnectionInfo (code 3): token,
++	 * int 0/SUCCESS, the service binder, int 1 (zzj present) + the zzj
++	 * ConnectionInfo (field 2 = [Feature("app_set_id", 1)]). transact()
++	 * first, reflective onTransact second — same pattern as the App Set
++	 * callback. */
++	private void invokeOnPostInitWithConnectionInfo(IBinder callbacks) {
++		Parcel data = Parcel.obtain();
++		Parcel reply = Parcel.obtain();
++		try {
++			data.writeInterfaceToken(CALLBACKS_DESCRIPTOR);
++			data.writeInt(CONNECTION_SUCCESS);
++			data.writeStrongBinder(this);
++			data.writeInt(1); /* zzj ConnectionInfo present */
++			writeConnectionInfo(data);
++			data.setDataPosition(0);
++			boolean handled = false;
++			try {
++				handled = callbacks.transact(
++				    TRANSACTION_ON_POST_INIT_COMPLETE_WITH_CONNECTION_INFO,
++				    data, reply, 0);
++			} catch (RuntimeException e) {
++				Slog.w(TAG, "onPostInitCompleteWithConnectionInfo transact threw", e);
++			}
++			if (!handled) {
++				handled = invokeOnTransact(callbacks,
++				    TRANSACTION_ON_POST_INIT_COMPLETE_WITH_CONNECTION_INFO,
++				    data, reply);
++			}
++			if (!handled) {
++				Slog.w(TAG, "onPostInitCompleteWithConnectionInfo could not be delivered; client will never connect");
++			}
++		} finally {
++			reply.recycle();
++			data.recycle();
++		}
++	}
++
+ 	private void invokeCallback(IBinder callback) {
+ 		String id = AtlAppSetStore.getAppSetId();
+ 		Parcel data = Parcel.obtain();
+@@ -134,7 +262,8 @@ public class AtlAppSetBinder implements IBinder {
+ 				Slog.w(TAG, "App Set callback transact threw", e);
+ 			}
+ 			if (!handled) {
+-				handled = invokeOnTransact(callback, data, reply);
++				handled = invokeOnTransact(callback,
++				    TRANSACTION_ON_APP_SET_ID_INFO, data, reply);
+ 			}
+ 			if (!handled) {
+ 				Slog.w(TAG, "App Set callback could not be delivered; client Task will hang");
+@@ -145,10 +274,12 @@ public class AtlAppSetBinder implements IBinder {
+ 		}
+ 	}
+ 
+-	/* Calls the callback Stub's onTransact directly (same process). ATL's
+-	 * Binder.transact is a no-op, so this is the path that actually fires
+-	 * for the app's IAppSetIdCallback Stub. */
+-	private boolean invokeOnTransact(IBinder callback, Parcel data, Parcel reply) {
++	/* Calls a Binder subclass's onTransact directly (same process). ATL's
++	 * Binder.transact is a no-op, so this is the path that actually fires.
++	 * The transact code is a parameter: the App Set callback uses code 1,
++	 * the connection callback uses code 3. */
++	private boolean invokeOnTransact(IBinder callback, int code,
++	    Parcel data, Parcel reply) {
+ 		try {
+ 			Method onTransact;
+ 			try {
+@@ -161,7 +292,7 @@ public class AtlAppSetBinder implements IBinder {
+ 			}
+ 			data.setDataPosition(0);
+ 			Object result = onTransact.invoke(callback,
+-			    TRANSACTION_ON_APP_SET_ID_INFO, data, reply, 0);
++			    code, data, reply, 0);
+ 			return result instanceof Boolean && (Boolean) result;
+ 		} catch (Exception e) {
+ 			Slog.w(TAG, "App Set callback onTransact failed for "
+@@ -172,10 +303,10 @@ public class AtlAppSetBinder implements IBinder {
+ 
+ 	/* --- SafeParcel writers (GMS SafeParcelWriter format, hand-encoded:
+ 	 * object header int = (size << 16) | 0x4F45; field header int =
+-	 * (fieldSize << 16) | fieldId, or 0xFFFF0000 | fieldId + a size int for
+-	 * huge fields (never needed here). Field sizes are measured on a scratch
++	 * (fieldSize << 16) | fieldId. Field sizes are measured on a scratch
+ 	 * parcel so ATL's Parcel string encoding (writeShort(-1) for null,
+-	 * writeUTF otherwise) is honoured exactly. --- */
++	 * writeUTF otherwise) is honoured exactly. Short form only — see the
++	 * 99687 header note. --- */
+ 
+ 	private static void finishSafeObject(Parcel out, int start) {
+ 		int end = out.dataPosition();
+@@ -193,6 +324,52 @@ public class AtlAppSetBinder implements IBinder {
+ 		return size;
+ 	}
+ 
++	/* Feature SafeParcel (com.google.android.gms.common.Feature):
++	 * field 1 = name String, field 2 = b int (-1: the 2-arg ctor default),
++	 * field 3 = c long (the version; U() returns c when c != -1, else b),
++	 * field 4 = d boolean (false). All four written explicitly — the
++	 * CREATOR defaults c to -1, which would make U() fall back to b (0)
++	 * and fail the version check.
++	 * Exact size: header 4 + f1 (4 + S) + f2 (4 + 4) + f3 (4 + 8) +
++	 * f4 (4 + 4) = 36 + S, where S = stringFieldSize(name). */
++	private static int featureObjectSize(String name) {
++		return 36 + stringFieldSize(name);
++	}
++
++	private static void writeFeature(Parcel out, String name, long version) {
++		int start = out.dataPosition();
++		out.writeInt(SAFE_PARCEL_MAGIC); /* placeholder, patched by finishSafeObject */
++		out.writeInt((stringFieldSize(name) << 16) | 1);
++		out.writeString(name);
++		out.writeInt((4 << 16) | 2);
++		out.writeInt(-1);
++		out.writeInt((8 << 16) | 3);
++		out.writeLong(version);
++		out.writeInt((4 << 16) | 4);
++		out.writeInt(0);
++		finishSafeObject(out, start);
++	}
++
++	/* zzj ConnectionInfo SafeParcel
++	 * (com.google.android.gms.common.internal.zzj): ONLY field 2
++	 * (Feature[] b) is written. The client reads exactly zzj.b via
++	 * m10.getAvailableFeatures(); every other field keeps the CREATOR
++	 * default (Bundle null, int 0, telemetry/throttling null, String
++	 * null). Field 2 uses the SHORT header form with its size computed
++	 * exactly: int count (4) + boolean present (1) + Feature (36 + S).
++	 * The boolean is one byte — ATL Parcel.createTypedArray reads it with
++	 * readBoolean, not readInt (verified against the ATL source). */
++	private static void writeConnectionInfo(Parcel out) {
++		int start = out.dataPosition();
++		out.writeInt(SAFE_PARCEL_MAGIC); /* placeholder, patched by finishSafeObject */
++		int fieldSize = 4 + 1 + featureObjectSize(FEATURE_APP_SET_ID);
++		out.writeInt((fieldSize << 16) | 2); /* field 2, SHORT form */
++		out.writeInt(1); /* one feature */
++		out.writeBoolean(true); /* element present: 1 byte, see above */
++		writeFeature(out, FEATURE_APP_SET_ID, FEATURE_APP_SET_ID_VERSION);
++		finishSafeObject(out, start);
++	}
++
+ 	/* Status SafeParcel: field 1 = statusCode (int), field 2 = statusMessage
+ 	 * (String), field 3 = resolution PendingIntent (null), field 4 =
+ 	 * ConnectionResult (null). */
+diff --git a/src/gstub/com/google/android/gms/common/internal/AtlGenericGmsBinder.java b/src/gstub/com/google/android/gms/common/internal/AtlGenericGmsBinder.java
+index efe64a1f..1d7997d5 100644
+--- a/src/gstub/com/google/android/gms/common/internal/AtlGenericGmsBinder.java
++++ b/src/gstub/com/google/android/gms/common/internal/AtlGenericGmsBinder.java
+@@ -3,6 +3,8 @@ package com.google.android.gms.common.internal;
+ import android.os.IBinder;
+ import android.os.IInterface;
+ import android.os.Parcel;
++import android.util.Slog;
++import java.lang.reflect.Method;
+ 
+ /*
+  * generic-reply binder for GMS
+@@ -22,10 +24,41 @@ import android.os.Parcel;
+  * client parses as a specific parcel layout may misparse a generic reply.
+  * If a specific app crashes parsing one, that call gets an explicit handler
+  * in the 99685 iteration — the generic reply is the starting point.
++ *
++ * Broker handshake + ConnectionInfo (99687 — same defect as the App Set
++ * binder, same fix: its clients share the BaseGmsClient path). The client
++ * wraps this binder as an IGmsServiceBroker and calls getService with
++ * transact code 46; the broker must answer by invoking
++ * IGmsCallbacks.onPostInitCompleteWithConnectionInfo (code 3) carrying a
++ * zzj ConnectionInfo that advertises Feature("app_set_id", 1) — a code-1
++ * onPostInit carries only a Bundle, so the connection would advertise NO
++ * available features and GoogleApiManager would refuse the call ("requires
++ * feature (app_set_id, 1)"). Layouts and the short-form-only encoding
++ * choice are documented on AtlAppSetBinder (header); this binder
++ * carries its own copy of the writers, same as the 99684 pattern.
++ * The getService reply itself is void (writeNoException).
+  */
+ public class AtlGenericGmsBinder implements IBinder {
+ 
++	/* IGmsServiceBroker.getService (BaseGmsClient handshake) and its reply
++	 * IGmsCallbacks.onPostInitCompleteWithConnectionInfo — transact codes
++	 * dex-verified, see AtlAppSetBinder 99687 header. */
++	public static final String BROKER_DESCRIPTOR =
++	    "com.google.android.gms.common.internal.IGmsServiceBroker";
++	public static final String CALLBACKS_DESCRIPTOR =
++	    "com.google.android.gms.common.internal.IGmsCallbacks";
++	private static final int TRANSACTION_GET_SERVICE = 46;
++	/* IGmsCallbacks.onPostInitCompleteWithConnectionInfo (code 3) REPLACES
++	 * onPostInit (code 1). The advertised feature is the one the App Set
++	 * API itself declares (appset/zze.<clinit>). */
++	private static final int TRANSACTION_ON_POST_INIT_COMPLETE_WITH_CONNECTION_INFO = 3;
++	private static final int CONNECTION_SUCCESS = 0;
++	private static final String FEATURE_APP_SET_ID = "app_set_id";
++	private static final long FEATURE_APP_SET_ID_VERSION = 1L;
+ 	private static final int INTERFACE_TRANSACTION = 1598968902;
++	private static final int SAFE_PARCEL_MAGIC = 0x4F45;
++
++	private static final String TAG = "AtlGenericGms";
+ 
+ 	private final String descriptor;
+ 
+@@ -48,11 +81,17 @@ public class AtlGenericGmsBinder implements IBinder {
+ 		/* The app's AIDL Proxy writes the request and calls transact without
+ 		 * resetting the parcel position, so reset it here before reading. */
+ 		data.setDataPosition(0);
++		/* Diagnostic: log every transact code the client sends, so a
++		 * future hang shows whether the client even probes the binder. */
++		Slog.i(TAG, "transact code=" + code + " (" + descriptor + ")");
+ 		if (code == INTERFACE_TRANSACTION) {
+ 			reply.writeString(descriptor);
+ 			reply.setDataPosition(0);
+ 			return true;
+ 		}
++		if (code == TRANSACTION_GET_SERVICE) {
++			return handleGetService(data, reply);
++		}
+ 		if (reply != null) {
+ 			reply.writeNoException();
+ 			reply.writeStrongBinder(new AtlNullBinder());
+@@ -61,6 +100,156 @@ public class AtlGenericGmsBinder implements IBinder {
+ 		return true;
+ 	}
+ 
++	/* IGmsServiceBroker.getService: parse the IGmsCallbacks binder out of
++	 * the request (token, callbacks binder, int 1 + GetServiceRequest) and
++	 * answer by invoking onPostInitCompleteWithConnectionInfo(SUCCESS, this
++	 * binder, ConnectionInfo[app_set_id:1]) on it. The requested service is
++	 * this binder by construction, so the GetServiceRequest itself is not
++	 * parsed. The getService reply itself is void (writeNoException). */
++	private boolean handleGetService(Parcel data, Parcel reply) {
++		IBinder callbacks = null;
++		try {
++			data.enforceInterface(BROKER_DESCRIPTOR);
++			callbacks = data.readStrongBinder();
++		} catch (RuntimeException e) {
++			Slog.w(TAG, "getService: could not parse request", e);
++		}
++		if (callbacks != null) {
++			Slog.i(TAG, "getService: replying onPostInitCompleteWithConnectionInfo(SUCCESS, " + descriptor + ", features=[app_set_id:1])");
++			invokeOnPostInitWithConnectionInfo(callbacks);
++		} else {
++			Slog.w(TAG, "getService: no callbacks binder in request");
++		}
++		if (reply != null) {
++			reply.writeNoException();
++			reply.setDataPosition(0);
++		}
++		return true;
++	}
++
++	/* IGmsCallbacks.onPostInitCompleteWithConnectionInfo (code 3): token,
++	 * int 0/SUCCESS, the service binder, int 1 (zzj present) + the zzj
++	 * ConnectionInfo (field 2 = [Feature("app_set_id", 1)]). transact()
++	 * first, reflective onTransact second — same pattern as the App Set
++	 * callback. */
++	private void invokeOnPostInitWithConnectionInfo(IBinder callbacks) {
++		Parcel data = Parcel.obtain();
++		Parcel reply = Parcel.obtain();
++		try {
++			data.writeInterfaceToken(CALLBACKS_DESCRIPTOR);
++			data.writeInt(CONNECTION_SUCCESS);
++			data.writeStrongBinder(this);
++			data.writeInt(1); /* zzj ConnectionInfo present */
++			writeConnectionInfo(data);
++			data.setDataPosition(0);
++			boolean handled = false;
++			try {
++				handled = callbacks.transact(
++				    TRANSACTION_ON_POST_INIT_COMPLETE_WITH_CONNECTION_INFO,
++				    data, reply, 0);
++			} catch (RuntimeException e) {
++				Slog.w(TAG, "onPostInitCompleteWithConnectionInfo transact threw", e);
++			}
++			if (!handled) {
++				handled = invokeOnTransact(callbacks,
++				    TRANSACTION_ON_POST_INIT_COMPLETE_WITH_CONNECTION_INFO,
++				    data, reply);
++			}
++			if (!handled) {
++				Slog.w(TAG, "onPostInitCompleteWithConnectionInfo could not be delivered; client will never connect");
++			}
++		} finally {
++			reply.recycle();
++			data.recycle();
++		}
++	}
++
++	/* Calls a Binder subclass's onTransact directly (same process). ATL's
++	 * Binder.transact is a no-op, so this is the path that actually fires. */
++	private boolean invokeOnTransact(IBinder callback, int code,
++	    Parcel data, Parcel reply) {
++		try {
++			Method onTransact;
++			try {
++				onTransact = callback.getClass().getMethod("onTransact",
++				    int.class, Parcel.class, Parcel.class, int.class);
++			} catch (NoSuchMethodException e) {
++				onTransact = callback.getClass().getDeclaredMethod("onTransact",
++				    int.class, Parcel.class, Parcel.class, int.class);
++				onTransact.setAccessible(true);
++			}
++			data.setDataPosition(0);
++			Object result = onTransact.invoke(callback,
++			    code, data, reply, 0);
++			return result instanceof Boolean && (Boolean) result;
++		} catch (Exception e) {
++			Slog.w(TAG, "callback onTransact failed for "
++			    + callback.getClass().getName(), e);
++			return false;
++		}
++	}
++
++	/* --- SafeParcel writers (GMS SafeParcelWriter format, hand-encoded:
++	 * object header int = (size << 16) | 0x4F45; field header int =
++	 * (fieldSize << 16) | fieldId. Short form only — see the 99687 header
++	 * note on AtlAppSetBinder. --- */
++
++	private static void finishSafeObject(Parcel out, int start) {
++		int end = out.dataPosition();
++		int size = end - start - 4;
++		out.setDataPosition(start);
++		out.writeInt((size << 16) | SAFE_PARCEL_MAGIC);
++		out.setDataPosition(end);
++	}
++
++	private static int stringFieldSize(String value) {
++		Parcel tmp = Parcel.obtain();
++		tmp.writeString(value);
++		int size = tmp.dataSize();
++		tmp.recycle();
++		return size;
++	}
++
++	/* Feature SafeParcel (com.google.android.gms.common.Feature):
++	 * field 1 = name String, field 2 = b int (-1), field 3 = c long
++	 * (version), field 4 = d boolean (false). Exact size: header 4 +
++	 * f1 (4 + S) + f2 (4 + 4) + f3 (4 + 8) + f4 (4 + 4) = 36 + S, where
++	 * S = stringFieldSize(name). */
++	private static int featureObjectSize(String name) {
++		return 36 + stringFieldSize(name);
++	}
++
++	private static void writeFeature(Parcel out, String name, long version) {
++		int start = out.dataPosition();
++		out.writeInt(SAFE_PARCEL_MAGIC); /* placeholder, patched by finishSafeObject */
++		out.writeInt((stringFieldSize(name) << 16) | 1);
++		out.writeString(name);
++		out.writeInt((4 << 16) | 2);
++		out.writeInt(-1);
++		out.writeInt((8 << 16) | 3);
++		out.writeLong(version);
++		out.writeInt((4 << 16) | 4);
++		out.writeInt(0);
++		finishSafeObject(out, start);
++	}
++
++	/* zzj ConnectionInfo SafeParcel
++	 * (com.google.android.gms.common.internal.zzj): ONLY field 2
++	 * (Feature[] b) is written. Field 2 uses the SHORT header form with
++	 * its size computed exactly: int count (4) + boolean present (1) +
++	 * Feature (36 + S). The boolean is one byte — ATL
++	 * Parcel.createTypedArray reads it with readBoolean, not readInt. */
++	private static void writeConnectionInfo(Parcel out) {
++		int start = out.dataPosition();
++		out.writeInt(SAFE_PARCEL_MAGIC); /* placeholder, patched by finishSafeObject */
++		int fieldSize = 4 + 1 + featureObjectSize(FEATURE_APP_SET_ID);
++		out.writeInt((fieldSize << 16) | 2); /* field 2, SHORT form */
++		out.writeInt(1); /* one feature */
++		out.writeBoolean(true); /* element present: 1 byte, see above */
++		writeFeature(out, FEATURE_APP_SET_ID, FEATURE_APP_SET_ID_VERSION);
++		finishSafeObject(out, start);
++	}
++
+ 	/* Null-object binder: answers every call with the same generic reply,
+ 	 * so a client holding it as an interface never sees a null binder. */
+ 	static final class AtlNullBinder implements IBinder {

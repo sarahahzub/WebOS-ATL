@@ -1,0 +1,80 @@
+diff --git a/src/main-executable/bionic_pthread_exit.c b/src/main-executable/bionic_pthread_exit.c
+index 3cbfcac8..b544d3b6 100644
+--- a/src/main-executable/bionic_pthread_exit.c
++++ b/src/main-executable/bionic_pthread_exit.c
+@@ -5,6 +5,8 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
++#include "../api-impl-jni/util.h"
++
+ /* bionic's pthread_exit() runs the thread's cleanup handlers and ends the thread without unwinding the stack.
+  * glibc's pthread_exit() does a forced unwind (libgcc_s) through the app's NDK frames, and when that fails (a
+  * noexcept frame or unwind info libgcc cannot use) __pthread_unwind() calls abort() without a message: a075
+@@ -15,6 +17,35 @@
+  * value to glibc's start_thread() as if the start routine had returned. Other threads (ART, glib) keep glibc's
+  * pthread_exit(). */
+ 
++/* Auto-attach for threads created by app native code (PairIP second blocker).
++ * PairIP's native VM (libpairipcore.so) spawns worker threads with pthread_create and calls back into Java from
++ * them (e.g. Context.createApplication). On real Android such libs attach their threads with AttachCurrentThread;
++ * on ATL the attach never happens, so the first JNI call aborts in ART's ScopedThreadStateChange CHECK
++ * (Thread::Current() == nullptr) while the runtime is running. The CHECK itself is NOT weakened (unsafe).
++ * Instead, threads created through bionic_pthread_create are attached to the JVM on entry and detached on exit
++ * — but only if they arrive unattached (GetEnv gate). Threads that are already attached when the trampoline runs
++ * (ART's own, NativeActivity's, ...) are left alone and never detached by us. The global `jvm` (util.h) is set
++ * by main() once the runtime exists; threads created before that (jvm == NULL) keep the old behaviour.
++ * Plain AttachCurrentThread, matching the AudioTrack precedent
++ * (src/api-impl-jni/audio/android_media_AudioTrack.c): non-daemon, and the trampoline detaches on thread exit,
++ * so the shutdown block is bounded. Attach failure only logs once and proceeds unattached (status quo ante).
++ * Detach runs on both exit paths (normal return and the bionic_pthread_exit longjmp path), and only if the
++ * thread is still attached then — the start routine may have detached itself already, and
++ * DetachCurrentThread on an unattached thread is FATAL. A thread that exits via pthread_cancel() unwinds past
++ * the trampoline, so its detach is skipped (same leak as a raw JNI attach without detach); PairIP's VM threads
++ * exit via return/pthread_exit, not cancel. */
++
++static void atl_thread_detach_if_attached(int attached_here)
++{
++	JNIEnv *env = NULL;
++	if (!attached_here || !jvm)
++		return;
++	/* The start routine may have detached itself already; DetachCurrentThread
++	 * on an unattached thread is FATAL, so re-check first. */
++	if ((*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6) == JNI_OK)
++		(*jvm)->DetachCurrentThread(jvm);
++}
++
+ struct atl_thread_start {
+ 	void *(*start)(void *);
+ 	void *arg;
+@@ -27,14 +58,30 @@ static void *atl_thread_trampoline(void *data)
+ {
+ 	struct atl_thread_start s = *(struct atl_thread_start *)data;
+ 	free(data);
++	/* volatile: set before setjmp, read on the longjmp path; the value must survive the jump. */
++	volatile int attached_here = 0;
++	JNIEnv *env = NULL;
++	if (jvm && (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
++		if ((*jvm)->AttachCurrentThread(jvm, (void **)&env, NULL) == JNI_OK) {
++			attached_here = 1;
++		} else {
++			static int attach_failed_logged = 0;
++			if (!attach_failed_logged) {
++				attach_failed_logged = 1;
++				fprintf(stderr, "ATL: bionic_pthread_create: AttachCurrentThread failed, thread stays unattached\n");
++			}
++		}
++	}
+ 	jmp_buf buf;
+ 	if (setjmp(buf)) {
+ 		atl_thread_exit_buf = NULL;
++		atl_thread_detach_if_attached(attached_here);
+ 		return atl_thread_exit_value;
+ 	}
+ 	atl_thread_exit_buf = &buf;
+ 	void *ret = s.start(s.arg);
+ 	atl_thread_exit_buf = NULL;
++	atl_thread_detach_if_attached(attached_here);
+ 	return ret;
+ }
+ 

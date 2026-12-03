@@ -1,0 +1,304 @@
+diff --git a/src/api-impl/android/atl/ATLGStub.java b/src/api-impl/android/atl/ATLGStub.java
+index 8fd51f0f..e8459f4a 100644
+--- a/src/api-impl/android/atl/ATLGStub.java
++++ b/src/api-impl/android/atl/ATLGStub.java
+@@ -1,6 +1,7 @@
+ package android.atl;
+ 
+ import android.content.pm.ApplicationInfo;
++import android.content.pm.AtlGmsRegistry;
+ import android.content.pm.PackageParser;
+ import android.content.res.Resources;
+ import dalvik.system.PathClassLoader;
+@@ -14,7 +15,13 @@ final class ATLGStub {
+ 	private static final String VENDING_VERSION = "40.2.26";
+ 	private static final int GMS_VERSION_CODE = 250932030;
+ 	private static final int VENDING_VERSION_CODE = 84022630;
+-	private static final int GOOGLE_PLAY_SERVICES_VERSION_INT = 12451000;
++	/* was 12451000. The fake GMS package's own meta-data must be
++	 * at least the newest version any client was built against, or clients report
++	 * SERVICE_VERSION_UPDATE_REQUIRED. Dex RE 2026-11-13: every 2026 app checked
++	 * declares
++	 * com.google.android.gms.version = 12451000, so 250932000 (consistent with the
++	 * fake versionCode 250932030 above) is above every observed requirement. */
++	private static final int GOOGLE_PLAY_SERVICES_VERSION_INT = 250932000;
+ 
+ 	/*
+ 	 * Wave-6 GMS stub service registry — SINGLE SOURCE OF TRUTH (DESIGN.md §2).
+@@ -86,6 +93,11 @@ final class ATLGStub {
+ 		PackageParser.Package pkg = makePackageBase("com.google.android.gms");
+ 		pkg.mVersionName = GMS_VERSION;
+ 		pkg.mVersionCode = GMS_VERSION_CODE;
++		/* declare the GMS services + sign-in activity from the
++		 * registry (AtlGmsRegistry). Until pieces 1/2/3/5 implement the service
++		 * classes, binds log "failed to start service" instead of "no matching
++		 * service found" -- that is the expected intermediate state. */
++		AtlGmsRegistry.populateGmsPackage(pkg);
+ 		return new ATLLoadedApp(Resources.getSystem(), pathClassLoader, pkg);
+ 	}
+ 
+@@ -98,6 +110,8 @@ final class ATLGStub {
+ 		PackageParser.Package pkg = makePackageBase("com.android.vending");
+ 		pkg.mVersionName = VENDING_VERSION;
+ 		pkg.mVersionCode = VENDING_VERSION_CODE;
++		/* declare the Billing service (piece 2 implements it). */
++		AtlGmsRegistry.populateVendingPackage(pkg);
+ 		return new ATLLoadedApp(Resources.getSystem(), pathClassLoader, pkg);
+ 	}
+ 
+diff --git a/src/api-impl/android/content/pm/AtlGmsRegistry.java b/src/api-impl/android/content/pm/AtlGmsRegistry.java
+new file mode 100644
+index 00000000..72fffa1e
+--- /dev/null
++++ b/src/api-impl/android/content/pm/AtlGmsRegistry.java
+@@ -0,0 +1,216 @@
++package android.content.pm;
++
++import android.content.res.Resources;
++import android.util.TypedValue;
++
++/**
++ * Wave-6 GMS stub, piece 7 (glue, patch 99696): the single source of truth for
++ * the fake GMS / vending package declarations.
++ *
++ * The fake {@code com.google.android.gms} package (see {@link android.atl.ATLGStub})
++ * has no manifest to parse, so its services/activities are built programmatically
++ * here and added to {@code pkg.services} / {@code pkg.activities}. Piece 6 (Chimera
++ * extension, 99694) MUST generate its {@code serviceIntentCall} routing table from
++ * this table: a Chimera route with no declared service, or a declared service with
++ * no route, is a bug.
++ *
++ * Why this class lives in {@code android.content.pm}: building a
++ * {@code PackageParser.Service} requires a {@code ParseComponentArgs} (package-private
++ * in {@code PackageParser}) whose {@code TypedArray} we synthesise below. No code
++ * outside this package can name that type.
++ *
++ * Service classes named here do NOT all exist yet: pieces 1/2/3/5 implement them
++ * (gstub). Until a class exists, a bind to its action logs
++ * {@code startService: failed to start service <class>} instead of
++ * {@code startService: no matching service found for intent} -- that log line is
++ * the proof the declaration (this piece) works and the implementation is pending.
++ * Service implementations live in gstub (fake-GMS classloader); the registry only
++ * declares them, it never implements them.
++ *
++ * Action strings verified by dex RE 2026-11-13 (gms-glue) unless marked otherwise:
++ * - appset.service.START, measurement.START, phenotype.service.START,
++ *   ads.identifier.service.START, ads.service.START, ads.service.SDK_SIGNAL,
++ *   cast.service.BIND_CAST_DEVICE_CONTROLLER_SERVICE: literal strings in the
++ *   139 / / / APK dex.
++ * - common.telemetry.service.START: literal in the 139 dex (note the {@code .common.}
++ *   segment -- the design table's {@code telemetry.service.START} spelling is also
++ *   declared, same service, because the 133 log quotes the short form).
++ * - ads.service.GASS: NOT found in the 139/dex (only the bare string "GASS"
++ *   plus the 139 log's "gass bind failures"); kept because the design routing table
++ *   lists it and an unmatched filter is inert. Piece 6 drops it if its RE disagrees.
++ * - IID action: deliberately OMITTED -- piece 3 (FCM) owns the dex RE for it (§8.2);
++ *   do not guess it here.
++ */
++public final class AtlGmsRegistry {
++
++	private AtlGmsRegistry() {}
++
++	/** One declared service: its implementation class + every action that binds it. */
++	public static final class ServiceEntry {
++		public final String serviceClass;
++		public final String[] actions;
++
++		public ServiceEntry(String serviceClass, String... actions) {
++			this.serviceClass = serviceClass;
++			this.actions = actions;
++		}
++	}
++
++	/** Services of the fake {@code com.google.android.gms} package. */
++	public static final ServiceEntry[] GMS_SERVICES = {
++		// Piece 1: App Set ID.
++		new ServiceEntry("com.google.android.gms.appset.internal.AtlAppSetService",
++			"com.google.android.gms.appset.service.START"),
++		// Piece 1: measurement / phenotype / telemetry (generic-reply binders).
++		new ServiceEntry("com.google.android.gms.measurement.internal.AtlMeasurementService",
++			"com.google.android.gms.measurement.START"),
++		new ServiceEntry("com.google.android.gms.telemetry.internal.AtlTelemetryService",
++			"com.google.android.gms.common.telemetry.service.START",
++			"com.google.android.gms.telemetry.service.START"),
++		new ServiceEntry("com.google.android.gms.phenotype.internal.AtlPhenotypeService",
++			"com.google.android.gms.phenotype.service.START"),
++		// Piece 5: cast.
++		new ServiceEntry("com.google.android.gms.cast.framework.internal.AtlCastService",
++			"com.google.android.gms.cast.service.BIND_CAST_DEVICE_CONTROLLER_SERVICE"),
++		// Generic-reply binders (owner: piece 1's generic-binder pattern; coordinator
++		// to confirm -- the glue piece only declares them).
++		new ServiceEntry("com.google.android.gms.ads.identifier.internal.AtlAdsIdService",
++			"com.google.android.gms.ads.identifier.service.START"),
++		new ServiceEntry("com.google.android.gms.ads.internal.AtlAdsService",
++			"com.google.android.gms.ads.service.START",
++			"com.google.android.gms.ads.service.SDK_SIGNAL"),
++		new ServiceEntry("com.google.android.gms.ads.internal.AtlGassService",
++			"com.google.android.gms.ads.service.GASS"),
++	};
++
++	/** Services of the fake {@code com.android.vending} package (piece 2: Billing). */
++	public static final ServiceEntry[] VENDING_SERVICES = {
++		new ServiceEntry("com.android.vending.billing.AtlBillingService",
++			"com.android.vending.billing.InAppBillingService.BIND"),
++	};
++
++	/** Piece 4: sign-in activity. Declared with NO intent filter (explicit-component
++	 * resolution only); piece 4 adds the filter/action once the cross-package
++	 * activity-start check (§8.8) confirms it. */
++	public static final String SIGN_IN_ACTIVITY_CLASS =
++		"com.google.android.gms.auth.api.signin.internal.AtlSignInActivity";
++
++	/** Add every GMS service + the sign-in activity to the fake GMS package. */
++	public static void populateGmsPackage(PackageParser.Package pkg) {
++		for (ServiceEntry e : GMS_SERVICES) {
++			pkg.services.add(buildService(pkg, e.serviceClass, e.actions));
++		}
++		pkg.activities.add(buildActivity(pkg, SIGN_IN_ACTIVITY_CLASS));
++	}
++
++	/** Add the Billing service to the fake vending package. */
++	public static void populateVendingPackage(PackageParser.Package pkg) {
++		for (ServiceEntry e : VENDING_SERVICES) {
++			pkg.services.add(buildService(pkg, e.serviceClass, e.actions));
++		}
++	}
++
++	/**
++	 * A TypedArray that answers only the attributes
++	 * {@link PackageParser.Component} reads in its constructor, from the class name
++	 * we pass in. Everything else answers the "absent" value, exactly as an XML
++	 * element with only android:name would.
++	 */
++	private static final class StubTypedArray extends android.content.res.TypedArray {
++		private final String className;
++		private final int nameRes;
++
++		StubTypedArray(Resources res, String className, int nameRes) {
++			super(res);
++			this.className = className;
++			this.nameRes = nameRes;
++		}
++
++		@Override
++		public String getNonConfigurationString(int index, int allowedChangingConfigs) {
++			return index == nameRes ? className : null;
++		}
++
++		@Override
++		public String getNonResourceString(int index) {
++			return null;
++		}
++
++		@Override
++		public int getResourceId(int index, int defValue) {
++			return defValue;
++		}
++
++		@Override
++		public boolean getBoolean(int index, boolean defValue) {
++			return defValue;
++		}
++
++		@Override
++		public TypedValue peekValue(int index) {
++			return null;
++		}
++	}
++
++	private static PackageParser.Service buildService(PackageParser.Package owner,
++			String className, String... actions) {
++		String[] outError = new String[1];
++		PackageParser.ParseComponentArgs args = new PackageParser.ParseComponentArgs(
++			owner, outError,
++			com.android.internal.R.styleable.AndroidManifestService_name,
++			com.android.internal.R.styleable.AndroidManifestService_label,
++			com.android.internal.R.styleable.AndroidManifestService_icon,
++			com.android.internal.R.styleable.AndroidManifestService_logo,
++			null /* sepProcesses */,
++			com.android.internal.R.styleable.AndroidManifestService_process,
++			com.android.internal.R.styleable.AndroidManifestService_description,
++			com.android.internal.R.styleable.AndroidManifestService_enabled);
++		args.tag = "<service>";
++		args.sa = new StubTypedArray(Resources.getSystem(), className,
++			com.android.internal.R.styleable.AndroidManifestService_name);
++		PackageParser.Service s = new PackageParser.Service(args, new ServiceInfo());
++		if (outError[0] != null) {
++			throw new IllegalStateException("AtlGmsRegistry: cannot declare service "
++				+ className + ": " + outError[0]);
++		}
++		/* AOSP defaults a filtered service to exported; the fake package's
++		 * ApplicationInfo has no processName, so set the package default. */
++		s.info.exported = true;
++		s.info.enabled = true;
++		s.info.processName = owner.packageName;
++		for (String action : actions) {
++			PackageParser.ServiceIntentInfo filter =
++				new PackageParser.ServiceIntentInfo(s);
++			filter.addAction(action);
++			s.intents.add(filter);
++		}
++		return s;
++	}
++
++	private static PackageParser.Activity buildActivity(PackageParser.Package owner,
++			String className) {
++		String[] outError = new String[1];
++		PackageParser.ParseComponentArgs args = new PackageParser.ParseComponentArgs(
++			owner, outError,
++			com.android.internal.R.styleable.AndroidManifestActivity_name,
++			com.android.internal.R.styleable.AndroidManifestActivity_label,
++			com.android.internal.R.styleable.AndroidManifestActivity_icon,
++			com.android.internal.R.styleable.AndroidManifestActivity_logo,
++			null /* sepProcesses */,
++			com.android.internal.R.styleable.AndroidManifestActivity_process,
++			com.android.internal.R.styleable.AndroidManifestActivity_description,
++			com.android.internal.R.styleable.AndroidManifestActivity_enabled);
++		args.tag = "<activity>";
++		args.sa = new StubTypedArray(Resources.getSystem(), className,
++			com.android.internal.R.styleable.AndroidManifestActivity_name);
++		PackageParser.Activity a = new PackageParser.Activity(args, new ActivityInfo());
++		if (outError[0] != null) {
++			throw new IllegalStateException("AtlGmsRegistry: cannot declare activity "
++				+ className + ": " + outError[0]);
++		}
++		a.info.exported = true;
++		a.info.enabled = true;
++		a.info.processName = owner.packageName;
++		return a;
++	}
++}
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index e0ac01f9..c0aaa5ff 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2408,6 +2408,17 @@ public class PackageManager {
+ 		switch (name) {
+ 			case "android.hardware.touchscreen.multitouch.distinct":
+ 				return true;
++			case "cn.google":
++				/* GMS probes this to decide whether the device is a
++				 * Google device. Dex RE 2026-11-13 (classes.dex, obfuscated
++				 * MetadataValueReader LK3/d.a): hasSystemFeature("cn.google") is called
++				 * right after reading the client's com.google.android.gms.version
++				 * meta-data, as part of the availability gate; the log shows the
++				 * query returning false on the unpatched runtime. The fake GMS package
++				 * is present, so the honest answer is true. Deliberately in this switch
++				 * (not ATLTv.hasFeature) so it holds even when ATL_IS_TELEVISION is
++				 * unset. */
++				return true;
+ 			case "android.software.webview":
+ 				/* ATL ships a real WebView (WebKitGTK-backed, real=true for TV apps) */
+ 				return true;
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 8eaf9117..dcc537f5 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -158,6 +158,7 @@ srcs = [
+ 	'android/content/UriMatcher.java',
+ 	'android/content/pm/ActivityInfo.java',
+ 	'android/content/pm/ApplicationInfo.java',
++	'android/content/pm/AtlGmsRegistry.java',
+ 	'android/content/pm/ComponentInfo.java',
+ 	'android/content/pm/ConfigurationInfo.java',
+ 	'android/content/pm/FeatureGroupInfo.java',

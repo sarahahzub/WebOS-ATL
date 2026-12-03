@@ -1,0 +1,72 @@
+From 5d604e20b0a781f0b18814c7cf6548b594ce8b2f Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 15:50:57 +0530
+Subject: [PATCH] finalizers drop GTK widget/paintable refs on the main loop
+
+View.finalize and Drawable.finalize run on the FinalizerDaemon thread and
+called g_object_unref directly. When that was the last reference the
+WrapperWidget or JavaPaintable was disposed on the FinalizerDaemon while
+the GTK main loop was running; GTK is not thread-safe and the heap got
+corrupted (1034 Screen Mirroring: SIGABRT malloc(): invalid size
+(unsorted) in FinalizerDaemon). Queue the unref with g_idle_add (thread
+safe) so dispose always runs on the main thread.
+---
+ .../graphics/android_graphics_drawable_Drawable.c | 13 ++++++++++++-
+ src/api-impl-jni/views/android_view_View.c        | 15 ++++++++++++++-
+ 2 files changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c b/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
+index a0f97f60..27db4b1c 100644
+--- a/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
++++ b/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
+@@ -113,7 +113,18 @@ JNIEXPORT void JNICALL Java_android_graphics_drawable_Drawable_native_1ref(JNIEn
+ 	g_object_ref(G_OBJECT(_PTR(paintable_ptr)));
+ }
+ 
++/* Java finalizers run on the FinalizerDaemon thread, and GTK/GDK objects must only be
++ * disposed on the main thread (GTK is not thread-safe). When the finalizer dropped the last reference, the widget
++ * or paintable was disposed on the FinalizerDaemon while the main loop was using GTK, corrupting the heap
++ * (1034 Screen Mirroring: SIGABRT "malloc(): invalid size (unsorted)" in FinalizerDaemon). Drop the reference
++ * from the main loop instead; g_idle_add is thread-safe. */
++static gboolean atl_unref_on_main_idle(gpointer object)
++{
++	g_object_unref(object);
++	return G_SOURCE_REMOVE;
++}
++
+ JNIEXPORT void JNICALL Java_android_graphics_drawable_Drawable_native_1unref(JNIEnv *env, jobject this, jlong paintable_ptr)
+ {
+-	g_object_unref(G_OBJECT(_PTR(paintable_ptr)));
++	g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, atl_unref_on_main_idle, G_OBJECT(_PTR(paintable_ptr)), NULL);
+ }
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 6cc17174..52ca5bbf 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -943,9 +943,22 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeInvalidate(JNIEnv *env, jcla
+ 	wrapper_widget_queue_draw(WRAPPER_WIDGET(gtk_widget_get_parent(widget)));
+ }
+ 
++/* Java finalizers run on the FinalizerDaemon thread, and GTK/GDK objects must only be
++ * disposed on the main thread (GTK is not thread-safe). When the finalizer dropped the last reference, the widget
++ * or paintable was disposed on the FinalizerDaemon while the main loop was using GTK, corrupting the heap
++ * (1034 Screen Mirroring: SIGABRT "malloc(): invalid size (unsorted)" in FinalizerDaemon). Drop the reference
++ * from the main loop instead; g_idle_add is thread-safe. */
++static gboolean atl_unref_on_main_idle(gpointer object)
++{
++	g_object_unref(object);
++	return G_SOURCE_REMOVE;
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_native_1destructor(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+-	g_object_unref(gtk_widget_get_parent(_PTR(widget_ptr)));
++	GtkWidget *wrapper = gtk_widget_get_parent(_PTR(widget_ptr));
++	if (wrapper)
++		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, atl_unref_on_main_idle, wrapper, NULL);
+ }
+ 
+ #define MEASURE_SPEC_UNSPECIFIED (0 << 30)
+-- 
+2.43.0
+

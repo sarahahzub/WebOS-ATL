@@ -1,0 +1,96 @@
+From f69d0b2204f49e9bbeef2140352a0936b7e83302 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 07:40:03 +0000
+Subject: [PATCH 5202/5205] queryIntentServices/queryBroadcastReceivers match an explicit component without an intent-filter
+
+queryIntentServices only matched services through their <intent-filter>s, so
+an explicit Intent(ctx, SomeService.class) for a service without filters
+found nothing; queryBroadcastReceivers always returned an empty list.
+Evernote android-job checks both (PlatformJobService with BIND_JOB_SERVICE,
+PlatformAlarmService/Receiver) and threw JobManagerCreateException "All APIs
+are disabled" in Application.onCreate (625 app 086 UP Faith & Family).
+AOSP semantics: explicit component -> that component; otherwise action match;
+one entry per component.
+---
+ .../android/content/pm/PackageManager.java    | 55 +++++++++++++++++--
+ 1 file changed, 49 insertions(+), 6 deletions(-)
+
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index df0afc4..8ee1cec 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2447,7 +2447,39 @@ public class PackageManager {
+ 			ri.activityInfo.exported = true;
+ 			return Arrays.asList(ri);
+ 		}
+-		return new ArrayList<ResolveInfo>();
++		/* the app's own manifest receivers, by explicit component or action (AOSP); evernote android-job
++		 * checks queryBroadcastReceivers(new Intent(ctx, PlatformAlarmReceiver.class)). */
++		List<ResolveInfo> list = new ArrayList<ResolveInfo>();
++		try {
++			PackageParser.Package pkg = null;
++			String packageName = intent.getPackage();
++			if (packageName == null && intent.getComponent() != null)
++				packageName = intent.getComponent().getPackageName();
++			if (packageName != null)
++				pkg = ATLLoadedAppManager.getPackageFromPackageName(packageName);
++			if (pkg == null)
++				pkg = ATLLoadedApp.getPrimaryApplication().pkg;
++			ComponentName component = intent.getComponent();
++			for (PackageParser.Activity r : pkg.receivers) {
++				boolean match = component != null && r.getComponentName().equals(component);
++				if (component == null && intent.getAction() != null) {
++					for (PackageParser.ActivityIntentInfo intentinfo : r.intents) {
++						if (intentinfo.matchAction(intent.getAction())) {
++							match = true;
++							break;
++						}
++					}
++				}
++				if (match) {
++					ResolveInfo ri = new ResolveInfo();
++					ri.activityInfo = r.info;
++					list.add(ri);
++				}
++			}
++		} catch (RuntimeException e) {
++			Slog.w("PackageManager", "queryBroadcastReceivers: " + e);
++		}
++		return list;
+ 	}
+ 
+ 	/**
+@@ -2516,14 +2548,25 @@ public class PackageManager {
+ 		if (pkg == null) {
+ 			pkg = ATLLoadedApp.getPrimaryApplication().pkg;
+ 		}
++		/* an explicit component matches its service even without an <intent-filter> (AOSP). Evernote
++		 * android-job checks queryIntentServices(new Intent(ctx, PlatformJobService.class)): with no match it threw
++		 * "All APIs are disabled, cannot schedule any job" in Application.onCreate. One entry per service. */
++		ComponentName component = intent.getComponent();
+ 		for (Service s : pkg.services) {
+-			for (ServiceIntentInfo intentinfo : s.intents) {
+-				if (s.getComponentName().equals(intent.getComponent()) || intentinfo.matchAction(intent.getAction())) {
+-					ResolveInfo ri = new ResolveInfo();
+-					ri.serviceInfo = s.info;
+-					list.add(ri);
++			boolean match = component != null && s.getComponentName().equals(component);
++			if (component == null) {
++				for (ServiceIntentInfo intentinfo : s.intents) {
++					if (intentinfo.matchAction(intent.getAction())) {
++						match = true;
++						break;
++					}
+ 				}
+ 			}
++			if (match) {
++				ResolveInfo ri = new ResolveInfo();
++				ri.serviceInfo = s.info;
++				list.add(ri);
++			}
+ 		}
+ 		return list;
+ 	}
+-- 
+2.50.1
+

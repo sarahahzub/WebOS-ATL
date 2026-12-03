@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 15 Nov 2026 17:30:00 +0000
+Subject: [PATCH] honor FLAG_ACTIVITY_SINGLE_TOP (Filmzie) + create activities on the main thread
+
+AOSP singleTop: when an activity is started with FLAG_ACTIVITY_SINGLE_TOP
+and an instance is already on top, deliver the intent via onNewIntent
+instead of creating a second instance. ATL previously ignored the flag:
+a second start always created a new instance, and for 023 Filmzie the
+second start carries only EXTRA_NEXT_MOVIE_IMG (no manifest URL), so the
+new PlayerActivity onCreate throws NPE at Uri.parse (PlayerActivity.java
+:158) and playback is dead.
+
+Also create activities on the main thread in Activity.startActivityForResult.
+It used to create the activity synchronously on the caller thread; a
+WebView JS-bridge start runs on a background thread with no Looper, so
+AppCompatActivity.<init> throws (factory + fallback), the first activity
+is never created, and the later SINGLE_TOP start has nothing to resume
+into. Re-dispatch to the main looper; the re-invoked call is already on
+the main thread so it proceeds inline.
+
+A pending-instance registry (ATLLoadedApp.createActivity registers,
+Activity.onCreate/onDestroy unregisters) backs the SINGLE_TOP check so a
+created-but-not-yet-started instance is still found; both start paths
+absorb the new intent extras into the pending instance and resume it
+via onNewIntent instead of creating a second instance.
+
+General AOSP behaviour; no package-name or app-specific checks.
+Fixer: fixer321, branch ps/fixer321-singletop, patch 99887 (outside the
+assigned 96400-96419 block: 96400 could not apply because 99881, which
+creates shouldResumeExisting, sorts after it).
+App: 023-com.filmzie.platform (broken -> works when playback verified).
+---
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 1f1d431c..0f9a8a5e 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -367,6 +367,17 @@ JNIEXPORT jboolean JNICALL Java_android_app_Activity_nativeResumeActivity(JNIEnv
+ 	return found;
+ }
+ 
++/* FLAG_ACTIVITY_SINGLE_TOP resumes
++ * only when the target activity is already on top. activity_backlog is
++ * prepended on start, so its head is the top (most recently started)
++ * activity. Returns true iff the head is an instance of the given class. */
++JNIEXPORT jboolean JNICALL Java_android_app_Activity_nativeIsActivityOnTop(JNIEnv *env, jclass class, jclass activity_class)
++{
++	if (activity_backlog == NULL)
++		return JNI_FALSE;
++	return (*env)->IsSameObject(env, activity_class, _CLASS(activity_backlog->data)) ? JNI_TRUE : JNI_FALSE;
++}
++
+ JNIEXPORT void JNICALL Java_android_app_Activity_nativeOpenURI(JNIEnv *env, jclass class, jstring uriString)
+ {
+ 	static XdpPortal *portal = NULL;
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 24a9c93e..10eea0df 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -106,17 +106,73 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	}
+ 
+ 	/**
+-	 * true when starting this activity must resume an
+-	 * already-running instance (onNewIntent) instead of creating a new one:
+-	 * launchMode singleTask / singleInstance, or FLAG_ACTIVITY_CLEAR_TOP.
+-	 * (FLAG_ACTIVITY_SINGLE_TOP is deliberately not included: it resumes
+-	 * only when the target is already on top, which needs a native check.)
++	 * true when starting
++	 * this activity must resume an already-running instance (onNewIntent)
++	 * instead of creating a new one: launchMode singleTask / singleInstance,
++	 * FLAG_ACTIVITY_CLEAR_TOP, or FLAG_ACTIVITY_SINGLE_TOP when the target
++	 * is already on top (nativeIsActivityOnTop) or has been created but not
++	 * yet started (pendingActivities). SINGLE_TOP resumes only the top
++	 * instance; a running-but-buried instance gets a new one, as on AOSP.
++	 * Without the SINGLE_TOP case a singleTop target started twice in a row
++	 * (Filmzie PlayerActivity: first start carries the manifest URL, second
++	 * start carries only EXTRA_NEXT_MOVIE_IMG with FLAG_ACTIVITY_SINGLE_TOP)
++	 * gets a second instance whose onCreate reads a null EXTRA_MANIFEST_URL
++	 * and NPEs at Uri.parse.
+ 	 */
+ 	public static boolean shouldResumeExisting(String className, Intent intent) {
+ 		int launchMode = getLaunchMode(className);
+-		return launchMode == ActivityInfo.LAUNCH_SINGLE_TASK
++		if (launchMode == ActivityInfo.LAUNCH_SINGLE_TASK
+ 		    || launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE
+-		    || (intent.getFlags() & Intent.FLAG_ACTIVITY_CLEAR_TOP) != 0;
++		    || (intent.getFlags() & Intent.FLAG_ACTIVITY_CLEAR_TOP) != 0)
++			return true;
++		if ((intent.getFlags() & Intent.FLAG_ACTIVITY_SINGLE_TOP) != 0) {
++			// check the pending (pure-Java) case
++			// FIRST, before the native on-top check, so a native failure
++			// cannot mask a created-but-not-started instance.
++			if (peekPending(className) != null)
++				return true;
++			try {
++				Class<? extends Activity> cls = ATLLoadedApp.getPrimaryApplication()
++				    .loadClass(className).asSubclass(Activity.class);
++				return nativeIsActivityOnTop(cls);
++			} catch (Exception e) {
++				Slog.w(TAG, "shouldResumeExisting SINGLE_TOP native check failed for " + className, e);
++				return false;
++			}
++		}
++		return false;
++	}
++
++	/* activities created but not yet
++	 * started (nativeStartActivity not yet run — e.g. posted via
++	 * runOnUiThread from an ActivityResultLauncher start). A SINGLE_TOP
++	 * start that arrives before the first instance starts must not create a
++	 * second instance; instead the new intent's extras are merged into the
++	 * pending one (absorbIntoPending) and it starts with the full extras. */
++	private static final java.util.Map<String, Activity> pendingActivities =
++	    new java.util.concurrent.ConcurrentHashMap<>();
++
++	public static void registerPending(String className, Activity activity) {
++		pendingActivities.put(className, activity);
++	}
++
++	public static Activity peekPending(String className) {
++		return pendingActivities.get(className);
++	}
++
++	/** Merge a SINGLE_TOP intent into a pending instance (if one exists) and
++	 * return true — the caller must not create a new instance. */
++	public static boolean absorbIntoPending(String className, Intent intent) {
++		Activity pending = peekPending(className);
++		if (pending == null)
++			return false;
++		if (intent.getExtras() != null)
++			pending.getIntent().putExtras(intent.getExtras());
++		return true;
++	}
++
++	private void unregisterPending() {
++		pendingActivities.remove(this.getClass().getName(), this);
+ 	}
+ 
+ 	/**
+@@ -258,6 +314,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 
+ 	protected void onCreate(Bundle savedInstanceState) {
+ 		Slog.i(TAG, "- onCreate - yay!");
++		// no longer pending once onCreate runs
++		unregisterPending();
+ 
+ 		for (Fragment fragment : new ArrayList<>(fragments)) {
+ 			if (!fragment.mCreated) {
+@@ -362,6 +420,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 
+ 	protected void onDestroy() {
+ 		Slog.i(TAG, "- onDestroy - yay!");
++		// never pending once destroyed
++		unregisterPending();
+ 
+ 		for (Fragment fragment : fragments) {
+ 			fragment.onDestroy();
+@@ -506,6 +566,27 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	public void startActivityForResult(Intent intent, int requestCode, Bundle options) {
+ 		Slog.i(TAG, "startActivityForResult(" + intent + ", " + requestCode + "," + options + ") called");
+ 		if (intent.getComponent() != null) {
++			// create the activity on the main
++			// thread. startActivityForResult used to create it synchronously
++			// on the caller thread; a WebView JS-bridge start runs on a
++			// background thread with no Looper, so AppCompatActivity.<init>
++			// throws (factory + fallback), the activity is never created,
++			// and a later SINGLE_TOP start makes a broken second instance
++			// (023 Filmzie PlayerActivity NPE). Re-dispatch to the main
++			// looper and create there; the re-invoked call is already on
++			// the main thread so it proceeds inline.
++			if (Looper.myLooper() != Looper.getMainLooper()) {
++				final Intent intentF = intent;
++				final int requestCodeF = requestCode;
++				final Bundle optionsF = options;
++				new Handler(Looper.getMainLooper()).post(new Runnable() {
++					@Override
++					public void run() {
++						startActivityForResult(intentF, requestCodeF, optionsF);
++					}
++				});
++				return;
++			}
+ 			try {
+ 				// a singleTask/singleInstance target
+ 				// that is already running gets the intent via onNewIntent
+@@ -518,6 +599,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 					    intent);
+ 					if (found)
+ 						return;
++					// SINGLE_TOP target created
++					// but not yet started — absorb into the pending instance.
++					if ((intent.getFlags() & Intent.FLAG_ACTIVITY_SINGLE_TOP) != 0
++					    && absorbIntoPending(intent.getComponent().getClassName(), intent))
++						return;
+ 				}
+ 				final Activity activity = internalCreateActivity(intent.getComponent().getClassName(), getWindow().native_window, intent);
+ 				activity.resultRequestCode = requestCode;
+@@ -858,6 +944,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	private native void nativeFinish(long native_window);
+ 	public static native void nativeStartActivity(Activity activity);
+ 	public static native boolean nativeResumeActivity(Class<? extends Activity> activityClass, Intent intent);
++	public static native boolean nativeIsActivityOnTop(Class<? extends Activity> activityClass);
+ 	public static native void nativeOpenURI(String uri);
+ 	public native void nativeFileChooser(int action, String type, String title, int requestCode);
+ 	public void reportFullyDrawn() {}
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index 7dc7a20b..095bdeb7 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -617,6 +617,11 @@ public final class ContextImpl extends Context {
+ 						    intent_);
+ 						if (found)
+ 							return;
++						// SINGLE_TOP target created
++						// but not yet started — absorb into the pending instance.
++						if ((intent_.getFlags() & Intent.FLAG_ACTIVITY_SINGLE_TOP) != 0
++						    && Activity.absorbIntoPending(className_, intent_))
++							return;
+ 					}
+ 					Activity activity = Activity.internalCreateActivity(
+ 					    className_, ContextImpl.this.atl_loaded_app.getNativeWindow(), intent_);
+diff --git a/src/api-impl/android/atl/ATLLoadedApp.java b/src/api-impl/android/atl/ATLLoadedApp.java
+index f95251d6..1cb3c331 100644
+--- a/src/api-impl/android/atl/ATLLoadedApp.java
++++ b/src/api-impl/android/atl/ATLLoadedApp.java
+@@ -340,6 +340,10 @@ public final class ATLLoadedApp {
+ 		} else if (pkg.applicationInfo.labelRes != 0) {
+ 			activity.atl_attach_title(r.getText(pkg.applicationInfo.labelRes));
+ 		}
++		// created but not yet started; a
++		// SINGLE_TOP start arriving before nativeStartActivity runs must
++		// find this instance instead of creating a duplicate.
++		Activity.registerPending(className, activity);
+ 		return activity;
+ 	}
+ 
+diff --git a/src/api-impl/android/content/Intent.java b/src/api-impl/android/content/Intent.java
+index 8e39c13d..e637788b 100644
+--- a/src/api-impl/android/content/Intent.java
++++ b/src/api-impl/android/content/Intent.java
+@@ -19,6 +19,7 @@ import org.xmlpull.v1.XmlPullParser;
+ public class Intent implements Parcelable {
+ 	public static final int FLAG_ACTIVITY_CLEAR_TOP = 1 << 26;
+ 	public static final int FLAG_ACTIVITY_NEW_TASK = 1 << 28;
++	public static final int FLAG_ACTIVITY_SINGLE_TOP = 1 << 29;
+ 
+ 	public static final String ACTION_ACTIVITY_RECOGNIZER = "android.intent.action.ACTIVITY_RECOGNIZER";
+ 	public static final String ACTION_ADVANCED_SETTINGS_CHANGED = "android.intent.action.ADVANCED_SETTINGS";

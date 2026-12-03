@@ -1,0 +1,423 @@
+From 096dedcf1f6150fb43855e501fd5e448dc079d8f Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 01:16:10 +0530
+Subject: [PATCH 2/3] AndroidBitmap_lockPixels/unlockPixels are real and safe
+
+The old lock/unlockPixels called exit(1) when the bitmap's config had no
+GDK memory format or when unlock was called without a lock, killing the
+whole runtime (and every app in it) for one bad bitmap call. They also
+left AndroidBitmapInfo.flags uninitialised in getInfo, and unlockPixels
+called Bitmap.recycle(), which marked the bitmap recycled (and dropped
+its native allocation accounting) even though a new texture was installed.
+
+This makes all three functions real:
+- getInfo fills width/height/stride/format as before, and flags now:
+  ALPHA_UNPREMUL when the bitmap has alpha (ATL stores straight alpha),
+  ALPHA_OPAQUE otherwise, plus IS_HARDWARE for a HARDWARE Config bitmap.
+- lockPixels returns the NDK result codes instead of exiting: BAD_PARAMETER
+  for null/recycled bitmaps, JNI_EXCEPTION if getTexture throws,
+  ALLOCATION_FAILED if no pixel buffer can be produced. A nested lock
+  returns the buffer already held. RGB_565, ARGB_4444 and RGBA_1010102 --
+  the configs with no GDK memory format -- are downloaded as RGBA_8888
+  and packed into the bitmap's format by hand (the texture itself is
+  always RGBA there; see Bitmap.getTexture()/native_create_texture).
+  ARGB_8888, ALPHA_8 and RGBA_F16 download directly as before.
+- unlockPixels unpacks packed formats back to RGBA, builds the new
+  texture, and replaces the old texture/snapshot without recycling the
+  bitmap, so isRecycled() stays false and the bitmap stays usable, as on
+  real Android. Unlock without a lock returns BAD_PARAMETER.
+
+Files: src/libandroid/bitmap.c.
+Check: host gcc and arm-linux-gnueabi-gcc -fsyntax-only -Wall -Wextra
+clean (real JDK jni.h, stub gdk headers: the GDK calls used are the
+pre-existing ones). pack/unpack round-trip test passes for RGB_565,
+ARGB_4444 and RGBA_1010102 (pure colours, stride/padding). Not run on a
+device/twin: needs the wave-5 twinci build.
+---
+ src/libandroid/bitmap.c | 338 +++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 302 insertions(+), 36 deletions(-)
+
+diff --git a/src/libandroid/bitmap.c b/src/libandroid/bitmap.c
+index 7a81d8eb..c5507ed6 100644
+--- a/src/libandroid/bitmap.c
++++ b/src/libandroid/bitmap.c
+@@ -1,49 +1,273 @@
+ #include <gdk/gdk.h>
+ #include <jni.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ 
+ // FIXME: put the header in a common place
+ #include "../api-impl-jni/defines.h"
+ #include "bitmap.h"
+ 
+-#define ANDROID_BITMAP_RESULT_SUCCESS 0
++/*
++ * NDK bitmap API (android/bitmap.h), implemented against ATL's Bitmap
++ * (android/graphics/Bitmap.java), which is backed by a GdkTexture
++ * (or a GtkSnapshot, converted to a texture on demand).
++ *
++ * This file is compiled into both libandroid.so (where GLUtils uses
++ * AndroidBitmap_getInfo) and libjnigraphics.so (the library apps link
++ * against by name). The functions are stateless: all state lives in the
++ * Bitmap Java object's fields ("bytes", "texture", "snapshot"), so the
++ * two copies cannot disagree. If an app loads both libraries, the
++ * dynamic linker binds one copy of each symbol for all callers.
++ *
++ * Configs with a GDK memory format (ARGB_8888, ALPHA_8, RGBA_F16,
++ * HARDWARE) download through GdkTextureDownloader directly. Configs
++ * without one (RGB_565, ARGB_4444, RGBA_1010102) are downloaded as
++ * RGBA_8888 and packed/unpacked by hand: the texture itself is always
++ * RGBA in that case (Bitmap.getTexture() builds it with
++ * GDK_MEMORY_R8G8B8A8 when the config has no GDK format).
++ *
++ * Errors are reported with the NDK result codes. Nothing here exits
++ * the process: an earlier version called exit(1) when a format was not
++ * implemented or a bitmap was unlocked without being locked, which
++ * killed the whole runtime (and every app in it) for one bad bitmap
++ * call.
++ */
+ 
+-int AndroidBitmap_getInfo(JNIEnv *env, jobject bitmap, struct AndroidBitmapInfo *info)
++static int bitmap_android_format(JNIEnv *env, jobject bitmap)
+ {
++	return _GET_INT_FIELD(_GET_OBJ_FIELD(bitmap, "config", "Landroid/graphics/Bitmap$Config;"), "android_memory_format");
++}
++
++static int bitmap_gdk_format(JNIEnv *env, jobject bitmap)
++{
++	return _GET_INT_FIELD(_GET_OBJ_FIELD(bitmap, "config", "Landroid/graphics/Bitmap$Config;"), "gdk_memory_format");
++}
++
++/* Pack RGBA_8888 pixels into the bitmap's packed format (little-endian). */
++static void pack_pixels(const guchar *rgba, int width, int height,
++			int format, guchar *out, int stride)
++{
++	int y, x;
++	switch (format) {
++	case ANDROID_BITMAP_FORMAT_RGB_565:
++		for (y = 0; y < height; y++) {
++			const guchar *src = rgba + (size_t)y * width * 4;
++			guchar *dst = out + (size_t)y * stride;
++			for (x = 0; x < width; x++) {
++				unsigned v = ((src[4 * x] >> 3) << 11) |
++					((src[4 * x + 1] >> 2) << 5) | (src[4 * x + 2] >> 3);
++				dst[2 * x] = v & 0xff;
++				dst[2 * x + 1] = v >> 8;
++			}
++		}
++		break;
++	case ANDROID_BITMAP_FORMAT_RGBA_4444:
++		for (y = 0; y < height; y++) {
++			const guchar *src = rgba + (size_t)y * width * 4;
++			guchar *dst = out + (size_t)y * stride;
++			for (x = 0; x < width; x++) {
++				unsigned v = ((src[4 * x + 3] >> 4) << 12) |
++					((src[4 * x] >> 4) << 8) |
++					((src[4 * x + 1] >> 4) << 4) | (src[4 * x + 2] >> 4);
++				dst[2 * x] = v & 0xff;
++				dst[2 * x + 1] = v >> 8;
++			}
++		}
++		break;
++	case ANDROID_BITMAP_FORMAT_RGBA_1010102:
++		for (y = 0; y < height; y++) {
++			const guchar *src = rgba + (size_t)y * width * 4;
++			guchar *dst = out + (size_t)y * stride;
++			for (x = 0; x < width; x++) {
++				unsigned r10 = (src[4 * x] << 2) | (src[4 * x] >> 6);
++				unsigned g10 = (src[4 * x + 1] << 2) | (src[4 * x + 1] >> 6);
++				unsigned b10 = (src[4 * x + 2] << 2) | (src[4 * x + 2] >> 6);
++				uint32_t v = ((src[4 * x + 3] >> 6) << 30) |
++					(b10 << 20) | (g10 << 10) | r10;
++				dst[4 * x] = v & 0xff;
++				dst[4 * x + 1] = (v >> 8) & 0xff;
++				dst[4 * x + 2] = (v >> 16) & 0xff;
++				dst[4 * x + 3] = v >> 24;
++			}
++		}
++		break;
++	default:
++		break;
++	}
++}
++
++/* Unpack the bitmap's packed format back to RGBA_8888. */
++static void unpack_pixels(const guchar *in, int stride, int width, int height,
++			  int format, guchar *rgba)
++{
++	int y, x;
++	switch (format) {
++	case ANDROID_BITMAP_FORMAT_RGB_565:
++		for (y = 0; y < height; y++) {
++			const guchar *src = in + (size_t)y * stride;
++			guchar *dst = rgba + (size_t)y * width * 4;
++			for (x = 0; x < width; x++) {
++				unsigned v = src[2 * x] | (src[2 * x + 1] << 8);
++				unsigned r5 = (v >> 11) & 31, g6 = (v >> 5) & 63, b5 = v & 31;
++				dst[4 * x] = (r5 << 3) | (r5 >> 2);
++				dst[4 * x + 1] = (g6 << 2) | (g6 >> 4);
++				dst[4 * x + 2] = (b5 << 3) | (b5 >> 2);
++				dst[4 * x + 3] = 255;
++			}
++		}
++		break;
++	case ANDROID_BITMAP_FORMAT_RGBA_4444:
++		for (y = 0; y < height; y++) {
++			const guchar *src = in + (size_t)y * stride;
++			guchar *dst = rgba + (size_t)y * width * 4;
++			for (x = 0; x < width; x++) {
++				unsigned v = src[2 * x] | (src[2 * x + 1] << 8);
++				unsigned a4 = (v >> 12) & 15, r4 = (v >> 8) & 15;
++				unsigned g4 = (v >> 4) & 15, b4 = v & 15;
++				dst[4 * x] = (r4 << 4) | r4;
++				dst[4 * x + 1] = (g4 << 4) | g4;
++				dst[4 * x + 2] = (b4 << 4) | b4;
++				dst[4 * x + 3] = (a4 << 4) | a4;
++			}
++		}
++		break;
++	case ANDROID_BITMAP_FORMAT_RGBA_1010102:
++		for (y = 0; y < height; y++) {
++			const guchar *src = in + (size_t)y * stride;
++			guchar *dst = rgba + (size_t)y * width * 4;
++			for (x = 0; x < width; x++) {
++				uint32_t v = src[4 * x] | (src[4 * x + 1] << 8) |
++					(src[4 * x + 2] << 16) | ((uint32_t)src[4 * x + 3] << 24);
++				dst[4 * x] = (v & 1023) >> 2;
++				dst[4 * x + 1] = ((v >> 10) & 1023) >> 2;
++				dst[4 * x + 2] = ((v >> 20) & 1023) >> 2;
++				dst[4 * x + 3] = (v >> 30) * 85;
++			}
++		}
++		break;
++	default:
++		break;
++	}
++}
++
++int AndroidBitmap_getInfo(JNIEnv *env, jobject bitmap,
++			  struct AndroidBitmapInfo *info)
++{
++	jobject config;
++	jclass config_class;
++	jfieldID hardware_id;
++
++	if (!env || !bitmap || !info)
++		return ANDROID_BITMAP_RESULT_BAD_PARAMETER;
+ 	info->width = _GET_INT_FIELD(bitmap, "width");
+ 	info->height = _GET_INT_FIELD(bitmap, "height");
+ 	info->stride = _GET_INT_FIELD(bitmap, "stride");
+-	info->format = _GET_INT_FIELD(_GET_OBJ_FIELD(bitmap, "config", "Landroid/graphics/Bitmap$Config;"), "android_memory_format");
++	info->format = bitmap_android_format(env, bitmap);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		return ANDROID_BITMAP_RESULT_JNI_EXCEPTION;
++	}
++	/* ATL stores straight (unpremultiplied) alpha; a bitmap with no
++	   alpha channel is opaque. flags was left uninitialised before. */
++	info->flags = _GET_BOOL_FIELD(bitmap, "hasAlpha") ?
++		ANDROID_BITMAP_FLAGS_ALPHA_UNPREMUL : ANDROID_BITMAP_FLAGS_ALPHA_OPAQUE;
++	config = _GET_OBJ_FIELD(bitmap, "config", "Landroid/graphics/Bitmap$Config;");
++	config_class = (*env)->GetObjectClass(env, config);
++	hardware_id = (*env)->GetStaticFieldID(env, config_class, "HARDWARE", "Landroid/graphics/Bitmap$Config;");
++	if ((*env)->ExceptionCheck(env)) {
++		/* No HARDWARE constant (older api-impl): report no hardware bit. */
++		(*env)->ExceptionClear(env);
++		hardware_id = NULL;
++	}
++	if (hardware_id) {
++		jobject hardware = (*env)->GetStaticObjectField(env, config_class, hardware_id);
++		if ((*env)->IsSameObject(env, config, hardware))
++			info->flags |= ANDROID_BITMAP_FLAGS_IS_HARDWARE;
++	}
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		return ANDROID_BITMAP_RESULT_JNI_EXCEPTION;
++	}
+ 	return ANDROID_BITMAP_RESULT_SUCCESS;
+ }
+ 
+ int AndroidBitmap_lockPixels(JNIEnv *env, jobject bitmap, void **pixels)
+ {
+-	printf("AndroidBitmap_lockPixels\n");
+-	GdkTexture *texture = _PTR((*env)->CallLongMethod(env, bitmap, _METHOD(_CLASS(bitmap), "getTexture", "()J")));
+-	int stride = _GET_INT_FIELD(bitmap, "stride");
+-	int format = _GET_INT_FIELD(_GET_OBJ_FIELD(bitmap, "config", "Landroid/graphics/Bitmap$Config;"), "gdk_memory_format");
++	GBytes *bytes;
++	GdkTexture *texture;
++	GdkTextureDownloader *downloader;
++	int width, height, stride, format, android_format;
++
++	if (!env || !bitmap || !pixels)
++		return ANDROID_BITMAP_RESULT_BAD_PARAMETER;
++	*pixels = NULL;
++	/* Nested lock: hand out the buffer we already hold instead of
++	   downloading the texture a second time. One unlock releases it. */
++	bytes = _PTR(_GET_LONG_FIELD(bitmap, "bytes"));
++	if (bytes) {
++		*pixels = (void *)g_bytes_get_data(bytes, NULL);
++		return ANDROID_BITMAP_RESULT_SUCCESS;
++	}
++	if (_GET_BOOL_FIELD(bitmap, "recycled")) {
++		printf("AndroidBitmap_lockPixels: bitmap is recycled\n");
++		return ANDROID_BITMAP_RESULT_BAD_PARAMETER;
++	}
++	texture = _PTR((*env)->CallLongMethod(env, bitmap, _METHOD(_CLASS(bitmap), "getTexture", "()J")));
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		printf("AndroidBitmap_lockPixels: getTexture threw\n");
++		return ANDROID_BITMAP_RESULT_JNI_EXCEPTION;
++	}
++	if (!texture) {
++		printf("AndroidBitmap_lockPixels: no texture\n");
++		return ANDROID_BITMAP_RESULT_BAD_PARAMETER;
++	}
++	width = _GET_INT_FIELD(bitmap, "width");
++	height = _GET_INT_FIELD(bitmap, "height");
++	stride = _GET_INT_FIELD(bitmap, "stride");
++	format = bitmap_gdk_format(env, bitmap);
++	android_format = bitmap_android_format(env, bitmap);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		return ANDROID_BITMAP_RESULT_JNI_EXCEPTION;
++	}
++	if (width <= 0 || height <= 0 || stride <= 0)
++		return ANDROID_BITMAP_RESULT_BAD_PARAMETER;
++	downloader = gdk_texture_downloader_new(texture);
+ 	if (format == -1) {
+-		printf("AndroidBitmap_lockPixels: format not implemented\n");
+-		exit(1);
+-	}
+-	GdkTextureDownloader *downloader = gdk_texture_downloader_new(texture);
+-	gdk_texture_downloader_set_format(downloader, format);
+-	GBytes *bytes = NULL;
+-	if (GDK_IS_MEMORY_TEXTURE(texture)) { // try to get the bytes non-copying
+-		gsize texture_stride;
+-		bytes = gdk_texture_downloader_download_bytes(downloader, &texture_stride);
+-		if (texture_stride != stride) { // texture was not created by us, fall back to copy
+-			g_bytes_unref(bytes);
+-			bytes = NULL;
++		/* No GDK memory format for this config (RGB_565, ARGB_4444,
++		   RGBA_1010102): download RGBA and pack it into the bitmap's
++		   format. The texture itself is always RGBA here, with
++		   rowstride width * 4 (see Bitmap.getTexture() /
++		   native_create_texture). */
++		guchar *rgba = g_malloc((gsize)width * 4 * height);
++		guchar *data = g_malloc((gsize)stride * height);
++		gdk_texture_downloader_set_format(downloader, GDK_MEMORY_R8G8B8A8);
++		gdk_texture_downloader_download_into(downloader, rgba, width * 4);
++		gdk_texture_downloader_free(downloader);
++		pack_pixels(rgba, width, height, android_format, data, stride);
++		g_free(rgba);
++		bytes = g_bytes_new_take(data, (gsize)stride * height);
++	} else {
++		bytes = NULL;
++		gdk_texture_downloader_set_format(downloader, format);
++		if (GDK_IS_MEMORY_TEXTURE(texture)) { // try to get the bytes non-copying
++			gsize texture_stride;
++			bytes = gdk_texture_downloader_download_bytes(downloader, &texture_stride);
++			if (texture_stride != (gsize)stride) { // texture was not created by us, fall back to copy
++				g_bytes_unref(bytes);
++				bytes = NULL;
++			}
+ 		}
++		if (bytes == NULL) {
++			guchar *data = g_malloc((gsize)stride * height);
++			gdk_texture_downloader_download_into(downloader, data, stride);
++			bytes = g_bytes_new_take(data, (gsize)stride * height);
++		}
++		gdk_texture_downloader_free(downloader);
+ 	}
+-	if (bytes == NULL) {
+-		guchar *data = g_malloc(stride * gdk_texture_get_height(texture));
+-		gdk_texture_downloader_download_into(downloader, data, stride);
+-		bytes = g_bytes_new_take(data, stride * gdk_texture_get_height(texture));
+-	}
+-	gdk_texture_downloader_free(downloader);
++	if (!bytes)
++		return ANDROID_BITMAP_RESULT_ALLOCATION_FAILED;
+ 	_SET_LONG_FIELD(bitmap, "bytes", _INTPTR(bytes));
+ 	*pixels = (void *)g_bytes_get_data(bytes, NULL);
+ 	return ANDROID_BITMAP_RESULT_SUCCESS;
+@@ -51,24 +275,66 @@ int AndroidBitmap_lockPixels(JNIEnv *env, jobject bitmap, void **pixels)
+ 
+ int AndroidBitmap_unlockPixels(JNIEnv *env, jobject bitmap)
+ {
+-	printf("AndroidBitmap_unlockPixels\n");
+-	GBytes *bytes = _PTR(_GET_LONG_FIELD(bitmap, "bytes"));
++	GBytes *bytes;
++	GdkTexture *texture;
++	gpointer old_texture, old_snapshot;
++	int width, height, stride, format, android_format;
++
++	if (!env || !bitmap)
++		return ANDROID_BITMAP_RESULT_BAD_PARAMETER;
++	bytes = _PTR(_GET_LONG_FIELD(bitmap, "bytes"));
+ 	if (!bytes) {
+ 		printf("AndroidBitmap_unlockPixels: no bytes! Was AndroidBitmap_lockPixels called?\n");
+-		exit(1);
++		return ANDROID_BITMAP_RESULT_BAD_PARAMETER;
++	}
++	width = _GET_INT_FIELD(bitmap, "width");
++	height = _GET_INT_FIELD(bitmap, "height");
++	stride = _GET_INT_FIELD(bitmap, "stride");
++	format = bitmap_gdk_format(env, bitmap);
++	android_format = bitmap_android_format(env, bitmap);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		return ANDROID_BITMAP_RESULT_JNI_EXCEPTION;
+ 	}
+-	int width = _GET_INT_FIELD(bitmap, "width");
+-	int height = _GET_INT_FIELD(bitmap, "height");
+-	int stride = _GET_INT_FIELD(bitmap, "stride");
+-	int format = _GET_INT_FIELD(_GET_OBJ_FIELD(bitmap, "config", "Landroid/graphics/Bitmap$Config;"), "gdk_memory_format");
++	if (width <= 0 || height <= 0 || stride <= 0)
++		return ANDROID_BITMAP_RESULT_BAD_PARAMETER;
+ 	if (format == -1) {
+-		printf("AndroidBitmap_lockPixels: format not implemented\n");
+-		exit(1);
++		/* Pixels are stored packed (RGB_565 / ARGB_4444 /
++		   RGBA_1010102); unpack them to RGBA and build the texture
++		   from that. */
++		const guchar *data = g_bytes_get_data(bytes, NULL);
++		guchar *rgba = g_malloc((gsize)width * 4 * height);
++		GBytes *rgba_bytes;
++		unpack_pixels(data, stride, width, height, android_format, rgba);
++		rgba_bytes = g_bytes_new_take(rgba, (gsize)width * 4 * height);
++		texture = gdk_memory_texture_new(width, height, GDK_MEMORY_R8G8B8A8, rgba_bytes, width * 4);
++		g_bytes_unref(rgba_bytes);
++	} else {
++		texture = gdk_memory_texture_new(width, height, format, bytes, stride);
++	}
++	if (!texture) {
++		/* Keep the lock in place so the caller can retry the unlock. */
++		printf("AndroidBitmap_unlockPixels: could not build a texture\n");
++		return ANDROID_BITMAP_RESULT_ALLOCATION_FAILED;
+ 	}
+-	GdkTexture *texture = gdk_memory_texture_new(width, height, format, bytes, stride);
+ 	g_bytes_unref(bytes);
+-	(*env)->CallVoidMethod(env, bitmap, _METHOD(_CLASS(bitmap), "recycle", "()V"));
++	/* Replace the old texture without recycling the Bitmap: on real
++	   Android unlockPixels leaves the bitmap usable, and isRecycled()
++	   stays false. The old code called Bitmap.recycle() here, which
++	   marked the bitmap recycled and dropped its native allocation
++	   accounting even though a new texture was installed. */
++	old_texture = _PTR(_GET_LONG_FIELD(bitmap, "texture"));
++	if (old_texture)
++		g_object_unref(old_texture);
++	old_snapshot = _PTR(_GET_LONG_FIELD(bitmap, "snapshot"));
++	if (old_snapshot)
++		g_object_unref(old_snapshot);
+ 	_SET_LONG_FIELD(bitmap, "texture", _INTPTR(texture));
++	_SET_LONG_FIELD(bitmap, "snapshot", 0);
+ 	_SET_LONG_FIELD(bitmap, "bytes", 0);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		return ANDROID_BITMAP_RESULT_JNI_EXCEPTION;
++	}
+ 	return ANDROID_BITMAP_RESULT_SUCCESS;
+ }
+-- 
+2.43.0
+

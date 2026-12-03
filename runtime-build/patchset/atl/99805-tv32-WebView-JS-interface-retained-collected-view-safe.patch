@@ -1,0 +1,155 @@
+From 3e8d70bfa94ed1677f30c3d74c74cef28d2abc6c Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 6 Nov 2026 20:55:20 +0530
+Subject: [PATCH 2/2] WebView with a JS interface stays alive until destroy(); WebKit signals for a collected WebView are ignored (PoTokenWebView SIGSEGV)
+
+---
+ .../widgets/android_webkit_WebView.c          | 45 +++++++++++++++++--
+ src/api-impl/android/webkit/WebView.java      | 17 ++++++-
+ 2 files changed, 57 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index b673c61e..365e1a8e 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -16,6 +16,20 @@
+ #include "../generated_headers/android_view_View.h"
+ #include "../generated_headers/android_webkit_WebView.h"
+ 
++/* wrapper->jobj is a weak global ref. A WebView that the app no longer references (YTXTube's PoTokenWebView is
++ * never attached to a window) can be collected while WebKit still sends signals for it; calling a method on the
++ * cleared ref crashed the app (SIGSEGV, fault addr nil, in InvokeVirtualOrInterfaceWithVarArgs, TV 2026-11-06).
++ * Returns a local ref, or NULL when the Java WebView is gone. */
++static jobject live_view(JNIEnv *env, WrapperWidget *wrapper)
++{
++	if (!wrapper || !wrapper->jobj)
++		return NULL;
++	jobject view = (*env)->NewLocalRef(env, wrapper->jobj);
++	if (!view)
++		fprintf(stderr, "WebView: the Java WebView was collected, WebKit signal ignored\n");
++	return view;
++}
++
+ static void asset_uri_scheme_request_cb(WebKitURISchemeRequest *request, gpointer user_data)
+ {
+ 	const gchar *path = webkit_uri_scheme_request_get_path(request);
+@@ -24,7 +38,15 @@ static void asset_uri_scheme_request_cb(WebKitURISchemeRequest *request, gpointe
+ 	path += 1; // remove the leading '/'
+ 	JNIEnv *env = get_jni_env();
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(webkit_uri_scheme_request_get_web_view(request))));
+-	jobject asset_manager_obj = (*env)->CallObjectMethod(env, wrapper->jobj, handle_cache.webview.internalGetAssetManager);
++	jobject view = live_view(env, wrapper);
++	if (!view) {
++		GError *error = g_error_new(G_IO_ERROR, G_IO_ERROR_CLOSED, "WebView destroyed");
++		webkit_uri_scheme_request_finish_error(request, error);
++		g_error_free(error);
++		return;
++	}
++	jobject asset_manager_obj = (*env)->CallObjectMethod(env, view, handle_cache.webview.internalGetAssetManager);
++	(*env)->DeleteLocalRef(env, view);
+ 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(asset_manager_obj, "mObject"));
+ 	/* the path is percent-encoded (a page may ask for "img/a%20b.png"); a missing asset is a 404 for the page:
+ 	 * Asset_getLength(NULL) crashed the app (SIGSEGV in libandroidfw on the main thread, 159) */
+@@ -68,7 +90,11 @@ static void web_view_load_changed(WebKitWebView *web_view, WebKitLoadEvent load_
+ 		}
+ 	}
+ 	JNIEnv *env = get_jni_env();
+-	(*env)->CallVoidMethod(env, wrapper->jobj, handle_cache.webview.internalLoadChanged, load_event, _JSTRING(webkit_web_view_get_uri(web_view)));
++	jobject view = live_view(env, wrapper);
++	if (!view)
++		return;
++	(*env)->CallVoidMethod(env, view, handle_cache.webview.internalLoadChanged, load_event, _JSTRING(webkit_web_view_get_uri(web_view)));
++	(*env)->DeleteLocalRef(env, view);
+ }
+ 
+ static void webview_wrapper_focus(GtkWidget *wrapper, GParamSpec *pspec, GtkWidget *webview)
+@@ -86,7 +112,13 @@ static gboolean decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *dec
+ 		const gchar *uri = webkit_uri_request_get_uri(request);
+ 
+ 		JNIEnv *env = get_jni_env();
+-		jboolean result = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.webview.internalShouldOverrideUrlLoading, _JSTRING(uri));
++		jobject view = live_view(env, wrapper);
++		if (!view) {
++			webkit_policy_decision_ignore(decision);
++			return TRUE;
++		}
++		jboolean result = (*env)->CallBooleanMethod(env, view, handle_cache.webview.internalShouldOverrideUrlLoading, _JSTRING(uri));
++		(*env)->DeleteLocalRef(env, view);
+ 		if (result)
+ 			webkit_policy_decision_ignore(decision);
+ 		else
+@@ -635,7 +667,12 @@ static gboolean chrome_client_dialog(WebKitWebView *web_view, WebKitScriptDialog
+ 	const char *uri = webkit_web_view_get_uri(web_view);
+ 	if ((*env)->PushLocalFrame(env, 16) != JNI_OK)
+ 		return FALSE;
+-	jobjectArray res = (*env)->CallObjectMethod(env, wrapper->jobj, handle_cache.webview.internalScriptDialog, (jint)type,
++	jobject view = live_view(env, wrapper);
++	if (!view) {
++		(*env)->PopLocalFrame(env, NULL);
++		return TRUE; // the WebView is gone: no dialog
++	}
++	jobjectArray res = (*env)->CallObjectMethod(env, view, handle_cache.webview.internalScriptDialog, (jint)type,
+ 	                                            uri ? _JSTRING(uri) : NULL, message ? _JSTRING(message) : NULL,
+ 	                                            default_text ? _JSTRING(default_text) : NULL);
+ 	if ((*env)->ExceptionCheck(env)) {
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index a53d0191..92560f8a 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -16,8 +16,11 @@ import java.lang.reflect.InvocationTargetException;
+ import java.lang.reflect.Method;
+ import java.lang.reflect.Modifier;
+ import java.util.ArrayList;
++import java.util.Collections;
+ import java.util.HashMap;
++import java.util.IdentityHashMap;
+ import java.util.Map;
++import java.util.Set;
+ import java.util.concurrent.ConcurrentHashMap;
+ import org.json.JSONArray;
+ import org.json.JSONObject;
+@@ -62,6 +65,13 @@ public class WebView extends ViewGroup {
+ 	static final String JSI_MARKER = "__atl_jsi__";
+ 	private final Map<String, Object> jsInterfaces = new ConcurrentHashMap<String, Object>(); // calls arrive on a bridge thread
+ 
++	/* on Android the WebView's native side keeps the objects given to addJavascriptInterface (and so a WebView
++	 * they reference) alive until destroy(). Here the native side holds only a weak ref, so a WebView that is not in
++	 * a window and is referenced only by its own JS interface object (YTXTube/NewPipe PoTokenWebView) was collected
++	 * while its page was loading. Real WebViews with a JS interface stay in this set until destroy() or the last
++	 * removeJavascriptInterface. */
++	private static final Set<WebView> RETAINED = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<WebView, Boolean>()));
++
+ 	public WebView(Context context) {
+ 		this(context, null);
+ 	}
+@@ -470,6 +480,7 @@ public class WebView extends ViewGroup {
+ 			return;
+ 		}
+ 		jsInterfaces.put(name, object);
++		RETAINED.add(this);
+ 		ArrayList<String> names = new ArrayList<String>();
+ 		for (Method m : exposedMethods(object.getClass()))
+ 			if (!names.contains(m.getName()))
+@@ -486,6 +497,8 @@ public class WebView extends ViewGroup {
+ 
+ 	public void removeJavascriptInterface(String name) {
+ 		jsInterfaces.remove(name);
++		if (jsInterfaces.isEmpty())
++			RETAINED.remove(this);
+ 	}
+ 
+ 	/* @JavascriptInterface methods (like Android for targetSdk >= 17); all public non-Object methods if none is annotated */
+@@ -611,7 +624,9 @@ public class WebView extends ViewGroup {
+ 
+ 	public void removeAllViews() {}
+ 
+-	public void destroy() {}
++	public void destroy() {
++		RETAINED.remove(this);
++	}
+ 
+ 	public void loadDataWithBaseURL(String baseUrl, String data, String mimeType, String encoding, String historyUrl) {
+ 		if ("base64".equals(encoding)) {
+-- 
+2.43.0
+

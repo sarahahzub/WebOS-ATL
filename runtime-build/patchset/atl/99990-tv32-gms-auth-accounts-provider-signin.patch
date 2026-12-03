@@ -1,0 +1,199 @@
+diff --git a/src/api-impl/android/atl/ATLAuthAccountsProvider.java b/src/api-impl/android/atl/ATLAuthAccountsProvider.java
+new file mode 100644
+index 00000000..33cd217c
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLAuthAccountsProvider.java
+@@ -0,0 +1,71 @@
++package android.atl;
++
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.database.Cursor;
++import android.net.Uri;
++import android.os.Bundle;
++import android.os.ParcelFileDescriptor;
++import java.io.FileNotFoundException;
++import java.util.HashSet;
++import java.util.Set;
++
++/* Wave-6 GMS stub, piece 4 auth: the GMS auth-accounts provider.
++ * Google Videos fails 22x with
++ *   android.os.RemoteException: The com.google.android.gms.auth.accounts
++ *   provider is not available
++ * because GMS client code acquires a ContentProviderClient for
++ * content://com.google.android.gms.auth.accounts and throws when acquire
++ * returns null. Mirrors 99931 (chimera provider): call() returns a non-null
++ * (empty) Bundle so the client falls back gracefully instead of throwing.
++ * query returns null, insert null, update/delete 0, getType null: there are
++ * no Google accounts on ATL (AccountManager.getAccountsByType returns an
++ * empty array), so there is nothing to return. getAuthToken never issues a
++ * token: real Google sign-in / OAuth is impossible on ATL, and no stub here
++ * fakes a credential. Unknown call() methods get the empty-Bundle reply;
++ * the first call per method is logged so testers can prove the stub (not
++ * the absence) served it. */
++public class ATLAuthAccountsProvider extends ContentProvider {
++
++	private static final Set<String> loggedMethods = new HashSet<>();
++
++	@Override
++	public Bundle call(String method, String arg, Bundle extras) {
++		synchronized (loggedMethods) {
++			if (loggedMethods.add(method)) {
++				System.out.println("ATLAuthAccountsProvider.call(" + method + ") from " + getCallingPackage() + ": no Google accounts on ATL, empty reply");
++			}
++		}
++		return new Bundle();
++	}
++
++	@Override
++	public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
++		return null;
++	}
++
++	@Override
++	public Uri insert(Uri uri, ContentValues values) {
++		return null;
++	}
++
++	@Override
++	public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
++		return 0;
++	}
++
++	@Override
++	public int delete(Uri uri, String selection, String[] selectionArgs) {
++		return 0;
++	}
++
++	@Override
++	public String getType(Uri uri) {
++		return null;
++	}
++
++	@Override
++	public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
++		throw new FileNotFoundException("no GMS auth provider file: " + uri);
++	}
++}
+diff --git a/src/api-impl/android/content/ContentProvider.java b/src/api-impl/android/content/ContentProvider.java
+index 4a5b8553..2af3d22b 100644
+--- a/src/api-impl/android/content/ContentProvider.java
++++ b/src/api-impl/android/content/ContentProvider.java
+@@ -63,6 +63,11 @@ public abstract class ContentProvider {
+ 				return atlProvider.getContentProvider() == null;
+ 			}
+ 		});
++		/* Wave-6 GMS stub (auth): registered last so 99931's chimera hunk
++		 * (media put + following lines) still applies -- this line must not sit
++		 * between createContentProviders() { and the media put. Order in the map
++		 * does not matter (lookup is by authority key). */
++		atl_providers.put("com.google.android.gms.auth.accounts", new ATLProvider(new android.atl.ATLAuthAccountsProvider()));
+ 
+ 		/* AOSP order is attach -> providers
+ 		 * -> Application.onCreate, so onCreate runs here, once all providers
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 6d8430b7..e0ac01f9 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2474,6 +2474,47 @@ public class PackageManager {
+ 				if (Objects.equals(intent.getComponent().getClassName(), activity.className))
+ 					activity_info = activity.info;
+ 			}
++			if (activity_info == null) {
++				/* Cross-package resolution (GMS auth): an explicit component in
++				 * another package (e.g. the fake com.google.android.gms sign-in activity).
++				 * resolveActivity previously searched only the primary app, so every
++				 * GMS activity intent resolved to null and callers that dereference the
++				 * result NPE (Sign in). Consult the target package's declared
++				 * activities, but only for the known fake-GMS packages, so a resolve
++				 * can never trigger a real app load. */
++				String targetPackage = intent.getComponent().getPackageName();
++				if ("com.google.android.gms".equals(targetPackage)
++						|| "com.google.android.gsf".equals(targetPackage)
++						|| "com.android.vending".equals(targetPackage)) {
++					ATLLoadedApp targetApp = ATLLoadedAppManager.getAppFromPackageName(targetPackage);
++					if (targetApp != null) {
++						for (PackageParser.Activity activity : targetApp.pkg.activities) {
++							if (Objects.equals(intent.getComponent().getClassName(), activity.className))
++								activity_info = activity.info;
++						}
++					}
++				}
++				/* Backstop: the GMS sign-in activities. A PackageParser.Activity cannot
++				 * be constructed programmatically (its ctor needs a manifest TypedArray),
++				 * so the fake GMS package declares no activities yet; synthesize the
++				 * ActivityInfo for the two names a Google sign-in intent targets. The
++				 * activity itself still never runs: activities are created with the
++				 * primary app's loader (Activity.internalCreateActivity), which cannot
++				 * see gstub classes, so startActivityForResult takes its
++				 * ClassNotFoundException path and delivers onActivityResult(
++				 * RESULT_CANCELED) -- a clean cancellation, never a fake account. */
++				if (activity_info == null && "com.google.android.gms".equals(targetPackage)) {
++					String className = intent.getComponent().getClassName();
++					if ("com.google.android.gms.auth.api.signin.internal.SignInHubActivity".equals(className)
++							|| "com.google.android.gms.auth.api.signin.internal.AtlSignInActivity".equals(className)) {
++						activity_info = new ActivityInfo();
++						activity_info.name = className;
++						activity_info.packageName = targetPackage;
++						activity_info.enabled = true;
++						activity_info.exported = true;
++					}
++				}
++			}
+ 		} else {
+ 			for (PackageParser.Activity activity : ATLLoadedApp.getPrimaryApplication().pkg.activities) {
+ 				for (PackageParser.IntentInfo intentInfo : activity.intents) {
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 57c4dbf3..61e36bc3 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -94,6 +94,7 @@ srcs = [
+ 	'android/app/usage/UsageStatsManager.java',
+ 	'android/appwidget/AppWidgetManager.java',
+ 	'android/appwidget/AppWidgetProvider.java',
++	'android/atl/ATLAuthAccountsProvider.java',
+ 	'android/atl/ATLDocumentsProvider.java',
+ 	'android/atl/ATLGStub.java',
+ 	'android/atl/ATLKeyboardDialog.java',
+diff --git a/src/ghax/com/google/android/gms/ads/identifier/AdvertisingIdClient.java b/src/ghax/com/google/android/gms/ads/identifier/AdvertisingIdClient.java
+index d7345355..3c26dd81 100644
+--- a/src/ghax/com/google/android/gms/ads/identifier/AdvertisingIdClient.java
++++ b/src/ghax/com/google/android/gms/ads/identifier/AdvertisingIdClient.java
+@@ -18,6 +18,14 @@ public class AdvertisingIdClient {
+ 		return new Info(ZERO_ID, false);
+ 	}
+ 
++	/* Obfuscated members the apps' R8-renamed GMS calls touch (dex RE,
++	 * Crunchyroll 3.76.0 / 22366, classes6.dex defines the bundled copy):
++	 * callers invoke AdvertisingIdClient.a(Context) then Info.a() (getId)
++	 * and Info.b() (isLimitAdTrackingEnabled). */
++	public static Info a(Context context) {
++		return new Info(ZERO_ID, false);
++	}
++
+ 	public static boolean getIsAdIdFakeForDebugLogging(Context context) {
+ 		return false;
+ 	}
+@@ -55,6 +63,22 @@ public class AdvertisingIdClient {
+ 			return isLimitAdTrackingEnabled;
+ 		}
+ 
++		/* Obfuscated getId / isLimitAdTrackingEnabled (dex: Info.a()->String, Info.b()->Z). */
++		public String a() {
++			return id;
++		}
++
++		public boolean b() {
++			return isLimitAdTrackingEnabled;
++		}
++
++		/* Design-prescribed: Info.a(Context) -> zero-ID Info. No direct dex ref
++		 * for it in (the dex calls AdvertisingIdClient.a(Context) instead),
++		 * but the verdict names it, so it is added with the same reply. */
++		public static Info a(Context context) {
++			return new Info(ZERO_ID, false);
++		}
++
+ 		public String toString() {
+ 			return "{" + id + "}" + isLimitAdTrackingEnabled;
+ 		}

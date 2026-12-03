@@ -1,0 +1,195 @@
+From 429ccd48bea1ca2786fcc9271367bf2e21cf2be3 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 14:49:17 +0530
+Subject: [PATCH 2/2] ProviderInstaller installs a GmsCore_OpenSSL TLS provider
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+On a real device installIfNeeded() installs GmsCore_OpenSSL (Conscrypt from
+Play Services) and Ion then does Security.getProvider("GmsCore_OpenSSL").
+On ATL the dynamite module is absent and the ProviderInstallerImpl fallback
+was a no-op, so getProvider returned null and Ion crashed with NPE inside
+Security.insertProviderAt (566 s0und TV: Conscrypt init failed, then
+"Network error, please Refresh!" forever).
+
+Mirror all services of the runtime's default TLS provider
+(SSLContext.getDefault().getProvider — wolfJSSE) under the names GMS
+clients look up (GmsCore_OpenSSL, Conscrypt). No TLS code reimplemented;
+the mirror only re-registers the existing implementations.
+
+Renumbered 98101 -> 98104: 98101 is already used in the base patchset by
+the libjnigraphics patches.
+---
+ .../common/security/AtlGmsCoreProvider.java   | 106 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ .../security/ProviderInstallerImpl.java       |  7 +-
+ .../ProviderInstallerImpl.java                |  6 +-
+ src/gstub/meson.build                         |  2 +-
+ 4 files changed, 118 insertions(+), 3 deletions(-)
+ create mode 100644 src/gstub/com/google/android/gms/common/security/AtlGmsCoreProvider.java
+
+diff --git a/src/gstub/com/google/android/gms/common/security/AtlGmsCoreProvider.java b/src/gstub/com/google/android/gms/common/security/AtlGmsCoreProvider.java
+new file mode 100644
+index 00000000..6a80a7ac
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/common/security/AtlGmsCoreProvider.java
+@@ -0,0 +1,106 @@
++package com.google.android.gms.common.security;
++
++import android.util.Slog;
++import java.security.Provider;
++import java.security.Security;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import javax.net.ssl.SSLContext;
++
++/*
++ * the TLS provider GMS clients expect after
++ * ProviderInstaller.installIfNeeded().
++ *
++ * On a real device installIfNeeded() installs the GmsCore_OpenSSL provider
++ * (Conscrypt from the Play Services APK), and libraries such as Ion then do
++ * Security.getProvider("GmsCore_OpenSSL") and insert it at position 1. On ATL
++ * the dynamite module is absent and the ProviderInstallerImpl fallback was a
++ * no-op, so getProvider("GmsCore_OpenSSL") returned null and Ion crashed with
++ * NPE inside Security.insertProviderAt (566 s0und TV: "Conscrypt
++ * initialization failed", then "Network error, please Refresh!" forever).
++ *
++ * ATL has a working TLS provider already (whatever backs
++ * SSLContext.getDefault() — wolfJSSE on the TV twin); we mirror all of its
++ * services under the names GMS clients look up, so the provider they get is
++ * real and functional, just under a different name. Mirroring copies the
++ * service registrations (type/algorithm/implementation class) — no TLS
++ * implementation is reimplemented here.
++ *
++ * only public/protected Provider API is used (ATL's core-all has no
++ * Service.getAliases/getAttributes and putService is protected), so the
++ * mirror registers its services from its own constructor and recovers
++ * aliases/attributes from the base provider's legacy property entries
++ * ("Alg.Alias.<type>.<alias>" and "<type>.<algorithm> <attribute>").
++ */
++public final class AtlGmsCoreProvider {
++
++	private static final String TAG = "AtlGmsCoreProvider";
++	private static boolean installed = false;
++
++	private AtlGmsCoreProvider() {}
++
++	public static synchronized void installIfNeeded() {
++		if (installed) {
++			return;
++		}
++		installed = true;
++		Provider base = null;
++		try {
++			base = SSLContext.getDefault().getProvider();
++		} catch (Exception e) {
++			Slog.w(TAG, "no default SSLContext provider", e);
++		}
++		if (base == null) {
++			Slog.w(TAG, "cannot install GmsCore_OpenSSL: no base TLS provider");
++			return;
++		}
++		installMirror(base, "GmsCore_OpenSSL");
++		if (Security.getProvider("Conscrypt") == null) {
++			installMirror(base, "Conscrypt");
++		}
++	}
++
++	private static void installMirror(Provider base, String name) {
++		if (Security.getProvider(name) != null) {
++			return;
++		}
++		Provider mirror = new MirrorProvider(name, base);
++		Security.insertProviderAt(mirror, 1);
++		Slog.i(TAG, "installed " + name + " (mirror of " + base.getName() + ")");
++	}
++
++	private static final class MirrorProvider extends Provider {
++		MirrorProvider(String name, Provider base) {
++			super(name, base.getVersion(),
++			    "ATL mirror of " + base.getName() + " for GMS ProviderInstaller");
++			List<Map.Entry<Object, Object>> entries =
++			    new ArrayList<Map.Entry<Object, Object>>(base.entrySet());
++			for (Provider.Service s : base.getServices()) {
++				String type = s.getType();
++				String alg = s.getAlgorithm();
++				String aliasPrefix = "Alg.Alias." + type + ".";
++				String attrPrefix = type + "." + alg + " ";
++				List<String> aliases = new ArrayList<String>();
++				Map<String, String> attrs = new HashMap<String, String>();
++				for (Map.Entry<Object, Object> e : entries) {
++					if (!(e.getKey() instanceof String) || !(e.getValue() instanceof String)) {
++						continue;
++					}
++					String k = (String)e.getKey();
++					String v = (String)e.getValue();
++					if (k.regionMatches(true, 0, aliasPrefix, 0, aliasPrefix.length())) {
++						if (v.equalsIgnoreCase(alg)) {
++							aliases.add(k.substring(aliasPrefix.length()));
++						}
++					} else if (k.regionMatches(true, 0, attrPrefix, 0, attrPrefix.length())) {
++						attrs.put(k.substring(attrPrefix.length()), v);
++					}
++				}
++				putService(new Provider.Service(this, type, alg,
++				    s.getClassName(), aliases, attrs));
++			}
++		}
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/common/security/ProviderInstallerImpl.java b/src/gstub/com/google/android/gms/common/security/ProviderInstallerImpl.java
+index eaef8789..76763189 100644
+--- a/src/gstub/com/google/android/gms/common/security/ProviderInstallerImpl.java
++++ b/src/gstub/com/google/android/gms/common/security/ProviderInstallerImpl.java
+@@ -13,7 +13,12 @@ import android.content.Context;
+  * providerinstaller package stub.
+  */
+ public class ProviderInstallerImpl {
+-	public static void insertProvider(Context context) {}
++	public static void insertProvider(Context context) {
++		/* install the GMS TLS provider instead of
++		 * no-op-ing; Ion/OkHttp need Security.getProvider("GmsCore_OpenSSL")
++		 * non-null after installIfNeeded (566 s0und TV NPE). */
++		AtlGmsCoreProvider.installIfNeeded();
++	}
+ 
+ 	public static void reportRequestStats(Context context, long elapsedRealtimeBeforeLoad, long elapsedRealtimeAfterLoad) {}
+ 
+diff --git a/src/gstub/com/google/android/gms/providerinstaller/ProviderInstallerImpl.java b/src/gstub/com/google/android/gms/providerinstaller/ProviderInstallerImpl.java
+index 35c439fd..f6734a38 100644
+--- a/src/gstub/com/google/android/gms/providerinstaller/ProviderInstallerImpl.java
++++ b/src/gstub/com/google/android/gms/providerinstaller/ProviderInstallerImpl.java
+@@ -1,9 +1,13 @@
+ package com.google.android.gms.providerinstaller;
+ 
+ import android.content.Context;
++import com.google.android.gms.common.security.AtlGmsCoreProvider;
+ 
+ public class ProviderInstallerImpl {
+-	public static void insertProvider(Context context) {}
++	public static void insertProvider(Context context) {
++		/* see common.security.ProviderInstallerImpl. */
++		AtlGmsCoreProvider.installIfNeeded();
++	}
+ 
+ 	public static void reportRequestStats(Context context, long elapsedRealtimeBeforeLoad, long elapsedRealtimeAfterLoad) {}
+ 
+diff --git a/src/gstub/meson.build b/src/gstub/meson.build
+index b04b9db2..93b110b3 100644
+--- a/src/gstub/meson.build
++++ b/src/gstub/meson.build
+@@ -34,7 +34,7 @@ srcs += [
+ 
+ ant = find_program('ant', required: false)
+ 
+-# Phenotype service (was declared in AtlGmsRegistry
++# Phenotype service (was declared in AtlGmsRegistry
+ # but the class never existed) + GMS TLS provider mirror. Kept out of the
+ # srcs list above so the 99xxx GMS hunks (whose context spans that list)
+ # still apply.
+-- 
+2.43.0
+

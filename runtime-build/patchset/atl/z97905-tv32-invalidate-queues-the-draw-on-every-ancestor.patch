@@ -1,0 +1,67 @@
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 11e1fe84..f87eacd9 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -328,9 +328,27 @@ void wrapper_widget_set_child(WrapperWidget *parent, GtkWidget *child) // TODO:
+ 	parent->child = child;
+ }
+ 
++/* AOSP's invalidate() always reaches the root and schedules a frame. GTK's
++ * gtk_widget_queue_draw() stops at the first widget that already has its draw-needed flag set, assuming a redraw of
++ * it is pending. ATL's Java-driven snapshots (draw()/dispatchDraw(), quickReject, empty views) do not snapshot every
++ * child on every frame, so a child that was skipped keeps the flag forever and every later queue_draw from it or its
++ * subtree stopped right there: the window was never re-rendered. Video kept decoding and audio kept playing, but the
++ * picture and the player's time label stayed frozen until a key press relaid out the window (236 Fox News: textures
++ * set 30/s, SurfaceView snapshotted 6 times in 3 min). Queue the draw on every ancestor; each call returns at once
++ * where the flag is already set, so this costs O(depth). */
++void atl_queue_draw_chain(GtkWidget *widget)
++{
++	GtkNative *native = widget ? gtk_widget_get_native(widget) : NULL;
++	for (; widget; widget = gtk_widget_get_parent(widget))
++		gtk_widget_queue_draw(widget);
++	/* the native's own flag can be stuck too (set while it was not realized); ask its surface for a frame directly */
++	if (native && gtk_widget_get_realized(GTK_WIDGET(native)))
++		gdk_surface_queue_render(gtk_native_get_surface(native));
++}
++
+ static guint queue_queue_redraw(GtkWidget *widget)
+ {
+-	gtk_widget_queue_draw(widget);
++	atl_queue_draw_chain(widget);
+ 	g_object_unref(widget);
+ 	return G_SOURCE_REMOVE;
+ }
+@@ -344,7 +362,7 @@ void wrapper_widget_queue_draw(WrapperWidget *wrapper)
+ 	}
+ 
+ 	if (wrapper->child)
+-		gtk_widget_queue_draw(wrapper->child);
++		atl_queue_draw_chain(wrapper->child);
+ 	if (wrapper->computeScroll_method) {
+ 		atl_safe_gtk_widget_queue_allocate(GTK_WIDGET(wrapper));
+ 	}
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 0e11bf36..fa8ccba4 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -40,6 +40,7 @@ GtkWidget *wrapper_widget_new(void);
+ void wrapper_widget_set_child(WrapperWidget *parent, GtkWidget *child);
+ void wrapper_widget_set_jobject(WrapperWidget *wrapper, JNIEnv *env, jobject jobj);
+ void wrapper_widget_queue_draw(WrapperWidget *wrapper);
++void atl_queue_draw_chain(GtkWidget *widget);
+ void wrapper_widget_set_layout_params(WrapperWidget *wrapper, int width, int height);
+ void wrapper_widget_set_background(WrapperWidget *wrapper, GdkPaintable *paintable);
+ /* TRUE if widget is a WrapperWidget; otherwise logs (first few times) what it is instead */
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index 96385c2f..2c93a54d 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -121,7 +121,7 @@ void surface_view_widget_set_texture(SurfaceViewWidget *surface_view_widget, Gdk
+ 		g_object_unref(surface_view_widget->texture);
+ 	surface_view_widget->texture = texture;
+ 	surface_view_widget->needs_flip = needs_flip;
+-	gtk_widget_queue_draw(GTK_WIDGET(surface_view_widget));
++	atl_queue_draw_chain(GTK_WIDGET(surface_view_widget)); /* see WrapperWidget.c */
+ }
+ 
+ // ---

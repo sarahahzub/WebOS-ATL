@@ -1,0 +1,51 @@
+From 26a1b87bf25db1ef1ab025b1ec83dd6a12eba3de Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 12:31:54 +0000
+Subject: [PATCH] registered receivers get broadcasts asynchronously on the main thread
+
+Context.sendBroadcast called each registered receiver's onReceive synchronously on the sender's thread. Android delivers on the main thread, later. Univision's OneTrust SDK broadcasts from a network thread and the app's receiver calls LiveData.setValue: IllegalStateException 'Cannot invoke setValue on a background thread', System.exit(10). Delivery is now posted to the main looper and skipped if the receiver was unregistered meanwhile.
+---
+ src/api-impl/android/content/Context.java | 20 ++++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 98336f3..d199986 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -575,15 +575,31 @@ public abstract class Context {
+ 		return databaseFile;
+ 	}
+ 
+-	public void sendBroadcast(Intent intent) {
++	public void sendBroadcast(final Intent intent) {
+ 		if ("org.unifiedpush.android.distributor.REGISTER".equals(intent.getAction())) {
+ 			nativeRegisterUnifiedPush(intent.getStringExtra("token"), intent.getStringExtra("application"));
+ 		}
+ 		// an explicit broadcast (component set) only goes to that manifest receiver, as in AOSP
+ 		if (intent.getComponent() == null) {
++			/* as on Android, a registered receiver gets the broadcast asynchronously on the main
++			 * thread, not inside sendBroadcast on the sender's thread (625 app 288 Univision: OneTrust broadcasts from
++			 * a network thread, the receiver calls LiveData.setValue -> "Cannot invoke setValue on a background
++			 * thread", System.exit(10)). A receiver unregistered before delivery gets nothing. */
++			final Context context = this;
++			android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+ 			for (IntentFilter filter : receiverMap.keySet()) {
+ 				if (filter.matchAction(intent.getAction())) {
+-					receiverMap.get(filter).onReceive(this, intent);
++					final IntentFilter f = filter;
++					final BroadcastReceiver receiver = receiverMap.get(filter);
++					if (receiver == null)
++						continue;
++					main.post(new Runnable() {
++						@Override
++						public void run() {
++							if (receiverMap.get(f) == receiver)
++								receiver.onReceive(context, intent);
++						}
++					});
+ 				}
+ 			}
+ 		}
+-- 
+2.50.1
+

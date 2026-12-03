@@ -1,0 +1,149 @@
+From 9e5f2edf1656d97fa1daa3625d34935d3173031b Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 21:52:57 +0530
+Subject: [PATCH] WebView asset-basename fallback (Kanopy)
+
+When the app's shouldInterceptRequest already 404'd a local-origin URL,
+resolve the requested basename against assets/www/ and serve the file if
+it exists in exactly one place. Cordova's setTimeout(0) plugin injection
+appends cordova_plugins.js at the end of <head> while the 1.25 MB legacy
+bundle is still fetching, so SystemJS's last-<script src> module-id
+heuristic registers the Nuxt app under /cordova/ and its chunks are
+requested as https://localhost/cordova/<hash>-legacy.js; the router then
+never initialises and the app freezes past login. General fix, no
+Kanopy-specific strings; zero or ambiguous matches behave as before.
+
+Risk: a genuinely-missing file sharing a basename with an unrelated asset
+is now served instead of 404ing (mitigated by the exactly-one-match rule),
+and a fetch()-based existence probe could now succeed where it previously
+404'd.
+---
+ src/api-impl/android/webkit/WebView.java | 105 +++++++++++++++++++++++
+ 1 file changed, 105 insertions(+)
+
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index 92560f8a..93d33f29 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -410,6 +410,9 @@ public class WebView extends ViewGroup {
+ 			return null;
+ 		}
+ 		if (r == null || r.getData() == null) {
++			Object[] fallback = assetBasenameFallback(url);
++			if (fallback != null)
++				return fallback;
+ 			System.err.println("WebView: no local response for " + url);
+ 			return null;
+ 		}
+@@ -437,6 +440,108 @@ public class WebView extends ViewGroup {
+ 		                     h.toArray(new String[h.size()]), body};
+ 	}
+ 
++	/* asset-basename fallback. A page's JS can ask for the
++	 * right filename under the wrong directory: Cordova's setTimeout(0) plugin injection appends
++	 * cordova_plugins.js at the end of <head> while the 1.25 MB legacy bundle is still fetching, so
++	 * SystemJS's last-<script src> module-id heuristic registers the Nuxt app under /cordova/ and
++	 * its chunks are requested as https://localhost/cordova/<hash>-legacy.js. When the app's own
++	 * intercept already 404'd a local-origin URL, serve the file if its basename exists in exactly
++	 * one place under assets/www/. Zero or ambiguous matches behave exactly as before (null).
++	 * Risk: a genuinely-missing file sharing a basename with an unrelated asset is now served
++	 * instead of 404ing, and a fetch()-based existence probe could now succeed where it
++	 * previously 404'd (mitigated by the exactly-one-match rule). */
++	private static Map<String, ArrayList<String>> sAssetBasenameIndex;
++
++	private Object[] assetBasenameFallback(String url) {
++		if (!isLocalOriginUrl(url))
++			return null;
++		String path = url;
++		for (int i = 0; i < path.length(); i++) {
++			char c = path.charAt(i);
++			if (c == '?' || c == '#') {
++				path = path.substring(0, i);
++				break;
++			}
++		}
++		int slash = path.lastIndexOf('/');
++		String basename = slash >= 0 ? path.substring(slash + 1) : path;
++		if (basename.isEmpty())
++			return null;
++		AssetManager assets = getContext().getAssets();
++		ArrayList<String> hits = assetBasenameIndex(assets).get(basename);
++		if (hits == null || hits.size() != 1)
++			return null;
++		String assetPath = hits.get(0);
++		byte[] body;
++		try (InputStream in = assets.open(assetPath)) {
++			ByteArrayOutputStream out = new ByteArrayOutputStream();
++			byte[] buf = new byte[16384];
++			int n;
++			while ((n = in.read(buf)) > 0)
++				out.write(buf, 0, n);
++			body = out.toByteArray();
++		} catch (Exception e) {
++			System.err.println("WebView: asset fallback " + url + " -> " + assetPath + " failed: " + e);
++			return null;
++		}
++		System.err.println("WebView: asset fallback " + url + " -> " + assetPath);
++		return new Object[] {assetFallbackMimeType(basename), "UTF-8", "200", "OK", new String[0], body};
++	}
++
++	/* basename -> asset paths under assets/www/, built once per process on the first 404 (a few
++	 * hundred files); a failed walk leaves an empty index so the fallback stays off instead of
++	 * retrying on every miss. One app per ATL process, so a static cache is per-app. */
++	private static synchronized Map<String, ArrayList<String>> assetBasenameIndex(AssetManager assets) {
++		if (sAssetBasenameIndex != null)
++			return sAssetBasenameIndex;
++		Map<String, ArrayList<String>> index = new HashMap<String, ArrayList<String>>();
++		indexAssetDir(assets, "www", index);
++		sAssetBasenameIndex = index;
++		return index;
++	}
++
++	private static void indexAssetDir(AssetManager assets, String dir, Map<String, ArrayList<String>> index) {
++		String[] names;
++		try {
++			names = assets.list(dir);
++		} catch (Exception e) {
++			return;
++		}
++		if (names == null)
++			return;
++		for (String name : names) {
++			String path = dir + "/" + name;
++			String[] children = null;
++			try {
++				children = assets.list(path);
++			} catch (Exception e) {
++				/* not a directory: a file (AssetManager.list throws FileNotFoundException for files) */
++			}
++			if (children != null && children.length > 0) {
++				indexAssetDir(assets, path, index);
++				continue;
++			}
++			ArrayList<String> hits = index.get(name);
++			if (hits == null) {
++				hits = new ArrayList<String>();
++				index.put(name, hits);
++			}
++			hits.add(path);
++		}
++	}
++
++	private static String assetFallbackMimeType(String basename) {
++		int dot = basename.lastIndexOf('.');
++		String ext = dot >= 0 ? basename.substring(dot + 1).toLowerCase() : "";
++		/* MimeTypeMap has no entry for JavaScript (excluded upstream as an "active" type) */
++		if (ext.equals("js") || ext.equals("mjs"))
++			return "application/javascript";
++		if (ext.equals("json"))
++			return "application/json";
++		String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
++		return mime != null ? mime : "application/octet-stream";
++	}
++
+ 	static final class Request implements WebResourceRequest {
+ 		private final Uri url;
+ 		private final String method;
+-- 
+2.43.0
+

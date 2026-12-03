@@ -1,0 +1,133 @@
+From 8f0b8f3ea329aee3fc7081ba0a724d72c311d643 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 17:15:38 +0000
+Subject: [PATCH 2902/2904] GTK focus on a view with its own key handling calls onFocusChanged (Compose active focus target; w2-09 no-input)
+
+A view that overrides dispatchKeyEvent/onKeyDown gets a focusable GTK wrapper;
+requestFocus() (Compose FocusRequester, leanback) or GTK itself gives it the GTK
+focus, and from then on isFocused() is true and keys go to it through its own
+controller. onFocusChanged was never called on that path, so Compose never took
+focus: older Compose throws IllegalStateException "Event can't be processed
+because we do not have an active focus target" (625 run 790 Console Launcher,
+w10 group 3), newer Compose ignores the keys.
+- WrapperWidget: notify::has-focus on those wrappers -> View.atlGtkFocusChanged
+- View: one focus state for onFocusChanged/OnFocusChangeListener from the D-pad
+  focus or the GTK focus, so neither path reports a change twice
+- DpadFocus: the frame follows the focused item of a GTK-focused Compose view
+Untested on apps (no local builds; twinci build only).
+---
+ src/api-impl-jni/widgets/WrapperWidget.c | 24 ++++++++++++++++++++++++
+ src/api-impl/android/atl/DpadFocus.java  | 21 ++++++++++++++++++---
+ src/api-impl/android/view/View.java      | 12 ++++++++++++
+ 3 files changed, 54 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 5e1bc31..1b5370d 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -565,6 +565,29 @@ static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval,
+ 	return ret;
+ }
+ 
++/* GTK focus on a view with its own key handling (a requestFocus() grabbed it, or GTK moved it) is Android view
++ * focus too: onFocusChanged, which Compose needs before it takes keys (older Compose throws "Event can't be processed
++ * because we do not have an active focus target" without it) */
++static void on_has_focus(WrapperWidget *wrapper, GParamSpec *pspec, gpointer user_data)
++{
++	static jmethodID m;
++	JNIEnv *env = get_jni_env();
++	if (!m) {
++		m = _METHOD(handle_cache.view.class, "atlGtkFocusChanged", "(Z)V");
++		if (!m) {
++			(*env)->ExceptionClear(env);
++			return;
++		}
++	}
++	if (!wrapper->jobj || (*env)->IsSameObject(env, wrapper->jobj, NULL))
++		return; /* not set yet, or the view is gone */
++	(*env)->CallVoidMethod(env, wrapper->jobj, m, gtk_widget_has_focus(GTK_WIDGET(wrapper)));
++	if ((*env)->ExceptionCheck(env)) { /* ExceptionDescribe: the 64-bit tree has no atl_describe_exception */
++		(*env)->ExceptionDescribe(env);
++		(*env)->ExceptionClear(env);
++	}
++}
++
+ GtkWidget *currently_unmapping = NULL;
+ 
+ static void root_changed_cb(WrapperWidget *wrapper, GParamSpec *pspec, gpointer user_data)
+@@ -628,6 +651,7 @@ void wrapper_widget_set_jobject(WrapperWidget *wrapper, JNIEnv *env, jobject job
+ 		g_signal_connect(controller, "key-released", G_CALLBACK(on_key_released), wrapper);
+ 		gtk_widget_add_controller(GTK_WIDGET(wrapper), controller);
+ 		gtk_widget_set_focusable(GTK_WIDGET(wrapper), TRUE);
++		g_signal_connect(wrapper, "notify::has-focus", G_CALLBACK(on_has_focus), NULL);
+ 	}
+ 	g_signal_connect(wrapper, "notify::root", G_CALLBACK(root_changed_cb), NULL);
+ }
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index 0677ac2..a0c11e4 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -308,12 +308,27 @@ public final class DpadFocus {
+ 		return r;
+ 	}
+ 
+-	/* the frame follows the inner focus of a Compose view while it has the D-pad focus (lists scroll after a move) */
++	/* a Compose view with the GTK focus (it requested the focus itself): keys reach it through its own controller */
++	private static View gtkInner;
++	public static void gtkFocus(View v, boolean focused) {
++		if (!ENABLED || !v.atlInnerFocus())
++			return;
++		if (focused) {
++			gtkInner = v;
++			handler.post(innerTick);
++		} else if (gtkInner == v) {
++			gtkInner = null;
++			if (OUTLINE && current != v)
++				v.atlSetDpadOutlineRect(null);
++		}
++	}
++
++	/* the frame follows the inner focus of a Compose view while it has the D-pad or GTK focus (lists scroll after a move) */
+ 	private static final Runnable innerTick = new Runnable() {
+ 		public void run() {
+ 			handler.removeCallbacks(this);
+-			View v = current;
+-			if (v == null || !v.atlInnerFocus() || !valid(v))
++			View v = current != null && current.atlInnerFocus() ? current : gtkInner;
++			if (v == null || !valid(v) || (v != current && !v.atlGtkFocused()))
+ 				return;
+ 			if (OUTLINE) {
+ 				Rect r = innerRect(v);
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 62da948..edd0a01 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -2613,6 +2613,13 @@ public class View implements Drawable.Callback {
+ 		if (!focused || (android.atl.DpadFocus.OUTLINE && !atlCustomKeys()))
+ 			nativeSetDpadOutline(widget, focused);
+ 		invalidate();
++		atlNotifyFocus(focused || (atlCustomKeys() && atlGtkFocused()), direction); /* GTK focus: atlGtkFocusChanged */
++	}
++	private boolean atl_focus_notified; /* the focus state onFocusChanged last reported (D-pad focus or GTK focus) */
++	private void atlNotifyFocus(boolean focused, int direction) {
++		if (atl_focus_notified == focused)
++			return;
++		atl_focus_notified = focused;
+ 		try {
+ 			onFocusChanged(focused, direction, null);
+ 			if (on_focus_change_listener != null)
+@@ -2621,6 +2628,11 @@ public class View implements Drawable.Callback {
+ 			android.util.Log.w("DpadFocus", "focus change of " + this + " threw " + e, e);
+ 		}
+ 	}
++	/* native: the GTK focus of a view with its own key handling changed */
++	public void atlGtkFocusChanged(boolean focused) {
++		atlNotifyFocus(focused || atl_dpad_focused, View.FOCUS_DOWN);
++		android.atl.DpadFocus.gtkFocus(this, focused);
++	}
+ 
+ 	public WindowInsets getRootWindowInsets() { return new WindowInsets(); }
+ 
+-- 
+2.50.1
+

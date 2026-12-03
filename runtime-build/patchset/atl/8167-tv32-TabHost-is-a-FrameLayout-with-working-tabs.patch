@@ -1,0 +1,265 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 05:42:33 +0000
+Subject: [PATCH 07/11] TabHost is a FrameLayout with working tabs
+
+---
+ src/api-impl/android/widget/TabHost.java | 208 +++++++++++++++++++++--
+ 1 file changed, 194 insertions(+), 14 deletions(-)
+
+diff --git a/src/api-impl/android/widget/TabHost.java b/src/api-impl/android/widget/TabHost.java
+index 249d7fb..38f54fc 100644
+--- a/src/api-impl/android/widget/TabHost.java
++++ b/src/api-impl/android/widget/TabHost.java
+@@ -1,23 +1,70 @@
+ package android.widget;
+ 
++import android.content.Context;
++import android.util.AttributeSet;
+ import android.view.View;
++import android.view.ViewGroup;
++import java.util.ArrayList;
+ 
+-public class TabHost extends View {
+-	public TabHost(android.content.Context context) {
++/* A FrameLayout like on Android (it was a plain View, so inflating a layout with children inside <TabHost>
++ * threw "TabHost cannot be cast to android.view.ViewGroup", 296 RunnerUp). setup() finds the TabWidget
++ * (@android:id/tabs) and the content FrameLayout (@android:id/tabcontent); tabs are indicator views in the
++ * TabWidget and content views in the content frame, the current one visible. Intent content is not supported. */
++public class TabHost extends FrameLayout {
++
++	private TabWidget mTabWidget;
++	private FrameLayout mTabContent;
++	private final ArrayList<TabSpec> mTabSpecs = new ArrayList<>();
++	private int mCurrentTab = -1;
++	private View mCurrentView;
++	private OnTabChangeListener mOnTabChangeListener;
++
++	public TabHost(Context context) {
+ 		super(context);
+ 	}
+ 
+-	public static class TabSpec {
+-		private String tag;
+-		public TabSpec(String tag) {
+-			this.tag = tag;
++	public TabHost(Context context, AttributeSet attrs) {
++		super(context, attrs);
++	}
++
++	public TabHost(Context context, AttributeSet attrs, int defStyleAttr) {
++		super(context, attrs, defStyleAttr);
++	}
++
++	public TabHost(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
++		super(context, attrs, defStyleAttr, defStyleRes);
++	}
++
++	public class TabSpec {
++		private final String mTag;
++		private CharSequence mLabel;
++		private View mIndicatorView;
++		private int mContentId;
++		private TabContentFactory mFactory;
++		View mContentView;
++		View mIndicator;
++
++		private TabSpec(String tag) {
++			mTag = tag;
+ 		}
+ 
+ 		public TabSpec setIndicator(CharSequence label) {
++			mLabel = label;
+ 			return this;
+ 		}
+ 
+ 		public TabSpec setIndicator(CharSequence label, android.graphics.drawable.Drawable icon) {
++			mLabel = label;
++			return this;
++		}
++
++		public TabSpec setIndicator(View view) {
++			mIndicatorView = view;
++			return this;
++		}
++
++		public TabSpec setContent(int viewId) {
++			mContentId = viewId;
+ 			return this;
+ 		}
+ 
+@@ -25,30 +72,163 @@ public class TabHost extends View {
+ 			return this;
+ 		}
+ 
+-		public TabSpec setContent(android.widget.TabHost.TabContentFactory factory) {
++		public TabSpec setContent(TabContentFactory factory) {
++			mFactory = factory;
+ 			return this;
+ 		}
++
++		public String getTag() {
++			return mTag;
++		}
++
++		View contentView() {
++			if (mContentView == null) {
++				if (mFactory != null) {
++					mContentView = mFactory.createTabContent(mTag);
++					if (mContentView != null && mContentView.getParent() == null && mTabContent != null)
++						mTabContent.addView(mContentView, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
++				} else if (mContentId != 0) {
++					mContentView = (mTabContent != null) ? mTabContent.findViewById(mContentId) : null;
++					if (mContentView == null)
++						mContentView = TabHost.this.findViewById(mContentId);
++				}
++			}
++			return mContentView;
++		}
++
++		View indicatorView() {
++			if (mIndicatorView != null)
++				return mIndicatorView;
++			TextView tv = new TextView(getContext());
++			tv.setText(mLabel != null ? mLabel : mTag);
++			tv.setFocusable(true);
++			return tv;
++		}
+ 	}
+ 
+ 	public interface TabContentFactory {
+ 		View createTabContent(String tag);
+ 	}
+ 
++	public interface OnTabChangeListener {
++		void onTabChanged(String tabId);
++	}
++
+ 	public TabSpec newTabSpec(String tag) {
+ 		return new TabSpec(tag);
+ 	}
+ 
+-	public void setup() {}
++	public void setup() {
++		View tabs = findViewById(android.R.id.tabs);
++		if (tabs instanceof TabWidget)
++			mTabWidget = (TabWidget)tabs;
++		View content = findViewById(android.R.id.tabcontent);
++		if (content instanceof FrameLayout)
++			mTabContent = (FrameLayout)content;
++		if (mTabWidget == null) {
++			mTabWidget = new TabWidget(getContext());
++			mTabWidget.setId(android.R.id.tabs);
++		}
++		if (mTabContent == null) {
++			mTabContent = new FrameLayout(getContext());
++			mTabContent.setId(android.R.id.tabcontent);
++		}
++	}
+ 
+-	public void addTab(TabSpec tabSpec) {}
++	public void addTab(TabSpec tabSpec) {
++		if (mTabWidget == null)
++			setup();
++		final int index = mTabSpecs.size();
++		View indicator = tabSpec.indicatorView();
++		tabSpec.mIndicator = indicator;
++		if (indicator.getParent() == null)
++			mTabWidget.addView(indicator);
++		indicator.setOnClickListener(new View.OnClickListener() {
++			@Override
++			public void onClick(View v) {
++				setCurrentTab(index);
++			}
++		});
++		mTabSpecs.add(tabSpec);
++		View content = tabSpec.contentView();
++		if (content != null)
++			content.setVisibility(View.GONE);
++		if (mCurrentTab == -1)
++			setCurrentTab(0);
++	}
+ 
+-	public void setCurrentTab(int index) {}
++	public void clearAllTabs() {
++		if (mTabWidget != null)
++			mTabWidget.removeAllViews();
++		for (TabSpec spec : mTabSpecs) {
++			if (spec.mFactory != null && spec.mContentView != null && mTabContent != null)
++				mTabContent.removeView(spec.mContentView);
++		}
++		mTabSpecs.clear();
++		mCurrentTab = -1;
++		mCurrentView = null;
++	}
+ 
+-	public void setCurrentTabByTag(String tag) {}
++	public void setCurrentTab(int index) {
++		if (index < 0 || index >= mTabSpecs.size() || index == mCurrentTab)
++			return;
++		if (mCurrentTab >= 0 && mCurrentTab < mTabSpecs.size()) {
++			View old = mTabSpecs.get(mCurrentTab).contentView();
++			if (old != null)
++				old.setVisibility(View.GONE);
++			View oldInd = mTabSpecs.get(mCurrentTab).mIndicator;
++			if (oldInd != null)
++				oldInd.setSelected(false);
++		}
++		mCurrentTab = index;
++		TabSpec spec = mTabSpecs.get(index);
++		mCurrentView = spec.contentView();
++		if (mCurrentView != null)
++			mCurrentView.setVisibility(View.VISIBLE);
++		if (spec.mIndicator != null)
++			spec.mIndicator.setSelected(true);
++		if (mOnTabChangeListener != null)
++			mOnTabChangeListener.onTabChanged(spec.getTag());
++	}
+ 
+-	public void setOnTabChangedListener(OnTabChangeListener listener) {}
++	public void setCurrentTabByTag(String tag) {
++		for (int i = 0; i < mTabSpecs.size(); i++) {
++			if (mTabSpecs.get(i).getTag().equals(tag)) {
++				setCurrentTab(i);
++				return;
++			}
++		}
++	}
+ 
+-	public interface OnTabChangeListener {
+-		void onTabChanged(String tabId);
++	public int getCurrentTab() {
++		return mCurrentTab;
++	}
++
++	public String getCurrentTabTag() {
++		return (mCurrentTab >= 0 && mCurrentTab < mTabSpecs.size()) ? mTabSpecs.get(mCurrentTab).getTag() : null;
++	}
++
++	public View getCurrentTabView() {
++		return (mCurrentTab >= 0 && mCurrentTab < mTabSpecs.size()) ? mTabSpecs.get(mCurrentTab).mIndicator : null;
++	}
++
++	public View getCurrentView() {
++		return mCurrentView;
++	}
++
++	public TabWidget getTabWidget() {
++		if (mTabWidget == null)
++			setup();
++		return mTabWidget;
++	}
++
++	public FrameLayout getTabContentView() {
++		if (mTabContent == null)
++			setup();
++		return mTabContent;
++	}
++
++	public void setOnTabChangedListener(OnTabChangeListener listener) {
++		mOnTabChangeListener = listener;
+ 	}
+ }
+-- 
+2.50.1
+

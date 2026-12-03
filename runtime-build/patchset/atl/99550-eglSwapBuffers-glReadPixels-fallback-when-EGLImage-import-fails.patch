@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 20:11:00 +0530
+Subject: [PATCH] eglSwapBuffers glReadPixels fallback when EGLImage import fails (merged)
+
+when the EGLImage import fails in the GTK
+context (0x501, cross-display EGLImage), download the frame with
+glReadPixels in the swap and show it as a memory texture.
+Regenerated for the merge: the original patch referenced the 99894
+re-target branch (excluded, unverified) and a pre-SkyStream swap layout.
+This version drops the re-target hunks and fits the current queue_texture /
+bionic_eglSwapBuffers (timeout-pop). The 7 unaffected hunks are unchanged.
+---
+ src/libandroid/egl.c | 205 +++++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 150 insertions(+), 12 deletions(-)
+
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -261,6 +261,15 @@
+ 
+ #define NUM_BUFFERS 3
+ 
++/* a frame downloaded with glReadPixels in the swap,
++ * handed to queue_texture when the EGLImage import fails. */
++struct atl_fallback_frame {
++	guchar *pixels;
++	gsize size;
++	int width;
++	int height;
++};
++
+ struct _ATLSurface {
+ 	GObject parent;
+ 	int width;
+@@ -281,6 +290,8 @@
+ 	struct atl_surface_buffer *front_buffer;
+ 	GAsyncQueue *vsync;
+ 	GAsyncQueue *unused_buffers;
++	gint import_failed; /* set atomically when the EGLImage import fails in queue_texture; swaps then download frames */
++	GAsyncQueue *fallback_frames; /* glReadPixels frames (swap thread) for queue_texture to show as memory textures */
+ 	gboolean destroyed;
+ };
+ G_DECLARE_FINAL_TYPE(ATLSurface, atl_surface, ATL, SURFACE, GObject);
+@@ -296,6 +307,14 @@
+ 			g_object_unref(atl_surface->buffers[i].texture_builder);
+ 		}
+ 	}
++	if (atl_surface->fallback_frames) {
++		struct atl_fallback_frame *frame;
++		while ((frame = g_async_queue_try_pop(atl_surface->fallback_frames))) {
++			g_free(frame->pixels);
++			g_free(frame);
++		}
++		g_async_queue_unref(atl_surface->fallback_frames);
++	}
+ 	g_async_queue_unref(atl_surface->unused_buffers);
+ 	g_async_queue_unref(atl_surface->vsync);
+ 	g_object_unref(atl_surface->surface_view_widget);
+@@ -434,6 +453,7 @@
+ 		atl_surface->vsync = g_async_queue_new();
+ 		g_async_queue_push(atl_surface->vsync, GINT_TO_POINTER(1));
+ 		atl_surface->unused_buffers = g_async_queue_new();
++		atl_surface->fallback_frames = g_async_queue_new();
+ 		GLint previousTexture;
+ 		glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture); // Save current binding
+ 		if (atl_surface->renderbuffer_format) {
+@@ -490,6 +510,44 @@
+ static gint atl_swap_count; /* round 6: swaps so far, for the queue_texture lines */
+ static gint atl_queued_count; /* frames handed to GTK, for the SWAPDIAG lines */
+ 
++/* the EGLImage import fails in the GTK context, so
++ * the swap downloads the frame with glReadPixels and queues it here. Take the
++ * newest queued frame (dropping stale ones) and wrap it in a memory texture;
++ * the GBytes owns the pixels. Returns NULL if no frame arrived yet. */
++static GdkTexture *atl_fallback_texture(ATLSurface *atl_surface)
++{
++	struct atl_fallback_frame *frame = NULL, *old;
++	if (!atl_surface->fallback_frames)
++		return NULL;
++	while ((old = g_async_queue_try_pop(atl_surface->fallback_frames))) {
++		if (frame) {
++			g_free(frame->pixels);
++			g_free(frame);
++		}
++		frame = old;
++	}
++	if (!frame)
++		return NULL;
++	GBytes *bytes = g_bytes_new_take(frame->pixels, frame->size);
++	GdkTexture *texture = gdk_memory_texture_new(frame->width, frame->height, GDK_MEMORY_R8G8B8A8, bytes, (gsize)frame->width * 4);
++	g_bytes_unref(bytes);
++	static int fallback_logged;
++	if (!fallback_logged++)
++		fprintf(stderr, "fixer91: first fallback frame shown (%dx%d)\n", frame->width, frame->height);
++	g_free(frame);
++	return texture;
++}
++
++/* The memory texture has no destroy notify, so a weak ref returns the buffer
++ * to the pool (and drops queue_texture's surface ref) when the widget drops it. */
++static void atl_fallback_texture_finalized(gpointer data, GObject *object)
++{
++	struct atl_surface_buffer *buffer = data;
++	(void)object;
++	g_async_queue_push(buffer->surface->unused_buffers, buffer);
++	g_object_unref(buffer->surface);
++}
++
+ static gboolean queue_texture(gpointer data)
+ {
+ 	static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES = NULL;
+@@ -499,7 +557,7 @@
+ 		return G_SOURCE_REMOVE;
+ 	}
+ 	struct atl_surface_buffer *buffer = atl_surface->front_buffer;
+-	if (!buffer->texture_builder) {
++	if (!g_atomic_int_get(&atl_surface->import_failed) && !buffer->texture_builder) {
+ 		GLuint texture_id;
+ 		GdkGLContext *gtk_gl_context = gdk_surface_create_gl_context(gtk_native_get_surface(gtk_widget_get_native(GTK_WIDGET(atl_surface->surface_view_widget))), NULL);
+ 		gdk_gl_context_make_current(gtk_gl_context);
+@@ -507,21 +565,54 @@
+ 		glBindTexture(GL_TEXTURE_2D, texture_id);
+ 		if (!glEGLImageTargetTexture2DOES)
+ 			glEGLImageTargetTexture2DOES = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
++		while (glGetError() != GL_NO_ERROR)
++			;
+ 		glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, buffer->egl_image);
++		/* the import fails with GL_INVALID_VALUE
++		   0x501 on this app (cross-display EGLImage), while the back buffer
++		   holds real pixels. Flag the surface so the swap downloads frames
++		   with glReadPixels and the queue shows them as memory textures. */
++		GLenum imp_err = glGetError();
++		if (imp_err != GL_NO_ERROR) {
++			if (!g_atomic_int_get(&atl_surface->import_failed)) {
++				g_atomic_int_set(&atl_surface->import_failed, 1);
++				fprintf(stderr, "fixer91: EGLImage import failed, falling back to glReadPixels download\n");
++			}
++			glDeleteTextures(1, &texture_id);
++		}
+ 		glBindTexture(GL_TEXTURE_2D, 0);
+ 		eglDestroyImage(eglGetCurrentDisplay(), buffer->egl_image);
+ 		buffer->egl_image = NULL;
+-		buffer->texture_builder = gdk_gl_texture_builder_new();
+-		gdk_gl_texture_builder_set_context(buffer->texture_builder, gtk_gl_context);
+-		gdk_gl_texture_builder_set_id(buffer->texture_builder, texture_id);
+-		gdk_gl_texture_builder_set_format(buffer->texture_builder, GDK_MEMORY_R8G8B8A8_PREMULTIPLIED);
+-		gdk_gl_texture_builder_set_width(buffer->texture_builder, atl_surface->width);
+-		gdk_gl_texture_builder_set_height(buffer->texture_builder, atl_surface->height);
++		if (!g_atomic_int_get(&atl_surface->import_failed)) {
++			buffer->texture_builder = gdk_gl_texture_builder_new();
++			gdk_gl_texture_builder_set_context(buffer->texture_builder, gtk_gl_context);
++			gdk_gl_texture_builder_set_id(buffer->texture_builder, texture_id);
++			gdk_gl_texture_builder_set_format(buffer->texture_builder, GDK_MEMORY_R8G8B8A8_PREMULTIPLIED);
++			gdk_gl_texture_builder_set_width(buffer->texture_builder, atl_surface->width);
++			gdk_gl_texture_builder_set_height(buffer->texture_builder, atl_surface->height);
++		}
+ 		gdk_gl_context_clear_current();
+ 	}
+ 	atl_surface->surface_view_widget->frame_callback_data = atl_surface->vsync;
+ 	atl_surface->surface_view_widget->frame_callback = frame_callback;
+-	GdkTexture *texture = gdk_gl_texture_builder_build(buffer->texture_builder, destroy_texture, buffer);
++	GdkTexture *texture = NULL;
++	if (!g_atomic_int_get(&atl_surface->import_failed))
++		texture = gdk_gl_texture_builder_build(buffer->texture_builder, destroy_texture, buffer);
++	if (!texture) {
++		/* fixer91 fallback: latest downloaded frame as a memory texture
++		   (needs_flip: glReadPixels rows are bottom-up, like a GL texture). */
++		texture = atl_fallback_texture(atl_surface);
++		if (texture)
++			g_object_weak_ref(G_OBJECT(texture), atl_fallback_texture_finalized, buffer);
++		else {
++			/* No downloaded frame yet (first frames after the import failed):
++			   hand the buffer back and drop this call's surface ref, as no
++			   texture will do it later. */
++			g_async_queue_push(buffer->surface->unused_buffers, buffer);
++			g_object_unref(atl_surface);
++			return G_SOURCE_REMOVE;
++		}
++	}
+ 	/* webosATL fix64 g3 round 5 (Flutter black frame): show whether the posted frame reaches a visible widget */
+ 	static int queue_logged;
+ 	if (queue_logged < 3) {
+@@ -645,6 +736,38 @@
+ 		 * at G_PRIORITY_HIGH_IDLE + 20 it ran only when no default-priority source (Java Looper, ALooper fds) was
+ 		 * ready. G_PRIORITY_DEFAULT puts it in turn with them; GTK still paints at its own redraw priority. */
+ 		g_idle_add_full(G_PRIORITY_DEFAULT, queue_texture, g_object_ref(atl_surface), NULL);
++		/* the EGLImage import fails in the GTK context
++		   (0x501), so queue_texture cannot show the frame. Once flagged, download
++		   the just-rendered front buffer here (app context, its FBO still bound)
++		   and hand the pixels to queue_texture as a memory texture. Only the
++		   failing app pays the readback; at most 2 frames are queued. */
++		if (g_atomic_int_get(&atl_surface->import_failed) && atl_surface->front_buffer) {
++			int w = atl_surface->width, h = atl_surface->height;
++			if (w > 0 && h > 0 && atl_surface->fallback_frames &&
++			    g_async_queue_length(atl_surface->fallback_frames) < 2) {
++				GLint prev_fb = 0, pack_buffer = 0;
++				glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
++				glGetIntegerv(0x88ED /* GL_PIXEL_PACK_BUFFER_BINDING, ES 3 only */, &pack_buffer);
++				while (glGetError() != GL_NO_ERROR)
++					;
++				if (!pack_buffer) {
++					struct atl_fallback_frame *frame = g_new(struct atl_fallback_frame, 1);
++					frame->width = w;
++					frame->height = h;
++					frame->size = (gsize)w * h * 4;
++					frame->pixels = g_malloc(frame->size);
++					glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->front_buffer->gl_framebuffer);
++					glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, frame->pixels);
++					if (glGetError() == GL_NO_ERROR)
++						g_async_queue_push(atl_surface->fallback_frames, frame);
++					else {
++						g_free(frame->pixels);
++						g_free(frame);
++					}
++					glBindFramebuffer(GL_FRAMEBUFFER, prev_fb);
++				}
++			}
++		}
+ 	}
+ 	atl_surface->back_buffer = g_async_queue_timeout_pop(atl_surface->unused_buffers, 100000); // 100ms
+ 	if (atl_surface->back_buffer)
+-- 
+2.43.0

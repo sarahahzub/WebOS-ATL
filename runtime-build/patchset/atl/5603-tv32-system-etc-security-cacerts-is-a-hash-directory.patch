@@ -1,0 +1,201 @@
+From 6f5019dc4c4a5ed9511d6841c9382e97fb338744 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 05:19:14 +0000
+Subject: [PATCH] /system/etc/security/cacerts is a hash directory built from the runtime's CA bundle
+
+Flutter's dart:io loads its trusted roots only from Android's /system/etc/security/cacerts (BoringSSL
+X509_LOOKUP_hash_dir); the directory does not exist under ATL, so every HTTPS request failed with
+'TlsException: Failed to find root cert cache' (540 PiliPala on screen, 568 Zangetsu in the log; also
+Flutter apps whose content never loads: 574, 477). On first use, write one PEM file per certificate of
+SSL_CERT_FILE into ~/.cache/android_translation_layer/cacerts as <old subject hash>.<n> (MD5 of the
+subject DER, X509_NAME_hash_old, which the hash-dir lookup tries too) and map the Android path and its
+files there. after/bionic 5602 lets stat/fstatat see the same mapping. Hash naming checked against
+'openssl x509 -subject_hash_old' for 6 certificates of the Debian bundle.
+---
+ src/main-executable/libc_bio_path_overrides.c | 163 ++++++++++++++++++
+ 1 file changed, 163 insertions(+)
+
+diff --git a/src/main-executable/libc_bio_path_overrides.c b/src/main-executable/libc_bio_path_overrides.c
+index 3402048..9799de0 100644
+--- a/src/main-executable/libc_bio_path_overrides.c
++++ b/src/main-executable/libc_bio_path_overrides.c
+@@ -216,6 +216,159 @@ static char *get_generated_fonts_xml(void)
+ 	return xml_path;
+ }
+ 
++/* Android keeps its trusted roots in /system/etc/security/cacerts, one PEM file per certificate named
++ * like an OpenSSL hash directory (<hash>.<n>). Flutter's dart:io (BoringSSL) loads its roots only from there
++ * ("TlsException: Failed to find root cert cache"), as do some NDK libcurl/OpenSSL builds. Build such a directory
++ * once from the runtime's PEM bundle (SSL_CERT_FILE). The files are named by the "old" subject hash
++ * (X509_NAME_hash_old: MD5 of the subject's DER), which BoringSSL and OpenSSL's hash-dir lookup try next to the new
++ * one, and which needs no name canonicalisation. */
++#define ANDROID_CACERTS "/system/etc/security/cacerts"
++
++/* DER TLV header at p (n bytes available): header length, 0 on error */
++static size_t der_header(const guchar *p, size_t n, guint8 *tag, size_t *len)
++{
++	if (n < 2)
++		return 0;
++	*tag = p[0];
++	size_t l = p[1], h = 2;
++	if (l & 0x80) {
++		int k = l & 0x7f;
++		if (k < 1 || k > 4 || n < 2 + (size_t)k)
++			return 0;
++		l = 0;
++		for (int i = 0; i < k; i++)
++			l = (l << 8) | p[2 + i];
++		h += k;
++	}
++	if (l > n - h)
++		return 0;
++	*len = l;
++	return h;
++}
++
++/* the subject Name (whole DER TLV) of an X.509 certificate */
++static bool cert_subject(const guchar *der, size_t n, const guchar **subject, size_t *subject_len)
++{
++	guint8 tag;
++	size_t len, h;
++	for (int i = 0; i < 2; i++) { /* Certificate, tbsCertificate */
++		if (!(h = der_header(der, n, &tag, &len)) || tag != 0x30)
++			return false;
++		der += h;
++		n = len;
++	}
++	/* [0] version (optional), serialNumber, signature, issuer, validity, subject */
++	for (int field = 0;; field++) {
++		if (!(h = der_header(der, n, &tag, &len)))
++			return false;
++		if (field == 0 && tag != 0xa0)
++			field++;
++		if (field == 5) {
++			*subject = der;
++			*subject_len = h + len;
++			return tag == 0x30;
++		}
++		der += h + len;
++		n -= h + len;
++	}
++}
++
++static char *build_cacerts_dir(void)
++{
++	const char *bundle = getenv("SSL_CERT_FILE");
++	if (!bundle || !*bundle)
++		bundle = "/etc/ssl/certs/ca-certificates.crt";
++	char *dir = g_build_filename(g_get_user_cache_dir(), "android_translation_layer", "cacerts", NULL);
++	char *stamp = g_build_filename(dir, ".complete", NULL);
++	if (file_exists(stamp)) {
++		g_free(stamp);
++		return dir;
++	}
++	g_free(stamp);
++
++	gchar *pem = NULL;
++	gsize pem_len = 0;
++	if (!g_file_get_contents(bundle, &pem, &pem_len, NULL)) {
++		fprintf(stderr, "%s: no PEM bundle %s, %s stays missing\n", __func__, bundle, ANDROID_CACERTS);
++		g_free(dir);
++		return NULL;
++	}
++	char *tmp = g_strdup_printf("%s.tmp-%d", dir, (int)getpid());
++	if (g_mkdir_with_parents(tmp, 0700) != 0) {
++		fprintf(stderr, "%s: cannot create %s: %s\n", __func__, tmp, g_strerror(errno));
++		g_free(pem), g_free(tmp), g_free(dir);
++		return NULL;
++	}
++	static const char begin[] = "-----BEGIN CERTIFICATE-----", end[] = "-----END CERTIFICATE-----";
++	GHashTable *used = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
++	int n_certs = 0;
++	for (char *b = strstr(pem, begin); b; b = strstr(b, begin)) {
++		char *e = strstr(b, end);
++		if (!e)
++			break;
++		e += sizeof(end) - 1;
++		char *body = g_strndup(b + sizeof(begin) - 1, e - (sizeof(end) - 1) - (b + sizeof(begin) - 1));
++		gsize der_len = 0;
++		guchar *der = g_base64_decode(body, &der_len);
++		const guchar *subject;
++		size_t subject_len;
++		if (der && cert_subject(der, der_len, &subject, &subject_len)) {
++			guint8 md5[16];
++			gsize md5_len = sizeof(md5);
++			GChecksum *sum = g_checksum_new(G_CHECKSUM_MD5);
++			g_checksum_update(sum, subject, subject_len);
++			g_checksum_get_digest(sum, md5, &md5_len);
++			g_checksum_free(sum);
++			guint32 hash = md5[0] | (md5[1] << 8) | (md5[2] << 16) | ((guint32)md5[3] << 24);
++			for (int suffix = 0;; suffix++) {
++				char *name = g_strdup_printf("%08x.%d", hash, suffix);
++				if (g_hash_table_contains(used, name)) {
++					g_free(name);
++					continue;
++				}
++				char *file = g_build_filename(tmp, name, NULL);
++				char *text = g_strdup_printf("%.*s\n", (int)(e - b), b);
++				if (g_file_set_contents(file, text, -1, NULL))
++					n_certs++;
++				g_free(text);
++				g_free(file);
++				g_hash_table_add(used, name);
++				break;
++			}
++		}
++		g_free(der);
++		g_free(body);
++		b = e;
++	}
++	g_hash_table_destroy(used);
++	g_free(pem);
++
++	char *tmp_stamp = g_build_filename(tmp, ".complete", NULL);
++	g_file_set_contents(tmp_stamp, "", 0, NULL);
++	g_free(tmp_stamp);
++	char *result;
++	if (rename(tmp, dir) == 0) {
++		result = dir;
++		g_free(tmp);
++	} else { /* another process was first, or an old incomplete directory is in the way: use ours */
++		result = tmp;
++		g_free(dir);
++	}
++	fprintf(stderr, "%s: %s -> %s (%d certificates from %s)\n", __func__, ANDROID_CACERTS, result, n_certs, bundle);
++	return result;
++}
++
++static const char *get_cacerts_dir(void)
++{
++	static gsize once = 0;
++	static char *dir = NULL;
++	if (g_once_init_enter(&once)) {
++		dir = build_cacerts_dir();
++		g_once_init_leave(&once, 1);
++	}
++	return dir;
++}
++
+ extern char *get_app_data_dir(void);
+ extern char *atl_cmdline_override;     /* main.c set_cmdline() */
+ extern char *atl_cmdline_override_pid;
+@@ -230,6 +383,16 @@ bool apply_path_overrides(char **path)
+ 		return false;
+ 	}
+ 
++	/* Android's root certificate directory (and the files in it) */
++	size_t cacerts_len = sizeof(ANDROID_CACERTS) - 1;
++	if (!strncmp(*path, ANDROID_CACERTS, cacerts_len) && ((*path)[cacerts_len] == '\0' || (*path)[cacerts_len] == '/')) {
++		const char *dir = get_cacerts_dir();
++		if (dir) {
++			*path = g_strconcat(dir, *path + cacerts_len, NULL);
++			return true;
++		}
++	}
++
+ 	/* TODO: read the overrides from a config file */
+ 	/* TODO: compare with canonicalized path */
+ 	if (!strcmp(*path, "/system/etc/fonts.xml")) {
+-- 
+2.50.1
+

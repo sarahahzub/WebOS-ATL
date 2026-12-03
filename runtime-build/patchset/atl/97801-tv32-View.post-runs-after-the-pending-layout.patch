@@ -1,0 +1,89 @@
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index fe1d017e..96240fd5 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1783,6 +1783,8 @@ public class View implements Drawable.Callback {
+ 		}
+ 		oldWidth = width;
+ 		oldHeight = height;
++		if (!(parent instanceof ViewGroup)) /* a root finished its layout pass: run the View.post() actions it held */
++			atlFlushAfterLayout(this);
+ 	}
+ 
+ 	/** Prefill the measureSpec cache, so that AndroidLayout can use it from native code if GTK measure spec is incomplete */
+@@ -1841,6 +1843,10 @@ public class View implements Drawable.Callback {
+ 
+ 	public boolean removeCallbacks(Runnable action) {
+ 		getHandler().removeCallbacks(action);
++		if (action != null)
++			for (java.util.Iterator<Object[]> it = atl_after_layout.iterator(); it.hasNext();) /* also one held for after the layout */
++				if (it.next()[1] == action)
++					it.remove();
+ 		return true;
+ 	}
+ 
+@@ -1888,7 +1894,64 @@ public class View implements Drawable.Callback {
+ 		return true;
+ 	}
+ 
++	/* as on Android, View.post() while a layout is pending (or before the view is attached) runs
++	 * after that layout pass. Android's ViewRootImpl blocks the main queue with a sync barrier until the scheduled
++	 * traversal ran, and unattached views keep their runnables in a RunQueue until attach. Here post() went straight to
++	 * the Handler, so code that measures views in a post() read 0: OneTrust's TV consent banner sized its buttons
++	 * from getHeight() in a post() right after adding them and set their height to 0 (Accept/Reject unreachable:
++	 * 161 158 337 151). Runnables wait for the next root layout; a fallback timer runs them if no layout comes. */
++	private static final java.util.ArrayList<Object[]> atl_after_layout = new java.util.ArrayList<>(); /* {view, action} */
++	private static Handler atl_after_layout_handler;
++	private static final long ATL_AFTER_LAYOUT_FALLBACK_MS = 500;
++	private static final Runnable atl_after_layout_fallback = new Runnable() {
++		@Override
++		public void run() {
++			atlFlushAfterLayout(null);
++		}
++	};
++
++	/* root == null: all (fallback); else the actions of views now attached under this root, which just laid out */
++	private static void atlFlushAfterLayout(View root) {
++		if (atl_after_layout.isEmpty())
++			return;
++		java.util.ArrayList<Runnable> run = new java.util.ArrayList<>();
++		for (java.util.Iterator<Object[]> it = atl_after_layout.iterator(); it.hasNext();) {
++			Object[] e = it.next();
++			View v = (View)e[0];
++			if (root == null || (v.atlRoot() == root && v.isAttachedToWindow())) {
++				run.add((Runnable)e[1]);
++				it.remove();
++			}
++		}
++		atl_after_layout_handler.removeCallbacks(atl_after_layout_fallback);
++		if (!atl_after_layout.isEmpty())
++			atl_after_layout_handler.postDelayed(atl_after_layout_fallback, ATL_AFTER_LAYOUT_FALLBACK_MS);
++		for (Runnable r : run)
++			atl_after_layout_handler.post(r);
++	}
++
++	private View atlRoot() {
++		View v = this;
++		while (v.parent instanceof View)
++			v = (View)v.parent;
++		return v;
++	}
++
++	private boolean atlLayoutPending() {
++		if (Looper.myLooper() != Looper.getMainLooper())
++			return false;
++		return atlRoot().layoutRequested || !isAttachedToWindow();
++	}
++
+ 	public boolean post(Runnable action) {
++		if (action != null && atlLayoutPending()) {
++			if (atl_after_layout_handler == null)
++				atl_after_layout_handler = new Handler(Looper.getMainLooper());
++			if (atl_after_layout.isEmpty())
++				atl_after_layout_handler.postDelayed(atl_after_layout_fallback, ATL_AFTER_LAYOUT_FALLBACK_MS);
++			atl_after_layout.add(new Object[] {this, action});
++			return true;
++		}
+ 		getHandler().post(action);
+ 		return true;
+ 	}

@@ -1,0 +1,128 @@
+From 1a697253979c9f7a17a8d3adf0f998c5792ad8f7 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 20:23:43 +0530
+Subject: [PATCH 1/4] Parcelable CREATORs for Bitmap/MediaDescription + null-safe readParcelable (ZDF)
+
+---
+ src/api-impl/android/graphics/Bitmap.java     | 31 +++++++++++++++
+ .../android/media/MediaDescription.java       | 38 ++++++++++++++++++-
+ src/api-impl/android/os/Parcel.java           |  8 ++++
+ 3 files changed, 76 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/graphics/Bitmap.java b/src/api-impl/android/graphics/Bitmap.java
+index b189ed9b..71de9292 100644
+--- a/src/api-impl/android/graphics/Bitmap.java
++++ b/src/api-impl/android/graphics/Bitmap.java
+@@ -1,5 +1,6 @@
+ package android.graphics;
+ 
++import android.os.Parcel;
+ import android.os.Parcelable;
+ import android.util.DisplayMetrics;
+ import java.io.IOException;
+@@ -237,6 +238,36 @@ public final class Bitmap implements Parcelable {
+ 		return hasAlpha;
+ 	}
+ 
++	@Override
++	public void writeToParcel(Parcel dest, int flags) {
++		/* ZDF - Bitmap is a Parcelable but had no CREATOR, so
++		 * Parcel.readParcelable on a MediaMetadata Bundle containing artwork failed.
++		 * Pixel data is not serialized; the receiver gets a blank bitmap of the same size. */
++		dest.writeInt(getWidth());
++		dest.writeInt(getHeight());
++	}
++
++	@Override
++	public int describeContents() {
++		return 0;
++	}
++
++	public static final Parcelable.Creator<Bitmap> CREATOR = new Parcelable.Creator<Bitmap>() {
++		@Override
++		public Bitmap createFromParcel(Parcel source) {
++			int w = source.readInt();
++			int h = source.readInt();
++			if (w <= 0 || h <= 0)
++				return createBitmap(1, 1, Config.ARGB_8888);
++			return createBitmap(w, h, Config.ARGB_8888);
++		}
++
++		@Override
++		public Bitmap[] newArray(int size) {
++			return new Bitmap[size];
++		}
++	};
++
+ 	public Bitmap copy(Bitmap.Config config, boolean isMutable) {
+ 		Bitmap bitmap = new Bitmap(width, height, config);
+ 		bitmap.texture = native_ref_texture(getTexture());
+diff --git a/src/api-impl/android/media/MediaDescription.java b/src/api-impl/android/media/MediaDescription.java
+index 65e8023e..41d8e67c 100644
+--- a/src/api-impl/android/media/MediaDescription.java
++++ b/src/api-impl/android/media/MediaDescription.java
+@@ -3,8 +3,44 @@ package android.media;
+ import android.graphics.Bitmap;
+ import android.net.Uri;
+ import android.os.Bundle;
++import android.os.Parcel;
++import android.os.Parcelable;
+ 
+-public class MediaDescription {
++	/* ZDF - MediaDescription is a Parcelable in AOSP but ATL had no
++	 * CREATOR / writeToParcel, so Parcel.readParcelable on a Bundle containing one failed. */
++public class MediaDescription implements Parcelable {
++
++	public MediaDescription() {}
++
++	private MediaDescription(Parcel in) {
++		iconUri = (Uri) in.readParcelable(MediaDescription.class.getClassLoader());
++		title = in.readString();
++		subtitle = in.readString();
++	}
++
++	@Override
++	public void writeToParcel(Parcel dest, int flags) {
++		dest.writeParcelable(iconUri, flags);
++		dest.writeString(title == null ? null : title.toString());
++		dest.writeString(subtitle == null ? null : subtitle.toString());
++	}
++
++	@Override
++	public int describeContents() {
++		return 0;
++	}
++
++	public static final Parcelable.Creator<MediaDescription> CREATOR = new Parcelable.Creator<MediaDescription>() {
++		@Override
++		public MediaDescription createFromParcel(Parcel source) {
++			return new MediaDescription(source);
++		}
++
++		@Override
++		public MediaDescription[] newArray(int size) {
++			return new MediaDescription[size];
++		}
++	};
+ 
+ 	public Uri iconUri;
+ 	public CharSequence title;
+diff --git a/src/api-impl/android/os/Parcel.java b/src/api-impl/android/os/Parcel.java
+index aaa347b9..39c046cd 100644
+--- a/src/api-impl/android/os/Parcel.java
++++ b/src/api-impl/android/os/Parcel.java
+@@ -419,6 +419,14 @@ public class Parcel {
+ 			return null;
+ 		try {
+ 			Parcelable.Creator<?> creator = (Parcelable.Creator<?>)loader.loadClass(className).getField("CREATOR").get(null);
++			if (creator == null) {
++				/* ZDF - a Parcelable whose CREATOR field is null
++				 * (several ATL stubs declare CREATOR = null) must not abort the runtime
++				 * with an NPE here. Return null so the enclosing Bundle read completes;
++				 * the app sees a null value for that entry instead of a crash. */
++				android.util.Log.w("Parcel", "readParcelable: null CREATOR for " + className);
++				return null;
++			}
+ 			return (Parcelable)creator.createFromParcel(this);
+ 		} catch (ReflectiveOperationException | IllegalArgumentException e) {
+ 			throw new BadParcelableException(e);

@@ -1,0 +1,183 @@
+From 3dc3f597663c21dcd4118cca6d4c07fb2ed81cd2 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 11:33:50 +0000
+Subject: [PATCH 9401/9402] local Cast framework module with no devices (CastContext.getSharedInstance no longer throws ModuleUnavailableException)
+
+---
+ .../framework/internal/AtlCastBinder.java     | 87 +++++++++++++++++++
+ .../internal/AtlCastNullWrapper.java          | 11 +++
+ .../internal/CastDynamiteModuleImpl.java      | 13 +++
+ .../framework/dynamite/ModuleDescriptor.java  | 13 +++
+ src/ghax/meson.build                          |  4 +
+ 5 files changed, 128 insertions(+)
+ create mode 100644 src/ghax/com/google/android/gms/cast/framework/internal/AtlCastBinder.java
+ create mode 100644 src/ghax/com/google/android/gms/cast/framework/internal/AtlCastNullWrapper.java
+ create mode 100644 src/ghax/com/google/android/gms/cast/framework/internal/CastDynamiteModuleImpl.java
+ create mode 100644 src/ghax/com/google/android/gms/dynamite/descriptors/com/google/android/gms/cast/framework/dynamite/ModuleDescriptor.java
+
+diff --git a/src/ghax/com/google/android/gms/cast/framework/internal/AtlCastBinder.java b/src/ghax/com/google/android/gms/cast/framework/internal/AtlCastBinder.java
+new file mode 100644
+index 0000000..921f27c
+--- /dev/null
++++ b/src/ghax/com/google/android/gms/cast/framework/internal/AtlCastBinder.java
+@@ -0,0 +1,87 @@
++package com.google.android.gms.cast.framework.internal;
++
++import android.os.Binder;
++import android.os.Bundle;
++import android.os.Parcel;
++import java.util.ArrayList;
++
++/*
++ * In-process stand-ins for the Cast module's binders: ICastDynamiteModule, ICastContext,
++ * ISessionManager and IDiscoveryManager. There are never any cast devices or sessions.
++ * Every reply starts with "no exception". Calls not handled below get a generic reply whose first
++ * word is 0 and whose binder slot 0 is a null IObjectWrapper, so a void call ignores it, an int or
++ * boolean reads 0/false, a typed Parcelable reads "null" and an interface reads a binder.
++ */
++class AtlCastBinder extends Binder {
++	static final int MODULE = 0;
++	static final int CONTEXT = 1;
++	static final int SESSION_MANAGER = 2;
++	static final int DISCOVERY_MANAGER = 3;
++
++	private static final int CAST_STATE_NO_DEVICES_AVAILABLE = 1;
++
++	private final int kind;
++	private AtlCastBinder sessionManager;
++	private AtlCastBinder discoveryManager;
++
++	AtlCastBinder(int kind) {
++		this.kind = kind;
++	}
++
++	@Override
++	protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
++		if (code == INTERFACE_TRANSACTION || code == PING_TRANSACTION || code == DUMP_TRANSACTION) {
++			try {
++				return super.onTransact(code, data, reply, flags);
++			} catch (android.os.RemoteException e) {
++				return true;
++			}
++		}
++		if (reply == null)
++			return true;
++		reply.writeNoException();
++		switch (kind) {
++			case MODULE:
++				if (code == 1) { // newCastContextImpl(context, CastOptions, IMediaRouter, Map)
++					reply.writeStrongBinder(new AtlCastBinder(CONTEXT));
++					return true;
++				}
++				break;
++			case CONTEXT:
++				if (code == 1) { // getMergedSelectorAsBundle(): a MediaRouteSelector bundle
++					Bundle selector = new Bundle();
++					ArrayList<String> categories = new ArrayList<>();
++					categories.add("com.google.android.gms.cast.CATEGORY_CAST");
++					selector.putStringArrayList("controlCategories", categories);
++					reply.writeInt(1);
++					selector.writeToParcel(reply, 0);
++					return true;
++				}
++				if (code == 5) { // getSessionManagerImpl()
++					synchronized (this) {
++						if (sessionManager == null)
++							sessionManager = new AtlCastBinder(SESSION_MANAGER);
++					}
++					reply.writeStrongBinder(sessionManager);
++					return true;
++				}
++				if (code == 6) { // getDiscoveryManagerImpl()
++					synchronized (this) {
++						if (discoveryManager == null)
++							discoveryManager = new AtlCastBinder(DISCOVERY_MANAGER);
++					}
++					reply.writeStrongBinder(discoveryManager);
++					return true;
++				}
++				break;
++			case SESSION_MANAGER:
++				if (code == 8) { // getCastState()
++					reply.writeInt(CAST_STATE_NO_DEVICES_AVAILABLE);
++					return true;
++				}
++				break;
++		}
++		reply.writeStrongBinder(new AtlCastNullWrapper());
++		return true;
++	}
++}
+diff --git a/src/ghax/com/google/android/gms/cast/framework/internal/AtlCastNullWrapper.java b/src/ghax/com/google/android/gms/cast/framework/internal/AtlCastNullWrapper.java
+new file mode 100644
+index 0000000..b8d03fd
+--- /dev/null
++++ b/src/ghax/com/google/android/gms/cast/framework/internal/AtlCastNullWrapper.java
+@@ -0,0 +1,11 @@
++package com.google.android.gms.cast.framework.internal;
++
++import android.os.Binder;
++
++/*
++ * An IObjectWrapper binder that wraps null. ObjectWrapper.unwrap() of a foreign binder reads its
++ * only declared (private) field, so this class must keep exactly one field.
++ */
++final class AtlCastNullWrapper extends Binder {
++	private Object wrapped;
++}
+diff --git a/src/ghax/com/google/android/gms/cast/framework/internal/CastDynamiteModuleImpl.java b/src/ghax/com/google/android/gms/cast/framework/internal/CastDynamiteModuleImpl.java
+new file mode 100644
+index 0000000..f9d2620
+--- /dev/null
++++ b/src/ghax/com/google/android/gms/cast/framework/internal/CastDynamiteModuleImpl.java
+@@ -0,0 +1,13 @@
++package com.google.android.gms.cast.framework.internal;
++
++/*
++ * ICastDynamiteModule of ATL's local cast module (see the ModuleDescriptor in ghax): a Cast
++ * framework with no devices. DynamiteModule.instantiate() creates it with the no-argument
++ * constructor; the client talks to it through its own AIDL proxies (transaction codes are stable
++ * because one GmsCore module serves every client version).
++ */
++public class CastDynamiteModuleImpl extends AtlCastBinder {
++	public CastDynamiteModuleImpl() {
++		super(MODULE);
++	}
++}
+diff --git a/src/ghax/com/google/android/gms/dynamite/descriptors/com/google/android/gms/cast/framework/dynamite/ModuleDescriptor.java b/src/ghax/com/google/android/gms/dynamite/descriptors/com/google/android/gms/cast/framework/dynamite/ModuleDescriptor.java
+new file mode 100644
+index 0000000..194ebf2
+--- /dev/null
++++ b/src/ghax/com/google/android/gms/dynamite/descriptors/com/google/android/gms/cast/framework/dynamite/ModuleDescriptor.java
+@@ -0,0 +1,13 @@
++package com.google.android.gms.dynamite.descriptors.com.google.android.gms.cast.framework.dynamite;
++
++/*
++ * Local "cast.framework.dynamite" module for apps that bundle play-services-cast-framework.
++ * ATL has no Google Play services, so DynamiteModule.load(PREFER_REMOTE) finds no remote module
++ * and CastContext.getSharedInstance() threw ModuleUnavailableException (uncaught in onCreate of
++ * many apps). DynamiteModule.getLocalVersion() reads these two fields from the app class loader
++ * (ghax.jar is first on it), so the local module below is chosen instead.
++ */
++public class ModuleDescriptor {
++	public static final String MODULE_ID = "com.google.android.gms.cast.framework.dynamite";
++	public static final int MODULE_VERSION = 223606000;
++}
+diff --git a/src/ghax/meson.build b/src/ghax/meson.build
+index 55c0226..2d4f17e 100644
+--- a/src/ghax/meson.build
++++ b/src/ghax/meson.build
+@@ -1,6 +1,10 @@
+ srcs = [
+ 	'com/google/android/gms/ads/identifier/AdvertisingIdClient.java',
+ 	'com/google/android/gms/ads/measurement/DynamiteMeasurementManager.java',
++	'com/google/android/gms/cast/framework/internal/AtlCastBinder.java',
++	'com/google/android/gms/cast/framework/internal/AtlCastNullWrapper.java',
++	'com/google/android/gms/cast/framework/internal/CastDynamiteModuleImpl.java',
++	'com/google/android/gms/dynamite/descriptors/com/google/android/gms/cast/framework/dynamite/ModuleDescriptor.java',
+ ]
+ java_args = [
+ 	'-bootclasspath', bootclasspath,
+-- 
+2.50.1
+

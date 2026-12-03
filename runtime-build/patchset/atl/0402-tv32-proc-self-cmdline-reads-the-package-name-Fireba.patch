@@ -1,0 +1,489 @@
+From beafbb57fd5666c8d47039bb5edb380550c6e42e Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:55:21 +0000
+Subject: [PATCH 17/57] /proc/self/cmdline reads the package name (Firebase DataStore name); bionic pthread_exit returns to a thread trampoline; tzdata from the build container's zoneinfo
+
+Port of 64-bit fix group g5 (webosATL/fixes-64bit, ATL 0049) to the 32-bit runtime.
+
+- main.c set_cmdline(): after createApplication, before the content providers, writes "<package>\0" to
+  <app data>/.atl_cmdline. cmdline_override.c (executable, -rdynamic) interposes open/open64/openat/openat64
+  and sends /proc/self/cmdline, /proc/thread-self/cmdline and /proc/<pid>/cmdline there;
+  libc_bio_path_overrides.c does the same for bionic opens. Under runtime32 the cmdline is the bundled loader's
+  (ld-linux.so.3 --library-path ..., about 1 KB), so Firebase's DataStore file name was over 255 bytes:
+  "File name too long", System.exit(10) (p039 aha, p017 Crunchyroll, p067 SmartTV Client for Twitch).
+  32-bit: open64/openat64 add O_LARGEFILE as glibc's do; _TIME_BITS is undefined with _FILE_OFFSET_BITS.
+  ATL_KEEP_CMDLINE=1 turns it off. The real command line is unchanged (atld/atlmgr find ATL processes by it).
+- bionic_pthread_exit.c: bionic_pthread_create starts bionic threads in a setjmp trampoline and
+  bionic_pthread_exit longjmps back, instead of glibc's forced unwind through NDK frames that abort()s
+  (a075 GeForce NOW libNvTelemetry SIGABRT on "TelemetryHandle").
+- res/tzdata/mktzdata.py + meson target: share/atl/android_data/misc/zoneinfo/current/tzdata from
+  /usr/share/zoneinfo; main.c sets ANDROID_DATA to it after the VM starts, when unset ("Couldn't find any tzdata
+  file", "Unknown time-zone ID: Asia/Shanghai": xg28 Aerial TV; also logged by p018, xg19, p049).
+- main.c: its ExceptionDescribe calls use atl_describe_exception.
+- Not ported: ICU converter data (StreamVault windows-1252) needs the full icudt76l.dat as a build input,
+  which the 32-bit build container does not have. AudioTrack without a device (xg14): runtime32 has its own
+  null-PCM fallback (after/atl/0110, 0111).
+
+untested (compile proven by the twinci atl-build32 run named in .agents/tasks/atl32-fixes/f4.md)
+---
+ meson.build                                   |  8 ++
+ res/tzdata/mktzdata.py                        | 78 +++++++++++++++++++
+ src/main-executable/bionic_pthread_exit.c     | 69 ++++++++++++++++
+ src/main-executable/cmdline_override.c        | 69 ++++++++++++++++
+ src/main-executable/libc_bio_path_overrides.c |  8 ++
+ src/main-executable/main.c                    | 71 +++++++++++++----
+ 6 files changed, 290 insertions(+), 13 deletions(-)
+ create mode 100755 res/tzdata/mktzdata.py
+ create mode 100644 src/main-executable/bionic_pthread_exit.c
+ create mode 100644 src/main-executable/cmdline_override.c
+
+diff --git a/meson.build b/meson.build
+index bb13f5f..3305542 100644
+--- a/meson.build
++++ b/meson.build
+@@ -205,6 +205,8 @@ executable('android-translation-layer', [
+                                         	'src/main-executable/back_button.c',
+                                         	'src/main-executable/bionic_compat.c',
+                                         	'src/main-executable/libc_bio_path_overrides.c',
++                                        	'src/main-executable/cmdline_override.c',
++                                        	'src/main-executable/bionic_pthread_exit.c',
+                                         	resources
+                                         ],
+                                         install: true,
+@@ -260,3 +262,9 @@ install_data([
+              	'res/fonts.xml'
+              ],
+              install_dir: join_paths(get_option('prefix'), get_option('datadir')) + '/atl/system/etc')
++
++# tzdata for libcore's ZoneInfoDB (main.c points ANDROID_DATA at share/atl/android_data)
++custom_target('tzdata', build_by_default: true, output: ['tzdata'],
++              command: [find_program('python3'), files('res/tzdata/mktzdata.py'), '/usr/share/zoneinfo', '@OUTPUT@'],
++              install: true,
++              install_dir: join_paths(get_option('prefix'), get_option('datadir')) + '/atl/android_data/misc/zoneinfo/current')
+diff --git a/res/tzdata/mktzdata.py b/res/tzdata/mktzdata.py
+new file mode 100755
+index 0000000..352c160
+--- /dev/null
++++ b/res/tzdata/mktzdata.py
+@@ -0,0 +1,78 @@
++#!/usr/bin/env python3
++"""Pack a zoneinfo tree (TZif files, e.g. /usr/share/zoneinfo) into Android's tzdata file (libcore ZoneInfoDB).
++
++Usage: mktzdata.py <zoneinfo dir> <output>
++
++Layout (big endian): "tzdata" + 5-char version + NUL, int index_offset, int data_offset, int zonetab_offset;
++index entries (char id[40], int offset from data_offset, int length, int unused) sorted by id; the TZif files;
++zone.tab. libcore reads only the 32-bit (version 1) part of each TZif file, so slim TZif files (no v1 data) are
++skipped.
++"""
++import os
++import re
++import struct
++import sys
++
++NAME_LEN = 40
++
++
++def main():
++    src, out = sys.argv[1], sys.argv[2]
++    version = "2025a"
++    try:
++        with open(os.path.join(src, "tzdata.zi")) as f:
++            m = re.match(r"# version (\d{4}[a-z])", f.readline())
++            if m:
++                version = m.group(1)
++    except OSError:
++        pass
++
++    zones = {}
++    for root, dirs, files in os.walk(src):
++        rel_root = os.path.relpath(root, src)
++        if rel_root.split(os.sep)[0] in ("posix", "right"):
++            dirs[:] = []
++            continue
++        for name in files:
++            zid = name if rel_root == "." else os.path.join(rel_root, name).replace(os.sep, "/")
++            if zid in ("posixrules", "localtime", "Factory") or len(zid.encode()) >= NAME_LEN:
++                continue
++            with open(os.path.join(root, name), "rb") as f:
++                data = f.read()
++            if len(data) < 44 or data[:4] != b"TZif":
++                continue
++            timecnt, typecnt = struct.unpack(">ii", data[32:40])
++            if typecnt < 1:
++                continue  # slim TZif without version 1 data
++            zones[zid] = data
++
++    zonetab = b""
++    for tab in ("zone.tab", "zone1970.tab"):
++        p = os.path.join(src, tab)
++        if os.path.exists(p):
++            with open(p, "rb") as f:
++                zonetab = f.read()
++            break
++
++    ids = sorted(zones)
++    header_len = 12 + 3 * 4
++    index_offset = header_len
++    data_offset = index_offset + len(ids) * (NAME_LEN + 12)
++    index = bytearray()
++    blob = bytearray()
++    for zid in ids:
++        index += zid.encode().ljust(NAME_LEN, b"\0")
++        index += struct.pack(">iii", len(blob), len(zones[zid]), 0)
++        blob += zones[zid]
++    zonetab_offset = data_offset + len(blob)
++    with open(out, "wb") as f:
++        f.write(b"tzdata" + version.encode() + b"\0")
++        f.write(struct.pack(">iii", index_offset, data_offset, zonetab_offset))
++        f.write(index)
++        f.write(blob)
++        f.write(zonetab)
++    print("tzdata %s: %d zones, %d bytes" % (version, len(ids), zonetab_offset + len(zonetab)))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/main-executable/bionic_pthread_exit.c b/src/main-executable/bionic_pthread_exit.c
+new file mode 100644
+index 0000000..3cbfcac
+--- /dev/null
++++ b/src/main-executable/bionic_pthread_exit.c
+@@ -0,0 +1,69 @@
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <pthread.h>
++#include <setjmp.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++/* bionic's pthread_exit() runs the thread's cleanup handlers and ends the thread without unwinding the stack.
++ * glibc's pthread_exit() does a forced unwind (libgcc_s) through the app's NDK frames, and when that fails (a
++ * noexcept frame or unwind info libgcc cannot use) __pthread_unwind() calls abort() without a message: a075
++ * GeForce NOW's libNvTelemetry ends its worker threads with pthread_exit(NULL) and died with SIGABRT on the
++ * "TelemetryHandle" thread. The bionic linker resolves bionic_<symbol> with dlsym(RTLD_DEFAULT) first, and the
++ * executable is linked with -rdynamic, so these come before libpthread_bio's: threads that bionic code creates
++ * start in a trampoline with a jump buffer, and bionic_pthread_exit() jumps back to it, so the thread returns its
++ * value to glibc's start_thread() as if the start routine had returned. Other threads (ART, glib) keep glibc's
++ * pthread_exit(). */
++
++struct atl_thread_start {
++	void *(*start)(void *);
++	void *arg;
++};
++
++static __thread jmp_buf *atl_thread_exit_buf;
++static __thread void *atl_thread_exit_value;
++
++static void *atl_thread_trampoline(void *data)
++{
++	struct atl_thread_start s = *(struct atl_thread_start *)data;
++	free(data);
++	jmp_buf buf;
++	if (setjmp(buf)) {
++		atl_thread_exit_buf = NULL;
++		return atl_thread_exit_value;
++	}
++	atl_thread_exit_buf = &buf;
++	void *ret = s.start(s.arg);
++	atl_thread_exit_buf = NULL;
++	return ret;
++}
++
++int bionic_pthread_create(void *thread, const void *attr, void *(*start)(void *), void *arg)
++{
++	static int (*real)(void *, const void *, void *(*)(void *), void *) = NULL;
++	if (!real) {
++		real = dlsym(RTLD_NEXT, "bionic_pthread_create");
++		if (!real) {
++			fprintf(stderr, "ATL: bionic_pthread_create: %s\n", dlerror());
++			abort();
++		}
++	}
++	struct atl_thread_start *s = malloc(sizeof(*s));
++	if (!s)
++		return real(thread, attr, start, arg);
++	s->start = start;
++	s->arg = arg;
++	int ret = real(thread, attr, atl_thread_trampoline, s);
++	if (ret)
++		free(s);
++	return ret;
++}
++
++void bionic_pthread_exit(void *value)
++{
++	if (atl_thread_exit_buf) {
++		atl_thread_exit_value = value;
++		longjmp(*atl_thread_exit_buf, 1);
++	}
++	pthread_exit(value);
++}
+diff --git a/src/main-executable/cmdline_override.c b/src/main-executable/cmdline_override.c
+new file mode 100644
+index 0000000..1221ce8
+--- /dev/null
++++ b/src/main-executable/cmdline_override.c
+@@ -0,0 +1,69 @@
++/* meson adds -D_FILE_OFFSET_BITS=64 (fcntl.h would then redirect open to open64) and a build may add
++ * _FORTIFY_SOURCE (fcntl2.h inline open): both would clash with the definitions below */
++/* 32-bit: _TIME_BITS=64 requires _FILE_OFFSET_BITS=64 in glibc headers, so drop both (no time_t used here) */
++#undef _TIME_BITS
++#undef _FILE_OFFSET_BITS
++#undef _FORTIFY_SOURCE
++#define _GNU_SOURCE
++#include <fcntl.h>
++#include <stdarg.h>
++#include <string.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++/* glibc-linked code (libopenjdk's FileInputStream/FileOutputStream open0 -> handleOpen -> open64, so every Java
++ * file open) does not go through libc_bio's apply_path_overrides(). The executable is linked with -rdynamic, so
++ * these definitions interpose glibc's open/open64/openat/openat64 for the whole process. They only change the
++ * path for /proc/self/cmdline and /proc/<own pid>/cmdline (see set_cmdline() in main.c) and call the syscall
++ * directly otherwise, so no dlsym is needed this early. */
++
++extern char *atl_cmdline_override;
++extern char *atl_cmdline_override_pid;
++
++static const char *cmdline_path(const char *path)
++{
++	if (atl_cmdline_override && path && path[0] == '/' &&
++	    (!strcmp(path, "/proc/self/cmdline") || !strcmp(path, "/proc/thread-self/cmdline") ||
++	     (atl_cmdline_override_pid && !strcmp(path, atl_cmdline_override_pid))))
++		return atl_cmdline_override;
++	return path;
++}
++
++static int do_openat(int dirfd, const char *path, int flags, mode_t mode)
++{
++	return syscall(SYS_openat, dirfd, cmdline_path(path), flags, mode);
++}
++
++#define GET_MODE(flags)                                          \
++	mode_t mode = 0;                                         \
++	if ((flags) & O_CREAT || ((flags) & O_TMPFILE) == O_TMPFILE) { \
++		va_list ap;                                      \
++		va_start(ap, flags);                             \
++		mode = va_arg(ap, mode_t);                       \
++		va_end(ap);                                      \
++	}
++
++int open(const char *path, int flags, ...)
++{
++	GET_MODE(flags);
++	return do_openat(AT_FDCWD, path, flags, mode);
++}
++
++/* 32-bit: glibc's open64/openat64 add O_LARGEFILE (open/openat do not), so files over 2 GB keep working */
++int open64(const char *path, int flags, ...)
++{
++	GET_MODE(flags);
++	return do_openat(AT_FDCWD, path, flags | O_LARGEFILE, mode);
++}
++
++int openat(int dirfd, const char *path, int flags, ...)
++{
++	GET_MODE(flags);
++	return do_openat(dirfd, path, flags, mode);
++}
++
++int openat64(int dirfd, const char *path, int flags, ...)
++{
++	GET_MODE(flags);
++	return do_openat(dirfd, path, flags | O_LARGEFILE, mode);
++}
+diff --git a/src/main-executable/libc_bio_path_overrides.c b/src/main-executable/libc_bio_path_overrides.c
+index e055ce0..dfdcd9f 100644
+--- a/src/main-executable/libc_bio_path_overrides.c
++++ b/src/main-executable/libc_bio_path_overrides.c
+@@ -85,11 +85,19 @@ static char *fonts_overrides[] = {
+ };
+ 
+ extern char *get_app_data_dir(void);
++extern char *atl_cmdline_override;     /* main.c set_cmdline() */
++extern char *atl_cmdline_override_pid;
+ 
+ bool apply_path_overrides(char **path)
+ {
+ 	bool free_path = false;
+ 
++	/* the process name is the package name, as on Android */
++	if (atl_cmdline_override && (!strcmp(*path, "/proc/self/cmdline") || !strcmp(*path, atl_cmdline_override_pid))) {
++		*path = atl_cmdline_override;
++		return false;
++	}
++
+ 	/* TODO: read the overrides from a config file */
+ 	/* TODO: compare with canonicalized path */
+ 	if (!strcmp(*path, "/system/etc/fonts.xml")) {
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index bd92db0..9e202b6 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -242,6 +242,29 @@ struct jni_callback_data {
+ 
+ static char *uri_option = NULL;
+ 
++/* On Android /proc/self/cmdline is the process name, which is the package name. Apps read it (Firebase names its
++ * DataStore files after it: with ATL's long command line the name was over 255 bytes, p039 aha). The real command
++ * line stays (the manager finds the ATL processes by it); apply_path_overrides() points the app's opens of
++ * /proc/self/cmdline and /proc/<pid>/cmdline at a file holding "<package>\0". */
++char *atl_cmdline_override = NULL;
++char *atl_cmdline_override_pid = NULL;
++
++static void set_cmdline(const char *name)
++{
++	if (!name || getenv("ATL_KEEP_CMDLINE"))
++		return;
++	char *file = g_build_filename(get_app_data_dir(), ".atl_cmdline", NULL);
++	GError *error = NULL;
++	if (!g_file_set_contents(file, name, strlen(name) + 1, &error)) {
++		fprintf(stderr, "ATL: cannot write %s: %s\n", file, error->message);
++		g_error_free(error);
++		g_free(file);
++		return;
++	}
++	atl_cmdline_override_pid = g_strdup_printf("/proc/%d/cmdline", getpid());
++	atl_cmdline_override = file;
++}
++
+ static void parse_string_extras(JNIEnv *env, char **extra_string_keys, jobject intent)
+ {
+ 	GError *error = NULL;
+@@ -278,7 +301,7 @@ static gboolean on_drop(GtkDropTarget *target, const GValue *value, double x, do
+ 
+ 	jobject activity = (*env)->CallStaticObjectMethod(env, handle_cache.context.class, handle_cache.context.resolveActivityInternal, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	}
+ 	if (!activity) {
+ 		fprintf(stderr, "failed to resolve activity to handle URI: %s\n", data);
+@@ -352,7 +375,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		                                                  _STATIC_METHOD(handle_cache.activity.class, "createMainActivity", "(Ljava/lang/String;JLjava/lang/String;)Landroid/app/Activity;"),
+ 		                                                  _JSTRING(d->apk_main_activity_class), _INTPTR(window), _JSTRING(uri));
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 		activity_start(env, activity);
+ 		return;
+ 	}
+@@ -453,6 +476,18 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 
+ 	JNIEnv *env = create_vm(api_impl_jar, apk_classpath, framework_res_apk, test_runner_jar, api_impl_natives_dir, app_lib_dir, d->sdk_int, d->extra_jvm_options);
+ 
++	/* libcore reads time zones from $ANDROID_DATA/misc/zoneinfo/current/tzdata or $ANDROID_ROOT/usr/share/zoneinfo/tzdata
++	 * (System.getenv is read live). Point ANDROID_DATA at the tzdata we ship (share/atl/android_data) when it is not set.
++	 * Set after the VM is up, so ART's own ANDROID_DATA uses (dalvik-cache) at startup stay as they were. */
++	if (!getenv("ANDROID_DATA")) {
++		char *android_data = g_strdup_printf("%s/../../../share/atl/android_data", dex_install_dir);
++		char *tzdata = g_strdup_printf("%s/misc/zoneinfo/current/tzdata", android_data);
++		if (access(tzdata, R_OK) == 0)
++			setenv("ANDROID_DATA", android_data, 0);
++		g_free(tzdata);
++		g_free(android_data);
++	}
++
+ 	free(app_lib_dir);
+ 
+ 	jclass display_class = (*env)->FindClass(env, "android/view/Display");
+@@ -527,19 +562,29 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	application_object = (*env)->CallStaticObjectMethod(env, handle_cache.context.class,
+ 	                                                    _STATIC_METHOD(handle_cache.context.class, "createApplication", "(J)Landroid/app/Application;"), _INTPTR(window));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
++
++	/* before the content providers (FirebaseInitProvider) and Application.onCreate run; cmdline_override.c covers
++	 * the glibc opens (libopenjdk FileInputStream), libc_bio_path_overrides.c the bionic ones */
++	if (application_object) {
++		jstring pkg_jstr = (*env)->CallObjectMethod(env, application_object, handle_cache.context.get_package_name);
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_exception(env, __func__);
++		else if (pkg_jstr)
++			set_cmdline(_CSTRING(pkg_jstr));
++	}
+ 
+ 	jclass content_provider = (*env)->FindClass(env, "android/content/ContentProvider");
+ 	(*env)->CallStaticVoidMethod(env, content_provider, _STATIC_METHOD(content_provider, "createContentProviders", "()V"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	jmethodID on_create_method = _METHOD(handle_cache.application.class, "onCreate", "()V");
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	(*env)->CallVoidMethod(env, application_object, on_create_method);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	if (d->apk_instrumentation_class) {
+ 		if (d->apk_main_activity_class) {
+@@ -559,7 +604,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		                               _JSTRING(d->apk_instrumentation_class), intent);
+ 
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 	}
+ 
+ 	// construct main Activity
+@@ -568,7 +613,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		                                                 _STATIC_METHOD(handle_cache.activity.class, "createMainActivity", "(Ljava/lang/String;JLjava/lang/String;)Landroid/app/Activity;"),
+ 		                                                 _JSTRING(d->apk_main_activity_class), _INTPTR(window), (uri_option && *uri_option) ? _JSTRING(uri_option) : NULL);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 		if (uri_option)
+ 			g_free(uri_option);
+ 
+@@ -584,13 +629,13 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		jstring package_name_jstr = (*env)->CallObjectMethod(env, application_object, handle_cache.context.get_package_name);
+ 		package_name = package_name_jstr ? _CSTRING(package_name_jstr) : NULL;
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 	}
+ 
+ 	jstring app_icon_path_jstr = (*env)->CallObjectMethod(env, application_object, handle_cache.application.get_app_icon_path);
+ 	const char *app_icon_path = app_icon_path_jstr ? _CSTRING(app_icon_path_jstr) : NULL;
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	if (d->install || d->install_internal) {
+ 		if (d->apk_instrumentation_class) {
+@@ -602,7 +647,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 
+ 		const char *app_label = _CSTRING((*env)->CallObjectMethod(env, application_object, _METHOD(handle_cache.application.class, "get_app_label", "()Ljava/lang/String;")));
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 
+ 		GVariant *icon_serialized = NULL;
+ 		if (!d->install_internal) {
+@@ -658,7 +703,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		jstring supported_mime_types_jstr = (*env)->CallObjectMethod(env, application_object, get_supported_mime_types);
+ 		const char *supported_mime_types = supported_mime_types_jstr ? _CSTRING(supported_mime_types_jstr) : NULL;
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 
+ 		GString *exec_cmd = g_string_new("env ");
+ 		if (getenv("RUN_FROM_BUILDDIR")) {
+@@ -754,7 +799,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 
+ 		(*env)->CallVoidMethod(env, input_queue_callback, handle_cache.input_queue_callback.onInputQueueCreated, input_queue);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 	}
+ 
+ 	if (strcmp(app_id, "com.example.demo_application")) {
+-- 
+2.50.1
+

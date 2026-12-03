@@ -1,0 +1,103 @@
+From bb2682a43be3ec9287bc93e44c5f4a5834b2592c Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 09:23:53 +0530
+Subject: [PATCH] ContentResolver serves android.resource URIs; unknown providers throw FileNotFoundException
+
+ContentResolver had no android.resource scheme handling: openFileDescriptor
+looked up a ContentProvider for the URI authority and returned null when
+none was found, so openInputStream returned null. AOSP serves
+android.resource URIs from the app resources itself and never returns null
+from openInputStream - it throws FileNotFoundException. The null return
+crashed 485 (Coloring Book): PaintActivity loads a random bundled image via
+PreparedUriImage.fromResourceId -> android.resource://<pkg>/drawable/<name>,
+UriImageImport.getThumbnail called InputStream.close() on the null stream
+(exit rc 10). Fix: handle SCHEME_ANDROID_RESOURCE in openFileDescriptor /
+openAssetFileDescriptor via Resources.openRawResourceFd(getResourceId()),
+and throw FileNotFoundException instead of returning null when no provider
+exists for an authority.
+---
+ .../android/content/ContentResolver.java      | 44 ++++++++++++++++++-
+ 1 file changed, 42 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/content/ContentResolver.java b/src/api-impl/android/content/ContentResolver.java
+index 415899b9..962ac341 100644
+--- a/src/api-impl/android/content/ContentResolver.java
++++ b/src/api-impl/android/content/ContentResolver.java
+@@ -19,6 +19,8 @@ import java.util.List;
+ public class ContentResolver {
+ 	public static final String SCHEME_CONTENT = "content";
+ 
++	public static final String SCHEME_ANDROID_RESOURCE = "android.resource";
++
+ 	public static final String SYNC_EXTRAS_IGNORE_SETTINGS = "ignore_settings";
+ 
+ 	public static final String QUERY_ARG_SQL_SELECTION = "android:query-arg-sql-selection";
+@@ -40,12 +42,14 @@ public class ContentResolver {
+ 	public ParcelFileDescriptor openFileDescriptor(Uri uri, String mode) throws FileNotFoundException {
+ 		if ("file".equals(uri.getScheme())) {
+ 			return ParcelFileDescriptor.open(new File(uri.getPath()), ParcelFileDescriptor.parseMode(mode));
++		} else if (SCHEME_ANDROID_RESOURCE.equals(uri.getScheme())) {
++			return openAssetFileDescriptor(uri, mode).getParcelFileDescriptor();
+ 		} else {
+ 			ContentProvider provider = ContentProvider.atl_get_content_provider(uri.getAuthority());
+ 			if (provider != null)
+ 				return provider.openFile(uri, mode);
+ 			else
+-				return null;
++				throw new FileNotFoundException("No content provider: " + uri);
+ 		}
+ 	}
+ 
+@@ -56,12 +60,48 @@ public class ContentResolver {
+ 	public AssetFileDescriptor openAssetFileDescriptor(Uri uri, String mode) throws FileNotFoundException {
+ 		if ("file".equals(uri.getScheme())) {
+ 			return new AssetFileDescriptor(ParcelFileDescriptor.open(new File(uri.getPath()), ParcelFileDescriptor.parseMode(mode)), 0, AssetFileDescriptor.UNKNOWN_LENGTH);
++		} else if (SCHEME_ANDROID_RESOURCE.equals(uri.getScheme())) {
++			return getResourcesForAuthority(uri.getAuthority()).openRawResourceFd(getResourceId(uri));
+ 		} else {
+ 			ContentProvider provider = ContentProvider.atl_get_content_provider(uri.getAuthority());
+ 			if (provider != null)
+ 				return provider.openAssetFile(uri, mode);
+ 			else
+-				return null;
++				throw new FileNotFoundException("No content provider: " + uri);
++		}
++	}
++
++	/* Resolve an android.resource:// URI to a resource id, like AOSP's
++	 * ContentResolver.getResourceId(): a single path segment is a numeric id,
++	 * two segments are <type>/<name>. */
++	private int getResourceId(Uri uri) throws FileNotFoundException {
++		java.util.List<String> path = uri.getPathSegments();
++		if (path.size() == 1) {
++			try {
++				return Integer.parseInt(path.get(0));
++			} catch (NumberFormatException e) {
++				throw new FileNotFoundException("Invalid resource ID " + uri);
++			}
++		} else if (path.size() == 2) {
++			int id = getResourcesForAuthority(uri.getAuthority()).getIdentifier(path.get(1), path.get(0), uri.getAuthority());
++			if (id == 0)
++				throw new FileNotFoundException("Resource not found: " + uri);
++			return id;
++		} else {
++			throw new FileNotFoundException("Invalid resource URI " + uri);
++		}
++	}
++
++	private android.content.res.Resources getResourcesForAuthority(String authority) throws FileNotFoundException {
++		android.app.Application app = android.app.ActivityThread.currentApplication();
++		if (app == null)
++			throw new FileNotFoundException("No application for authority " + authority);
++		if (authority.equals(app.getPackageName()))
++			return app.getResources();
++		try {
++			return app.getPackageManager().getResourcesForApplication(authority);
++		} catch (android.content.pm.PackageManager.NameNotFoundException e) {
++			throw new FileNotFoundException("Unknown package " + authority);
+ 		}
+ 	}
+ 
+-- 
+2.43.0
+

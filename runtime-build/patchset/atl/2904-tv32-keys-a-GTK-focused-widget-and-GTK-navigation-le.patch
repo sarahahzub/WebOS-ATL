@@ -1,0 +1,86 @@
+From 38ca47ca95a0f8e94f16b6edf3e3fdc467a42d2e Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 17:18:49 +0000
+Subject: [PATCH 2904/2904] keys a GTK-focused widget and GTK navigation left alone go to DpadFocus (no-input)
+
+activity_key skipped DpadFocus whenever a focusable GTK widget had the GTK focus,
+so GTK's own arrow navigation keeps working (SmartTube's grid). A leanback
+grid or a ViewGroup that called requestFocus() gets such a focusable wrapper,
+but its dispatchKeyEvent does not reach the focused child in ATL; with no other
+GTK-focusable widget, GTK navigation went nowhere and every key was ignored (no
+DpadFocus activity in the 625-run leanback apps 025 FRANCE 24, 339 Disc Golf
+Network, 341 FUEL TV+, 325 Cricbuzz; w10 group 3: 521 544 556 566 603 613 699
+707 772 785 790).
+Now such a key is checked again from an idle callback after GTK's handling: if
+the GTK focus did not move, DpadFocus gets it; an arrow it used also drops the
+GTK focus, so the next keys take the DpadFocus path. ATL_DPAD_LATER=0 restores
+the old behaviour.
+Untested on apps (no local builds; twinci build only).
+---
+ src/api-impl-jni/app/android_app_Activity.c | 43 +++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 92bae59..03c7695 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -437,6 +437,40 @@ static gboolean atl_dpad_unhandled(JNIEnv *env, jobject target, jobject key_even
+ 	return r;
+ }
+ 
++/* a GTK-focused widget left the key alone (a leanback grid or a ViewGroup that requested the focus has its own
++ * key controller, but ATL does not pass keys on to a focused child). GTK's own arrow navigation runs after the window
++ * controller; when it did not move the GTK focus either, DpadFocus gets the key (it never did, so such a screen
++ * ignored every key: 625-run leanback apps 025 339 341 and w10's group 3). */
++struct dpad_later {
++	GtkWidget *window, *focus;
++	jobject target, key_event;
++	int code;
++};
++
++static gboolean dpad_later_enabled(void) /* ATL_DPAD_LATER=0: off */
++{
++	const char *e = getenv("ATL_DPAD_LATER");
++	return !e || strcmp(e, "0") != 0;
++}
++
++static gboolean dpad_later_cb(gpointer data)
++{
++	struct dpad_later *l = data;
++	JNIEnv *env = get_jni_env();
++	GtkWidget *now = gtk_root_get_focus(GTK_ROOT(l->window));
++	/* an arrow DpadFocus used moves the focus away from the GTK widget, so the next keys take the DpadFocus path */
++	if (now == l->focus && activity_current && atl_dpad_unhandled(env, l->target, l->key_event)
++	    && l->code >= 19 /* KEYCODE_DPAD_UP */ && l->code <= 22 /* KEYCODE_DPAD_RIGHT */ && now)
++		gtk_root_set_focus(GTK_ROOT(l->window), NULL);
++	(*env)->DeleteGlobalRef(env, l->target);
++	(*env)->DeleteGlobalRef(env, l->key_event);
++	if (l->focus)
++		g_object_unref(l->focus);
++	g_object_unref(l->window);
++	g_free(l);
++	return G_SOURCE_REMOVE;
++}
++
+ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state, int action)
+ {
+ 	if (!activity_current)
+@@ -468,6 +502,15 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 	GtkWidget *gf = atl_key_window ? gtk_root_get_focus(GTK_ROOT(atl_key_window)) : NULL;
+ 	if (!ret && !(gf && gf != atl_key_window && gtk_widget_get_focusable(gf)))
+ 		ret = atl_dpad_unhandled(env, target, key_event);
++	else if (!ret && dpad_later_enabled()) {
++		struct dpad_later *l = g_new0(struct dpad_later, 1);
++		l->code = code;
++		l->window = g_object_ref(atl_key_window);
++		l->focus = gf ? g_object_ref(gf) : NULL;
++		l->target = (*env)->NewGlobalRef(env, target);
++		l->key_event = (*env)->NewGlobalRef(env, key_event);
++		g_idle_add_full(G_PRIORITY_DEFAULT, dpad_later_cb, l, NULL);
++	}
+ 	(*env)->DeleteLocalRef(env, key_event);
+ 	return ret;
+ }
+-- 
+2.50.1
+

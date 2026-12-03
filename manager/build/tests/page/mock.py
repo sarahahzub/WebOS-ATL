@@ -1,0 +1,39 @@
+# mock.py: serves the manager page (CSS/PAGE from nrmgr.py) with fake /api/state and /api/summary for a browser test
+import ast, json, sys, http.server
+src = open(sys.argv[1]).read()
+vals = {}
+for n in ast.parse(src).body:
+    if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("CSS", "PAGE"):
+        vals[n.targets[0].id] = ast.literal_eval(n.value)
+HTML = vals["PAGE"] % {"css": vals["CSS"]}
+STATE = {"auth": True, "status": "idle", "busy": "", "legacy": [],
+         "storage": {"internal_free_mb": 221, "drives": [], "apps": [], "jail": {"ok": True}, "atl_drive": ""},
+         "apps": [{"id": "io.github.sarahahzub.webosatl.app.comvixizoomi", "title": "Zoomi", "pkg": "com.vixi.zoomi",
+                   "mb": 9, "ver": "1", "leanback": True, "dpad": "keys", "cursor": False, "hw": True,
+                   "usb": [False, False], "usb_cache_bad": False, "xl": False}]}
+POSTS = []
+SUMMARY = "ATL WebOS 0.2.107 summary\napp: Zoomi (com.vixi.zoomi)\nlast run: exit 0 after 41 s\nline with <tags> & quotes \"x\"\n"
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def out(self, code, body, ctype):
+        b = body.encode()
+        self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(b)))
+        self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        p = self.path.split("?")[0]
+        if p == "/": self.out(200, HTML, "text/html; charset=utf-8")
+        elif p == "/api/state": self.out(200, json.dumps(STATE), "application/json")
+        elif p == "/api/summary": self.out(200, SUMMARY, "text/plain; charset=utf-8")
+        else: self.out(404, "", "text/plain")
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("latin-1")
+        POSTS.append((self.path, body))
+        if self.path.startswith("/api/upload"):
+            self.out(200, json.dumps({"ok": True, "msg": "installed (mock)"}), "application/json")
+        elif self.path == "/api/settings":
+            self.out(200, json.dumps({"ok": True, "msg": "saved: applies the next time the app starts"}), "application/json")
+        elif self.path == "/api/posts":
+            self.out(200, json.dumps(POSTS), "application/json")
+        else:
+            self.out(404, "{}", "application/json")
+http.server.ThreadingHTTPServer(("0.0.0.0", 8765), H).serve_forever()

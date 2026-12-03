@@ -1,0 +1,203 @@
+diff --git a/src/api-impl/android/atl/ATLChimeraContentProvider.java b/src/api-impl/android/atl/ATLChimeraContentProvider.java
+new file mode 100644
+index 00000000..fdcaca22
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLChimeraContentProvider.java
+@@ -0,0 +1,109 @@
++package android.atl;
++
++import android.content.ComponentName;
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.content.Intent;
++import android.database.Cursor;
++import android.net.Uri;
++import android.os.Bundle;
++import android.os.ParcelFileDescriptor;
++import android.util.Slog;
++import java.io.FileNotFoundException;
++
++/* GMS dynamic service resolution (ServiceBindIntentUtils / Dynamite) acquires a ContentProviderClient
++ * for content://com.google.android.gms.chimera and calls call("serviceIntentCall", <action>, ...)
++ * expecting a Bundle holding the resolved service Intent under "serviceResponseIntentKey".
++ * ATL has no GMS, so there is no service to resolve. Before this provider existed,
++ * acquireContentProviderClient returned null and GMS threw RemoteException("Failed to acquire
++ * ContentProviderClient"), wedging app init (ThaiTV3 133: main thread stuck, GC churn, never paints;
++ * Podcast Addict 424: onboarding stuck on its "In progress" dialog awaiting App Set; BSB Music 429:
++ * System.exit(0) after ~32s). Returning an empty, non-null Bundle lets GMS log "Dynamic lookup for
++ * intent failed" and fall back to its package-restricted intent instead of throwing. A null return
++ * would NPE in GMS Bundle.getParcelable("serviceResponseIntentKey"), so call() must never return
++ * null. Verified against the 133 APK: the chimera Uri is built in the GMS class static initializer
++ * (scheme "content", authority "com.google.android.gms.chimera") and the client calls
++ * call("serviceIntentCall", ...) then getParcelable("serviceResponseIntentKey").
++ *
++ * for actions the stub knows,
++ * serviceIntentCall now returns an EXPLICIT Intent to the stub service (ComponentName taken from
++ * ATLGStub.GMS_SERVICES — the one registry table piece 7's glue also declares pkg.services
++ * from, so the two cannot drift). An explicit component routes straight to the fake GMS app and
++ * startOrBindService instantiates the class directly, no intent-filter matching needed. Unknown
++ * actions keep the 99931 empty-Bundle fallback. call() still never returns null and never throws,
++ * for any method name. */
++public class ATLChimeraContentProvider extends ContentProvider {
++
++	private static final String TAG = "ATLChimera";
++	private static final String SERVICE_INTENT_CALL = "serviceIntentCall";
++	private static final String SERVICE_RESPONSE_INTENT_KEY = "serviceResponseIntentKey";
++
++	@Override
++	public Bundle call(String method, String arg, Bundle extras) {
++		try {
++			if (SERVICE_INTENT_CALL.equals(method))
++				return serviceIntentCall(arg);
++			/* Unknown method (e.g. a Dynamite module-version query): empty Bundle
++			 * + a log line naming it, so testers can see what GMS asked for.
++			 * Never invent a reply for a method that has not been observed. */
++			Slog.i(TAG, "call: unknown method=" + method + " arg=" + arg);
++			return new Bundle();
++		} catch (Throwable t) {
++			/* call() must NEVER throw and NEVER return null: GMS NPEs on a null
++			 * Bundle (Bundle.getParcelable) and wedges on a thrown exception. */
++			Slog.e(TAG, "call: failed method=" + method + " arg=" + arg, t);
++			return new Bundle();
++		}
++	}
++
++	/* Route a Chimera serviceIntentCall to the stub service for the action.
++	 * Known action -> Bundle with serviceResponseIntentKey = explicit Intent.
++	 * Unknown action -> empty non-null Bundle (fallback: GMS falls back
++	 * to its package-restricted intent, which fails fast at "no matching
++	 * service" until glue declares the service). */
++	private Bundle serviceIntentCall(String action) {
++		Bundle out = new Bundle();
++		if (action == null)
++			return out;
++		String[] route = ATLGStub.resolveGmsService(action);
++		if (route == null) {
++			Slog.i(TAG, "serviceIntentCall: no route for " + action + ", empty Bundle (99931 fallback)");
++			return out;
++		}
++		Intent intent = new Intent(action);
++		intent.setComponent(new ComponentName(route[0], route[1]));
++		out.putParcelable(SERVICE_RESPONSE_INTENT_KEY, intent);
++		Slog.i(TAG, "serviceIntentCall: routed " + action + " -> " + route[0] + "/" + route[1]);
++		return out;
++	}
++
++	@Override
++	public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
++		return null;
++	}
++
++	@Override
++	public Uri insert(Uri uri, ContentValues values) {
++		return null;
++	}
++
++	@Override
++	public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
++		return 0;
++	}
++
++	@Override
++	public int delete(Uri uri, String selection, String[] selectionArgs) {
++		return 0;
++	}
++
++	@Override
++	public String getType(Uri uri) {
++		return null;
++	}
++
++	@Override
++	public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
++		throw new FileNotFoundException("no GMS provider file: " + uri);
++	}
++}
+diff --git a/src/api-impl/android/atl/ATLGStub.java b/src/api-impl/android/atl/ATLGStub.java
+index 16c04bd6..8fd51f0f 100644
+--- a/src/api-impl/android/atl/ATLGStub.java
++++ b/src/api-impl/android/atl/ATLGStub.java
+@@ -15,6 +15,59 @@ final class ATLGStub {
+ 	private static final int GMS_VERSION_CODE = 250932030;
+ 	private static final int VENDING_VERSION_CODE = 84022630;
+ 	private static final int GOOGLE_PLAY_SERVICES_VERSION_INT = 12451000;
++
++	/*
++	 * Wave-6 GMS stub service registry — SINGLE SOURCE OF TRUTH (DESIGN.md §2).
++	 * Each row maps a GMS bind action to the stub service that implements it:
++	 *   { action, fake package name, stub service class (lives in gstub.jar) }.
++	 * Piece 7 (glue, 99696) declares pkg.services from this table; piece 6
++	 * (Chimera, 99694) routes serviceIntentCall from this table. A row in one
++	 * and not the other is a bug — never duplicate the mapping anywhere else.
++	 * Action strings are log-verified, not guessed (DESIGN.md §8 item 7):
++	 * appset / ads / common.telemetry from 139's wave-5 applog ("Dynamic lookup
++	 * for intent failed for action: ..."); measurement / phenotype / gass from
++	 * 139's "unable to connect to service: ..." lines; cast from 429's log.
++	 * Corrections to DESIGN.md's table: the telemetry action is
++	 * com.google.android.gms.common.telemetry.service.START (not
++	 * ...telemetry.service.START) and GASS is com.google.android.gms.gass.START
++	 * (not ...ads.service.GASS). The ads actions (ads.service.START,
++	 * ads.identifier.service.START, gass.START) and the IID action (piece 3)
++	 * have NO row yet: their service class is not named by any piece, and
++	 * routing them to an invented class name would be worse than the 99931
++	 * fallback (GMS would wait on a bind that can never connect instead of
++	 * failing fast). Add the row when the owning piece names the class.
++	 * Billing is NOT here: it binds directly to com.android.vending, never
++	 * via Chimera.
++	 */
++	static final String[][] GMS_SERVICES = {
++		{ "com.google.android.gms.appset.service.START",
++		  "com.google.android.gms",
++		  "com.google.android.gms.appset.internal.AtlAppSetService" },
++		{ "com.google.android.gms.measurement.START",
++		  "com.google.android.gms",
++		  "com.google.android.gms.measurement.internal.AtlMeasurementService" },
++		{ "com.google.android.gms.common.telemetry.service.START",
++		  "com.google.android.gms",
++		  "com.google.android.gms.telemetry.internal.AtlTelemetryService" },
++		{ "com.google.android.gms.phenotype.service.START",
++		  "com.google.android.gms",
++		  "com.google.android.gms.phenotype.internal.AtlPhenotypeService" },
++		{ "com.google.android.gms.cast.service.BIND_CAST_DEVICE_CONTROLLER_SERVICE",
++		  "com.google.android.gms",
++		  "com.google.android.gms.cast.framework.internal.AtlCastService" },
++	};
++
++	/* Look up a GMS bind action. Returns { packageName, serviceClassName } or null. */
++	static String[] resolveGmsService(String action) {
++		if (action == null)
++			return null;
++		for (String[] row : GMS_SERVICES) {
++			if (action.equals(row[0]))
++				return new String[] { row[1], row[2] };
++		}
++		return null;
++	}
++
+ 	private static final PathClassLoader pathClassLoader = new PathClassLoader(
+ 	    ATLPaths.gstub_jar.getPath(), null, ATLGStub.class.getClassLoader());
+ 
+diff --git a/src/api-impl/android/content/ContentProvider.java b/src/api-impl/android/content/ContentProvider.java
+index 2af3d22b..4b587080 100644
+--- a/src/api-impl/android/content/ContentProvider.java
++++ b/src/api-impl/android/content/ContentProvider.java
+@@ -24,6 +24,7 @@ public abstract class ContentProvider {
+ 	static void createContentProviders() {
+ 		atl_providers.put("media", new ATLProvider(new ATLMediaContentProvider()));
+ 		atl_providers.put("android.media.tv", new ATLProvider(new ATLTVContentProvider()));
++		atl_providers.put("com.google.android.gms.chimera", new ATLProvider(new android.atl.ATLChimeraContentProvider()));
+ 		ATLLoadedApp primary = ATLLoadedApp.getPrimaryApplication();
+ 		/* filesystem-backed SAF provider (no DocumentsUI app on ATL) */
+ 		atl_providers.put(ATLDocumentsProvider.AUTHORITY, new ATLProvider(new ATLDocumentsProvider()));
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 61e36bc3..8eaf9117 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -95,6 +95,7 @@ srcs = [
+ 	'android/appwidget/AppWidgetManager.java',
+ 	'android/appwidget/AppWidgetProvider.java',
+ 	'android/atl/ATLAuthAccountsProvider.java',
++	'android/atl/ATLChimeraContentProvider.java',
+ 	'android/atl/ATLDocumentsProvider.java',
+ 	'android/atl/ATLGStub.java',
+ 	'android/atl/ATLKeyboardDialog.java',

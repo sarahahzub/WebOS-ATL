@@ -1,0 +1,149 @@
+From 5f74fdf966a302fbbf414edb119464aef0cf084b Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:55:55 +0000
+Subject: [PATCH 205/207] linker handles R_ARM_IRELATIVE and R_AARCH64_IRELATIVE (ifunc)
+
+Port of webosATL fix64 g3 round 2 (g068 TizenTube "apkenv_reloc_library: unknown reloc type 1032" in
+libchrobalt.so). As in bionic, IRELATIVE relocations are collected and their resolvers run after all other
+relocations of the library (plt, rel/rela, packed, relr), before RELRO.
+32-bit differences: the type is R_ARM_IRELATIVE (160); with REL the resolver's offset is the word at the place
+(get_addend_rel, after/bionic/0101), not r_addend; the resolver is called as bionic's arm linker does, with only
+AT_HWCAP (arm64: AT_HWCAP | _IFUNC_ARG_HWCAP and an __ifunc_arg_t pointer).
+Files: linker/linker.c, linker/linker.h. Untested.
+---
+ linker/linker.c | 81 +++++++++++++++++++++++++++++++++++++++++++++++++
+ linker/linker.h |  5 +++
+ 2 files changed, 86 insertions(+)
+
+diff --git a/linker/linker.c b/linker/linker.c
+index 29e017c..292c80f 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -49,6 +49,7 @@
+ 
+ #include <pthread.h>
+ 
++#include <sys/auxv.h>
+ #include <sys/mman.h>
+ #include <sys/param.h>
+ 
+@@ -1982,6 +1983,30 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+ 		case R_GENERIC_TLS_DTPMOD:
+ 			*((ElfW(Addr) *)reloc) = si->tls_slot_id;
+ 			break;
++#if defined(__aarch64__) || defined(__arm__)
++#if defined(__aarch64__)
++		case R_AARCH64_IRELATIVE:
++#else
++		case R_ARM_IRELATIVE:
++#endif
++			/* the resolver may read data that later relocations fix up, so (as bionic does) it runs after all
++			   the other relocations of this library, in apkenv_apply_irelative_relocs(). With REL (32-bit ARM)
++			   the resolver's offset is the word at the place, with RELA it is r_addend (get_addend_rel). */
++			if (si->irelative_count == si->irelative_cap) {
++				size_t cap = si->irelative_cap ? si->irelative_cap * 2 : 16;
++				ElfW(Addr) *list = realloc(si->irelative, cap * 2 * sizeof(ElfW(Addr)));
++				if (!list) {
++					DL_ERR("%s: out of memory for IRELATIVE relocations", si->name);
++					return -1;
++				}
++				si->irelative = list;
++				si->irelative_cap = cap;
++			}
++			si->irelative[2 * si->irelative_count] = reloc;
++			si->irelative[2 * si->irelative_count + 1] = si->base + get_addend_rel(rel, reloc);
++			si->irelative_count++;
++			break;
++#endif
+ 		case R_GENERIC_TLS_DTPREL:
+ 			*((ElfW(Addr) *)reloc) = sym_addr + get_addend_rel(rel, reloc);
+ 			break;
+@@ -2176,6 +2201,57 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+ 	return 0;
+ }
+ 
++/* R_AARCH64_IRELATIVE / R_ARM_IRELATIVE (ifunc): call each resolver collected by apkenv_reloc_library() the way
++   bionic does and store what it returns. arm64: AT_HWCAP | _IFUNC_ARG_HWCAP and a pointer to bionic's
++   __ifunc_arg_t. 32-bit ARM: bionic passes only AT_HWCAP (call_ifunc_resolver in linker_relocate.cpp). */
++static void apkenv_apply_irelative_relocs(soinfo *si)
++{
++#if defined(__arm__)
++	typedef ElfW(Addr) (*ifunc_resolver_t)(unsigned long);
++	static unsigned long hwcap;
++
++	if (!hwcap)
++		hwcap = getauxval(AT_HWCAP);
++
++	for (size_t i = 0; i < si->irelative_count; i++) {
++		ElfW(Addr) reloc = si->irelative[2 * i];
++		ifunc_resolver_t resolver = (ifunc_resolver_t)si->irelative[2 * i + 1];
++		ElfW(Addr) value = resolver(hwcap);
++		TRACE_TYPE(RELO, "RELO IRELATIVE %p <- %p (resolver %p)\n", (void *)reloc, (void *)value, (void *)resolver);
++		*((ElfW(Addr) *)reloc) = value;
++	}
++
++	free(si->irelative);
++	si->irelative = NULL;
++	si->irelative_count = si->irelative_cap = 0;
++#elif defined(__aarch64__)
++	struct {
++		unsigned long _size;
++		unsigned long _hwcap;
++		unsigned long _hwcap2;
++	} static arg;
++	typedef ElfW(Addr) (*ifunc_resolver_t)(uint64_t, void *);
++
++	if (!arg._size) {
++		arg._hwcap = getauxval(AT_HWCAP);
++		arg._hwcap2 = getauxval(AT_HWCAP2);
++		arg._size = sizeof(arg);
++	}
++
++	for (size_t i = 0; i < si->irelative_count; i++) {
++		ElfW(Addr) reloc = si->irelative[2 * i];
++		ifunc_resolver_t resolver = (ifunc_resolver_t)si->irelative[2 * i + 1];
++		ElfW(Addr) value = resolver(arg._hwcap | (1ULL << 62) /* _IFUNC_ARG_HWCAP */, &arg);
++		TRACE_TYPE(RELO, "RELO IRELATIVE %p <- %p (resolver %p)\n", (void *)reloc, (void *)value, (void *)resolver);
++		*((ElfW(Addr) *)reloc) = value;
++	}
++
++	free(si->irelative);
++	si->irelative = NULL;
++	si->irelative_count = si->irelative_cap = 0;
++#endif
++}
++
+ void apkenv_apply_relr_reloc(soinfo *si, ElfW(Addr) offset) {
+ 	ElfW(Addr) address = offset + si->base;
+ 	*((ElfW(Addr)*)address) += si->base;
+@@ -2880,6 +2956,11 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+ 			goto fail;
+ 	}
+ 
++	if (si->irelative_count) {
++		DEBUG("[ %5d relocating %s irelative ]\n", apkenv_pid, si->name);
++		apkenv_apply_irelative_relocs(si);
++	}
++
+ 	apkenv_create_latehook_wrappers(si);
+ 
+ 	si->flags |= FLAG_LINKED;
+diff --git a/linker/linker.h b/linker/linker.h
+index eeb61f3..ea550f6 100644
+--- a/linker/linker.h
++++ b/linker/linker.h
+@@ -244,6 +244,11 @@ struct soinfo {
+ 	size_t tls_slot_id;
+ 
+ 	struct tls_index_list *tls_index_list;
++
++	/* R_AARCH64_IRELATIVE / R_ARM_IRELATIVE relocations waiting for the end of relocation: pairs of (place, resolver) */
++	ElfW(Addr) *irelative;
++	size_t irelative_count;
++	size_t irelative_cap;
+ };
+ 
+ extern soinfo apkenv_libdl_info;
+-- 
+2.50.1
+

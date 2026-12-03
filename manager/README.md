@@ -1,0 +1,95 @@
+# The no-root manager (io.github.sarahahzub.webosatl)
+
+A webOS developer app that runs Android apps with the Android Translation Layer (ATL) on TVs in developer mode,
+without root. It carries an unpacked ATL runtime in its own folder and a manager. The manager turns each Android app
+into its own developer app `io.github.sarahahzub.webosatl.app.<package>`, with its real icon, an ATL WebOS badge and
+a "Starting <app>" splash; all apps share the runtime.
+
+- `build/`: build scripts and the manager's sources (`build/manager/`).
+- `xdgshim/`: the Wayland proxy between ATL and LG's compositor (its own README).
+- `../native/`: the TV helpers (atlvdec, atlcbe, atlfix32, atlimg, atlglprobe).
+
+## How it works
+
+- `rt/` is the 32-bit ATL runtime, unpacked from a runtime image (`../runtime-build/`). Its programs use the fixed
+  prefix `/tmp/atlnr/atl`, which `rt/AppRun` links to `rt/atl` (`/tmp` is shared with the app jail and writable).
+- `bin/run` (`build/manager/runelf.c`) starts `bin/run.sh` (`build/manager/run`), which starts `nrmgr.py` (the web
+  page on port 8792, protected by the PIN shown on the TV) and `nrui` (the TV window).
+- On the page (phone or PC, same network) you add apps (upload or link: .apk, .apks, .xapk, .apkm), change per-app
+  settings, reinstall, move app data to USB and remove apps. Apps are installed with
+  `luna-send-pub … appInstallService/dev/install`.
+- At install the manager unpacks the native libraries and compiles the app's code (verify-only, plus the start code
+  from the APK's baseline profile), so the first start does no extra disk work. The space check counts all of it.
+- Each app's `bin/run` is `atlvdec` (`../native/README.md`). Started by webOS it runs the app's `bin/run.sh`
+  (`RUN_SH` in `nrmgr.py`): xdgshim, the hardware video helper, then ATL with the app's settings.
+- GTK draws with the TV's GPU (`ATL_GL=lg`, GSK `ngl`). Hardware video goes to LG's video plane; GTK punches a real
+  hole where a SurfaceView shows it (`XDGSHIM_HOLE=clear`).
+- WebViews run on the TV's own web engine (`../native/atlcbe`, ATL's `android.webkit.CbeEngine`), for every app.
+- Per-app settings: `<app>/run/settings.conf` (`DPAD=keys|mouse`, `SOFTCURSOR=0|1`, `HWDEC=0|1`, `ENV_<NAME>=`),
+  written by the page, read by `run.sh`. `build/manager/app-env.conf`: per-package switches the runtime cannot detect
+  (empty now).
+- Logs per app in `<app>/run/` (`nr.log`, `app.log`, `shim.log`, `vdec.log`, `cbe/`; the last 3 runs are kept). The
+  page's "Get report" packs them with a summary; "Extra logging next run" turns on debug logs for one start.
+
+## Bundles
+
+`bundleapk.py` merges `.apks` (SAI / bundletool), `.xapk` (APKPure) and `.apkm` into one APK before the install: the
+base APK plus the `armeabi-v7a` split's `lib/*.so` and `assets/` (`.so` stored uncompressed and 4096-aligned).
+Density and language splits are not merged (the base defaults are used). 64-bit-only bundles and `.aab` are refused
+with a message. The merged APK is unsigned (ATL does not check signatures).
+
+## USB storage
+
+A FAT32, exFAT or NTFS stick that webOS mounts itself (`/tmp/usb/<dev>/<part>`, plugged in after the TV started) can
+hold an app's `app.apk` and its ART cache. LG's signed `jail_app.conf` + `.sig` make the app jail mount the
+stick: the manager downloads them from developer.lge.com for the TV's webOS release (never edited; not shipped in
+the IPK) and every app carries the pair. The move copies,
+verifies, switches and only then deletes the old copy, and leaves symlinks, so the app's paths don't change.
+`run/home`, `run/data` and the runtime stay internal (they need symlinks and FIFOs these filesystems can't hold). A
+reinstall or manager update moves the app home first; `run.sh` refuses to start on a missing drive.
+
+## Build
+
+```
+cd build
+./build.sh <runtime32 .sqfs> <version> <out dir>
+```
+
+Needs an aarch64 host with docker, squashfs-tools and the Debian trixie armel build container (`ATL32_CONTAINER`,
+default `atl32-build`, image from `../runtime-build/build/32/Dockerfile`). The script:
+
+1. unpacks the runtime and removes WebKitGTK, Mesa, GStreamer and unused libraries; swaps in the decoder-only FFmpeg
+   (`ffmpeg-dec-7.1.5-armel.tgz`, built by `tools/ffbuild.sh`);
+2. replaces `/tmp/atl32` with `/tmp/atlnr` (same length) in the runtime files;
+3. rebuilds the ART boot image for the new prefix (`bootimage.sh`) and installs `dex2oat-nr`;
+4. patches `AppRun` (`patchapprun.py`);
+5. builds the native helpers, `xdgshim`, `nrui` and `bin/run`, and checks xdgshim against its pinned sha256;
+6. bundles python3 (`tools/mkpy3.sh`; the TV's may be missing or too old) with its stdlib as a `.pyc` zip (`pyz.py`);
+7. writes the licence notices (`mklicenses.py`) and packs the IPK (`mkipk.py`, `mkhelper.py`).
+
+`needed.py` fails the build if a library a shipped ELF links against is missing. Builds share `/tmp/atlnr/atl` and
+the container paths: run one at a time. Result: about 113 MB IPK, 245 MB installed.
+
+## Tests
+
+- `build/tests/page/`: the manager page in Chromium (Playwright) against a mock server: `upload.js` (file picker
+  takes .apk/.apks/.xapk/.apkm, refuses other files; no WebView row), `t.js` (Copy summary, also over plain http).
+  `npm i playwright@1 && npx playwright install chromium`, then `python3 mock.py ../../manager/nrmgr.py & node upload.js`.
+- `build/tests/test_report.py`: problem reports and the QR code (`python3 build/tests/test_report.py`).
+- `build/tools/test_logtrim.sh`: the log trim of `run.sh` (run with busybox sh).
+
+## Installing on a TV
+
+Install the IPK with Dev Manager or `luna-send-pub -i luna://com.webos.appInstallService/dev/install
+'{"id":"io.github.sarahahzub.webosatl","ipkUrl":"<path>","subscribe":true}'`. Keep the IPK on `/home` or a
+download folder, not in the TV's small `/tmp`. webOS's installer needs the installed size minus the size already
+installed. After a manager update, use Reinstall on each app's card so it gets the new launcher.
+
+Package IDs: the manager `io.github.sarahahzub.webosatl`, its marker service `io.github.sarahahzub.webosatl.service`,
+the uninstall-cleanup helper `io.github.sarahahzub.webosatl.clean` and the apps `io.github.sarahahzub.webosatl.app.*`.
+
+## Limits without root
+
+The manager has to stay open while it installs (webOS stops developer apps that are not in front); no closing of
+LG's preloaded apps for memory; no boot hook; the runtime is unpacked (no squashfs mount); an app that goes Home is
+closed after 3 s (`XDGSHIM_HOME_CLOSE`), because nothing tells it to pause.

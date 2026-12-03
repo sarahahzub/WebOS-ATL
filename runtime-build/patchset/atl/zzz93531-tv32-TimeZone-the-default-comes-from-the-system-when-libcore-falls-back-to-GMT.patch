@@ -1,0 +1,118 @@
+From f1e7dc9f129cfc3ab7b3115cc203c4055eb2703f Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:04:20 +0530
+Subject: [PATCH] TimeZone: the default comes from the system when libcore falls back to GMT
+
+libcore reads only /etc/timezone and uses GMT without it. The webOS app jail links /etc/localtime but not
+/etc/timezone, so every app showed and computed local times in GMT (SmartTube's clock 5:30 behind on an Indian
+TV). ATLTimeZone.init(), first in Context.createApplication, sets the default from TZ, /etc/timezone, webOS's
+/var/luna/preferences/timezone or the zone in /etc/localtime's link target, when the default is GMT/UTC.
+---
+ src/api-impl/android/atl/ATLTimeZone.java | 69 +++++++++++++++++++++++
+ src/api-impl/android/content/Context.java |  1 +
+ src/api-impl/meson.build                  |  1 +
+ 3 files changed, 71 insertions(+)
+ create mode 100644 src/api-impl/android/atl/ATLTimeZone.java
+
+diff --git a/src/api-impl/android/atl/ATLTimeZone.java b/src/api-impl/android/atl/ATLTimeZone.java
+new file mode 100644
+index 00000000..7bbe7391
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLTimeZone.java
+@@ -0,0 +1,69 @@
++package android.atl;
++
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.util.TimeZone;
++
++/* The default time zone. libcore takes it from /etc/timezone and uses GMT when that file is missing (it never reads
++ * persist.sys.timezone or TZ). A webOS app jail links /etc/localtime but not /etc/timezone, so every app showed and
++ * computed local times in GMT (SmartTube's clock 5:30 behind on an Indian TV). Before any app code runs, when the
++ * default is GMT/UTC, the first of these that names a known zone becomes the default: TZ, /etc/timezone, webOS's
++ * /var/luna/preferences/timezone, then the zone name in the target of /etc/localtime (.../zoneinfo/<zone>). */
++public final class ATLTimeZone {
++	private ATLTimeZone() {}
++
++	private static String read(String path) {
++		try {
++			String s = new String(Files.readAllBytes(Paths.get(path)), StandardCharsets.UTF_8).trim();
++			return s.isEmpty() ? null : s;
++		} catch (Throwable e) {
++			return null;
++		}
++	}
++
++	/* the zone name of /etc/localtime's link chain: the part after the last "zoneinfo/" */
++	private static String fromLocaltime() {
++		try {
++			Path p = Paths.get("/etc/localtime");
++			for (int i = 0; i < 8 && Files.isSymbolicLink(p); i++) {
++				Path target = Files.readSymbolicLink(p);
++				p = target.isAbsolute() ? target : p.getParent().resolve(target).normalize();
++				String s = p.toString();
++				int k = s.lastIndexOf("zoneinfo/");
++				if (k >= 0 && !s.endsWith("/localtime"))
++					return s.substring(k + "zoneinfo/".length());
++			}
++		} catch (Throwable e) {
++		}
++		return null;
++	}
++
++	public static void init() {
++		try {
++			String cur = TimeZone.getDefault().getID();
++			if (!"GMT".equals(cur) && !"UTC".equals(cur) && !"Etc/UTC".equals(cur))
++				return;
++			String tz = System.getenv("TZ");
++			if (tz != null && tz.startsWith(":"))
++				tz = tz.substring(1);
++			String[][] cand = {{tz, "TZ"}, {read("/etc/timezone"), "/etc/timezone"},
++			                   {read("/var/luna/preferences/timezone"), "/var/luna/preferences/timezone"},
++			                   {fromLocaltime(), "/etc/localtime"}};
++			for (String[] c : cand) {
++				if (c[0] == null || c[0].isEmpty())
++					continue;
++				TimeZone z = TimeZone.getTimeZone(c[0]);
++				if (!z.getID().equals(c[0]))  // unknown names give GMT
++					continue;
++				if (!z.getID().equals(cur))
++					TimeZone.setDefault(z);
++				System.err.println("ATL: time zone " + c[0] + " (from " + c[1] + ")");
++				return;
++			}
++		} catch (Throwable t) {
++			System.err.println("ATL: time zone setup failed: " + t);
++		}
++	}
++}
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index f3336f43..67d7f886 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -166,6 +166,7 @@ public abstract class Context {
+ 	protected static native void nativeStartExternalService(Intent service);
+ 
+ 	static Application createApplication(long native_window) throws Exception {
++		android.atl.ATLTimeZone.init();  // before any app code: the jail has no /etc/timezone
+ 		Application application = ATLLoadedApp.getPrimaryApplication().getApplication();
+ 		application.native_window = native_window;
+ 		this_application = application;
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 67be17eb..dae50c34 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -110,6 +110,7 @@ srcs = [
+ 	'android/atl/ATLMediaContentProvider.java',
+ 	'android/atl/ATLPathClassLoader.java',
+ 	'android/atl/ATLMemory.java',
++	'android/atl/ATLTimeZone.java',
+ 	'android/atl/ATLPaths.java',
+ 	'android/atl/ATLProvider.java',
+ 	'android/atl/ATLServices.java',
+-- 
+2.43.0
+

@@ -1,0 +1,197 @@
+From f6f8d30d940657f46a6c2a430e703de6fac74db5 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 15:56:01 +0530
+Subject: [PATCH] z98580 GMS billing: answer the oneway initialize callback (Orbia)
+
+---
+ .../vending/billing/AtlBillingBinder.java     | 127 ++++++++++++++++--
+ 1 file changed, 118 insertions(+), 9 deletions(-)
+
+diff --git a/src/gstub/com/android/vending/billing/AtlBillingBinder.java b/src/gstub/com/android/vending/billing/AtlBillingBinder.java
+index 2c069b0..cd80708 100644
+--- a/src/gstub/com/android/vending/billing/AtlBillingBinder.java
++++ b/src/gstub/com/android/vending/billing/AtlBillingBinder.java
+@@ -56,6 +56,15 @@ import java.util.HashSet;
+  * 901 getSkuDetailsExtraParams(int, String, String, Bundle, Bundle) -> Bundle
+  * 902 acknowledgePurchase(int, String, String, Bundle) -> Bundle
+  * 1201 oneway async registration (int, String, Bundle, IBinder) -> void
++ * 1301/1401/1501/1601/1701/1801/1901/2001/2101 oneway listener
++ *   registrations (billingclient 7.x Proxy {@code play_billing.zzap}
++ *   zzk-zzt; each (int, String, Bundle, IBinder) except 2001
++ *   (Bundle, IBinder)). 2101 registers the
++ *   {@code IInAppBillingInitializeCallback} the client waits on inside
++ *   startConnection: the service must invoke the callback's zza(Bundle),
++ *   or setup never completes and the app waits forever (818 Orbia sat at
++ *   100% loading: the old default case NPEd writing a reply to the
++ *   oneway call's null reply Parcel and the callback never fired).
+  * </pre>
+  */
+ public class AtlBillingBinder extends Binder {
+@@ -80,6 +89,26 @@ public class AtlBillingBinder extends Binder {
+ 	static final int TRANSACTION_getSkuDetailsExtraParams = 901;
+ 	static final int TRANSACTION_acknowledgePurchase = 902;
+ 	static final int TRANSACTION_registerListener = 1201;
++	/* Oneway listener registrations (billingclient 7.x Proxy zzap zzk-zzt).
++	 * 2101 is the initialize callback (see below); the rest are feature
++	 * listeners the client registers during startConnection. All are void
++	 * oneway calls, so reply is null and must never be written to. */
++	static final int TRANSACTION_registerListener1301 = 1301;
++	static final int TRANSACTION_registerListener1401 = 1401;
++	static final int TRANSACTION_registerListener1501 = 1501;
++	static final int TRANSACTION_registerListener1601 = 1601;
++	static final int TRANSACTION_registerListener1701 = 1701;
++	static final int TRANSACTION_registerListener1801 = 1801;
++	static final int TRANSACTION_registerListener1901 = 1901;
++	static final int TRANSACTION_registerListener2001 = 2001;
++	static final int TRANSACTION_registerInitializeCallback = 2101;
++
++	/* IInAppBillingInitializeCallback (billingclient 7.x initialize flow):
++	 * the service answers a 2101 registration by invoking zza(Bundle)
++	 * (transaction code 1) on the registered callback. */
++	static final String INITIALIZE_CALLBACK_DESCRIPTOR =
++		"com.android.vending.billing.IInAppBillingInitializeCallback";
++	static final int INITIALIZE_CALLBACK_TRANSACTION_onResult = 1;
+ 
+ 	/* Billing response codes (BILLING_RESPONSE_RESULT_*). */
+ 	static final int BILLING_RESPONSE_RESULT_OK = 0;
+@@ -132,6 +161,8 @@ public class AtlBillingBinder extends Binder {
+ 	}
+ 
+ 	private static void writeBundleReply(Parcel reply, Bundle b) {
++		if (reply == null)
++			return;
+ 		reply.writeNoException();
+ 		if (b == null) {
+ 			reply.writeInt(0);
+@@ -141,6 +172,34 @@ public class AtlBillingBinder extends Binder {
+ 		b.writeToParcel(reply, 0);
+ 	}
+ 
++	/**
++	 * Invokes IInAppBillingInitializeCallback.zza(Bundle) on a callback
++	 * registered via 2101. The result Bundle carries an honest
++	 * BILLING_UNAVAILABLE: there is no Play Store here, so setup must fail
++	 * fast instead of hanging the client, which waits for this callback
++	 * before onBillingSetupFinished. One-way call, no reply expected.
++	 */
++	private static void fireInitializeCallback(IBinder callback) {
++		if (callback == null)
++			return;
++		Bundle result = new Bundle();
++		result.putInt("RESPONSE_CODE", BILLING_RESPONSE_RESULT_BILLING_UNAVAILABLE);
++		result.putString("DEBUG_MESSAGE", "Play Billing unavailable on ATL");
++		result.putInt("BILLING_API_VERSION_KEY", 9);
++		Parcel data = Parcel.obtain();
++		try {
++			data.writeInterfaceToken(INITIALIZE_CALLBACK_DESCRIPTOR);
++			data.writeInt(1);
++			result.writeToParcel(data, 0);
++			callback.transact(INITIALIZE_CALLBACK_TRANSACTION_onResult,
++				data, null, IBinder.FLAG_ONEWAY);
++		} catch (Exception e) {
++			Slog.w(TAG, "billing initialize callback failed: " + e);
++		} finally {
++			data.recycle();
++		}
++	}
++
+ 	private void logFirstCall(int code, String packageName) {
+ 		synchronized (sLoggedCodes) {
+ 			if (sLoggedCodes.add(code))
+@@ -328,9 +387,11 @@ public class AtlBillingBinder extends Binder {
+ 				return true;
+ 			}
+ 			case TRANSACTION_registerListener: {
+-				/* (int, String, Bundle, IBinder callback) -> void, oneway.
+-				 * No server-side listener exists (push/registration is out of
+-				 * scope); the call is accepted and the callback never fires. */
++				/* (int, String, Bundle, IBinder callback) -> void. The 7.x
++				 * client sends it two-way (reply discarded); accept and
++				 * reply NoException. No server-side listener exists
++				 * (push/registration is out of scope); the call is
++				 * accepted and the callback never fires. */
+ 				data.readInt();
+ 				packageName = data.readString();
+ 				readNullableBundle(data);
+@@ -338,15 +399,61 @@ public class AtlBillingBinder extends Binder {
+ 				logFirstCall(code, packageName);
+ 				if (callback != null)
+ 					Slog.i(TAG, "billing listener registered (never fires) for " + packageName);
+-				reply.writeNoException();
++				if (reply != null)
++					reply.writeNoException();
++				return true;
++			}
++			case TRANSACTION_registerInitializeCallback: {
++				/* (int apiVersion, String packageName, Bundle extraParams,
++				 * IBinder callback) -> void, oneway. billingclient 7.x
++				 * initialize(): the client waits for the service to invoke
++				 * IInAppBillingInitializeCallback.zza(Bundle) on the
++				 * registered callback, and startConnection never completes
++				 * until it fires. Never touch reply: a oneway call arrives
++				 * with a null reply Parcel. */
++				data.readInt();
++				packageName = data.readString();
++				readNullableBundle(data);
++				IBinder callback = data.readStrongBinder();
++				logFirstCall(code, packageName);
++				fireInitializeCallback(callback);
++				return true;
++			}
++			case TRANSACTION_registerListener1301:
++			case TRANSACTION_registerListener1401:
++			case TRANSACTION_registerListener1501:
++			case TRANSACTION_registerListener1601:
++			case TRANSACTION_registerListener1701:
++			case TRANSACTION_registerListener1801:
++			case TRANSACTION_registerListener1901: {
++				/* (int, String, Bundle, IBinder) -> void, oneway listener
++				 * registrations for other billing 7.x features. None gates
++				 * startConnection in the observed flow; accept and never
++				 * touch the (null) reply. */
++				data.readInt();
++				packageName = data.readString();
++				readNullableBundle(data);
++				data.readStrongBinder();
++				logFirstCall(code, packageName);
++				return true;
++			}
++			case TRANSACTION_registerListener2001: {
++				/* (Bundle, IBinder) -> void, oneway. Same as above minus
++				 * the apiVersion/package prefix. */
++				readNullableBundle(data);
++				data.readStrongBinder();
++				logFirstCall(code, "?");
+ 				return true;
+ 			}
+ 			default: {
+ 				/* Unknown code (incl. 7, sent by no billing 4.x/5.x client):
+-				 * generic reply so the client fails cleanly instead of hanging. */
++				 * generic reply so the client fails cleanly instead of hanging.
++				 * A oneway call arrives with a null reply: never write to it. */
+ 				Slog.w(TAG, "billing: unknown transaction code " + code);
+-				reply.writeNoException();
+-				reply.writeInt(0);
++				if (reply != null) {
++					reply.writeNoException();
++					reply.writeInt(0);
++				}
+ 				return true;
+ 			}
+ 			}
+@@ -356,8 +463,10 @@ public class AtlBillingBinder extends Binder {
+ 			 * answer with the generic reply instead. */
+ 			Slog.w(TAG, "billing transact " + code + " failed: " + e);
+ 			try {
+-				reply.writeNoException();
+-				reply.writeInt(0);
++				if (reply != null) {
++					reply.writeNoException();
++					reply.writeInt(0);
++				}
+ 			} catch (Exception ignored) {
+ 			}
+ 			return true;
+-- 
+2.43.0
+

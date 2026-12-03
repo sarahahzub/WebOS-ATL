@@ -1,0 +1,88 @@
+From aab22cb58f2ea63cef587bd76a379e0c18f6c6a3 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 13:35:00 +0530
+Subject: [PATCH] EGL surface dispose keeps the caller's GL state
+
+The last unref of an ATLSurface usually runs inside the app's
+eglDestroySurface on its GL thread. atl_surface_dispose created a fresh
+GdkGLContext there and made it current without checking it: with the
+SurfaceView widget already unrealized the context was NULL
+(gdk_gl_context_make_current assertion), glDeleteTextures then ran with no
+current context and libepoxy aborted (793 PewPew Live GameActivity,
+SIGABRT on surface re-create); when it did work the app's context was
+left un-current on its own thread. Free the textures through a
+realize-checked context, only issue GL while it is current, release it,
+and restore the caller's EGL context and surfaces.
+---
+ src/libandroid/egl.c | 52 ++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 50 insertions(+), 2 deletions(-)
+
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 56755237..b3624d1a 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -284,11 +284,59 @@ struct _ATLSurface {
+ 	gboolean destroyed;
+ };
+ G_DECLARE_FINAL_TYPE(ATLSurface, atl_surface, ATL, SURFACE, GObject);
++/* free the GDK textures of a destroyed surface without
++ * breaking the caller's EGL state. The last unref usually happens inside the
++ * app's eglDestroySurface on the app's GL thread. Before, dispose created a
++ * fresh GdkGLContext there and made it current: when the SurfaceView widget
++ * was already unrealized (no GtkNative), the context was NULL, nothing was
++ * current and glDeleteTextures aborted in libepoxy ("Couldn't find current
++ * GLX or EGL context"); when it worked, the app's own context was left
++ * un-current on its thread. Now: realize-checked context, GL only while it is
++ * current, the context is released, and the app's context/surfaces are
++ * restored. The textures leak only when no GL context can be had at all. */
++static void atl_surface_release_textures(ATLSurface *atl_surface)
++{
++	gboolean have_textures = FALSE;
++	for (int i = 0; i < NUM_BUFFERS; i++)
++		if (atl_surface->buffers[i].texture_builder)
++			have_textures = TRUE;
++	if (!have_textures)
++		return;
++	EGLDisplay prev_display = eglGetCurrentDisplay();
++	EGLContext prev_context = eglGetCurrentContext();
++	EGLSurface prev_draw = eglGetCurrentSurface(EGL_DRAW);
++	EGLSurface prev_read = eglGetCurrentSurface(EGL_READ);
++	GtkNative *native = atl_surface->surface_view_widget ? gtk_widget_get_native(GTK_WIDGET(atl_surface->surface_view_widget)) : NULL;
++	GdkSurface *gdk_surface = native ? gtk_native_get_surface(native) : NULL;
++	GdkGLContext *gl_context = gdk_surface ? gdk_surface_create_gl_context(gdk_surface, NULL) : NULL;
++	gboolean current = FALSE;
++	if (gl_context && gdk_gl_context_realize(gl_context, NULL)) {
++		gdk_gl_context_make_current(gl_context);
++		current = gdk_gl_context_get_current() == gl_context;
++	}
++	for (int i = 0; i < NUM_BUFFERS; i++) {
++		if (atl_surface->buffers[i].texture_builder) {
++			if (current) {
++				GLuint texture_id = gdk_gl_texture_builder_get_id(atl_surface->buffers[i].texture_builder);
++				glDeleteTextures(1, &texture_id);
++			}
++			g_object_unref(atl_surface->buffers[i].texture_builder);
++			atl_surface->buffers[i].texture_builder = NULL;
++		}
++	}
++	if (gl_context) {
++		if (current)
++			gdk_gl_context_clear_current();
++		g_object_unref(gl_context);
++	}
++	if (prev_context != EGL_NO_CONTEXT)
++		eglMakeCurrent(prev_display, prev_draw, prev_read, prev_context);
++}
++
+ static void atl_surface_dispose(GObject *object)
+ {
+ 	ATLSurface *atl_surface = ATL_SURFACE(object);
+-	GdkGLContext *gtk_gl_context = gdk_surface_create_gl_context(gtk_native_get_surface(gtk_widget_get_native(GTK_WIDGET(atl_surface->surface_view_widget))), NULL);
+-	gdk_gl_context_make_current(gtk_gl_context);
++	atl_surface_release_textures(atl_surface);
+ 	for (int i = 0; i < NUM_BUFFERS; i++) {
+ 		if (atl_surface->buffers[i].texture_builder) {
+ 			GLuint texture_id = gdk_gl_texture_builder_get_id(atl_surface->buffers[i].texture_builder);
+-- 
+2.43.0
+

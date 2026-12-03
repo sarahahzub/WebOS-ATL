@@ -1,0 +1,219 @@
+From 10271c9967937356efe9bbd4fff76ea4aedec71d Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 7 Nov 2026 12:16:50 +0530
+Subject: [PATCH] StaticLayout.Builder keeps alignment, max lines and ellipsize; Layout aligns in Pango
+
+Compose builds all text with StaticLayout.Builder, which dropped every setting: centred labels were drawn
+left-aligned inside their layout width while Compose placed them as centred, so their start was clipped
+(YTXTube bottom bar). Alignment goes to pango_layout_set_alignment; getLineLeft/Right are in layout
+coordinates (include the alignment offset); maxLines with ellipsize limits the lines.
+---
+ .../generated_headers/android_text_Layout.h   |  7 +++
+ src/api-impl-jni/text/android_text_Layout.c   | 33 +++++++++--
+ src/api-impl/android/text/Layout.java         | 10 ++++
+ src/api-impl/android/text/StaticLayout.java   | 59 +++++++++++++++----
+ 4 files changed, 95 insertions(+), 14 deletions(-)
+
+diff --git a/src/api-impl-jni/generated_headers/android_text_Layout.h b/src/api-impl-jni/generated_headers/android_text_Layout.h
+index a7c69bc9..bfe39343 100644
+--- a/src/api-impl-jni/generated_headers/android_text_Layout.h
++++ b/src/api-impl-jni/generated_headers/android_text_Layout.h
+@@ -215,6 +215,13 @@ JNIEXPORT jfloat JNICALL Java_android_text_Layout_native_1get_1desired_1width
+ JNIEXPORT void JNICALL Java_android_text_Layout_native_1free
+   (JNIEnv *, jclass, jlong);
+ 
++
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1alignment
++  (JNIEnv *, jobject, jlong, jint);
++
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1max_1lines
++  (JNIEnv *, jobject, jlong, jint, jboolean);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index ab31bdab..d28ea91c 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -24,6 +24,33 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1width(JNIEnv *env,
+ 	pango_layout_set_width(pango_layout, width * PANGO_SCALE);
+ }
+ 
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1alignment(JNIEnv *env, jobject object, jlong layout, jint alignment)
++{
++	pango_layout_set_alignment(PANGO_LAYOUT(_PTR(layout)), alignment == 1 ? PANGO_ALIGN_CENTER : alignment == 2 ? PANGO_ALIGN_RIGHT : PANGO_ALIGN_LEFT);
++}
++
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1max_1lines(JNIEnv *env, jobject object, jlong layout, jint max_lines, jboolean ellipsized)
++{
++	PangoLayout *pango_layout = PANGO_LAYOUT(_PTR(layout));
++	if (max_lines <= 0)
++		return;
++	if (ellipsized && pango_layout_get_ellipsize(pango_layout) == PANGO_ELLIPSIZE_NONE)
++		pango_layout_set_ellipsize(pango_layout, PANGO_ELLIPSIZE_END);
++	if (pango_layout_get_ellipsize(pango_layout) != PANGO_ELLIPSIZE_NONE)
++		pango_layout_set_height(pango_layout, -max_lines);
++}
++
++/* line extents in layout coordinates (x includes the alignment offset), like Android's getLineLeft/Right */
++static void line_layout_extents(PangoLayout *pango_layout, jint line, PangoRectangle *logical_rect)
++{
++	PangoLayoutIter *it = pango_layout_get_iter(pango_layout);
++	for (jint i = 0; i < line; i++)
++		if (!pango_layout_iter_next_line(it))
++			break;
++	pango_layout_iter_get_line_extents(it, NULL, logical_rect);
++	pango_layout_iter_free(it);
++}
++
+ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1width(JNIEnv *env, jobject object, jlong layout)
+ {
+ 	PangoLayout *pango_layout = _PTR(layout);
+@@ -88,17 +115,15 @@ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1bottom(JNIEnv
+ 
+ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1left(JNIEnv *env, jobject object, jlong layout, jint line)
+ {
+-	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(PANGO_LAYOUT(_PTR(layout)), line);
+ 	PangoRectangle logical_rect;
+-	pango_layout_line_get_extents(pango_line, NULL, &logical_rect);
++	line_layout_extents(PANGO_LAYOUT(_PTR(layout)), line, &logical_rect);
+ 	return logical_rect.x / PANGO_SCALE;
+ }
+ 
+ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1right(JNIEnv *env, jobject object, jlong layout, jint line)
+ {
+-	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(PANGO_LAYOUT(_PTR(layout)), line);
+ 	PangoRectangle logical_rect;
+-	pango_layout_line_get_extents(pango_line, NULL, &logical_rect);
++	line_layout_extents(PANGO_LAYOUT(_PTR(layout)), line, &logical_rect);
+ 	return (logical_rect.x + logical_rect.width) / PANGO_SCALE;
+ }
+ 
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index 175b9ada..83dce0c3 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -43,6 +43,14 @@ public class Layout {
+ 		this.spacing_add = spacingAdd;
+ 		this.align = align;
+ 		layout = native_constructor(str, paint.paint, width);
++		/* Pango aligns inside the layout width like Android (normal = start, opposite = end) */
++		if (align != null && width > 0)
++			native_set_alignment(layout, align == Alignment.ALIGN_CENTER ? 1 : (align == Alignment.ALIGN_OPPOSITE || align == Alignment.ALIGN_RIGHT) ? 2 : 0);
++	}
++
++	/** at most maxLines lines (Pango: negative height = line count), ellipsized if the layout has an ellipsize mode */
++	protected void applyMaxLines(int maxLines, boolean ellipsized) {
++		native_set_max_lines(layout, maxLines, ellipsized);
+ 	}
+ 
+ 	public int getLineCount() {
+@@ -283,6 +291,8 @@ public class Layout {
+ 
+ 	protected static native long native_constructor(String text, long paint, int width);
+ 	protected native void native_set_width(long layout, int width);
++	protected native void native_set_alignment(long layout, int alignment);
++	protected native void native_set_max_lines(long layout, int maxLines, boolean ellipsized);
+ 	protected native int native_get_width(long layout);
+ 	protected native int native_get_height(long layout);
+ 	protected native int native_get_line_count(long layout);
+diff --git a/src/api-impl/android/text/StaticLayout.java b/src/api-impl/android/text/StaticLayout.java
+index 8e2f31e5..a73161d8 100644
+--- a/src/api-impl/android/text/StaticLayout.java
++++ b/src/api-impl/android/text/StaticLayout.java
+@@ -8,7 +8,12 @@ public class StaticLayout extends Layout {
+ 	                    float spacingmult, float spacingadd,
+ 	                    boolean includepad,
+ 	                    TextUtils.TruncateAt ellipsize, int ellipsizedWidth, int maxLines) {
+-		super(source, paint, outerwidth, align, spacingmult, spacingadd);
++		super(source != null && (bufstart != 0 || bufend != source.length()) && bufstart >= 0 && bufend <= source.length() && bufstart <= bufend ? source.subSequence(bufstart, bufend) : source,
++		      paint, outerwidth, align, spacingmult, spacingadd);
++		if (ellipsize != null)
++			native_set_ellipsize(layout, ellipsize.ordinal() + 1, ellipsizedWidth);
++		if (maxLines > 0 && maxLines != Integer.MAX_VALUE)
++			applyMaxLines(maxLines, ellipsize != null);
+ 	}
+ 
+ 	public StaticLayout(CharSequence source, TextPaint paint, int outerwidth, Alignment align, float spacingmult, float spacingadd, boolean includepad) {
+@@ -26,27 +31,48 @@ public class StaticLayout extends Layout {
+ 	}
+ 
+ 	public static class Builder {
+-		private StaticLayout layout;
++		/* the Builder used to drop every setting (alignment, max lines, ellipsize): Compose lays out all its
++		 * text through it, so centred labels were drawn left-aligned and shifted out of their clip (YTXTube's
++		 * bottom bar "lome", "ibrary"). The settings are kept and applied in build(). */
++		private CharSequence source;
++		private int start, end, width;
++		private TextPaint paint;
++		private Alignment align = Alignment.ALIGN_NORMAL;
++		private TextUtils.TruncateAt ellipsize;
++		private int ellipsizedWidth = -1;
++		private int maxLines = Integer.MAX_VALUE;
++		private float spacingAdd = 0, spacingMult = 1;
++		private boolean includePad = true;
+ 
+ 		public static Builder obtain(CharSequence source, int bufstart, int bufend, TextPaint paint, int outerwidth) {
+ 			Builder builder = new Builder();
+-			builder.layout = new StaticLayout(source, bufstart, bufend, paint, outerwidth, null, null, 0, 0, false, null, 0, 0);
++			builder.source = source;
++			builder.start = bufstart;
++			builder.end = bufend;
++			builder.paint = paint;
++			builder.width = outerwidth;
+ 			return builder;
+ 		}
+ 
++		public Builder setText(CharSequence source) { this.source = source; this.start = 0; this.end = source != null ? source.length() : 0; return this; }
++
++		public Builder setPaint(TextPaint paint) { this.paint = paint; return this; }
++
++		public Builder setWidth(int width) { this.width = width; return this; }
++
+ 		public Builder setTextDirection(TextDirectionHeuristic textDir) { return this; }
+ 
+-		public Builder setAlignment(Alignment align) { return this; }
++		public Builder setAlignment(Alignment align) { if (align != null) this.align = align; return this; }
+ 
+-		public Builder setMaxLines(int maxLines) { return this; }
++		public Builder setMaxLines(int maxLines) { this.maxLines = maxLines; return this; }
+ 
+-		public Builder setEllipsize(TextUtils.TruncateAt ellipsize) { return this; }
++		public Builder setEllipsize(TextUtils.TruncateAt ellipsize) { this.ellipsize = ellipsize; return this; }
+ 
+-		public Builder setEllipsizedWidth(int ellipsizedWidth) { return this; }
++		public Builder setEllipsizedWidth(int ellipsizedWidth) { this.ellipsizedWidth = ellipsizedWidth; return this; }
+ 
+-		public Builder setLineSpacing(float add, float mult) { return this; }
++		public Builder setLineSpacing(float add, float mult) { this.spacingAdd = add; this.spacingMult = mult; return this; }
+ 
+-		public Builder setIncludePad(boolean includepad) { return this; }
++		public Builder setIncludePad(boolean includepad) { this.includePad = includepad; return this; }
+ 
+ 		public Builder setBreakStrategy(int strategy) { return this; }
+ 
+@@ -56,6 +82,19 @@ public class StaticLayout extends Layout {
+ 
+ 		public Builder setJustificationMode(int mode) { return this; }
+ 
+-		public StaticLayout build() { return layout; }
++		public Builder setUseLineSpacingFromFallbacks(boolean useLineSpacingFromFallbacks) { return this; }
++
++		public Builder setLineBreakConfig(Object config) { return this; }
++
++		public StaticLayout build() {
++			CharSequence text = source;
++			if (text != null && (start != 0 || end != text.length()) && start >= 0 && end <= text.length() && start <= end)
++				text = text.subSequence(start, end);
++			StaticLayout layout = new StaticLayout(text, 0, text != null ? text.length() : 0, paint, width, align,
++			    spacingMult, spacingAdd, includePad, ellipsize, ellipsizedWidth >= 0 ? ellipsizedWidth : width);
++			if (maxLines > 0 && maxLines != Integer.MAX_VALUE)
++				layout.applyMaxLines(maxLines, ellipsize != null);
++			return layout;
++		}
+ 	}
+ }
+-- 
+2.43.0
+

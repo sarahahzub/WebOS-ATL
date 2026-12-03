@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 13:50:00 +0530
+Subject: [PATCH] 99864 it2 - NativeActivity onSurfaceCreated without double window creation (RetroArch SIGABRT)
+
+99864 made onSurfaceCreatedNative mirror the onSurfaceChanged new-window
+branch, which fixed 807 Rally Fury (its render loop now starts, frames
+post). But NativeCode_setSurface mints a FRESH ANativeWindow on every call,
+so surfaceChanged right after surfaceCreated destroyed the just-created
+window and created a second one: RetroArch then aborts in epoxy
+(Gdk-CRITICAL Could not realize the GL context, Fatal signal 6) 2/2 on
+the build-6 image, while it lives on wave-5 (38 frames shown).
+SurfaceView keeps a single Surface object (final mSurface), so cache the
+last Surface in the NativeCode and keep the existing native window when
+setSurface is called with the same object. A genuinely new Surface still
+mints a new window (caller releases the old one, as before).
+---
+ src/api-impl-jni/android_app_NativeActivity.c | 49 +++++++++++++++++++------
+ 1 file changed, 40 insertions(+), 9 deletions(-)
+
+diff --git a/src/api-impl-jni/android_app_NativeActivity.c b/src/api-impl-jni/android_app_NativeActivity.c
+index f81077f..bfb9826 100644
+--- a/src/api-impl-jni/android_app_NativeActivity.c
++++ b/src/api-impl-jni/android_app_NativeActivity.c
+@@ -116,6 +116,7 @@ struct NativeCode {
+ 	//const char* obbPathObj;
+ 
+ 	ANativeWindow *nativeWindow;
++	jobject surfaceRef; /* last Surface seen by setSurface (global ref) */
+ 	int32_t lastWindowWidth;
+ 	int32_t lastWindowHeight;
+ 
+@@ -132,6 +133,7 @@ struct NativeCode *NativeCode_new(void *_dlhandle, ANativeActivity_createFunc *_
+ 	this->dlhandle = _dlhandle;
+ 	this->createActivityFunc = _createFunc;
+ 	this->nativeWindow = NULL;
++	this->surfaceRef = NULL;
+ 	//this->mainWorkRead = this->mainWorkWrite = -1;
+ 
+ 	return this;
+@@ -144,9 +146,28 @@ struct AssetManager *AAssetManager_fromJava(JNIEnv *env, jobject asset_manager);
+ 
+ void NativeCode_setSurface(struct NativeCode *this, jobject _surface)
+ {
++	JNIEnv *env = this->native_activity.env;
+ 	if (_surface != NULL) {
+-		this->nativeWindow = ANativeWindow_fromSurface(this->native_activity.env, _surface);
++		if (this->surfaceRef != NULL && (*env)->IsSameObject(env, _surface, this->surfaceRef)) {
++			/* same Surface as before (SurfaceView keeps one
++			 * Surface object): keep the existing native window. Minting a
++			 * second window here made surfaceChanged destroy+recreate the
++			 * window right after surfaceCreated created it, which aborts
++			 * RetroArch in epoxy (no current GL context). The caller still
++			 * owns releasing the old window on a real surface change. */
++			return;
++		}
++		if (this->surfaceRef != NULL) {
++			(*env)->DeleteGlobalRef(env, this->surfaceRef);
++			this->surfaceRef = NULL;
++		}
++		this->nativeWindow = ANativeWindow_fromSurface(env, _surface);
++		this->surfaceRef = (*env)->NewGlobalRef(env, _surface);
+ 	} else {
++		if (this->surfaceRef != NULL) {
++			(*env)->DeleteGlobalRef(env, this->surfaceRef);
++			this->surfaceRef = NULL;
++		}
+ 		if (this->nativeWindow) {
+ 			ANativeWindow_release(this->nativeWindow);
+ 			this->nativeWindow = NULL;
+@@ -490,14 +511,24 @@ void Java_android_app_NativeActivity_onWindowFocusChangedNative(JNIEnv *env, job
+ 
+ void Java_android_app_NativeActivity_onSurfaceCreatedNative(JNIEnv *env, jobject clazz, jlong handle, jobject surface)
+ {
+-	printf("STUB - onSurfaceCreated_native\n");
+-	/*	if (handle != 0) {
+-		struct NativeCode* code = (struct NativeCode*)_PTR(handle);
+-		code->setSurface(surface);
+-		if (code->nativeWindow != NULL && code->callbacks.onNativeWindowCreated != NULL) {
+-			code->callbacks.onNativeWindowCreated((ANativeActivity *)code, code->nativeWindow.get());
++	/* was a pure stub - the game never got
++	 * onNativeWindowCreated at surface-creation time, so its EGL render loop
++	 * never started (black screen, zero eglSwapBuffers). Mirror the live
++	 * onSurfaceChangedNative new-window branch. */
++	if (handle != 0) {
++		struct NativeCode *code = (struct NativeCode *)_PTR(handle);
++		ANativeWindow *oldNativeWindow = code->nativeWindow;
++		NativeCode_setSurface(code, surface);
++		if (oldNativeWindow != code->nativeWindow) {
++			if (oldNativeWindow != NULL && code->callbacks.onNativeWindowDestroyed != NULL) {
++				code->callbacks.onNativeWindowDestroyed((ANativeActivity *)code, oldNativeWindow);
++				ANativeWindow_release(oldNativeWindow);
++			}
++			if (code->nativeWindow != NULL && code->callbacks.onNativeWindowCreated != NULL) {
++				code->callbacks.onNativeWindowCreated((ANativeActivity *)code, code->nativeWindow);
++			}
+ 		}
+-	}*/
++	}
+ }
+ 
+ void Java_android_app_NativeActivity_onSurfaceChangedNative(JNIEnv *env, jobject clazz, jlong handle, jobject surface,

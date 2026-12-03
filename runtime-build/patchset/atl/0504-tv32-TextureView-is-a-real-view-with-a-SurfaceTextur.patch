@@ -1,0 +1,343 @@
+From 836632df1355faae6fa1862497233fb6a9549e16 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:58:26 +0000
+Subject: [PATCH 23/57] TextureView is a real view with a SurfaceTexture tied to a SurfaceView-like widget
+
+Error: COMPARISON "TextureView is a stub": SmartTube stable at SDK <= 19 picks a TextureView and stays black
+(ExoPlayer never gets a surface and never configures the video decoder); any app that plays video or draws GL
+into a TextureView. 64-bit RESULTS (SmartTube 32.68 picks a TextureView, a stub in ATL).
+Cause: ATL's TextureView was a plain View: isAvailable() false, getSurfaceTexture() missing (StubGen null), the
+SurfaceTextureListener never called; SurfaceTexture had no state and `new Surface(SurfaceTexture)` gave an invalid
+Surface (widget 0).
+Fix: TextureView gets its own native constructor (new android_view_TextureView.c) building the SurfaceView widget
+tree (WrapperWidget -> GtkGraphicsOffload -> SurfaceViewWidget). On realize/resize the native side calls
+TextureView.nativeSurfaceChanged(w, h): the first time a SurfaceTexture carrying the view's widget becomes
+available (onSurfaceTextureAvailable), later sizes give onSurfaceTextureSizeChanged. Surface(SurfaceTexture)
+takes that widget, so MediaCodec (software frames and the ATL_HWDEC path, android_media_MediaCodec.c unchanged)
+and ANativeWindow_fromSurface treat it like a SurfaceView's Surface. SurfaceTexture gets the Android methods
+(listener, setDefaultBufferSize, updateTexImage, identity getTransformMatrix, release/isReleased); one created by
+the app for its own GL texture keeps widget 0 as before. getBitmap() gives a blank bitmap of the view size.
+Not done: onSurfaceTextureDestroyed/Updated are not called (SurfaceView does not report destroy either);
+EGLImpl.eglCreateWindowSurface(SurfaceTexture) is f6's file (patch note sent).
+Files: src/api-impl/android/view/TextureView.java, src/api-impl/android/graphics/SurfaceTexture.java,
+src/api-impl/android/view/Surface.java (constructor), src/api-impl-jni/widgets/android_view_TextureView.c (new),
+meson.build (api-impl-jni source list). Check: javac of the 3 Java files (no errors in them), C not compiled
+locally (no gtk4 headers in the sandbox). Untested.
+---
+ meson.build                                   |  1 +
+ .../widgets/android_view_TextureView.c        | 73 ++++++++++++++
+ .../android/graphics/SurfaceTexture.java      | 57 ++++++++++-
+ src/api-impl/android/view/Surface.java        |  5 +-
+ src/api-impl/android/view/TextureView.java    | 96 ++++++++++++++++++-
+ 5 files changed, 224 insertions(+), 8 deletions(-)
+ create mode 100644 src/api-impl-jni/widgets/android_view_TextureView.c
+
+diff --git a/meson.build b/meson.build
+index 3519706..8eb2083 100644
+--- a/meson.build
++++ b/meson.build
+@@ -153,6 +153,7 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/views/android_view_WindowManagerImpl.c',
+                                                                   	'src/api-impl-jni/widgets/WrapperWidget.c',
+                                                                   	'src/api-impl-jni/widgets/android_view_SurfaceView.c',
++                                                                  	'src/api-impl-jni/widgets/android_view_TextureView.c',
+                                                                   	'src/api-impl-jni/widgets/android_webkit_WebView.c',
+                                                                   	'src/api-impl-jni/widgets/android_widget_Button.c',
+                                                                   	'src/api-impl-jni/widgets/android_widget_CheckBox.c',
+diff --git a/src/api-impl-jni/widgets/android_view_TextureView.c b/src/api-impl-jni/widgets/android_view_TextureView.c
+new file mode 100644
+index 0000000..6d3cc52
+--- /dev/null
++++ b/src/api-impl-jni/widgets/android_view_TextureView.c
+@@ -0,0 +1,73 @@
++/* native side of android.view.TextureView. The same widget tree as SurfaceView (WrapperWidget ->
++ * GtkGraphicsOffload -> SurfaceViewWidget), so MediaCodec (software frames and the ATL_HWDEC hole punch) and
++ * ANativeWindow_fromSurface find a SurfaceViewWidget behind Surface.widget as they do for a SurfaceView.
++ * Realize and resize call TextureView.nativeSurfaceChanged(width, height), which makes the SurfaceTexture
++ * available and calls the app's SurfaceTextureListener. */
++#include <gtk/gtk.h>
++#include <stdlib.h>
++
++#include "../defines.h"
++#include "../util.h"
++
++#include "WrapperWidget.h"
++#include "android_view_SurfaceView.h"
++
++GtkWidget *surface_view_widget_new(void);
++
++struct texture_view_callback_data {
++	JavaVM *jvm;
++	jobject this;
++	jmethodID surface_changed;
++	gint width;
++	gint height;
++};
++
++static gboolean on_surface_changed_delayed(struct texture_view_callback_data *d)
++{
++	JNIEnv *env;
++	(*d->jvm)->GetEnv(d->jvm, (void **)&env, JNI_VERSION_1_6);
++
++	(*env)->CallVoidMethod(env, d->this, d->surface_changed, d->width, d->height);
++	if ((*env)->ExceptionCheck(env))
++		(*env)->ExceptionDescribe(env);
++
++	return G_SOURCE_REMOVE;
++}
++
++static void on_resize(GtkWidget *self, gint width, gint height, struct texture_view_callback_data *d)
++{
++	d->width = width;
++	d->height = height;
++	g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, G_SOURCE_FUNC(on_surface_changed_delayed), d, NULL);
++}
++
++static void on_realize(GtkWidget *self, struct texture_view_callback_data *d)
++{
++	d->width = gtk_widget_get_width(self);
++	d->height = gtk_widget_get_height(self);
++	g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, G_SOURCE_FUNC(on_surface_changed_delayed), d, NULL);
++}
++
++JNIEXPORT jlong JNICALL Java_android_view_TextureView_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
++{
++	GtkWidget *wrapper = g_object_ref(wrapper_widget_new());
++	GtkWidget *dummy = surface_view_widget_new();
++	gtk_widget_set_name(dummy, "dummy widget for TextureView");
++	GtkWidget *graphics_offload = gtk_graphics_offload_new(dummy);
++	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), graphics_offload);
++	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
++	gtk_widget_set_hexpand(wrapper, true);
++	gtk_widget_set_vexpand(wrapper, true);
++
++	struct texture_view_callback_data *d = calloc(1, sizeof(*d));
++	(*env)->GetJavaVM(env, &d->jvm);
++	d->this = _REF(this);
++	jclass class = (*env)->FindClass(env, "android/view/TextureView");
++	d->surface_changed = _METHOD(class, "nativeSurfaceChanged", "(II)V");
++	(*env)->DeleteLocalRef(env, class);
++
++	g_signal_connect(dummy, "resize", G_CALLBACK(on_resize), d);
++	g_signal_connect(dummy, "realize", G_CALLBACK(on_realize), d);
++
++	return _INTPTR(graphics_offload);
++}
+diff --git a/src/api-impl/android/graphics/SurfaceTexture.java b/src/api-impl/android/graphics/SurfaceTexture.java
+index 1be3b78..af3d912 100644
+--- a/src/api-impl/android/graphics/SurfaceTexture.java
++++ b/src/api-impl/android/graphics/SurfaceTexture.java
+@@ -1,12 +1,63 @@
+ package android.graphics;
+ 
++import android.os.Handler;
++
++/* ATL has no GL consumer queue. A SurfaceTexture handed out by a TextureView carries that view's native
++ * widget (`widget`), so `new Surface(surfaceTexture)` draws into the view like a SurfaceView's Surface. One the app
++ * creates for its own GL texture has widget 0 (Surface.isValid() false, as before). */
+ public class SurfaceTexture {
+ 
+-	public static interface OnFrameAvailableListener {}
++	/* ATL: GtkGraphicsOffload of the owning TextureView (see android.view.Surface.widget), 0 if none */
++	public long widget;
++
++	private OnFrameAvailableListener onFrameAvailableListener;
++	private boolean released;
++
++	public static interface OnFrameAvailableListener {
++		void onFrameAvailable(SurfaceTexture surfaceTexture);
++	}
+ 
+ 	public SurfaceTexture(int texName) {}
+ 
+-	public void setOnFrameAvailableListener(OnFrameAvailableListener listener) {}
++	public SurfaceTexture(int texName, boolean singleBufferMode) {}
++
++	public SurfaceTexture(boolean singleBufferMode) {}
++
++	public void setOnFrameAvailableListener(OnFrameAvailableListener listener) {
++		onFrameAvailableListener = listener;
++	}
++
++	public void setOnFrameAvailableListener(OnFrameAvailableListener listener, Handler handler) {
++		onFrameAvailableListener = listener;
++	}
++
++	public void setDefaultBufferSize(int width, int height) {}
++
++	public void updateTexImage() {}
++
++	public void releaseTexImage() {}
++
++	public void attachToGLContext(int texName) {}
++
++	public void detachFromGLContext() {}
++
++	/* identity: frames are not transformed */
++	public void getTransformMatrix(float[] mtx) {
++		if (mtx.length != 16)
++			throw new IllegalArgumentException();
++		for (int i = 0; i < 16; i++)
++			mtx[i] = (i % 5 == 0) ? 1f : 0f;
++	}
++
++	public long getTimestamp() {
++		return 0;
++	}
++
++	public void release() {
++		released = true;
++	}
+ 
+-	public void release() {}
++	public boolean isReleased() {
++		return released;
++	}
+ }
+diff --git a/src/api-impl/android/view/Surface.java b/src/api-impl/android/view/Surface.java
+index 5f96c6a..e1a5e3b 100644
+--- a/src/api-impl/android/view/Surface.java
++++ b/src/api-impl/android/view/Surface.java
+@@ -7,7 +7,10 @@ public class Surface {
+ 
+ 	public Surface() {}
+ 
+-	public Surface(SurfaceTexture surfaceTexture) {}
++	/* a TextureView's SurfaceTexture carries the view's widget (0 for an app GL texture) */
++	public Surface(SurfaceTexture surfaceTexture) {
++		widget = surfaceTexture != null ? surfaceTexture.widget : 0;
++	}
+ 
+ 	public boolean isValid() {
+ 		return widget != 0;
+diff --git a/src/api-impl/android/view/TextureView.java b/src/api-impl/android/view/TextureView.java
+index 2e9bb82..2cf4a62 100644
+--- a/src/api-impl/android/view/TextureView.java
++++ b/src/api-impl/android/view/TextureView.java
+@@ -1,11 +1,25 @@
+ package android.view;
+ 
+ import android.content.Context;
++import android.graphics.Bitmap;
++import android.graphics.SurfaceTexture;
+ import android.util.AttributeSet;
+ 
++/* a real TextureView. ATL's was a plain View: isAvailable() stayed false and the SurfaceTextureListener
++ * was never called, so a player or GL app that renders into a TextureView got no surface and stayed black
++ * (SmartTube stable at SDK <= 19, COMPARISON "TextureView is a stub"). It now has the same native widget as
++ * SurfaceView (graphics offload + SurfaceViewWidget, android_view_TextureView.c). When GTK gives the widget a size,
++ * a SurfaceTexture tied to that widget becomes available and the listener gets onSurfaceTextureAvailable /
++ * onSurfaceTextureSizeChanged. `new Surface(getSurfaceTexture())` then reaches MediaCodec (software and the
++ * ATL_HWDEC path) and ANativeWindow/EGL exactly like a SurfaceView's Surface. */
+ public class TextureView extends View {
+ 
+ 	private SurfaceTextureListener surfaceTextureListener;
++	private SurfaceTexture surfaceTexture;
++	private boolean available;
++	private int surfaceWidth;
++	private int surfaceHeight;
++	private boolean opaque = true;
+ 
+ 	public TextureView(Context context) {
+ 		super(context);
+@@ -15,19 +29,93 @@ public class TextureView extends View {
+ 		super(context, attributeSet);
+ 	}
+ 
+-	public interface SurfaceTextureListener {}
++	public TextureView(Context context, AttributeSet attributeSet, int defStyleAttr) {
++		super(context, attributeSet, defStyleAttr);
++	}
++
++	public TextureView(Context context, AttributeSet attributeSet, int defStyleAttr, int defStyleRes) {
++		super(context, attributeSet, defStyleAttr, defStyleRes);
++	}
++
++	@Override
++	protected native long native_constructor(Context context, AttributeSet attrs);
++
++	public interface SurfaceTextureListener {
++		void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height);
++
++		void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height);
++
++		boolean onSurfaceTextureDestroyed(SurfaceTexture surface);
++
++		void onSurfaceTextureUpdated(SurfaceTexture surface);
++	}
++
++	/* called by android_view_TextureView.c on the main thread when the widget is realized or resized */
++	private void nativeSurfaceChanged(int width, int height) {
++		if (width <= 0 || height <= 0)
++			return;
++		if (surfaceTexture == null) {
++			surfaceTexture = new SurfaceTexture(false);
++			surfaceTexture.widget = widget;
++		}
++		if (!available) {
++			available = true;
++			surfaceWidth = width;
++			surfaceHeight = height;
++			if (surfaceTextureListener != null)
++				surfaceTextureListener.onSurfaceTextureAvailable(surfaceTexture, width, height);
++		} else if (width != surfaceWidth || height != surfaceHeight) {
++			surfaceWidth = width;
++			surfaceHeight = height;
++			if (surfaceTextureListener != null)
++				surfaceTextureListener.onSurfaceTextureSizeChanged(surfaceTexture, width, height);
++		}
++	}
+ 
+ 	public void setSurfaceTextureListener(SurfaceTextureListener surfaceTextureListener) {
+ 		this.surfaceTextureListener = surfaceTextureListener;
+ 	}
+ 
+-	public void setOpaque(boolean opaque) {}
+-
+ 	public SurfaceTextureListener getSurfaceTextureListener() {
+ 		return surfaceTextureListener;
+ 	}
+ 
+ 	public boolean isAvailable() {
+-		return false;
++		return available;
++	}
++
++	public SurfaceTexture getSurfaceTexture() {
++		return surfaceTexture;
++	}
++
++	/* the app hands over a SurfaceTexture (e.g. kept from an earlier TextureView): it now shows in this widget */
++	public void setSurfaceTexture(SurfaceTexture surfaceTexture) {
++		if (surfaceTexture == null)
++			throw new NullPointerException("surfaceTexture must not be null");
++		surfaceTexture.widget = widget;
++		this.surfaceTexture = surfaceTexture;
++	}
++
++	public void setOpaque(boolean opaque) {
++		this.opaque = opaque;
++	}
++
++	public boolean isOpaque() {
++		return opaque;
++	}
++
++	/* the frames are not read back: a blank bitmap of the view's size (Android: null while not available) */
++	public Bitmap getBitmap() {
++		return getBitmap(getWidth(), getHeight());
++	}
++
++	public Bitmap getBitmap(int width, int height) {
++		if (!available || width <= 0 || height <= 0)
++			return null;
++		return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
++	}
++
++	public Bitmap getBitmap(Bitmap bitmap) {
++		return available ? bitmap : null;
+ 	}
+ }
+-- 
+2.50.1
+

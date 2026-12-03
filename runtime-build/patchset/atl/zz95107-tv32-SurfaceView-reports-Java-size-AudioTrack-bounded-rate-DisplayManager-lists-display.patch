@@ -1,0 +1,137 @@
+From 71b80ed294cdad68d006201ad35de3adf7b7977d Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 01:25:41 +0530
+Subject: [PATCH] SurfaceView reports its Java-measured size to GTK, AudioTrack answers bad rates with a real buffer, DisplayManager lists the display
+
+---
+ .../audio/android_media_AudioTrack.c          | 27 ++++++++----
+ .../widgets/android_view_SurfaceView.c        | 43 +++++++++++++++++++
+ src/api-impl/android/app/Dialog.java          |  7 +++
+ .../hardware/display/DisplayManager.java      |  5 ++-
+ 4 files changed, 73 insertions(+), 9 deletions(-)
+
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+index cd809000..52880eea 100644
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -157,2 +157,9 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv
+ {
++	/* players ask for a track before the stream format is known
++	 * (rate -1); the jint would reach helper_hw_params_init as unsigned 4294967295, ALSA refuses
++	 * it, and the buffer-floor math below (rate * ATL_AUDIO_BUFFER_MS) overflows. Clamp to the
++	 * same safe default getMinBufferSize answers with, so the track opens and the player
++	 * re-creates it once the real rate is known. */
++	if (rate <= 0)
++		rate = 44100;
+ 
+@@ -256,8 +263,12 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_getMinBufferSize(JNIEnv *en
+ {
+-	/* AOSP returns ERROR_BAD_VALUE for an invalid sample rate. ATL passed the
+-	 * jint straight into helper_hw_params_init's unsigned rate (-1 -> 4294967295), ALSA refused it, and
+-	 * the uninitialised period size came back as garbage - the caller fed it to NewByteArray and ART
+-	 * aborted on a negative array length. Validate up front, and never return an uninitialised size. */
+-	if (sampleRateInHz <= 0)
+-		return -2; // ERROR_BAD_VALUE
++	/* pres-3 returned ERROR_BAD_VALUE (-2) for an invalid sample
++	 * rate, and a player that has not decoded its stream yet asks with rate -1 ("not known yet")
++	 * and retries every channel config in a hot loop on -2: pres-3 logged "getMinBufferSize returned
++	 * an invalid size" 1,123,784 times and flooded app.log to 240 MB in ~8 min. Answer with a real
++	 * buffer size computed at a safe default rate instead, so the caller proceeds to create the
++	 * track (native_constructor clamps the rate the same way) and re-creates it once the stream's
++	 * real rate is known. The jint must never reach helper_hw_params_init's unsigned rate (-1 ->
++	 * 4294967295, ALSA refuses it and the period size comes back uninitialised - pres-2's
++	 * NewByteArray(-4) ART abort). A genuine ALSA failure below still returns ERROR_BAD_VALUE. */
++	int rate = sampleRateInHz <= 0 ? 44100 : sampleRateInHz;
+ 	snd_pcm_t *pcm_handle;
+@@ -270,6 +281,6 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_getMinBufferSize(JNIEnv *en
+ 	if (!pcm_handle)
+-		return (sampleRateInHz / 10) * 2 * 2; // 100 ms of 16-bit stereo
++		return (rate / 10) * 2 * 2; // 100 ms of 16-bit stereo
+ 
+ 	snd_pcm_hw_params_alloca(&params);
+-	helper_hw_params_init(pcm_handle, params, sampleRateInHz, channelConfig, SND_PCM_FORMAT_S16_LE, &num_channels); // FIXME: a switch?
++	helper_hw_params_init(pcm_handle, params, rate, channelConfig, SND_PCM_FORMAT_S16_LE, &num_channels); // FIXME: a switch?
+ 
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index 96385c2f..51e6dbb7 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -90,2 +90,44 @@ static void surface_view_widget_dispose(GObject *object)
+ 
++/* a SurfaceView's dummy widget had no GTK measure function, so its natural
++ * size was always 0x0. Activities never notice (the toplevel window force-allocates the decor
++ * full-size and Java layout propagates it down), but a Dialog has no such driver: a separate
++ * dialog window sizes to its content's natural size (0 -> a 0x0 window that never maps/realizes)
++ * and the inline overlay card gets height = natural 0 from its box, so the dummy never gets a
++ * non-zero size_allocate, its resize signal never fires with a valid size, and surfaceChanged
++ * (hence the video client's surface attach) never happens - even though Dialog.show() already
++ * measures/lays out the Java tree at the display size (vlc-pres-3 P2-B): GTK's own layout pass
++ * re-measures natural 0 and re-allocates the subtree to 0 on the next frame. Report the size
++ * Java already measured for this view (the same source of truth AndroidLayout uses), so GTK's
++ * own pass allocates the real size in every container. Minimum stays 0 (still shrinkable);
++ * unmeasured views report 0, exactly as before. */
++static void surface_view_widget_measure(GtkWidget *widget, GtkOrientation orientation, int for_size,
++                                        int *minimum, int *natural,
++                                        int *minimum_baseline, int *natural_baseline)
++{
++	(void)for_size;
++	*minimum = 0;
++	*natural = 0;
++	*minimum_baseline = -1;
++	*natural_baseline = -1;
++	/* dummy -> GtkGraphicsOffload -> WrapperWidget (holds the Java SurfaceView as jobj) */
++	GtkWidget *offload = gtk_widget_get_parent(widget);
++	GtkWidget *wrapper = offload ? gtk_widget_get_parent(offload) : NULL;
++	if (!wrapper || !WRAPPER_IS_WIDGET(wrapper))
++		return;
++	jobject jobj = WRAPPER_WIDGET(wrapper)->jobj;
++	if (!jobj)
++		return;
++	JNIEnv *env = get_jni_env();
++	if (!env)
++		return;
++	jint size = (*env)->CallIntMethod(env, jobj,
++	                                  orientation == GTK_ORIENTATION_HORIZONTAL
++	                                      ? handle_cache.view.getMeasuredWidth
++	                                      : handle_cache.view.getMeasuredHeight);
++	if ((*env)->ExceptionCheck(env))
++		(*env)->ExceptionClear(env);
++	else if (size > 0)
++		*natural = size;
++}
++
+ static void surface_view_widget_class_init(SurfaceViewWidgetClass *class)
+@@ -95,2 +137,3 @@ static void surface_view_widget_class_init(SurfaceViewWidgetClass *class)
+ 	// resize signal copied from GtkDrawingArea
++	widget_class->measure = surface_view_widget_measure;
+ 	widget_class->size_allocate = surface_view_widget_size_allocate;
+diff --git a/src/api-impl/android/app/Dialog.java b/src/api-impl/android/app/Dialog.java
+index 19cd1e91..c7c1306f 100644
+--- a/src/api-impl/android/app/Dialog.java
++++ b/src/api-impl/android/app/Dialog.java
+@@ -202,2 +202,9 @@ public class Dialog implements Window.Callback, DialogInterface {
+ 					decorView.layout(0, 0, w, h);
++					/* the resize queued by internalSetDefaultMeasureSpec above was
++					 * queued while the decor still lived in the unmapped dialog window; re-queue it now
++					 * that the decor is inside the shown window/card, so GTK's next frame re-measures
++					 * (the SurfaceView now reports its Java-measured size, see
++					 * surface_view_widget_measure) and re-allocates the subtree at the display size
++					 * instead of leaving P2-B's direct allocate as the last word. */
++					decorView.requestLayout();
+ 				}
+diff --git a/src/api-impl/android/hardware/display/DisplayManager.java b/src/api-impl/android/hardware/display/DisplayManager.java
+index 2df396a5..7e04a637 100644
+--- a/src/api-impl/android/hardware/display/DisplayManager.java
++++ b/src/api-impl/android/hardware/display/DisplayManager.java
+@@ -17,4 +17,7 @@ public final class DisplayManager {
+ 
++	/* AOSP always reports at least the default display. Returning none gated
++	 * every DisplayManager-path app (CastLab, Emby, Snes9x, ...) off its Presentation before patch 1
++	 * could matter, while MediaRouter already returns a non-null Display for the same screen. */
+ 	public Display[] getDisplays() {
+-		return new Display[0];
++		return new Display[] { new Display() };
+ 	}
+-- 
+2.43.0
+

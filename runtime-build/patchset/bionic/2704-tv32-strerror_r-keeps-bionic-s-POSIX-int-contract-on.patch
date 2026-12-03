@@ -1,0 +1,52 @@
+From 3e7d3f432055dfc76aacdc144f6cfa9677b17258 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 17:25:14 +0000
+Subject: [PATCH] strerror_r keeps bionic's POSIX int contract on glibc (__xpg_strerror_r)
+
+Error (w07 diagnostic twin run 41223657336 on atl32-w2-07-diag-41223091108; 660 RustDesk):
+"thread '<unnamed>' panicked at library/std/src/sys/unix/os.rs:140:13: strerror_r failure", then
+abort() from librustdesk.so+0x1998ae7 on thread frb_workerpool (SIGABRT). In the 625-app run the same app
+died earlier with SIGSEGV on its Flutter 1.ui thread.
+Cause: Android code calls bionic's POSIX strerror_r (returns int 0, or -1 with errno ERANGE). The name had no
+bionic_ wrapper, so the linker bound it to glibc's GNU strerror_r, which returns a char *; on 32-bit ARM that
+pointer is above 2 GB and reads as negative, and Rust's std treats a negative result as failure and panics.
+Fix: bionic_strerror_r calls glibc's __xpg_strerror_r and returns 0, or -1 with errno ERANGE (bionic's
+convention; unknown error numbers return 0 with "Unknown error N", as bionic does).
+File: libc/libc-misc.c. Apps: 660 RustDesk; any 32-bit Rust NDK library that formats an io::Error.
+---
+ libc/libc-misc.c | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/libc/libc-misc.c b/libc/libc-misc.c
+index a85882f..ae08dbe 100644
+--- a/libc/libc-misc.c
++++ b/libc/libc-misc.c
+@@ -179,3 +179,25 @@ int bionic___system_property_foreach(void (*propfn)(const struct prop_info *pi,
+ {
+ 	return 0;
+ }
++
++#ifdef __GLIBC__
++/* bionic's strerror_r is the POSIX one (int: 0, or -1 with errno ERANGE), but the name
++ * resolved to glibc's GNU strerror_r, which returns a char *. On 32-bit ARM that pointer is often above 2 GB, so
++ * it reads as negative: Rust's std (std::sys::unix::os::error_string) panicked "strerror_r failure" and aborted
++ * the app when it formatted any io::Error (RustDesk, librustdesk.so on its frb_workerpool thread).
++ * Map it to glibc's POSIX __xpg_strerror_r with bionic's return convention. */
++extern int __xpg_strerror_r(int error_number, char *buf, size_t buf_len);
++
++int bionic_strerror_r(int error_number, char *buf, size_t buf_len)
++{
++	int saved_errno = errno;
++	int ret = __xpg_strerror_r(error_number, buf, buf_len);
++	if (ret == ERANGE || (ret == -1 && errno == ERANGE)) {
++		errno = ERANGE;
++		return -1;
++	}
++	/* unknown error numbers: glibc wrote "Unknown error N" and returned EINVAL; bionic returns 0 for those */
++	errno = saved_errno;
++	return 0;
++}
++#endif
+-- 
+2.50.1
+

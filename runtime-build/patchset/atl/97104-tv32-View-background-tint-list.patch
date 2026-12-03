@@ -1,0 +1,118 @@
+From 86e28d574546f3fd2c3ed5679d736e6db97b7dcd Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 21:07:07 +0530
+Subject: [PATCH] View.setBackgroundTintList/Mode reach the background drawable; LayerDrawable passes tints to its layers
+
+setBackgroundTintList/setBackgroundTintMode were no-ops and the getters returned null, so tints set by
+apps, AppCompat (ViewCompat.setBackgroundTintList) or Material never reached the background; with 97103
+the XML tint of a shape now shows instead (454 AnkiDroid FAB white). Store them, apply them to the
+(mutated) background as AOSP applyBackgroundTint does, re-apply on setBackground, and let LayerDrawable
+(RippleDrawable) forward setTintList/setTintMode to its layers.
+---
+ .../graphics/drawable/LayerDrawable.java      | 21 +++++++++++
+ src/api-impl/android/view/View.java           | 35 ++++++++++++++++---
+ 2 files changed, 52 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl/android/graphics/drawable/LayerDrawable.java b/src/api-impl/android/graphics/drawable/LayerDrawable.java
+index b6f2270a..97f394ac 100644
+--- a/src/api-impl/android/graphics/drawable/LayerDrawable.java
++++ b/src/api-impl/android/graphics/drawable/LayerDrawable.java
+@@ -485,6 +485,27 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 		}
+ 	}*/
+ 
++	/* AOSP LayerDrawable (and so RippleDrawable) passes tints to its layers */
++	@Override
++	public void setTintList(android.content.res.ColorStateList tint) {
++		final ChildDrawable[] array = mLayerState.mChildren;
++		final int N = mLayerState.mNum;
++		for (int i = 0; i < N; i++) {
++			if (array[i].mDrawable != null)
++				array[i].mDrawable.setTintList(tint);
++		}
++	}
++
++	@Override
++	public void setTintMode(android.graphics.PorterDuff.Mode tintMode) {
++		final ChildDrawable[] array = mLayerState.mChildren;
++		final int N = mLayerState.mNum;
++		for (int i = 0; i < N; i++) {
++			if (array[i].mDrawable != null)
++				array[i].mDrawable.setTintMode(tintMode);
++		}
++	}
++
+ 	/*@Override
+ 	public void setColorFilter(ColorFilter cf) {
+ 		final ChildDrawable[] array = mLayerState.mChildren;
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 337fd8f1..fe1d017e 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1824,6 +1824,7 @@ public class View implements Drawable.Callback {
+ 			if (backgroundTint != 0)
+ 				backgroundDrawable.setTint(backgroundTint);
+ 		}
++		atlApplyBackgroundTint();
+ 		native_setBackgroundDrawable(widget, backgroundDrawable != null ? backgroundDrawable.paintable : 0);
+ 	}
+ 
+@@ -2422,7 +2423,30 @@ public class View implements Drawable.Callback {
+ 
+ 	protected void onSizeChanged(int w, int h, int oldw, int oldh) {}
+ 
+-	public void setBackgroundTintList(ColorStateList tint) {}
++	/* setBackgroundTintList/Mode were no-ops, so app/AppCompat/Material background tints
++	 * (ViewCompat.setBackgroundTintList, android:backgroundTint as a ColorStateList) never reached the background
++	 * drawable (454 AnkiDroid FAB). Applied as AOSP View.applyBackgroundTint does. */
++	private ColorStateList atlBackgroundTintList;
++	private PorterDuff.Mode atlBackgroundTintMode;
++
++	public void setBackgroundTintList(ColorStateList tint) {
++		atlBackgroundTintList = tint;
++		atlApplyBackgroundTint();
++	}
++
++	private void atlApplyBackgroundTint() {
++		Drawable d = background;
++		if (d == null || d instanceof ColorDrawable || (atlBackgroundTintList == null && atlBackgroundTintMode == null))
++			return;
++		d = d.mutate();
++		if (atlBackgroundTintList != null)
++			d.setTintList(atlBackgroundTintList);
++		if (atlBackgroundTintMode != null)
++			d.setTintMode(atlBackgroundTintMode);
++		if (d.isStateful())
++			d.setState(getDrawableState());
++		invalidate();
++	}
+ 
+ 	protected int computeHorizontalScrollRange() {
+ 		return getWidth();
+@@ -2554,9 +2578,9 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setLayoutDirection(int layoutDirection) {}
+ 
+-	public ColorStateList getBackgroundTintList() { return null; }
++	public ColorStateList getBackgroundTintList() { return atlBackgroundTintList; }
+ 
+-	public PorterDuff.Mode getBackgroundTintMode() { return null; }
++	public PorterDuff.Mode getBackgroundTintMode() { return atlBackgroundTintMode; }
+ 
+ 	public String getTransitionName() { return transitionName; }
+ 
+@@ -2815,7 +2839,10 @@ public class View implements Drawable.Callback {
+ 
+ 	public boolean isDuplicateParentStateEnabled() { return false; }
+ 
+-	public void setBackgroundTintMode(PorterDuff.Mode tintMode) {}
++	public void setBackgroundTintMode(PorterDuff.Mode tintMode) {
++		atlBackgroundTintMode = tintMode;
++		atlApplyBackgroundTint();
++	}
+ 
+ 	public void setNextFocusLeftId(int id) {}
+ 
+-- 
+2.43.0
+

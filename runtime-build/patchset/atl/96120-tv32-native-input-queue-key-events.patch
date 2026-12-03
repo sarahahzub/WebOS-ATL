@@ -1,0 +1,231 @@
+From 1aa363fc7e7e7188fdc6d5231fa8b2df31c7bbd9 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 09:25:33 +0530
+Subject: [PATCH] feed D-pad/keyboard keys into the native input queue (RetroArch, from 99861)
+
+The NDK input queue carried only touch/mouse events: its legacy event
+controller ignored key events and AKeyEvent_getKeyCode was a stub
+returning 0, so NativeActivity games never saw a key -- RetroArchs
+menu rendered but no D-pad key ever reached the native input driver
+(window+dpad -> false, dpad=null, no focusable views to consume it).
+
+Extend struct AInputEvent with a type and an Android keycode (internal
+to libandroid: writer and reader are both here), write key press/release
+events into the queue pipe without claiming them (the Java D-pad path
+still sees the key), and make the getters report the stored type,
+source (DPAD for keys), keycode and action. Key mapping mirrors the
+Java-side atl_map_key_code: evdev codes first (Wayland keycode is evdev
++ 8), then GDK keyvals.
+---
+ src/libandroid/input.c | 141 +++++++++++++++++++++++++++++++++++------
+ 1 file changed, 122 insertions(+), 19 deletions(-)
+
+diff --git a/src/libandroid/input.c b/src/libandroid/input.c
+index e6f8af1..f467565 100644
+--- a/src/libandroid/input.c
++++ b/src/libandroid/input.c
+@@ -68,10 +68,18 @@ enum {
+ 
+ // TODO: since we have to shove this struct through pipes, we might want to use different structs
+ // for each event and have an event type field consistent between them so we know what to cast to
++/* the native input queue used to carry only touch /
++ * mouse events (x, y, action). Key events need a type and an Android
++ * keycode, so NativeActivity/SDL/Unity games can read D-pad keys from the
++ * NDK input queue (RetroArch, 807 Racer). The struct is internal to
++ * libandroid (writer and reader are both here; apps see it only through
++ * the AInputEvent_get and AKeyEvent_get getters), so extending it is safe. */
+ struct AInputEvent {
++	int32_t type; /* AINPUT_EVENT_TYPE_KEY (1) or AINPUT_EVENT_TYPE_MOTION (2) */
++	int32_t action; /* key: AKEY_EVENT_ACTION_DOWN (0) / UP (1); motion: AMOTION_EVENT_ACTION_* */
++	int32_t key_code; /* Android keycode for key events, 0 for motion */
+ 	double x;
+ 	double y;
+-	int32_t action;
+ };
+ 
+ typedef void AInputQueue;
+@@ -91,11 +99,11 @@ size_t AMotionEvent_getPointerCount(const struct AInputEvent *motion_event)
+ 
+ int32_t AInputEvent_getType(const struct AInputEvent *event)
+ {
+-	if (event) {
+-		return AINPUT_EVENT_TYPE_MOTION; // FIXME
+-	} else {
++	if (!event)
+ 		return -1;
+-	}
++	if (event->type == AINPUT_EVENT_TYPE_KEY || event->type == AINPUT_EVENT_TYPE_MOTION)
++		return event->type;
++	return AINPUT_EVENT_TYPE_MOTION;
+ }
+ 
+ /* Kodi resolves it when the first key arrives; ATL has one input device */
+@@ -106,11 +114,11 @@ int32_t AInputEvent_getDeviceId(const struct AInputEvent *event)
+ 
+ int32_t AInputEvent_getSource(const struct AInputEvent *event)
+ {
+-	if (event) {
+-		return AINPUT_SOURCE_TOUCHSCREEN; // FIXME
+-	} else {
++	if (!event)
+ 		return -1;
+-	}
++	if (event->type == AINPUT_EVENT_TYPE_KEY)
++		return AINPUT_SOURCE_DPAD;
++	return AINPUT_SOURCE_TOUCHSCREEN;
+ }
+ 
+ int32_t AMotionEvent_getAction(const struct AInputEvent *motion_event)
+@@ -172,6 +180,8 @@ struct AInputEvent fixme_ugly_current_event;
+ 
+ static inline void make_touch_event(GdkEvent *event, GtkEventControllerLegacy *event_controller, struct AInputEvent *ainput_event)
+ {
++	ainput_event->type = AINPUT_EVENT_TYPE_MOTION;
++	ainput_event->key_code = 0;
+ 	GtkWidget *window = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(event_controller));
+ 	GtkWidget *child;
+ 
+@@ -210,6 +220,84 @@ static inline void make_touch_event(GdkEvent *event, GtkEventControllerLegacy *e
+ 	}
+ }
+ 
++/* GDK keyval / evdev keycode -> Android keycode for
++ * the native input queue. Mirrors the Java-side atl_map_key_code
++ * (WrapperWidget.c): the Wayland keycode is evdev + 8, so the evdev table
++ * is checked first (the twin and the LG remote deliver D-pad keys as evdev
++ * codes whose GDK keyvals are not the usual X11 ones), then the keyval table. */
++static int32_t atl_input_map_key(guint keyval, guint keycode)
++{
++	if (keycode >= 8) {
++		switch (keycode - 8) {
++		case 158: /* KEY_BACK */
++		case 412: /* KEY_PREVIOUS: webOS remote Back */
++			return 4; /* KEYCODE_BACK */
++		case 103: return 19; /* KEY_UP -> DPAD_UP */
++		case 108: return 20; /* KEY_DOWN -> DPAD_DOWN */
++		case 105: return 21; /* KEY_LEFT -> DPAD_LEFT */
++		case 106: return 22; /* KEY_RIGHT -> DPAD_RIGHT */
++		case 352: /* KEY_OK */
++		case 353: /* KEY_SELECT */
++			return 23; /* KEYCODE_DPAD_CENTER */
++		case 28: return 66; /* KEY_ENTER -> ENTER */
++		case 139: /* KEY_MENU */
++		case 127: /* KEY_COMPOSE */
++			return 82; /* KEYCODE_MENU */
++		case 164: return 85; /* KEY_PLAYPAUSE */
++		case 207: return 126; /* KEY_PLAY */
++		case 119: return 127; /* KEY_PAUSE */
++		case 128: /* KEY_STOP */
++		case 166: return 86; /* KEY_STOPCD -> MEDIA_STOP */
++		case 163: return 87; /* KEY_NEXTSONG */
++		case 165: return 88; /* KEY_PREVIOUSSONG */
++		case 168: return 89; /* KEY_REWIND */
++		case 208: return 90; /* KEY_FASTFORWARD */
++		case 115: return 24; /* KEY_VOLUMEUP */
++		case 114: return 25; /* KEY_VOLUMEDOWN */
++		case 113: return 164; /* KEY_MUTE */
++		case 398: return 183; /* KEY_RED */
++		case 399: return 184; /* KEY_GREEN */
++		case 400: return 185; /* KEY_YELLOW */
++		case 401: return 186; /* KEY_BLUE */
++		case 402: return 166; /* KEY_CHANNELUP */
++		case 403: return 167; /* KEY_CHANNELDOWN */
++		default: break;
++		}
++	}
++	if (keyval == GDK_KEY_Back)
++		return 4; /* KEYCODE_BACK */
++	if (keyval == GDK_KEY_Menu)
++		return 82; /* KEYCODE_MENU */
++	if (keyval >= GDK_KEY_0 && keyval <= GDK_KEY_9)
++		return keyval - GDK_KEY_0 + 7; /* KEYCODE_0 */
++	if (keyval >= GDK_KEY_a && keyval <= GDK_KEY_z)
++		return keyval - GDK_KEY_a + 29; /* KEYCODE_A */
++	if (keyval >= GDK_KEY_A && keyval <= GDK_KEY_Z)
++		return keyval - GDK_KEY_A + 29; /* KEYCODE_A */
++	if (keyval >= GDK_KEY_F1 && keyval <= GDK_KEY_F12)
++		return keyval - GDK_KEY_F1 + 131; /* KEYCODE_F1 */
++	if (keyval >= GDK_KEY_KP_0 && keyval <= GDK_KEY_KP_9)
++		return keyval - GDK_KEY_KP_0 + 144; /* KEYCODE_NUMPAD_0 */
++	switch (keyval) {
++	case GDK_KEY_Up: return 19; /* DPAD_UP */
++	case GDK_KEY_Down: return 20; /* DPAD_DOWN */
++	case GDK_KEY_Left: return 21; /* DPAD_LEFT */
++	case GDK_KEY_Right: return 22; /* DPAD_RIGHT */
++	case GDK_KEY_Return:
++	case GDK_KEY_KP_Enter: return 66; /* ENTER */
++	case GDK_KEY_Escape: return 111; /* ESCAPE */
++	case GDK_KEY_BackSpace: return 67; /* DEL */
++	case GDK_KEY_space: return 62; /* SPACE */
++	case GDK_KEY_Tab: return 61; /* TAB */
++	case GDK_KEY_Delete: return 112; /* FORWARD_DEL */
++	case GDK_KEY_Home: return 122; /* MOVE_HOME */
++	case GDK_KEY_End: return 123; /* MOVE_END */
++	case GDK_KEY_Page_Up: return 92; /* PAGE_UP */
++	case GDK_KEY_Page_Down: return 93; /* PAGE_DOWN */
++	default: return 0;
++	}
++}
++
+ static gboolean on_event(GtkEventControllerLegacy *self, GdkEvent *event, int input_queue_pipe_fd)
+ {
+ 	struct AInputEvent ainput_event;
+@@ -227,6 +315,26 @@ static gboolean on_event(GtkEventControllerLegacy *self, GdkEvent *event, int in
+ 			make_touch_event(event, self, &ainput_event);
+ 			write(input_queue_pipe_fd, &ainput_event, sizeof(struct AInputEvent));
+ 			break;
++		// D-pad / keyboard keys into the native input
++		// queue. The queue previously carried only touch/mouse events, so
++		// NativeActivity games never saw a key (RetroArch, 807 Racer).
++		// Return FALSE: the key must still reach the Java D-pad path.
++		case GDK_KEY_PRESS:
++		case GDK_KEY_RELEASE: {
++			guint keyval = gdk_key_event_get_keyval(event);
++			guint keycode = 0;
++			keycode = gdk_key_event_get_keycode(event);
++			int32_t code = atl_input_map_key(keyval, keycode);
++			if (code) {
++				ainput_event.type = AINPUT_EVENT_TYPE_KEY;
++				ainput_event.action = (gdk_event_get_event_type(event) == GDK_KEY_PRESS) ? 0 : 1;
++				ainput_event.key_code = code;
++				ainput_event.x = 0;
++				ainput_event.y = 0;
++				write(input_queue_pipe_fd, &ainput_event, sizeof(struct AInputEvent));
++			}
++			return false;
++		}
+ 		default:
+ 			return false;
+ 			break;
+@@ -293,15 +401,10 @@ void AInputQueue_finishEvent(AInputQueue *queue, struct AInputEvent *event, int
+ 
+ int32_t AKeyEvent_getKeyCode(struct AInputEvent *event)
+ {
+-	/*
+-	 * TODO: Minecraft PE misuses this function on an event
+-	 * that is not an AINPUT_EVENT_TYPE_KEY, which would lead to
+-	 * undefined behaviour, so we would need to check if the event
+-	 * is of type AINPUT_EVENT_TYPE_KEY before casting it to anything
+-	 * to not break Minecraft PE when we actually implement this function.
+-	*/
+-
+-	printf("HACK: getKeyCode stubbed, returning 0!");
++	/* Only key events carry a keycode: Minecraft PE calls this on
++	 * non-key events, which must keep returning 0 (see the old TODO). */
++	if (event && event->type == AINPUT_EVENT_TYPE_KEY)
++		return event->key_code;
+ 	return 0;
+ }
+ 
+@@ -319,7 +422,7 @@ static int64_t atl_input_now_ns(void)
+ 	return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+ }
+ 
+-int32_t AKeyEvent_getAction(const struct AInputEvent *key_event) { return 0; /* AKEY_EVENT_ACTION_DOWN */ }
++int32_t AKeyEvent_getAction(const struct AInputEvent *key_event) { return key_event ? key_event->action : -1; }
+ int32_t AKeyEvent_getFlags(const struct AInputEvent *key_event) { return 0; }
+ int32_t AKeyEvent_getScanCode(const struct AInputEvent *key_event) { return 0; }
+ int32_t AKeyEvent_getMetaState(const struct AInputEvent *key_event) { return 0; }
+-- 
+2.43.0
+

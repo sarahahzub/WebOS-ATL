@@ -1,0 +1,54 @@
+From a16a12b48cee39589578f93c3c0936e30cc58c15 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:00:49 +0530
+Subject: [PATCH 1/2] /proc/self/cmdline reads the package name before the Application is created
+
+set_cmdline() ran after Context.createApplication(), but createApplication already runs the app's
+Application.attachBaseContext. Apps that check their process name there read the loader's command line
+(ld-linux.so.3 --library-path ...), took themselves for a secondary process and skipped their setup. Instagram
+(com.instagram.airwave): AirwaveApplication skipped its init, its first Activity threw
+"IllegalStateException: AppContext.set has not been invoked" and the runtime aborted (SIGSEGV, rc 139) on the TV.
+
+The package name comes from the parsed manifest (ATLLoadedApp.getPrimaryApplication().pkg.packageName) before
+createApplication; the later call writes the same name again.
+---
+ src/main-executable/main.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 3332adf6..b18aef50 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -653,6 +653,29 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		extract_from_apk("lib/armeabi/", "lib/");
+ 	}
+ 
++	/* /proc/self/cmdline reads the package name from here on, before the Application is created: apps check
++	 * their process name in Application.attachBaseContext, which runs inside createApplication. Instagram
++	 * (com.instagram.airwave) read the loader's command line there, decided it was not its main process, skipped
++	 * all of its setup and crashed in its first Activity ("AppContext.set has not been invoked"). The package is
++	 * the parsed manifest's (ATLLoadedApp.getPrimaryApplication().pkg.packageName); set_cmdline below runs again
++	 * with the same name. */
++	{
++		jclass la = (*env)->FindClass(env, "android/atl/ATLLoadedApp");
++		jmethodID gp = la ? (*env)->GetStaticMethodID(env, la, "getPrimaryApplication", "()Landroid/atl/ATLLoadedApp;") : NULL;
++		jobject primary = gp ? (*env)->CallStaticObjectMethod(env, la, gp) : NULL;
++		jfieldID pf = primary ? (*env)->GetFieldID(env, la, "pkg", "Landroid/content/pm/PackageParser$Package;") : NULL;
++		jobject pkg = pf ? (*env)->GetObjectField(env, primary, pf) : NULL;
++		jclass pc = pkg ? (*env)->GetObjectClass(env, pkg) : NULL;
++		jfieldID nf = pc ? (*env)->GetFieldID(env, pc, "packageName", "Ljava/lang/String;") : NULL;
++		jstring early_pkg = nf ? (*env)->GetObjectField(env, pkg, nf) : NULL;
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionDescribe(env);
++			(*env)->ExceptionClear(env);
++		} else if (early_pkg) {
++			set_cmdline(_CSTRING(early_pkg));
++		}
++	}
++
+ 	// construct Application
+ 	application_object = (*env)->CallStaticObjectMethod(env, handle_cache.context.class,
+ 	                                                    _STATIC_METHOD(handle_cache.context.class, "createApplication", "(J)Landroid/app/Application;"), _INTPTR(window));
+-- 
+2.43.0
+

@@ -1,0 +1,121 @@
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index 46214254..28d4debb 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -8,6 +8,42 @@
+ 
+ extern GtkWidget *window;
+ 
++/* Android text offsets count UTF-16 units, PangoLayout indices are UTF-8 bytes. The natives below
++ * passed one as the other, so for any non-ASCII text (Arabic, Urdu, Hindi, CJK, accents, emoji) cursor/placeholder
++ * positions, line-for-offset, line start/end and the per-line draw of Compose text were wrong (Compose inline
++ * content drawn over the words, wrapped lines repeating the rest of the paragraph). */
++static int atl_utf16_len_of(const char *str, int nbytes)
++{
++	int n = 0;
++	const char *p = str, *end = str + nbytes;
++	while (p < end && *p) {
++		gunichar c = g_utf8_get_char(p);
++		n += c >= 0x10000 ? 2 : 1;
++		p = g_utf8_next_char(p);
++	}
++	return n;
++}
++
++static int atl_offset_to_index(PangoLayout *layout, int offset)
++{
++	const char *text = pango_layout_get_text(layout);
++	const char *p = text;
++	int n = 0;
++	if (offset <= 0)
++		return 0;
++	while (*p && n < offset) {
++		gunichar c = g_utf8_get_char(p);
++		n += c >= 0x10000 ? 2 : 1;
++		p = g_utf8_next_char(p);
++	}
++	return p - text;
++}
++
++static int atl_index_to_offset(PangoLayout *layout, int index)
++{
++	return atl_utf16_len_of(pango_layout_get_text(layout), index);
++}
++
+ JNIEXPORT jlong JNICALL Java_android_text_Layout_native_1constructor(JNIEnv *env, jobject object, jstring text, jlong paint, jint width)
+ {
+ 	struct AndroidPaint *android_paint = _PTR(paint);
+@@ -76,7 +112,7 @@ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1start(JNIEnv
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(pango_layout, line);
+ 	int byte_index = pango_layout_line_get_start_index(pango_line);
+-	return g_utf8_strlen(pango_layout_get_text(pango_layout), byte_index);
++	return atl_index_to_offset(pango_layout, byte_index);
+ }
+ 
+ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1end(JNIEnv *env, jobject object, jlong layout, jint line)
+@@ -84,7 +120,7 @@ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1end(JNIEnv *e
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(pango_layout, line);
+ 	int byte_index = pango_layout_line_get_start_index(pango_line) + pango_layout_line_get_length(pango_line);
+-	return g_utf8_strlen(pango_layout_get_text(pango_layout), byte_index);
++	return atl_index_to_offset(pango_layout, byte_index);
+ }
+ 
+ static void get_line_metrics(PangoLayout *pango_layout, jint line, int *baseline, PangoRectangle *logical_rect)
+@@ -204,8 +240,9 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw_1custom_1canvas(JNI
+ 
+ 		jstring text_jstr = atl_jstring_from_utf8(env, text + pango_line->start_index);
+ 		jint end = (*env)->GetStringLength(env, text_jstr);
+-		if (pango_line->length < end)
+-			end = pango_line->length;
++		jint line_len = atl_utf16_len_of(text + pango_line->start_index, pango_line->length); /* bytes -> UTF-16 */
++		if (line_len < end)
++			end = line_len;
+ 		jfloat y = (float)pango_layout_iter_get_baseline(pango_iter) / PANGO_SCALE;
+ 		/* the line position in the layout (alignment, RTL): Compose draws all text through its own Canvas
+ 		 * wrapper, so centred text landed at x 0 */
+@@ -223,7 +260,7 @@ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1for_1offset(J
+ {
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	int line;
+-	pango_layout_index_to_line_x(pango_layout, offset, FALSE, &line, NULL);
++	pango_layout_index_to_line_x(pango_layout, atl_offset_to_index(pango_layout, offset), FALSE, &line, NULL);
+ 	return line;
+ }
+ 
+@@ -231,7 +268,7 @@ JNIEXPORT jfloat JNICALL Java_android_text_Layout_native_1get_1primary_1horizont
+ {
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	PangoRectangle cursor_rect;
+-	pango_layout_get_cursor_pos(pango_layout, offset, &cursor_rect, NULL);
++	pango_layout_get_cursor_pos(pango_layout, atl_offset_to_index(pango_layout, offset), &cursor_rect, NULL);
+ 	return (jfloat)cursor_rect.x / PANGO_SCALE;
+ }
+ 
+@@ -239,7 +276,7 @@ JNIEXPORT jfloat JNICALL Java_android_text_Layout_native_1get_1secondary_1horizo
+ {
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	PangoRectangle cursor_rect;
+-	pango_layout_get_cursor_pos(pango_layout, offset, NULL, &cursor_rect);
++	pango_layout_get_cursor_pos(pango_layout, atl_offset_to_index(pango_layout, offset), NULL, &cursor_rect);
+ 	return (jfloat)cursor_rect.x / PANGO_SCALE;
+ }
+ 
+@@ -247,9 +284,13 @@ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1offset_1for_1horizo
+ {
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(pango_layout, line);
+-	int index;
+-	pango_layout_line_x_to_index(pango_line, x * PANGO_SCALE, &index, NULL);
+-	return index;
++	int index, trailing;
++	pango_layout_line_x_to_index(pango_line, x * PANGO_SCALE, &index, &trailing);
++	/* the offset nearest to x: a click right of a character's middle is after it */
++	const char *text = pango_layout_get_text(pango_layout);
++	while (trailing-- > 0 && text[index])
++		index = g_utf8_next_char(text + index) - text;
++	return atl_index_to_offset(pango_layout, index);
+ }
+ 
+ JNIEXPORT jfloat JNICALL Java_android_text_Layout_native_1get_1desired_1width(JNIEnv *env, jclass class, jlong layout)

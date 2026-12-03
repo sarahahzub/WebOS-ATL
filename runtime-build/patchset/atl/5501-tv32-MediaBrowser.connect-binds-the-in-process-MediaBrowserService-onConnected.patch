@@ -1,0 +1,303 @@
+From 6288e759824ae0daac788e5dd274cd6763e04437 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 04:49:23 +0000
+Subject: [PATCH] api-impl: in-process MediaBrowser.connect binds the app's MediaBrowserService and reports onConnected
+
+android.media.browse.MediaBrowser was a StubGen class: connect() did nothing, so
+onConnected() never came. androidx MediaBrowserCompat users waited forever; Flutter
+audio_service awaits AudioService.init() (MediaBrowserCompat.connect -> onConnected)
+before runApp, so those apps showed a black window for the whole run.
+
+MediaBrowser now binds the service (ATL runs services in-process), calls its
+onGetRoot() and reports onConnected() with the root extras and the service's
+session token. MediaBrowserService.onBind returns an in-process binder for
+SERVICE_INTERFACE (was: UnsupportedOperationException), BrowserRoot is real,
+setSessionToken/getSessionToken keep the token.
+---
+ .../android/media/browse/MediaBrowser.java    | 175 ++++++++++++++++++
+ .../service/media/MediaBrowserService.java    |  66 ++++++-
+ src/api-impl/meson.build                      |   1 +
+ 3 files changed, 239 insertions(+), 3 deletions(-)
+ create mode 100644 src/api-impl/android/media/browse/MediaBrowser.java
+
+diff --git a/src/api-impl/android/media/browse/MediaBrowser.java b/src/api-impl/android/media/browse/MediaBrowser.java
+new file mode 100644
+index 0000000..46407ec
+--- /dev/null
++++ b/src/api-impl/android/media/browse/MediaBrowser.java
+@@ -0,0 +1,175 @@
++package android.media.browse;
++
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.ServiceConnection;
++import android.media.session.MediaSession;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.IBinder;
++import android.os.Looper;
++import android.os.Process;
++import android.service.media.MediaBrowserService;
++import android.util.Log;
++
++/* In-process MediaBrowser: connect() binds the app's own MediaBrowserService (ATL runs services in the app process),
++ * asks it for the root with onGetRoot() and reports onConnected() with the service's session token. Without it
++ * connect() was a StubGen no-op, onConnected() never came and androidx MediaBrowserCompat users (Flutter
++ * audio_service: AudioService.init() awaits it before runApp) showed a black window forever. */
++public final class MediaBrowser {
++	private static final String TAG = "MediaBrowser";
++
++	private static final int CONNECT_STATE_DISCONNECTED = 0;
++	private static final int CONNECT_STATE_CONNECTING = 1;
++	private static final int CONNECT_STATE_CONNECTED = 2;
++
++	private final Context mContext;
++	private final ComponentName mServiceComponent;
++	private final ConnectionCallback mCallback;
++	private final Bundle mRootHints;
++	private final Handler mHandler = new Handler(Looper.getMainLooper());
++	private int mState = CONNECT_STATE_DISCONNECTED;
++	private ServiceConnection mServiceConnection;
++	private String mRootId;
++	private Bundle mExtras;
++	private MediaSession.Token mSessionToken;
++
++	public static class ConnectionCallback {
++		public ConnectionCallback() {}
++
++		public void onConnected() {}
++
++		public void onConnectionSuspended() {}
++
++		public void onConnectionFailed() {}
++	}
++
++	public MediaBrowser(Context context, ComponentName serviceComponent, ConnectionCallback callback, Bundle rootHints) {
++		if (context == null)
++			throw new IllegalArgumentException("context must not be null");
++		if (serviceComponent == null)
++			throw new IllegalArgumentException("service component must not be null");
++		if (callback == null)
++			throw new IllegalArgumentException("connection callback must not be null");
++		mContext = context;
++		mServiceComponent = serviceComponent;
++		mCallback = callback;
++		mRootHints = rootHints == null ? null : new Bundle(rootHints);
++	}
++
++	public void connect() {
++		if (mState != CONNECT_STATE_DISCONNECTED)
++			throw new IllegalStateException("connect() called while not disconnected (state=" + mState + ")");
++		mState = CONNECT_STATE_CONNECTING;
++		final ServiceConnection conn = new ServiceConnection() {
++			@Override
++			public void onServiceConnected(ComponentName name, IBinder binder) {
++				if (mServiceConnection != this)
++					return;
++				onBound(binder);
++			}
++
++			/* not in ATL's ServiceConnection (StubGen adds it), so no @Override */
++			public void onServiceDisconnected(ComponentName name) {
++				if (mServiceConnection != this)
++					return;
++				mState = CONNECT_STATE_CONNECTING;
++				mCallback.onConnectionSuspended();
++			}
++		};
++		mServiceConnection = conn;
++		Intent intent = new Intent(MediaBrowserService.SERVICE_INTERFACE);
++		intent.setComponent(mServiceComponent);
++		boolean bound = false;
++		try {
++			bound = mContext.bindService(intent, conn, 1 /* Context.BIND_AUTO_CREATE */);
++		} catch (RuntimeException e) {
++			Log.e(TAG, "failed binding to service " + mServiceComponent, e);
++		}
++		if (!bound) {
++			Log.w(TAG, "could not bind " + mServiceComponent);
++			mHandler.post(new Runnable() {
++				@Override
++				public void run() {
++					if (mServiceConnection == conn)
++						fail();
++				}
++			});
++		}
++	}
++
++	private void onBound(IBinder binder) {
++		MediaBrowserService service = MediaBrowserService.fromBinder(binder);
++		if (service == null) {
++			Log.w(TAG, "service " + mServiceComponent + " is not a MediaBrowserService (binder " + binder + ")");
++			fail();
++			return;
++		}
++		MediaBrowserService.BrowserRoot root;
++		try {
++			root = service.onGetRoot(mContext.getPackageName(), Process.myUid(), mRootHints == null ? null : new Bundle(mRootHints));
++		} catch (RuntimeException e) {
++			Log.e(TAG, "onGetRoot of " + mServiceComponent + " failed", e);
++			root = null;
++		}
++		if (root == null) {
++			fail();
++			return;
++		}
++		mRootId = root.getRootId();
++		mExtras = root.getExtras();
++		mSessionToken = service.getSessionToken();
++		mState = CONNECT_STATE_CONNECTED;
++		Log.i(TAG, "connected to " + mServiceComponent + " root " + mRootId + " session token " + mSessionToken);
++		try {
++			mCallback.onConnected();
++		} catch (RuntimeException e) {
++			Log.e(TAG, "onConnected callback for " + mServiceComponent + " failed", e);
++		}
++	}
++
++	private void fail() {
++		mState = CONNECT_STATE_DISCONNECTED;
++		if (mServiceConnection != null)
++			mContext.unbindService(mServiceConnection);
++		mServiceConnection = null;
++		mCallback.onConnectionFailed();
++	}
++
++	public void disconnect() {
++		mState = CONNECT_STATE_DISCONNECTED;
++		if (mServiceConnection != null)
++			mContext.unbindService(mServiceConnection);
++		mServiceConnection = null;
++		mRootId = null;
++		mExtras = null;
++		mSessionToken = null;
++	}
++
++	public boolean isConnected() {
++		return mState == CONNECT_STATE_CONNECTED;
++	}
++
++	public ComponentName getServiceComponent() {
++		return mServiceComponent;
++	}
++
++	public String getRoot() {
++		if (!isConnected())
++			throw new IllegalStateException("getRoot() called while not connected");
++		return mRootId;
++	}
++
++	public Bundle getExtras() {
++		if (!isConnected())
++			throw new IllegalStateException("getExtras() called while not connected");
++		return mExtras;
++	}
++
++	public MediaSession.Token getSessionToken() {
++		if (!isConnected())
++			throw new IllegalStateException("getSessionToken() called while not connected");
++		return mSessionToken;
++	}
++}
+diff --git a/src/api-impl/android/service/media/MediaBrowserService.java b/src/api-impl/android/service/media/MediaBrowserService.java
+index e386513..448bc58 100644
+--- a/src/api-impl/android/service/media/MediaBrowserService.java
++++ b/src/api-impl/android/service/media/MediaBrowserService.java
+@@ -3,17 +3,77 @@ package android.service.media;
+ import android.app.Service;
+ import android.content.Intent;
+ import android.media.session.MediaSession;
++import android.os.Binder;
++import android.os.Bundle;
+ import android.os.IBinder;
+ 
+ public class MediaBrowserService extends Service {
+ 
++	public static final String SERVICE_INTERFACE = "android.media.browse.MediaBrowserService";
++
++	private MediaSession.Token mSession;
++	private final ServiceBinder mBinder = new ServiceBinder(this);
++
++	/* in-process binder: android.media.browse.MediaBrowser gets the service from it (ATL runs services in-process) */
++	private static final class ServiceBinder extends Binder {
++		final MediaBrowserService service;
++
++		ServiceBinder(MediaBrowserService service) {
++			super(SERVICE_INTERFACE);
++			this.service = service;
++		}
++	}
++
++	/* @hide for android.media.browse.MediaBrowser */
++	public static MediaBrowserService fromBinder(IBinder binder) {
++		return binder instanceof ServiceBinder ? ((ServiceBinder)binder).service : null;
++	}
++
++	public static final class BrowserRoot {
++		public static final String EXTRA_RECENT = "android.service.media.extra.RECENT";
++		public static final String EXTRA_OFFLINE = "android.service.media.extra.OFFLINE";
++		public static final String EXTRA_SUGGESTED = "android.service.media.extra.SUGGESTED";
++
++		private final String mRootId;
++		private final Bundle mExtras;
++
++		public BrowserRoot(String rootId, Bundle extras) {
++			if (rootId == null)
++				throw new IllegalArgumentException("The root id in BrowserRoot cannot be null. Use null for BrowserRoot instead.");
++			mRootId = rootId;
++			mExtras = extras;
++		}
++
++		public String getRootId() {
++			return mRootId;
++		}
++
++		public Bundle getExtras() {
++			return mExtras;
++		}
++	}
++
+ 	@Override
+ 	public IBinder onBind(Intent intent) {
+-		// TODO Auto-generated method stub
+-		throw new UnsupportedOperationException("Unimplemented method 'onBind'");
++		if (intent != null && SERVICE_INTERFACE.equals(intent.getAction()))
++			return mBinder;
++		return null;
+ 	}
+ 
+-	public void setSessionToken(MediaSession.Token token) {}
++	/* abstract in the SDK; every real subclass (androidx MediaBrowserServiceApi21) overrides it */
++	public BrowserRoot onGetRoot(String clientPackageName, int clientUid, Bundle rootHints) {
++		return null;
++	}
++
++	public void setSessionToken(MediaSession.Token token) {
++		if (token == null)
++			throw new IllegalArgumentException("Session token may not be null.");
++		mSession = token;
++	}
++
++	public MediaSession.Token getSessionToken() {
++		return mSession;
++	}
+ 
+ 	public void notifyChildrenChanged(String parentId) {}
+ }
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 9debb95..4dc74b2 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -379,6 +379,7 @@ srcs = [
+ 	'android/media/UnsupportedSchemeException.java',
+ 	'android/media/audiofx/AudioEffect.java',
+ 	'android/media/audiofx/Equalizer.java',
++	'android/media/browse/MediaBrowser.java',
+ 	'android/media/metrics/LogSessionId.java',
+ 	'android/media/metrics/MediaMetricsManager.java',
+ 	'android/media/metrics/PlaybackSession.java',
+-- 
+2.50.1
+

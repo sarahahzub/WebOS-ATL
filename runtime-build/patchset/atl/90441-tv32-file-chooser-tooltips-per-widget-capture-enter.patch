@@ -1,0 +1,100 @@
+From 09445e0e1815eb8197741af49986bf3fc01e3a62 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 03:20:45 +0530
+Subject: [PATCH] 90441 tooltip kill per-widget (gtk-enable-tooltips does not exist in GTK4) + CAPTURE Enter + default ACCEPT
+
+---
+ src/api-impl-jni/app/android_app_Activity.c | 32 +++++++++++++++++++++
+ src/main-executable/main.c                  | 16 ++++++-----
+ 2 files changed, 41 insertions(+), 7 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index aa817d5..12ef262 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -418,6 +418,10 @@ static void file_dialog_response(GtkDialog *dialog, gint response_id, gpointer d
+ 				file = gtk_file_chooser_get_current_folder(GTK_FILE_CHOOSER(d->chooser));
+ 			}
+ 		}
++		/* get_file() can return NULL for a folder picker
++		 * with no selection; fall back to the folder the user is in. */
++		if (!file && d->action == 2 /* SELECT_FOLDER */)
++			file = gtk_file_chooser_get_current_folder(GTK_FILE_CHOOSER(d->chooser));
+ 		if (file) {
+ 			char *uri = g_file_get_uri(file);
+ 
+@@ -464,6 +468,23 @@ static gboolean filechooser_dialog_key_pressed(GtkEventControllerKey *c, guint k
+ 	return TRUE;
+ }
+ 
++/* GTK 4 has no global tooltip switch, so kill
++ * tooltips widget-by-widget on the file-chooser dialog. Hovering a row
++ * for ~500 ms makes GTK create an xdg_popup tooltip; the Wayland proxy
++ * hides popups and never sends them a configure, so GTK blocks waiting
++ * for it and all input freezes. New rows are created when the folder
++ * changes, so re-walk on current-folder-changed too. */
++static void filechooser_disable_tooltips(GtkWidget *w)
++{
++	gtk_widget_set_has_tooltip(w, FALSE);
++	for (GtkWidget *c = gtk_widget_get_first_child(w); c; c = gtk_widget_get_next_sibling(c))
++		filechooser_disable_tooltips(c);
++}
++static void filechooser_folder_changed(GtkFileChooser *chooser, gpointer data)
++{
++	filechooser_disable_tooltips(GTK_WIDGET(data));
++}
++
+ JNIEXPORT void JNICALL Java_android_app_Activity_nativeFileChooser(JNIEnv *env, jobject this, jint action, jstring type_jstring, jstring filename_jstring, jint request_code)
+ {
+ 	const char *chooser_title = ((char *[]){"Open File", "Save File", "Select Folder"})[action];
+@@ -513,9 +534,20 @@ JNIEXPORT void JNICALL Java_android_app_Activity_nativeFileChooser(JNIEnv *env,
+ 	callback_data->chooser = chooser;
+ 	g_signal_connect(dialog, "response", G_CALLBACK(file_dialog_response), callback_data);
+ 	GtkEventController *key = gtk_event_controller_key_new();
++	/* CAPTURE phase -- the list widget consumes Return
++	 * in bubble phase (its file-activation is a no-op in GTK 4), so a
++	 * bubble-phase handler on the dialog never sees it. */
++	gtk_event_controller_set_propagation_phase(key, GTK_PHASE_CAPTURE);
+ 	g_signal_connect(key, "key-pressed", G_CALLBACK(filechooser_dialog_key_pressed), callback_data);
+ 	gtk_widget_add_controller(dialog, key);
++	g_signal_connect(chooser, "current-folder-changed", G_CALLBACK(filechooser_folder_changed), dialog);
+ 	gtk_window_present(GTK_WINDOW(dialog));
++	/* Enter must accept, not cancel -- make ACCEPT the
++	 * dialog default, and put keyboard focus on the chooser list (not on
++	 * a button) so the list, not Cancel, takes the keys. */
++	gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
++	gtk_widget_grab_focus(chooser);
++	filechooser_disable_tooltips(dialog);
+ 	atl_filechooser_dialog = dialog;
+ }
+ 
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index b661dc9..19b7f6f 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -594,13 +594,15 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	g_object_set_data(G_OBJECT(window), "atl-overlay", atl_overlay);
+ 	activity_install_key_controller(GTK_WINDOW(window));
+ 
+-	/* GTK tooltips wedge the main loop on this
+-	 * compositor. Hovering a widget for ~500 ms makes GTK create an
+-	 * xdg_popup tooltip; the Wayland proxy hides popups and never sends
+-	 * them a configure, and GTK then blocks waiting for it, freezing all
+-	 * input (pointer and keyboard) until the app is killed. Tooltips are
+-	 * useless on a TV remote UI anyway, so turn them off process-wide. */
+-	g_object_set(gtk_settings_get_default(), "gtk-enable-tooltips", FALSE, NULL);
++	/* NOTE the 90440 attempt to disable tooltips here
++	 * with "gtk-enable-tooltips" was dead code -- that GtkSettings
++	 * property was removed in GTK 3.10 and does not exist in GTK 4
++	 * (it logs a CRITICAL on every launch). Tooltips are instead killed
++	 * per-dialog in android_app_Activity.c (filechooser_disable_tooltips):
++	 * hovering a widget for ~500 ms makes GTK create an xdg_popup
++	 * tooltip; the Wayland proxy hides popups and never sends them a
++	 * configure, and GTK then blocks waiting for it, freezing all input
++	 * until the app is killed. */
+ 
+ 	const char *disable_decoration_env = getenv("ATL_DISABLE_WINDOW_DECORATIONS");
+ 	gboolean decorated;
+-- 
+2.43.0
+

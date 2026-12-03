@@ -1,0 +1,372 @@
+From 6d2fcc4c1fc90246ecdc35199e4b39982d26c8a6 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 01:34:58 +0530
+Subject: [PATCH 4/5] MediaSessionManager is real (listeners tracked, RemoteUserInfo is a value class)
+
+The media_session StubGen class did nothing: listener add/remove were no-ops, so apps waiting
+for a session callback waited forever, and RemoteUserInfo.getPackageName() returned null (541
+apps reference RemoteUserInfo). ATL publishes no sessions to the system (MediaSession is
+in-process only), so getActiveSessions()/getSession2Tokens() return empty lists and
+getMediaKeyEventSession() returns null, as AOSP does with no session; listeners are tracked and
+get the current (empty) list on registration, as AOSP does; isTrustedForMediaControl() is false.
+RemoteUserInfo stores the constructor args and returns them. Session2Token is new (minimal:
+component, this-process uid, session-service type) for the Session2 APIs.
+---
+ src/api-impl/android/media/Session2Token.java |  95 ++++++++
+ .../media/session/MediaSessionManager.java    | 228 +++++++++++++++++-
+ src/api-impl/meson.build                      |   1 +
+ 3 files changed, 323 insertions(+), 1 deletion(-)
+ create mode 100644 src/api-impl/android/media/Session2Token.java
+
+diff --git a/src/api-impl/android/media/Session2Token.java b/src/api-impl/android/media/Session2Token.java
+new file mode 100644
+index 00000000..d9cf8a4f
+--- /dev/null
++++ b/src/api-impl/android/media/Session2Token.java
+@@ -0,0 +1,95 @@
++package android.media;
++
++import android.content.ComponentName;
++import android.content.Context;
++import android.os.Bundle;
++import android.os.Parcel;
++import android.os.Parcelable;
++import android.os.Process;
++
++/* Wave 5 (w5-services): minimal Session2Token, the token type of MediaSessionManager's
++ * Session2 APIs (getSession2Tokens, addOnSession2TokensChangedListener). ATL has no MediaSession2
++ * service, so tokens are only ever constructed by apps themselves from a service component;
++ * the token records that component, this process's uid, and the session-service type. */
++public final class Session2Token implements Parcelable {
++
++	public static final int TYPE_SESSION = 0;
++	public static final int TYPE_SESSION_SERVICE = 1;
++
++	private final int mUid;
++	private final String mPackageName;
++	private final String mServiceName;
++	private final int mType;
++	private final Bundle mExtras;
++
++	public Session2Token(Context context, ComponentName serviceComponent) {
++		mUid = Process.myUid();
++		if (serviceComponent != null) {
++			mPackageName = serviceComponent.getPackageName();
++			mServiceName = serviceComponent.getClassName();
++		} else {
++			mPackageName = context != null ? context.getPackageName() : null;
++			mServiceName = null;
++		}
++		mType = TYPE_SESSION_SERVICE;
++		mExtras = new Bundle();
++	}
++
++	public int getUid() {
++		return mUid;
++	}
++
++	public String getPackageName() {
++		return mPackageName;
++	}
++
++	public String getServiceName() {
++		return mServiceName;
++	}
++
++	public int getType() {
++		return mType;
++	}
++
++	public Bundle getExtras() {
++		return mExtras;
++	}
++
++	public int describeContents() {
++		return 0;
++	}
++
++	public void writeToParcel(Parcel dest, int flags) {
++	}
++
++	@Override
++	public boolean equals(Object o) {
++		if (this == o)
++			return true;
++		if (!(o instanceof Session2Token))
++			return false;
++		Session2Token other = (Session2Token) o;
++		return mUid == other.mUid && mType == other.mType
++				&& eq(mPackageName, other.mPackageName)
++				&& eq(mServiceName, other.mServiceName);
++	}
++
++	@Override
++	public int hashCode() {
++		int result = mUid;
++		result = 31 * result + mType;
++		result = 31 * result + (mPackageName == null ? 0 : mPackageName.hashCode());
++		result = 31 * result + (mServiceName == null ? 0 : mServiceName.hashCode());
++		return result;
++	}
++
++	@Override
++	public String toString() {
++		return "Session2Token{package=" + mPackageName + ", service=" + mServiceName
++				+ ", type=" + mType + "}";
++	}
++
++	private static boolean eq(String a, String b) {
++		return a == null ? b == null : a.equals(b);
++	}
++}
+diff --git a/src/api-impl/android/media/session/MediaSessionManager.java b/src/api-impl/android/media/session/MediaSessionManager.java
+index 3eb0d4bc..06afd7fd 100644
+--- a/src/api-impl/android/media/session/MediaSessionManager.java
++++ b/src/api-impl/android/media/session/MediaSessionManager.java
+@@ -1,4 +1,230 @@
+ package android.media.session;
+ 
+-public class MediaSessionManager {
++import android.content.ComponentName;
++import android.media.Session2Token;
++import android.os.Handler;
++import android.os.Looper;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.Executor;
++
++/* Wave 5 (w5-services): real MediaSessionManager. The "media_session" system service was
++ * MISSING in the api census (265 apps reference it) and fell through to an empty StubGen class:
++ * getActiveSessions() returned an empty list (safe), but isTrustedForMediaControl() returned
++ * false (safe) while getMediaKeyEventSession() returned null (AOSP-legitimate when no session
++ * handles media keys) and RemoteUserInfo.getPackageName() returned null -- and the listener
++ * add/remove methods did nothing at all, so apps waiting for a session callback waited forever.
++ * ATL publishes no sessions to the system (MediaSession is in-process only), so the active
++ * session list is always empty; listeners are tracked and get the current (empty) list when
++ * they register, as AOSP does, and RemoteUserInfo is a real value class (541 apps reference it:
++ * getPid/getUid/getPackageName/<init>). */
++public final class MediaSessionManager {
++
++	public interface OnActiveSessionsChangedListener {
++		void onActiveSessionsChanged(List<MediaController> controllers);
++	}
++
++	public interface OnSession2TokensChangedListener {
++		void onSession2TokensChanged(List<Session2Token> tokens);
++	}
++
++	public interface OnMediaKeyEventSessionChangedListener {
++		void onMediaKeyEventSessionChanged(String packageName, MediaSession.Token token);
++	}
++
++	/* Real value class: StubGen's getPackageName() returned null and getPid()/getUid() 0. */
++	public static final class RemoteUserInfo {
++		private final String mPackageName;
++		private final int mPid;
++		private final int mUid;
++
++		public RemoteUserInfo(String packageName, int pid, int uid) {
++			mPackageName = packageName;
++			mPid = pid;
++			mUid = uid;
++		}
++
++		public String getPackageName() {
++			return mPackageName;
++		}
++
++		public int getPid() {
++			return mPid;
++		}
++
++		public int getUid() {
++			return mUid;
++		}
++
++		@Override
++		public boolean equals(Object o) {
++			if (this == o)
++				return true;
++			if (!(o instanceof RemoteUserInfo))
++				return false;
++			RemoteUserInfo other = (RemoteUserInfo) o;
++			return mPid == other.mPid && mUid == other.mUid
++					&& (mPackageName == null ? other.mPackageName == null
++							: mPackageName.equals(other.mPackageName));
++		}
++
++		@Override
++		public int hashCode() {
++			int result = mPid;
++			result = 31 * result + mUid;
++			result = 31 * result + (mPackageName == null ? 0 : mPackageName.hashCode());
++			return result;
++		}
++
++		@Override
++		public String toString() {
++			return "RemoteUserInfo[" + mPackageName + ", pid=" + mPid + ", uid=" + mUid + "]";
++		}
++	}
++
++	private static final class ListenerRecord {
++		final Object listener;
++		final Handler handler;
++		final Executor executor;
++
++		ListenerRecord(Object listener, Handler handler, Executor executor) {
++			this.listener = listener;
++			this.handler = handler;
++			this.executor = executor;
++		}
++
++		void post(final Runnable r) {
++			if (executor != null) {
++				executor.execute(r);
++				return;
++			}
++			if (handler != null) {
++				handler.post(r);
++				return;
++			}
++			Looper main = Looper.getMainLooper();
++			if (main != null)
++				new Handler(main).post(r);
++			else
++				r.run();
++		}
++	}
++
++	private final List<ListenerRecord> mActiveListeners = new ArrayList<ListenerRecord>();
++	private final List<ListenerRecord> mSession2Listeners = new ArrayList<ListenerRecord>();
++	private final List<ListenerRecord> mMediaKeyListeners = new ArrayList<ListenerRecord>();
++
++	public MediaSessionManager() {
++	}
++
++	public List<MediaController> getActiveSessions(ComponentName notificationListener) {
++		// ATL media sessions are in-process only; nothing is published to the system.
++		return new ArrayList<MediaController>();
++	}
++
++	public MediaSession.Token getMediaKeyEventSession() {
++		// No session handles media keys; AOSP returns null in this case too.
++		return null;
++	}
++
++	public String getMediaKeyEventSessionPackageName() {
++		return null;
++	}
++
++	public List<Session2Token> getSession2Tokens() {
++		return new ArrayList<Session2Token>();
++	}
++
++	public void notifySession2Created(Session2Token token) {
++	}
++
++	public void addOnActiveSessionsChangedListener(
++			final OnActiveSessionsChangedListener listener, ComponentName notificationListener) {
++		addOnActiveSessionsChangedListener(listener, notificationListener, null);
++	}
++
++	public void addOnActiveSessionsChangedListener(
++			final OnActiveSessionsChangedListener listener, ComponentName notificationListener,
++			Handler handler) {
++		if (listener == null)
++			return;
++		final ListenerRecord record = new ListenerRecord(listener, handler, null);
++		synchronized (mActiveListeners) {
++			mActiveListeners.add(record);
++		}
++		/* AOSP delivers the current sessions on registration; here that list is empty. */
++		record.post(new Runnable() {
++			public void run() {
++				listener.onActiveSessionsChanged(new ArrayList<MediaController>());
++			}
++		});
++	}
++
++	public void removeOnActiveSessionsChangedListener(
++			OnActiveSessionsChangedListener listener) {
++		if (listener == null)
++			return;
++		synchronized (mActiveListeners) {
++			for (int i = mActiveListeners.size() - 1; i >= 0; i--) {
++				if (mActiveListeners.get(i).listener == listener)
++					mActiveListeners.remove(i);
++			}
++		}
++	}
++
++	public void addOnSession2TokensChangedListener(OnSession2TokensChangedListener listener) {
++		addOnSession2TokensChangedListener(listener, null);
++	}
++
++	public void addOnSession2TokensChangedListener(final OnSession2TokensChangedListener listener,
++			Handler handler) {
++		if (listener == null)
++			return;
++		final ListenerRecord record = new ListenerRecord(listener, handler, null);
++		synchronized (mSession2Listeners) {
++			mSession2Listeners.add(record);
++		}
++		record.post(new Runnable() {
++			public void run() {
++				listener.onSession2TokensChanged(new ArrayList<Session2Token>());
++			}
++		});
++	}
++
++	public void removeOnSession2TokensChangedListener(OnSession2TokensChangedListener listener) {
++		if (listener == null)
++			return;
++		synchronized (mSession2Listeners) {
++			for (int i = mSession2Listeners.size() - 1; i >= 0; i--) {
++				if (mSession2Listeners.get(i).listener == listener)
++					mSession2Listeners.remove(i);
++			}
++		}
++	}
++
++	public boolean isTrustedForMediaControl(RemoteUserInfo userInfo) {
++		/* No notification-listener trust is granted on the TV. */
++		return false;
++	}
++
++	public void addOnMediaKeyEventSessionChangedListener(Executor executor,
++			OnMediaKeyEventSessionChangedListener listener) {
++		if (listener == null)
++			return;
++		synchronized (mMediaKeyListeners) {
++			mMediaKeyListeners.add(new ListenerRecord(listener, null, executor));
++		}
++	}
++
++	public void removeOnMediaKeyEventSessionChangedListener(
++			OnMediaKeyEventSessionChangedListener listener) {
++		if (listener == null)
++			return;
++		synchronized (mMediaKeyListeners) {
++			for (int i = mMediaKeyListeners.size() - 1; i >= 0; i--) {
++				if (mMediaKeyListeners.get(i).listener == listener)
++					mMediaKeyListeners.remove(i);
++			}
++		}
++	}
+ }
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index a6f42488..a15add90 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -390,6 +390,7 @@ srcs = [
+ 	'android/media/RemoteControlClient.java',
+ 	'android/media/Ringtone.java',
+ 	'android/media/RingtoneManager.java',
++	'android/media/Session2Token.java',
+ 	'android/media/SoundPool.java',
+ 	'android/media/ThumbnailUtils.java',
+ 	'android/media/ToneGenerator.java',
+-- 
+2.43.0
+

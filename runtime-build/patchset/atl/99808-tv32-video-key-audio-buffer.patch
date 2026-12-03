@@ -1,0 +1,90 @@
+From 863b3fc99904a4ab845e76f9f24f8902c4846837 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 7 Nov 2026 11:10:09 +0530
+Subject: [PATCH] hardware video SurfaceView painted as a magenta key; audio buffer at least 1 s
+
+GTK 4.18 has no GSK_PORTER_DUFF_CLEAR, so the hole-punched SurfaceView drew nothing and what the app drew
+below it stayed visible over the video (Skipii: the thumbnail mixed into the playing video). The SurfaceView
+is now opaque #ff00ff; xdgshim turns the key and overlays mixed with it into alpha. ATL_HWDEC_KEY=0: old way.
+
+AudioTrack: ALSA buffer at least ATL_AUDIO_BUFFER_MS (1000) so swap stalls of the writer thread do not
+underrun LG PulseAudio; playback starts after the app's own buffer size.
+---
+ .../audio/android_media_AudioTrack.c          | 19 ++++++++++++++++++-
+ .../widgets/android_view_SurfaceView.c        | 14 ++++++++++++++
+ 2 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+index 7bdf9afc..cd348f73 100644
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ #include <gtk/gtk.h>
+ 
+ #include <alsa/asoundlib.h>
+@@ -175,6 +176,19 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv
+ 
+ 	/*--↓*/
+ 	snd_pcm_uframes_t buffer_size_as_uframes_t = buffer_size / channels / 2; // 2 means PCM16
++	/* the app's buffer (ExoPlayer: 250 ms) is all the slack there is between the writer thread and LG's
++	 * PulseAudio; Android has AudioFlinger's own buffers behind it. On a 1.2 GB TV with a video playing (580 MB CMA)
++	 * the app is mostly in swap and its threads stall for hundreds of ms: underruns, audible gaps (Skipii, BitChord).
++	 * At least ATL_AUDIO_BUFFER_MS (default 1000) of buffer; playback still starts after the app's own size, and the
++	 * position (frames written - delay) stays exact. */
++	snd_pcm_uframes_t app_frames = buffer_size_as_uframes_t;
++	{
++		const char *ms_env = getenv("ATL_AUDIO_BUFFER_MS");
++		long ms = ms_env ? strtol(ms_env, NULL, 10) : 1000;
++		snd_pcm_uframes_t floor_frames = ms > 0 ? (snd_pcm_uframes_t)((long long)rate * ms / 1000) : 0;
++		if (buffer_size_as_uframes_t < floor_frames)
++			buffer_size_as_uframes_t = floor_frames;
++	}
+ 	snd_pcm_hw_params_set_buffer_size_near(pcm_handle, params, &buffer_size_as_uframes_t);
+ 	/*--↑*/
+ 
+@@ -202,7 +216,10 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv
+ 	snd_pcm_sw_params_malloc(&sw_params);
+ 	snd_pcm_sw_params_current(pcm_handle, sw_params);
+ 
+-	snd_pcm_sw_params_set_start_threshold(pcm_handle, sw_params, (buffer_size_as_uframes_t / period_size) * period_size);
++	snd_pcm_uframes_t start_frames = app_frames < buffer_size_as_uframes_t ? app_frames : buffer_size_as_uframes_t;
++	if (period_size && start_frames >= period_size)
++		start_frames = (start_frames / period_size) * period_size;
++	snd_pcm_sw_params_set_start_threshold(pcm_handle, sw_params, start_frames ? start_frames : period_size);
+ 	snd_pcm_sw_params_set_avail_min(pcm_handle, sw_params, period_size);
+ 
+ 	snd_pcm_sw_params(pcm_handle, sw_params);
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index b4c9b6df..96385c2f 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -1,4 +1,5 @@
+ #include <gtk/gtk.h>
++#include <string.h>
+ 
+ #include "../defines.h"
+ #include "../util.h"
+@@ -46,6 +47,19 @@ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapsho
+ 		gtk_snapshot_append_node(snapshot, holepunch);
+ 		return;
+ 	}
++#else
++	/* a hardware-decoded video's SurfaceView is painted opaque magenta.
++	 * It covers what the app drew below it (a thumbnail, a black shutter), as the hole does on Android, and the
++	 * webOS window shim (xdgshim) turns the key and the overlays mixed with it into alpha over the video plane.
++	 * ATL_HWDEC_KEY=0: draw nothing (older behaviour, the shim's luminance key). */
++	if (surface_view_widget->hole_punch) {
++		const char *k = getenv("ATL_HWDEC_KEY");
++		if (!k || strcmp(k, "0")) {
++			graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
++			gtk_snapshot_append_color(snapshot, &(GdkRGBA){1, 0, 1, 1}, &bounds);
++		}
++		return;
++	}
+ #endif
+ 	if (surface_view_widget->texture) {
+ 		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
+-- 
+2.43.0
+

@@ -1,0 +1,460 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] key dispatcher state, MulticastLock, NsdManager, android.util.Range, XmlBlock.nativeGetText, NativeActivity and NDK media symbols
+
+DIAGNOSIS.md (64-bit app test 2026-10-30) causes 3, 4, 6, 10 and 11, and the same errors in the twin2 32-bit run:
+- View.getKeyDispatcherState() returned null (KeyEvent tracking NPE on every key: Ghosten Player, LTV Launcher)
+- WifiManager.createMulticastLock() was StubGen's null (Artemis, Send Files to TV)
+- Context.NSD_SERVICE ("servicediscovery") had no service; NsdManager was empty (Miracast RX, Send Files to TV)
+- android.util.Range was a StubGen class with getUpper() == null (media3 1.8: BT Bilibili, Exo AirPlay RX)
+- XmlBlock.nativeGetText had no JNI implementation (Gaana, EROS NOW): calls libandroidfw's exported
+  ResXMLParser::getTextID()
+- libandroid: ANativeActivity_finish/setWindowFlags/showSoftInput/hideSoftInput (Kodi), AMediaCodec_getName/
+  releaseName (Parsec), AMediaCrypto_* (Apple TV) so the apps' libraries load
+All Java parts are arch-independent; the C parts build for armv7 and aarch64 alike.
+
+---
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+--- a/src/api-impl/android/view/View.java	2026-10-30 16:39:03.633523658 +0530
++++ b/src/api-impl/android/view/View.java	2026-10-30 16:39:03.635552432 +0530
+@@ -1603,8 +1603,12 @@
+ 	/* Android resolves RTL properties during measure and tells the view; Compose needs it (FocusOwner.layoutDirection) */
+ 	public void onRtlPropertiesChanged(int layoutDirection) {}
+ 
++	// one dispatcher state for the process (AOSP: one per window, AttachInfo.mKeyDispatchState);
++	// null made KeyEvent.DispatcherState.startTracking/handleUpEvent NPE on every key
++	private static final KeyEvent.DispatcherState sKeyDispatcherState = new KeyEvent.DispatcherState();
++
+ 	public KeyEvent.DispatcherState getKeyDispatcherState() {
+-		return null;
++		return sKeyDispatcherState;
+ 	}
+ 
+ 	public final void measure(int widthMeasureSpec, int heightMeasureSpec) {
+diff --git a/src/api-impl/android/net/wifi/WifiManager.java b/src/api-impl/android/net/wifi/WifiManager.java
+--- a/src/api-impl/android/net/wifi/WifiManager.java	2026-10-30 16:39:03.633978461 +0530
++++ b/src/api-impl/android/net/wifi/WifiManager.java	2026-10-30 16:39:03.635862514 +0530
+@@ -27,6 +27,23 @@
+ 		return new WifiLock();
+ 	}
+ 
++	// StubGen returned null (Artemis, Send Files to TV: MulticastLock.setReferenceCounted on null)
++	public class MulticastLock {
++		private boolean held;
++
++		public void setReferenceCounted(boolean referenceCounted) {}
++
++		public void acquire() { held = true; }
++
++		public void release() { held = false; }
++
++		public boolean isHeld() { return held; }
++	}
++
++	public MulticastLock createMulticastLock(String tag) {
++		return new MulticastLock();
++	}
++
+ 	public WifiInfo getConnectionInfo() {
+ 		return new WifiInfo();
+ 	}
+diff --git a/src/api-impl/android/atl/ATLServices.java b/src/api-impl/android/atl/ATLServices.java
+--- a/src/api-impl/android/atl/ATLServices.java	2026-10-30 16:39:03.634187462 +0530
++++ b/src/api-impl/android/atl/ATLServices.java	2026-10-30 16:39:03.635991355 +0530
+@@ -72,6 +72,7 @@
+ 		m.put("nfc", "android.nfc.NfcManager");
+ 		m.put("notification", "android.app.NotificationManager");
+ 		m.put("nsd", "android.net.nsd.NsdManager");
++		m.put("servicediscovery", "android.net.nsd.NsdManager");  // Context.NSD_SERVICE
+ 		m.put("overlay", "android.content.om.OverlayManager");
+ 		m.put("people", "android.app.people.PeopleManager");
+ 		m.put("performance_hint", "android.os.PerformanceHintManager");
+diff --git a/src/api-impl/android/net/nsd/NsdManager.java b/src/api-impl/android/net/nsd/NsdManager.java
+--- a/src/api-impl/android/net/nsd/NsdManager.java	2026-10-30 16:39:03.634374743 +0530
++++ b/src/api-impl/android/net/nsd/NsdManager.java	2026-10-30 16:39:03.636087315 +0530
+@@ -1,4 +1,88 @@
+ package android.net.nsd;
+ 
+-public class NsdManager {
++import android.os.Handler;
++import android.os.Looper;
++
++/* minimal NsdManager. There is no mDNS on the TV: registration and discovery report success
++ * and never find anything; resolve fails. Apps that announce a receiver (Miracast RX, Send Files to TV) start their UI. */
++public final class NsdManager {
++	public static final int PROTOCOL_DNS_SD = 1;
++	public static final int FAILURE_INTERNAL_ERROR = 0;
++	public static final int FAILURE_ALREADY_ACTIVE = 3;
++	public static final int FAILURE_MAX_LIMIT = 4;
++	public static final String ACTION_NSD_STATE_CHANGED = "android.net.nsd.STATE_CHANGED";
++	public static final String EXTRA_NSD_STATE = "nsd_state";
++	public static final int NSD_STATE_DISABLED = 1;
++	public static final int NSD_STATE_ENABLED = 2;
++
++	public interface DiscoveryListener {
++		public void onStartDiscoveryFailed(String serviceType, int errorCode);
++		public void onStopDiscoveryFailed(String serviceType, int errorCode);
++		public void onDiscoveryStarted(String serviceType);
++		public void onDiscoveryStopped(String serviceType);
++		public void onServiceFound(NsdServiceInfo serviceInfo);
++		public void onServiceLost(NsdServiceInfo serviceInfo);
++	}
++
++	public interface RegistrationListener {
++		public void onRegistrationFailed(NsdServiceInfo serviceInfo, int errorCode);
++		public void onUnregistrationFailed(NsdServiceInfo serviceInfo, int errorCode);
++		public void onServiceRegistered(NsdServiceInfo serviceInfo);
++		public void onServiceUnregistered(NsdServiceInfo serviceInfo);
++	}
++
++	public interface ResolveListener {
++		public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode);
++		public void onServiceResolved(NsdServiceInfo serviceInfo);
++	}
++
++	private final java.util.HashMap<Object, Object> active = new java.util.HashMap<Object, Object>();
++
++	private static void post(Runnable r) {
++		new Handler(Looper.getMainLooper()).post(r);
++	}
++
++	public void registerService(final NsdServiceInfo serviceInfo, int protocolType, final RegistrationListener listener) {
++		synchronized (active) {
++			active.put(listener, serviceInfo);
++		}
++		post(new Runnable() {
++			public void run() { listener.onServiceRegistered(serviceInfo); }
++		});
++	}
++
++	public void unregisterService(final RegistrationListener listener) {
++		final Object info;
++		synchronized (active) {
++			info = active.remove(listener);
++		}
++		post(new Runnable() {
++			public void run() { listener.onServiceUnregistered((NsdServiceInfo)info); }
++		});
++	}
++
++	public void discoverServices(final String serviceType, int protocolType, final DiscoveryListener listener) {
++		synchronized (active) {
++			active.put(listener, serviceType);
++		}
++		post(new Runnable() {
++			public void run() { listener.onDiscoveryStarted(serviceType); }
++		});
++	}
++
++	public void stopServiceDiscovery(final DiscoveryListener listener) {
++		final Object type;
++		synchronized (active) {
++			type = active.remove(listener);
++		}
++		post(new Runnable() {
++			public void run() { listener.onDiscoveryStopped((String)type); }
++		});
++	}
++
++	public void resolveService(final NsdServiceInfo serviceInfo, final ResolveListener listener) {
++		post(new Runnable() {
++			public void run() { listener.onResolveFailed(serviceInfo, FAILURE_INTERNAL_ERROR); }
++		});
++	}
+ }
+diff --git a/src/api-impl-jni/content/android_content_res_XmlBlock.c b/src/api-impl-jni/content/android_content_res_XmlBlock.c
+--- a/src/api-impl-jni/content/android_content_res_XmlBlock.c	2026-10-30 16:39:03.634570265 +0530
++++ b/src/api-impl-jni/content/android_content_res_XmlBlock.c	2026-10-30 16:39:03.636330077 +0530
+@@ -147,6 +147,14 @@
+ 	return Java_android_content_res_XmlBlock_nativeGetAttributeStringValue(env, this, parser_ptr, idx);
+ }
+ 
++/* android::ResXMLParser::getTextID() const, exported by libandroidfw.so */
++extern int32_t _ZNK7android12ResXMLParser9getTextIDEv(const struct ResXMLParser *parser);
++
++JNIEXPORT jint JNICALL Java_android_content_res_XmlBlock_nativeGetText(JNIEnv *env, jclass this, jlong parser_ptr)
++{
++	return _ZNK7android12ResXMLParser9getTextIDEv((const struct ResXMLParser *)_PTR(parser_ptr));
++}
++
+ JNIEXPORT jint JNICALL Java_android_content_res_XmlBlock_nativeGetStyleAttribute(JNIEnv *env, jobject this, jlong parser_ptr)
+ {
+ 	struct ResXMLParser *parser = (struct ResXMLParser *)_PTR(parser_ptr);
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+--- a/src/libandroid/native_window.c	2026-10-30 16:39:03.634914187 +0530
++++ b/src/libandroid/native_window.c	2026-10-30 16:39:03.636435518 +0530
+@@ -615,3 +615,48 @@
+ {
+ 	printf("STUB: %s called\n", __func__);
+ }
++
++/* the rest of the NDK ANativeActivity API (twin2: Kodi libkodi.so needs ANativeActivity_finish).
++ * The head of struct ANativeActivity (api-impl-jni/native_activity.h): callbacks, vm, env (main thread), clazz. */
++struct atl_native_activity_head {
++	void *callbacks;
++	JavaVM *vm;
++	JNIEnv *env;
++	jobject clazz;
++};
++
++static gboolean atl_native_activity_finish_idle(gpointer data)
++{
++	struct atl_native_activity_head *a = data;
++	JNIEnv *env = a->env;
++	jclass cls = (*env)->GetObjectClass(env, a->clazz);
++	jmethodID finish = (*env)->GetMethodID(env, cls, "finish", "()V");
++	if (finish)
++		(*env)->CallVoidMethod(env, a->clazz, finish);
++	if ((*env)->ExceptionCheck(env))
++		(*env)->ExceptionClear(env);
++	(*env)->DeleteLocalRef(env, cls);
++	return G_SOURCE_REMOVE;
++}
++
++void ANativeActivity_finish(ANativeActivity *activity)
++{
++	/* Activity.finish() on the main thread (the app may call this from its own thread, like AOSP posts it) */
++	if (activity)
++		g_idle_add(atl_native_activity_finish_idle, activity);
++}
++
++void ANativeActivity_setWindowFlags(ANativeActivity *activity, uint32_t addFlags, uint32_t removeFlags)
++{
++	printf("STUB: %s called\n", __func__);
++}
++
++void ANativeActivity_showSoftInput(ANativeActivity *activity, uint32_t flags)
++{
++	printf("STUB: %s called\n", __func__);
++}
++
++void ANativeActivity_hideSoftInput(ANativeActivity *activity, uint32_t flags)
++{
++	printf("STUB: %s called\n", __func__);
++}
+diff --git a/src/libandroid/media.c b/src/libandroid/media.c
+--- a/src/libandroid/media.c	2026-10-30 16:39:03.635105068 +0530
++++ b/src/libandroid/media.c	2026-10-30 16:39:03.636547358 +0530
+@@ -581,3 +581,36 @@
+ {
+ 	return NULL;
+ }
++
++/* symbols apps resolve at load time (twin2: Parsec AMediaCodec_getName, Apple TV
++ * AMediaCrypto_new). ATL's AMediaCodec is a stub (createDecoderByType returns NULL), so these report "no codec/crypto". */
++media_status_t AMediaCodec_getName(AMediaCodec *codec, char **out_name)
++{
++	if (out_name)
++		*out_name = NULL;
++	return AMEDIA_ERROR_UNSUPPORTED;
++}
++
++void AMediaCodec_releaseName(AMediaCodec *codec, char *name)
++{
++	free(name);
++}
++
++bool AMediaCrypto_isCryptoSchemeSupported(const uint8_t *uuid)
++{
++	return false;
++}
++
++bool AMediaCrypto_requiresSecureDecoderComponent(const char *mime)
++{
++	return false;
++}
++
++AMediaCrypto *AMediaCrypto_new(const uint8_t *uuid, const void *initData, size_t initDataSize)
++{
++	return NULL;
++}
++
++void AMediaCrypto_delete(AMediaCrypto *crypto)
++{
++}
+diff --git a/src/api-impl/android/net/nsd/NsdServiceInfo.java b/src/api-impl/android/net/nsd/NsdServiceInfo.java
+new file mode 100644
+--- /dev/null	2026-10-21 21:22:46.334000000 +0530
++++ b/src/api-impl/android/net/nsd/NsdServiceInfo.java	2026-10-30 16:39:03.636171636 +0530
+@@ -0,0 +1,38 @@
++package android.net.nsd;
++
++import java.net.InetAddress;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.Map;
++
++/* plain holder for NsdManager (AOSP fields and accessors, no Parcelable) */
++public final class NsdServiceInfo {
++	private String mServiceName;
++	private String mServiceType;
++	private InetAddress mHost;
++	private int mPort;
++	private final HashMap<String, byte[]> mTxtRecord = new HashMap<String, byte[]>();
++
++	public NsdServiceInfo() {}
++
++	public String getServiceName() { return mServiceName; }
++	public void setServiceName(String s) { mServiceName = s; }
++	public String getServiceType() { return mServiceType; }
++	public void setServiceType(String s) { mServiceType = s; }
++	public InetAddress getHost() { return mHost; }
++	public void setHost(InetAddress s) { mHost = s; }
++	public int getPort() { return mPort; }
++	public void setPort(int p) { mPort = p; }
++
++	public void setAttribute(String key, String value) {
++		mTxtRecord.put(key, value == null ? null : value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
++	}
++
++	public void removeAttribute(String key) { mTxtRecord.remove(key); }
++
++	public Map<String, byte[]> getAttributes() { return Collections.unmodifiableMap(mTxtRecord); }
++
++	public String toString() {
++		return "name: " + mServiceName + ", type: " + mServiceType + ", host: " + mHost + ", port: " + mPort;
++	}
++}
+diff --git a/src/api-impl/android/util/Range.java b/src/api-impl/android/util/Range.java
+new file mode 100644
+--- /dev/null	2026-10-21 21:22:46.334000000 +0530
++++ b/src/api-impl/android/util/Range.java	2026-10-30 16:39:03.636247036 +0530
+@@ -0,0 +1,139 @@
++/*
++ * Copyright (C) 2014 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.util;
++
++/* AOSP's immutable Range (StubGen's had getUpper() == null: media3 1.8
++ * VideoFrameReleaseEarlyTimeForecaster unboxed it; BT Bilibili, Exo AirPlay RX) */
++public final class Range<T extends Comparable<? super T>> {
++	private final T mLower;
++	private final T mUpper;
++
++	public Range(final T lower, final T upper) {
++		if (lower == null)
++			throw new NullPointerException("lower must not be null");
++		if (upper == null)
++			throw new NullPointerException("upper must not be null");
++		if (lower.compareTo(upper) > 0)
++			throw new IllegalArgumentException("lower must be less than or equal to upper");
++		mLower = lower;
++		mUpper = upper;
++	}
++
++	public static <T extends Comparable<? super T>> Range<T> create(final T lower, final T upper) {
++		return new Range<T>(lower, upper);
++	}
++
++	public T getLower() { return mLower; }
++
++	public T getUpper() { return mUpper; }
++
++	public boolean contains(T value) {
++		if (value == null)
++			throw new NullPointerException("value must not be null");
++		return value.compareTo(mLower) >= 0 && value.compareTo(mUpper) <= 0;
++	}
++
++	public boolean contains(Range<T> range) {
++		if (range == null)
++			throw new NullPointerException("value must not be null");
++		return range.mLower.compareTo(mLower) >= 0 && range.mUpper.compareTo(mUpper) <= 0;
++	}
++
++	@Override
++	public boolean equals(Object obj) {
++		if (obj == null)
++			return false;
++		if (this == obj)
++			return true;
++		if (obj instanceof Range) {
++			@SuppressWarnings("rawtypes")
++			Range other = (Range)obj;
++			return mLower.equals(other.mLower) && mUpper.equals(other.mUpper);
++		}
++		return false;
++	}
++
++	public T clamp(T value) {
++		if (value == null)
++			throw new NullPointerException("value must not be null");
++		if (value.compareTo(mLower) < 0)
++			return mLower;
++		if (value.compareTo(mUpper) > 0)
++			return mUpper;
++		return value;
++	}
++
++	public Range<T> intersect(Range<T> range) {
++		if (range == null)
++			throw new NullPointerException("range must not be null");
++		int cmpLower = range.mLower.compareTo(mLower);
++		int cmpUpper = range.mUpper.compareTo(mUpper);
++		if (cmpLower <= 0 && cmpUpper >= 0)
++			return this;
++		if (cmpLower >= 0 && cmpUpper <= 0)
++			return range;
++		return Range.create(cmpLower <= 0 ? mLower : range.mLower, cmpUpper >= 0 ? mUpper : range.mUpper);
++	}
++
++	public Range<T> intersect(T lower, T upper) {
++		if (lower == null || upper == null)
++			throw new NullPointerException("lower and upper must not be null");
++		int cmpLower = lower.compareTo(mLower);
++		int cmpUpper = upper.compareTo(mUpper);
++		if (cmpLower <= 0 && cmpUpper >= 0)
++			return this;
++		return Range.create(cmpLower <= 0 ? mLower : lower, cmpUpper >= 0 ? mUpper : upper);
++	}
++
++	public Range<T> extend(Range<T> range) {
++		if (range == null)
++			throw new NullPointerException("range must not be null");
++		int cmpLower = range.mLower.compareTo(mLower);
++		int cmpUpper = range.mUpper.compareTo(mUpper);
++		if (cmpLower <= 0 && cmpUpper >= 0)
++			return range;
++		if (cmpLower >= 0 && cmpUpper <= 0)
++			return this;
++		return Range.create(cmpLower >= 0 ? mLower : range.mLower, cmpUpper <= 0 ? mUpper : range.mUpper);
++	}
++
++	public Range<T> extend(T lower, T upper) {
++		if (lower == null || upper == null)
++			throw new NullPointerException("lower and upper must not be null");
++		int cmpLower = lower.compareTo(mLower);
++		int cmpUpper = upper.compareTo(mUpper);
++		if (cmpLower >= 0 && cmpUpper <= 0)
++			return this;
++		return Range.create(cmpLower >= 0 ? mLower : lower, cmpUpper <= 0 ? mUpper : upper);
++	}
++
++	public Range<T> extend(T value) {
++		if (value == null)
++			throw new NullPointerException("value must not be null");
++		return extend(value, value);
++	}
++
++	@Override
++	public String toString() {
++		return "[" + mLower + ", " + mUpper + "]";
++	}
++
++	@Override
++	public int hashCode() {
++		return 31 * mLower.hashCode() + mUpper.hashCode();
++	}
++}

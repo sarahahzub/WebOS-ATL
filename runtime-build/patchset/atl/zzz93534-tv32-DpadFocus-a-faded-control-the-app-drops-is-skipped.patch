@@ -1,0 +1,136 @@
+From 0d7397f6f7231dc92fd5dc57fc3c91582bd16ae6 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 21:57:39 +0530
+Subject: [PATCH] DpadFocus: a faded control the app drops at once is skipped, and the key that placed the focus reaches it
+
+The leanback player fades its controls row to alpha 0; with no visible target the D-pad focus goes to a faded
+control under a view with its own key handling, so keys reach the grid key intercept, which shows the controls.
+SmartTube's first faded control is its 2 px top_edge strip, whose focus listener clears the focus at once: the
+focus was gone, no key reached the grid and the normal remote never showed the player controls (a Magic Remote
+click did). The faded candidates are now tried in order until one keeps the focus, and the key that placed it goes
+down the focus chain like later keys.
+---
+ src/api-impl/android/atl/DpadFocus.java | 69 +++++++++++++++++++++----
+ 1 file changed, 59 insertions(+), 10 deletions(-)
+
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index fa87cc83..6206f625 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -581,8 +581,13 @@ public final class DpadFocus {
+ 			set(null, 0);
+ 		if (isConfirm(code)) {
+ 			if (current == null) {
+-				if (down && focusFirst(root) && current != null)
+-					firstPress(current, e);
++				fadedPlaced = false;
++				if (down && focusFirst(root) && current != null) {
++					if (fadedPlaced && CHAIN)
++						dispatchFaded(e);
++					else
++						firstPress(current, e);
++				}
+ 				return current != null;
+ 			}
+ 			if (down) {
+@@ -604,9 +609,14 @@ public final class DpadFocus {
+ 			 * even after the toolbar/sidebar rows appeared). */
+ 			return (current != null && !coversWindow(current)) || focusFirst(root);
+ 		if (current == null) {
++			fadedPlaced = false;
+ 			boolean r = focusFirst(root);
+-			if (r && current != null)
+-				firstArrow(current, e);
++			if (r && current != null) {
++				if (fadedPlaced && CHAIN)
++					dispatchFaded(e);
++				else
++					firstArrow(current, e);
++			}
+ 			return r;
+ 		}
+ 		if (coversWindow(current))
+@@ -824,8 +834,25 @@ public final class DpadFocus {
+ 			if (!all.isEmpty())
+ 				v = firstOf(all);
+ 		}
+-		if (v == null)
+-			v = fadedTarget(root);
++		if (v == null) {
++			/* a faded control the app takes the focus off at once (SmartTube's top_edge strip: its focus
++			 * listener clears it) is skipped; the next one holds it. At most 6 tries. */
++			ArrayList<View> faded = fadedTargets(root);
++			for (int tries = 0; tries < 6 && !faded.isEmpty(); tries++) {
++				View f = firstOf(faded);
++				faded.remove(f);
++				if (DEBUG)
++					Log.i(TAG, "faded target " + f);
++				set(f, View.FOCUS_DOWN);
++				if (current != null && keyable(current) && within(current, root)) {
++					fadedPlaced = true;
++					reveal(current);
++					return true; /* f, or the view the app moved the focus to */
++				}
++				if (DEBUG)
++					Log.i(TAG, "faded target " + f + " lost the focus at once, next");
++			}
++		}
+ 		if (v == null) {
+ 			/* a full-window GLSurfaceView is the app's whole UI (libGDX doodle game)
+ 			 * but candidate() excludes every SurfaceView/TextureView (Vimeo hero surface), so
+@@ -906,6 +933,20 @@ public final class DpadFocus {
+ 	 * inside it. Here the first arrow only gave it the view focus and was then dropped, so every Flutter screen lost
+ 	 * its first D-pad key (Cure.fit: DOWN, DOWN reached the top button instead of the field below it). The arrow DOWN
+ 	 * also goes to the view now; its UP follows by itself. Views reporting an inner focus got enter() already. */
++	/* the key that placed the focus on a faded control, down the focus chain as dispatchToFocused does for later keys:
++	 * the faded control's ancestor with its own key handling (leanback's grid) sees it and shows the controls */
++	private static void dispatchFaded(KeyEvent e) {
++		fadedPlaced = false;
++		boolean h = false;
++		try {
++			h = dispatchToFocused1(e);
++		} catch (RuntimeException ex) {
++			Log.w(TAG, "key to a faded focus threw: " + ex);
++		}
++		if (traceLeft > 0)
++			trace("faded-key " + e.getKeyCode() + "/" + e.getAction() + " " + name(current) + " -> " + h);
++	}
++
+ 	private static void firstArrow(View v, KeyEvent e) {
+ 		/* no atlGtkFocused() check (unlike firstPress): set() just gave it the GTK focus through requestFocus, but this
+ 		 * key DOWN was already past the widget's key controller (it reached the window unfocused), so only this
+@@ -1137,6 +1178,14 @@ public final class DpadFocus {
+ 	 * key intercept shows it again). Without this the focus went to the full-window video surface and the player
+ 	 * controls never came back (SmartTube). Only views that are hidden by alpha alone, only under such an ancestor. */
+ 	private static View fadedTarget(View root) {
++		ArrayList<View> out = fadedTargets(root);
++		View v = out.isEmpty() ? null : firstOf(out);
++		if (v != null && DEBUG)
++			Log.i(TAG, "faded target " + v);
++		return v;
++	}
++
++	private static ArrayList<View> fadedTargets(View root) {
+ 		ArrayList<View> all = new ArrayList<>();
+ 		fadedPass = true;
+ 		try {
+@@ -1154,12 +1203,12 @@ public final class DpadFocus {
+ 					break;
+ 				}
+ 		}
+-		View v = out.isEmpty() ? null : firstOf(out);
+-		if (v != null && DEBUG)
+-			Log.i(TAG, "faded target " + v);
+-		return v;
++		return out;
+ 	}
+ 
++	/* focusFirst placed the focus on a faded control: the key that did it also goes down the focus chain (unhandled1) */
++	private static boolean fadedPlaced;
++
+ 	/* ---- candidates ---- */
+ 	private static boolean valid(View v) {
+ 		if (!v.isAttachedToWindow())
+-- 
+2.43.0
+

@@ -1,0 +1,79 @@
+From 5712183cbc3309f03934b37b3fdb827ab643beae Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 06:18:23 +0530
+Subject: [PATCH] AudioTrack reports a real native rate, getMinBufferSize floors degenerate periods, Dialog re-queues layout with EXACTLY cached specs
+
+AudioTrack.getNativeOutputSampleRate returned -1; players take it as the stream rate with no validity check (libvlc StartPCM overwrites fmt.i_rate with it), poisoning the AudioTrack ctor and the circular-buffer size (NewByteArray(-4) ART abort). Return 44100, ATL real native output rate.
+
+getMinBufferSize floored at 100 ms of audio so the null PCM 1-frame period (2 bytes) can never size a track to ~2 frames and starve the writer thread.
+
+Dialog.show: pres-4 bare requestLayout re-measured the decor with stale AT_MOST cached specs (0x0, video client logs Invalid surface size); re-queue with cached specs updated to the EXACTLY display size P2-B laid out at, so GTK re-measures EXACTLY and allocates the subtree at display size.
+---
+ .../audio/android_media_AudioTrack.c          | 13 +++++++++++--
+ src/api-impl/android/app/Dialog.java          | 19 ++++++++++++-------
+ src/api-impl/android/media/AudioTrack.java    |  7 ++++++-
+ 3 files changed, 29 insertions(+), 10 deletions(-)
+
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+index 52880eea..31666e47 100644
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -304,4 +304,13 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_getMinBufferSize(JNIEnv *en
+ 
+-	printf("\n\nJava_android_media_AudioTrack_getMinBufferSize is returning: %ld\n\n\n", frames * num_channels * 2);
+-	return frames * num_channels * 2; // FIXME: 2 bytes = 16 bits (s16)
++	/* the null PCM reports a 1-frame period, so the raw answer can be
++	 * 2 bytes (mono) — a track sized from it holds ~2 frames and the player's writer thread
++	 * starves. AOSP's getMinBufferSize is a usable minimum, so floor it at 100 ms of audio
++	 * (the same scale as the PCM-open-failure fallback above). Only the degenerate case is
++	 * touched: a real device period already exceeds the floor. */
++	jint buffer = (jint)(frames * num_channels * 2);
++	jint min_buffer = (rate / 10) * (jint)num_channels * 2;
++	if (buffer < min_buffer)
++		buffer = min_buffer;
++	printf("\n\nJava_android_media_AudioTrack_getMinBufferSize is returning: %d\n\n\n", buffer);
++	return buffer; // FIXME: 2 bytes = 16 bits (s16)
+ }
+diff --git a/src/api-impl/android/app/Dialog.java b/src/api-impl/android/app/Dialog.java
+index c7c1306f..ee269298 100644
+--- a/src/api-impl/android/app/Dialog.java
++++ b/src/api-impl/android/app/Dialog.java
+@@ -202,9 +202,14 @@ public class Dialog implements Window.Callback, DialogInterface {
+ 					decorView.layout(0, 0, w, h);
+-					/* the resize queued by internalSetDefaultMeasureSpec above was
+-					 * queued while the decor still lived in the unmapped dialog window; re-queue it now
+-					 * that the decor is inside the shown window/card, so GTK's next frame re-measures
+-					 * (the SurfaceView now reports its Java-measured size, see
+-					 * surface_view_widget_measure) and re-allocates the subtree at the display size
+-					 * instead of leaving P2-B's direct allocate as the last word. */
+-					decorView.requestLayout();
++					/* pres-4 re-queued the layout here with a bare requestLayout(),
++					 * but GTK's re-measure (android_layout_measure) falls back to the cached specs
++					 * from internalSetDefaultMeasureSpec above — still AT_MOST — so the decor
++					 * re-measured 0x0, GTK re-allocated the subtree to 0, and the video client
++					 * logged "Invalid surface size". Re-queue it with the cached specs updated to
++					 * the EXACTLY display size P2-B just laid out at, so GTK's next frame
++					 * re-measures EXACTLY (the SurfaceView reports its Java-measured size, see
++					 * surface_view_widget_measure) and re-allocates the subtree at the display
++					 * size instead of leaving P2-B's direct allocate as the last word. */
++					decorView.internalSetDefaultMeasureSpec(
++						View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
++						View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
+ 				}
+diff --git a/src/api-impl/android/media/AudioTrack.java b/src/api-impl/android/media/AudioTrack.java
+index 615e65ea..759e2f00 100644
+--- a/src/api-impl/android/media/AudioTrack.java
++++ b/src/api-impl/android/media/AudioTrack.java
+@@ -181,3 +181,8 @@ public class AudioTrack {
+ 	public static int getNativeOutputSampleRate(int i) {
+-		return -1;
++		/* was -1. Players take this as the stream rate with no validity
++		 * check (libvlc StartPCM overwrites fmt.i_rate with it): rate -1 poisons the AudioTrack
++		 * ctor and the circular-buffer size (NewByteArray(-4) ART abort). ATL's native side opens
++		 * ALSA at 44100 by default (native_constructor clamps rate <= 0 to 44100; getMinBufferSize
++		 * defaults to 44100), so 44100 is ATL's real native output rate. */
++		return 44100;
+ 	}
+-- 
+2.43.0
+

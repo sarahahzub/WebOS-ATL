@@ -1,0 +1,1133 @@
+From a558daede078a401482e4465e49fc63714b898c4 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:47:32 +0530
+Subject: [PATCH 2/4] JobScheduler: job ids, enqueue()d work, replaced and finished jobs as on Android
+
+- JobParameters.getJobId() was missing (a generated stub returned 0): Feeder's job service logged "Unknown job
+  id: 0" for every job and did nothing. JobParameters now carries its job's id, extras, transient extras, clip
+  data and stop reason.
+- A finished one-off job stayed in the pending table, so the app could never schedule that id again (schedule()
+  returned success and dropped it). Jobs are finished by jobFinished(), by onStartJob() returning false, and for
+  enqueue()d work by dequeueWork() returning null; a finished one-off job is no longer pending.
+- schedule() with the id of a job that had not started yet kept the old JobInfo (and its delay). The new one
+  replaces it. A job scheduled again while it runs is scheduled on the new terms once it finishes.
+- enqueue() did nothing, so androidx JobIntentService work (API 26+) was lost. Work items queue up and are
+  delivered through dequeueWork()/completeWork(); items handed out but not completed are delivered again.
+- android.app.job.JobServiceEngine was missing, so JobIntentService.onCreate() failed with NoClassDefFoundError on
+  API 26+. The scheduler binds the job's service through ATLLoadedApp.startOrBindService() (the same instance
+  the app's own binds get) and drives the engine behind the returned binder; JobService is built on it, as on
+  Android.
+- cancel() looked the service up by ComponentName.class and never reached onStopJob(). It now stops a running job
+  with onStopJob() (stop reason CANCELLED_BY_APP). cancelAll(), getPendingJob() added.
+- Periodic jobs repeat after their interval (at least 15 minutes, as on Android); a job finished with
+  needsReschedule runs again after its linear or exponential backoff (10 s minimum, 5 h cap).
+- JobInfo.Builder.build() returns a JobInfo of its own; the getters and builder methods WorkManager and others call
+  (setPeriodic(interval, flex), setRequiredNetwork, setTransientExtras, setExpedited, setPrefetch, ...) exist.
+- All state is guarded by one lock: WorkManager schedules from its background executor.
+
+Constraints (network, charging, idle) are still treated as met: the TV is plugged in and online.
+---
+ src/api-impl/android/app/job/JobInfo.java     | 285 +++++++++++++-
+ .../android/app/job/JobParameters.java        |  84 +++++
+ .../android/app/job/JobScheduler.java         | 349 +++++++++++++++---
+ src/api-impl/android/app/job/JobService.java  |  60 ++-
+ .../android/app/job/JobServiceEngine.java     |  48 +++
+ src/api-impl/android/app/job/JobWorkItem.java |  44 +++
+ src/api-impl/meson.build                      |   1 +
+ 7 files changed, 796 insertions(+), 75 deletions(-)
+ create mode 100644 src/api-impl/android/app/job/JobServiceEngine.java
+
+diff --git a/src/api-impl/android/app/job/JobInfo.java b/src/api-impl/android/app/job/JobInfo.java
+index 19661252..39c25441 100644
+--- a/src/api-impl/android/app/job/JobInfo.java
++++ b/src/api-impl/android/app/job/JobInfo.java
+@@ -1,22 +1,67 @@
+ package android.app.job;
+ 
++import android.content.ClipData;
+ import android.content.ComponentName;
++import android.net.NetworkRequest;
+ import android.net.Uri;
++import android.os.Bundle;
+ import android.os.PersistableBundle;
+ 
+-public class JobInfo {
++public class JobInfo implements Cloneable {
++
++	public static final int BACKOFF_POLICY_LINEAR = 0;
++	public static final int BACKOFF_POLICY_EXPONENTIAL = 1;
++	public static final long DEFAULT_INITIAL_BACKOFF_MILLIS = 30000L;
++	public static final long MAX_BACKOFF_DELAY_MILLIS = 5 * 60 * 60 * 1000L;
++	public static final int NETWORK_TYPE_NONE = 0;
++	public static final int NETWORK_TYPE_ANY = 1;
++	public static final int NETWORK_TYPE_UNMETERED = 2;
++	public static final int NETWORK_TYPE_NOT_ROAMING = 3;
++	public static final int NETWORK_TYPE_CELLULAR = 4;
++	public static final int NETWORK_BYTES_UNKNOWN = -1;
++	public static final int PRIORITY_MIN = 100;
++	public static final int PRIORITY_LOW = 200;
++	public static final int PRIORITY_DEFAULT = 300;
++	public static final int PRIORITY_HIGH = 400;
++	public static final int PRIORITY_MAX = 500;
+ 
+ 	private ComponentName service;
+-	long initialBackoffMillis;
+-	int backoffPolicy;
+-	private PersistableBundle extras;
++	long initialBackoffMillis = DEFAULT_INITIAL_BACKOFF_MILLIS;
++	int backoffPolicy = BACKOFF_POLICY_EXPONENTIAL;
++	private PersistableBundle extras = PersistableBundle.EMPTY;
++	private Bundle transientExtras = Bundle.EMPTY;
+ 	long periodicMillis;
++	long flexMillis;
+ 	private int id;
+-	boolean running;
+ 	long minLatencyMillis;
++	long maxExecutionDelayMillis;
++	int networkType = NETWORK_TYPE_NONE;
++	NetworkRequest requiredNetwork;
++	boolean persisted;
++	boolean requiresCharging;
++	boolean requiresDeviceIdle;
++	boolean requiresBatteryNotLow;
++	boolean requiresStorageNotLow;
++	boolean expedited;
++	boolean prefetch;
++	boolean importantWhileForeground;
++	int priority = PRIORITY_DEFAULT;
++	long triggerContentUpdateDelay = -1;
++	long triggerContentMaxDelay = -1;
++	ClipData clipData;
++	int clipGrantFlags;
++	TriggerContentUri[] triggerContentUris;
+ 
+ 	public JobInfo() {}
+ 
++	private JobInfo copy() {
++		try {
++			return (JobInfo)clone();
++		} catch (CloneNotSupportedException e) {
++			throw new AssertionError(e);
++		}
++	}
++
+ 	public ComponentName getService() {
+ 		return service;
+ 	}
+@@ -25,14 +70,130 @@ public class JobInfo {
+ 		return extras;
+ 	}
+ 
++	public Bundle getTransientExtras() {
++		return transientExtras;
++	}
++
++	public ClipData getClipData() {
++		return clipData;
++	}
++
++	public int getClipGrantFlags() {
++		return clipGrantFlags;
++	}
++
+ 	public int getId() {
+ 		return id;
+ 	}
+ 
++	public boolean isPeriodic() {
++		return periodicMillis != 0;
++	}
++
++	public long getIntervalMillis() {
++		return periodicMillis;
++	}
++
++	public long getFlexMillis() {
++		return flexMillis;
++	}
++
++	public long getMinLatencyMillis() {
++		return minLatencyMillis;
++	}
++
++	public long getMaxExecutionDelayMillis() {
++		return maxExecutionDelayMillis;
++	}
++
++	public long getInitialBackoffMillis() {
++		return initialBackoffMillis;
++	}
++
++	public int getBackoffPolicy() {
++		return backoffPolicy;
++	}
++
++	public int getNetworkType() {
++		return networkType;
++	}
++
++	public NetworkRequest getRequiredNetwork() {
++		return requiredNetwork;
++	}
++
++	public long getEstimatedNetworkDownloadBytes() {
++		return NETWORK_BYTES_UNKNOWN;
++	}
++
++	public long getEstimatedNetworkUploadBytes() {
++		return NETWORK_BYTES_UNKNOWN;
++	}
++
++	public long getMinimumNetworkChunkBytes() {
++		return NETWORK_BYTES_UNKNOWN;
++	}
++
++	public boolean isPersisted() {
++		return persisted;
++	}
++
++	public boolean isRequireCharging() {
++		return requiresCharging;
++	}
++
++	public boolean isRequireDeviceIdle() {
++		return requiresDeviceIdle;
++	}
++
++	public boolean isRequireBatteryNotLow() {
++		return requiresBatteryNotLow;
++	}
++
++	public boolean isRequireStorageNotLow() {
++		return requiresStorageNotLow;
++	}
++
++	public boolean isExpedited() {
++		return expedited;
++	}
++
++	public boolean isPrefetch() {
++		return prefetch;
++	}
++
++	public boolean isImportantWhileForeground() {
++		return importantWhileForeground;
++	}
++
++	public boolean isUserInitiated() {
++		return false;
++	}
++
++	public int getPriority() {
++		return priority;
++	}
++
++	public TriggerContentUri[] getTriggerContentUris() {
++		return triggerContentUris;
++	}
++
++	public long getTriggerContentUpdateDelay() {
++		return triggerContentUpdateDelay;
++	}
++
++	public long getTriggerContentMaxDelay() {
++		return triggerContentMaxDelay;
++	}
++
+ 	public static long getMinPeriodMillis() {
+ 		return 1000;
+ 	}
+ 
++	public static long getMinFlexMillis() {
++		return 1000;
++	}
++
+ 	public String toString() {
+ 		return "JobInfo{"
+ 		     + "jobService=" + service
+@@ -40,6 +201,7 @@ public class JobInfo {
+ 		     + ", backoffPolicy=" + backoffPolicy
+ 		     + ", extras=" + extras
+ 		     + ", periodicMillis=" + periodicMillis
++		     + ", minLatencyMillis=" + minLatencyMillis
+ 		     + ", id=" + id
+ 		     + '}';
+ 	}
+@@ -61,7 +223,18 @@ public class JobInfo {
+ 		}
+ 
+ 		public Builder setExtras(PersistableBundle extras) {
+-			jobInfo.extras = extras;
++			jobInfo.extras = extras != null ? extras : PersistableBundle.EMPTY;
++			return this;
++		}
++
++		public Builder setTransientExtras(Bundle extras) {
++			jobInfo.transientExtras = extras != null ? extras : Bundle.EMPTY;
++			return this;
++		}
++
++		public Builder setClipData(ClipData clip, int grantFlags) {
++			jobInfo.clipData = clip;
++			jobInfo.clipGrantFlags = grantFlags;
+ 			return this;
+ 		}
+ 
+@@ -70,49 +243,137 @@ public class JobInfo {
+ 			return this;
+ 		}
+ 
+-		public Builder setOverrideDeadline(long a) {
++		public Builder setOverrideDeadline(long maxExecutionDelayMillis) {
++			jobInfo.maxExecutionDelayMillis = maxExecutionDelayMillis;
++			return this;
++		}
++
++		public Builder setPeriodic(long intervalMillis) {
++			jobInfo.periodicMillis = intervalMillis;
++			jobInfo.flexMillis = intervalMillis;
+ 			return this;
+ 		}
+ 
+-		public Builder setPeriodic(long dummy) {
+-			jobInfo.periodicMillis = dummy;
++		public Builder setPeriodic(long intervalMillis, long flexMillis) {
++			jobInfo.periodicMillis = intervalMillis;
++			jobInfo.flexMillis = flexMillis;
+ 			return this;
+ 		}
+ 
+ 		public Builder setPersisted(boolean persisted) {
++			jobInfo.persisted = persisted;
+ 			return this;
+ 		}
+ 
+ 		public Builder setRequiredNetworkType(int networkType) {
++			jobInfo.networkType = networkType;
++			return this;
++		}
++
++		public Builder setRequiredNetwork(NetworkRequest networkRequest) {
++			jobInfo.requiredNetwork = networkRequest;
++			return this;
++		}
++
++		public Builder setEstimatedNetworkBytes(long downloadBytes, long uploadBytes) {
++			return this;
++		}
++
++		public Builder setMinimumNetworkChunkBytes(long chunkSizeBytes) {
+ 			return this;
+ 		}
+ 
+ 		public Builder setRequiresCharging(boolean requires_charging) {
++			jobInfo.requiresCharging = requires_charging;
+ 			return this;
+ 		}
+ 
+ 		public Builder setRequiresDeviceIdle(boolean requires_device_idle) {
++			jobInfo.requiresDeviceIdle = requires_device_idle;
+ 			return this;
+ 		}
+ 
+ 		public Builder setRequiresBatteryNotLow(boolean requires_battery_not_low) {
++			jobInfo.requiresBatteryNotLow = requires_battery_not_low;
+ 			return this;
+ 		}
+ 
+ 		public Builder setRequiresStorageNotLow(boolean requires_storage_not_low) {
++			jobInfo.requiresStorageNotLow = requires_storage_not_low;
+ 			return this;
+ 		}
+ 
+ 		public Builder addTriggerContentUri(TriggerContentUri triggerContentUri) {
++			TriggerContentUri[] old = jobInfo.triggerContentUris;
++			int n = old != null ? old.length : 0;
++			TriggerContentUri[] uris = new TriggerContentUri[n + 1];
++			if (old != null)
++				System.arraycopy(old, 0, uris, 0, n);
++			uris[n] = triggerContentUri;
++			jobInfo.triggerContentUris = uris;
++			return this;
++		}
++
++		public Builder setTriggerContentUpdateDelay(long durationMs) {
++			jobInfo.triggerContentUpdateDelay = durationMs;
+ 			return this;
+ 		}
+ 
++		public Builder setTriggerContentMaxDelay(long durationMs) {
++			jobInfo.triggerContentMaxDelay = durationMs;
++			return this;
++		}
++
++		public Builder setImportantWhileForeground(boolean importantWhileForeground) {
++			jobInfo.importantWhileForeground = importantWhileForeground;
++			return this;
++		}
++
++		public Builder setPrefetch(boolean prefetch) {
++			jobInfo.prefetch = prefetch;
++			return this;
++		}
++
++		public Builder setExpedited(boolean expedited) {
++			jobInfo.expedited = expedited;
++			return this;
++		}
++
++		public Builder setUserInitiated(boolean userInitiated) {
++			return this;
++		}
++
++		public Builder setPriority(int priority) {
++			jobInfo.priority = priority;
++			return this;
++		}
++
++		public Builder setTraceTag(String traceTag) {
++			return this;
++		}
++
++		/* a JobInfo of its own, as on Android: later Builder calls do not change jobs already built */
+ 		public JobInfo build() {
+-			return jobInfo;
++			return jobInfo.copy();
+ 		}
+ 	}
+ 
+-	public static class TriggerContentUri {
+-		public TriggerContentUri(Uri uri, int flags) {}
++	public static final class TriggerContentUri {
++		public static final int FLAG_NOTIFY_FOR_DESCENDANTS = 1;
++		private final Uri uri;
++		private final int flags;
++
++		public TriggerContentUri(Uri uri, int flags) {
++			this.uri = uri;
++			this.flags = flags;
++		}
++
++		public Uri getUri() {
++			return uri;
++		}
++
++		public int getFlags() {
++			return flags;
++		}
+ 	}
+ }
+diff --git a/src/api-impl/android/app/job/JobParameters.java b/src/api-impl/android/app/job/JobParameters.java
+index 4031bda7..55affe99 100644
+--- a/src/api-impl/android/app/job/JobParameters.java
++++ b/src/api-impl/android/app/job/JobParameters.java
+@@ -1,6 +1,9 @@
+ package android.app.job;
+ 
++import android.content.ClipData;
++import android.net.Network;
+ import android.net.Uri;
++import android.os.Bundle;
+ import android.os.Parcelable;
+ import android.os.PersistableBundle;
+ 
+@@ -8,16 +11,74 @@ public class JobParameters implements Parcelable {
+ 
+ 	public static final Creator<JobParameters> CREATOR = null;
+ 
++	public static final int STOP_REASON_UNDEFINED = 0;
++	public static final int STOP_REASON_CANCELLED_BY_APP = 1;
++	public static final int STOP_REASON_PREEMPT = 2;
++	public static final int STOP_REASON_TIMEOUT = 3;
++	public static final int STOP_REASON_DEVICE_STATE = 4;
++	public static final int STOP_REASON_CONSTRAINT_BATTERY_NOT_LOW = 5;
++	public static final int STOP_REASON_CONSTRAINT_CHARGING = 6;
++	public static final int STOP_REASON_CONSTRAINT_CONNECTIVITY = 7;
++	public static final int STOP_REASON_CONSTRAINT_DEVICE_IDLE = 8;
++	public static final int STOP_REASON_CONSTRAINT_STORAGE_NOT_LOW = 9;
++	public static final int STOP_REASON_QUOTA = 10;
++	public static final int STOP_REASON_BACKGROUND_RESTRICTION = 11;
++	public static final int STOP_REASON_APP_STANDBY = 12;
++	public static final int STOP_REASON_USER = 13;
++	public static final int STOP_REASON_SYSTEM_PROCESSING = 14;
++	public static final int STOP_REASON_ESTIMATED_APP_LAUNCH_TIME_CHANGED = 15;
++
+ 	JobInfo jobInfo;
++	final JobScheduler.Job job; // the scheduled job this run belongs to (null for a bare JobParameters)
++	int stopReason = STOP_REASON_UNDEFINED;
+ 
+ 	JobParameters(JobInfo jobInfo) {
+ 		this.jobInfo = jobInfo;
++		this.job = null;
++	}
++
++	JobParameters(JobScheduler.Job job) {
++		this.jobInfo = job.info;
++		this.job = job;
++	}
++
++	public int getJobId() {
++		return jobInfo.getId();
++	}
++
++	public String getJobNamespace() {
++		return null;
+ 	}
+ 
+ 	public PersistableBundle getExtras() {
+ 		return jobInfo.getExtras();
+ 	}
+ 
++	public Bundle getTransientExtras() {
++		return jobInfo.getTransientExtras();
++	}
++
++	public ClipData getClipData() {
++		return jobInfo.getClipData();
++	}
++
++	public int getClipGrantFlags() {
++		return jobInfo.getClipGrantFlags();
++	}
++
++	public boolean isExpeditedJob() {
++		return jobInfo.isExpedited();
++	}
++
++	public boolean isUserInitiatedJob() {
++		return false;
++	}
++
++	/* the job runs as soon as it is due, so its deadline never expires first */
++	public boolean isOverrideDeadlineExpired() {
++		return false;
++	}
++
+ 	public Uri[] getTriggeredContentUris() {
+ 		return new Uri[0];
+ 	}
+@@ -25,4 +86,27 @@ public class JobParameters implements Parcelable {
+ 	public String[] getTriggeredContentAuthorities() {
+ 		return new String[0];
+ 	}
++
++	/* null: the default network, as on Android when the job has no network constraint */
++	public Network getNetwork() {
++		return null;
++	}
++
++	public int getStopReason() {
++		return stopReason;
++	}
++
++	/* the next JobWorkItem enqueued for this job, or null. When nothing is queued and every item handed out
++	 * was completed, the job is finished, as on Android. */
++	public JobWorkItem dequeueWork() {
++		return JobScheduler.dequeueWork(this);
++	}
++
++	public void completeWork(JobWorkItem work) {
++		JobScheduler.completeWork(this, work);
++	}
++
++	public String toString() {
++		return "JobParameters{id=" + getJobId() + "}";
++	}
+ }
+diff --git a/src/api-impl/android/app/job/JobScheduler.java b/src/api-impl/android/app/job/JobScheduler.java
+index 97eea92d..216cea33 100644
+--- a/src/api-impl/android/app/job/JobScheduler.java
++++ b/src/api-impl/android/app/job/JobScheduler.java
+@@ -1,17 +1,61 @@
+ package android.app.job;
+ 
+ import android.atl.ATLLoadedApp;
++import android.content.ComponentName;
+ import android.content.Context;
++import android.content.Intent;
++import android.content.ServiceConnection;
+ import android.os.Handler;
++import android.os.IBinder;
+ import android.os.Looper;
+ import android.util.Slog;
+ import java.util.*;
+ 
++/*
++ * In-process JobScheduler. A job runs in the app's own job service (a JobService, or any service whose onBind returns
++ * a JobServiceEngine binder, like androidx JobIntentService on API 26+), on the main thread, once it is due.
++ * Constraints (network, charging, idle) are treated as met: the TV is always plugged in and online.
++ *
++ * As on Android:
++ * - schedule() with the id of a job that has not started yet replaces it;
++ * - a job is finished by jobFinished(), by onStartJob() returning false, or, for enqueue()d work, by dequeueWork()
++ *   returning null; a finished one-off job is no longer pending, so the app can schedule it again;
++ * - periodic jobs run again after their interval (at least 15 minutes), failed ones after their backoff;
++ * - enqueue() delivers JobWorkItems through JobParameters.dequeueWork()/completeWork();
++ * - cancel() stops a running job with onStopJob().
++ */
+ public class JobScheduler {
+ 	private static final String TAG = "JobScheduler";
+ 
+-	static Map<Integer, JobInfo> pendingJobs = new HashMap<>();
+-	private static IdentityHashMap<Class<? extends JobService>, JobService> runningServices = new IdentityHashMap<>();
++	public static final int RESULT_FAILURE = 0;
++	public static final int RESULT_SUCCESS = 1;
++
++	private static final long MIN_PERIOD_MILLIS = 15 * 60 * 1000L;
++	private static final long MIN_BACKOFF_MILLIS = 10 * 1000L;
++
++	/* one scheduled job; all fields guarded by LOCK */
++	static final class Job {
++		JobInfo info;
++		final Context context;
++		Runnable start;         // posted start of the next run, null when none is pending
++		boolean running;        // started and not finished
++		JobParameters params;   // of the current run
++		JobServiceEngine engine; // of the current run
++		int failures;           // consecutive runs that asked to be rescheduled
++		boolean scheduledAgain; // schedule() was called for the job while it ran
++		final ArrayDeque<JobWorkItem> work = new ArrayDeque<>();
++		final ArrayList<JobWorkItem> delivered = new ArrayList<>(); // dequeued, not completed yet
++		int nextWorkId = 1;
++
++		Job(JobInfo info, Context context) {
++			this.info = info;
++			this.context = context;
++		}
++	}
++
++	static final Object LOCK = new Object();
++	private static final Map<Integer, Job> jobs = new HashMap<>();
++	private static Handler handler;
+ 
+ 	private final Context context;
+ 
+@@ -19,6 +63,14 @@ public class JobScheduler {
+ 		this.context = context;
+ 	}
+ 
++	private static Handler handler() {
++		synchronized (LOCK) {
++			if (handler == null)
++				handler = new Handler(Looper.getMainLooper());
++			return handler;
++		}
++	}
++
+ 	/**
+ 	 * Retrieve all jobs that have been scheduled by the calling application.
+ 	 *
+@@ -26,59 +78,264 @@ public class JobScheduler {
+ 	 *     currently started as well as those that are still waiting to run.
+ 	 */
+ 	public List<JobInfo> getAllPendingJobs() {
+-		return new ArrayList<>(pendingJobs.values());
+-	};
++		synchronized (LOCK) {
++			List<JobInfo> list = new ArrayList<>();
++			for (Job job : jobs.values())
++				list.add(job.info);
++			return list;
++		}
++	}
++
++	public JobInfo getPendingJob(int jobId) {
++		synchronized (LOCK) {
++			Job job = jobs.get(jobId);
++			return job != null ? job.info : null;
++		}
++	}
++
++	public int schedule(JobInfo info) {
++		Slog.i(TAG, "JobScheduler.schedule() called with job: " + info);
++		synchronized (LOCK) {
++			Job job = jobs.get(info.getId());
++			if (job == null) {
++				job = new Job(info, context);
++				jobs.put(info.getId(), job);
++				post(job, firstDelay(info));
++			} else {
++				// Android replaces the job. One that has not started yet starts on the new JobInfo's terms.
++				// A running one keeps running (Android would stop it); once it finishes, the new job is
++				// scheduled on its own terms (jobs that schedule their next run from onStartJob keep running).
++				job.info = info;
++				job.failures = 0;
++				if (job.running)
++					job.scheduledAgain = true;
++				else
++					post(job, firstDelay(info));
++			}
++		}
++		return RESULT_SUCCESS;
++	}
+ 
+-	public int enqueue(JobInfo job, JobWorkItem work) {
+-		return 1; //RESULT_SUCCESS
++	public int enqueue(JobInfo info, JobWorkItem work) {
++		synchronized (LOCK) {
++			Job job = jobs.get(info.getId());
++			if (job == null) {
++				job = new Job(info, context);
++				jobs.put(info.getId(), job);
++			}
++			work.workId = job.nextWorkId++;
++			job.work.add(work);
++			if (!job.running && job.start == null)
++				post(job, info.getMinLatencyMillis());
++		}
++		return RESULT_SUCCESS;
+ 	}
+ 
+-	public int schedule(JobInfo job) {
+-		Slog.i(TAG, "JobScheduler.schedule() called with job: " + job);
+-		if (pendingJobs.containsKey(job.getId()))
+-			return 1; //RESULT_SUCCESS
+-		pendingJobs.put(job.getId(), job);
+-		new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
++	public void cancel(int id) {
++		final Job job;
++		synchronized (LOCK) {
++			job = jobs.remove(id);
++			if (job == null)
++				return;
++			unpost(job);
++			job.work.clear();
++			if (!job.running)
++				return;
++		}
++		handler().post(new Runnable() {
+ 			@Override
+ 			public void run() {
+-				try {
+-					String className = job.getService().getClassName();
+-					Class<? extends JobService> cls = context.get_atl_loaded_app()
+-					                                      .loadClass(className)
+-					                                      .asSubclass(JobService.class);
+-					if (!runningServices.containsKey(cls)) {
+-						JobService service = cls.getConstructor().newInstance();
+-						ATLLoadedApp atlLoadedApp = context.get_atl_loaded_app();
+-						service.attachBaseContext(atlLoadedApp.createContext(null, null,
+-						                                                     atlLoadedApp.pkg.applicationInfo.theme));
+-						service.onCreate();
+-						runningServices.put(cls, service);
+-					}
+-					job.running = true;
+-					boolean result = runningServices.get(cls).onStartJob(new JobParameters(job));
+-					Slog.i(TAG, "onStartJob() returned " + result);
+-				} catch (ReflectiveOperationException e) {
+-					e.printStackTrace();
++				JobParameters params;
++				JobServiceEngine engine;
++				synchronized (LOCK) {
++					if (!job.running)
++						return;
++					params = job.params;
++					engine = job.engine;
++					job.running = false;
++					job.params = null;
++					job.engine = null;
++					params.stopReason = JobParameters.STOP_REASON_CANCELLED_BY_APP;
+ 				}
++				engine.onStopJob(params);
+ 			}
+-		}, job.minLatencyMillis);
+-		return 1; //RESULT_SUCCESS
++		});
+ 	}
+ 
+-	public void cancel(int id) {
+-		JobInfo job = pendingJobs.remove(id);
+-		if (job != null && job.running) {
+-			new Handler(Looper.getMainLooper()).post(new Runnable() {
+-				@Override
+-				public void run() {
+-					JobService service = runningServices.get(job.getService().getClass());
+-					if (service != null) {
+-						JobParameters params = new JobParameters(job);
+-						service.onStopJob(params);
+-						job.running = false;
+-					}
+-				}
+-			});
++	public void cancelAll() {
++		List<Integer> ids;
++		synchronized (LOCK) {
++			ids = new ArrayList<>(jobs.keySet());
++		}
++		for (int id : ids)
++			cancel(id);
++	}
++
++	public JobScheduler forNamespace(String namespace) {
++		return this;
++	}
++
++	public String getNamespace() {
++		return null;
++	}
++
++	/* periodic jobs may run once (interval - flex) has passed, one-off jobs after their minimum latency */
++	private static long firstDelay(JobInfo info) {
++		if (info.isPeriodic())
++			return Math.max(0, period(info) - Math.min(info.getFlexMillis(), period(info)));
++		return info.getMinLatencyMillis();
++	}
++
++	private static long period(JobInfo info) {
++		return Math.max(info.getIntervalMillis(), MIN_PERIOD_MILLIS);
++	}
++
++	private static long backoff(Job job) {
++		long initial = Math.max(job.info.getInitialBackoffMillis(), MIN_BACKOFF_MILLIS);
++		long delay;
++		if (job.info.getBackoffPolicy() == JobInfo.BACKOFF_POLICY_LINEAR)
++			delay = initial * job.failures;
++		else
++			delay = initial << Math.min(job.failures - 1, 20);
++		return Math.min(delay, JobInfo.MAX_BACKOFF_DELAY_MILLIS);
++	}
++
++	/* under LOCK */
++	private static void unpost(Job job) {
++		if (job.start != null) {
++			handler().removeCallbacks(job.start);
++			job.start = null;
++		}
++	}
++
++	/* under LOCK: the job's next run starts after delay */
++	private static void post(final Job job, long delay) {
++		unpost(job);
++		job.start = new Runnable() {
++			@Override
++			public void run() {
++				bind(job, this);
++			}
++		};
++		handler().postDelayed(job.start, Math.max(0, delay));
++	}
++
++	/* main thread: bind the job's service and run the job through its engine */
++	private static void bind(final Job job, Runnable start) {
++		ComponentName component;
++		synchronized (LOCK) {
++			if (job.start != start || jobs.get(job.info.getId()) != job)
++				return; // replaced or cancelled
++			job.start = null;
++			component = job.info.getService();
++		}
++		ATLLoadedApp app = job.context.get_atl_loaded_app();
++		Intent intent = new Intent().setComponent(component);
++		ServiceConnection connection = new ServiceConnection() {
++			@Override
++			public void onServiceConnected(ComponentName name, IBinder binder) {
++				run(job, JobServiceEngine.fromBinder(binder));
++			}
++
++			public void onServiceDisconnected(ComponentName name) {}
++		};
++		if (app == null || app.startOrBindService(intent, connection) == null) {
++			Slog.w(TAG, "job " + job.info.getId() + ": cannot bind job service " + component);
++			synchronized (LOCK) {
++				if (jobs.get(job.info.getId()) == job)
++					jobs.remove(job.info.getId());
++			}
++		}
++	}
++
++	/* main thread, from the service connection */
++	private static void run(Job job, JobServiceEngine engine) {
++		JobParameters params;
++		synchronized (LOCK) {
++			if (jobs.get(job.info.getId()) != job || job.running)
++				return;
++			if (engine == null) {
++				Slog.w(TAG, "job " + job.info.getId() + ": " + job.info.getService() + " is not a job service");
++				jobs.remove(job.info.getId());
++				return;
++			}
++			params = new JobParameters(job);
++			job.params = params;
++			job.engine = engine;
++			job.running = true;
++		}
++		boolean more = engine.onStartJob(params);
++		Slog.i(TAG, "onStartJob() returned " + more);
++		if (!more)
++			finished(params, false);
++	}
++
++	/* jobFinished() and friends, any thread */
++	static void finished(JobParameters params, boolean reschedule) {
++		Job job = params.job;
++		if (job == null)
++			return;
++		synchronized (LOCK) {
++			finishLocked(job, params, reschedule);
++		}
++	}
++
++	private static void finishLocked(Job job, JobParameters params, boolean reschedule) {
++		if (job.params != params || !job.running)
++			return; // finished already, or cancelled
++		job.running = false;
++		job.params = null;
++		job.engine = null;
++		if (jobs.get(job.info.getId()) != job)
++			return;
++		// work handed out and not completed is delivered again, as on Android
++		for (int i = job.delivered.size() - 1; i >= 0; i--)
++			job.work.addFirst(job.delivered.get(i));
++		job.delivered.clear();
++		if (job.scheduledAgain) {
++			job.scheduledAgain = false;
++			job.failures = 0;
++			post(job, firstDelay(job.info));
++		} else if (reschedule) {
++			job.failures++;
++			post(job, backoff(job));
++		} else {
++			job.failures = 0;
++			if (job.info.isPeriodic())
++				post(job, period(job.info));
++			else if (!job.work.isEmpty())
++				post(job, 0);
++			else if (job.start == null)
++				jobs.remove(job.info.getId());
++		}
++	}
++
++	static JobWorkItem dequeueWork(JobParameters params) {
++		Job job = params.job;
++		if (job == null)
++			return null;
++		synchronized (LOCK) {
++			if (job.params != params || !job.running)
++				return null;
++			JobWorkItem work = job.work.poll();
++			if (work != null) {
++				work.deliveryCount++;
++				job.delivered.add(work);
++				return work;
++			}
++			if (job.delivered.isEmpty())
++				finishLocked(job, params, false);
++			return null;
++		}
++	}
++
++	static void completeWork(JobParameters params, JobWorkItem work) {
++		Job job = params.job;
++		if (job == null)
++			return;
++		synchronized (LOCK) {
++			if (job.params != params || !job.delivered.remove(work))
++				throw new IllegalArgumentException("Given work is not active: " + work);
+ 		}
+ 	}
+ }
+diff --git a/src/api-impl/android/app/job/JobService.java b/src/api-impl/android/app/job/JobService.java
+index 403c284a..dcc7271e 100644
+--- a/src/api-impl/android/app/job/JobService.java
++++ b/src/api-impl/android/app/job/JobService.java
+@@ -1,31 +1,57 @@
+ package android.app.job;
+ 
+ import android.app.Service;
+-import android.os.Handler;
+-import android.os.Looper;
+-import android.util.Slog;
++import android.content.Intent;
++import android.os.IBinder;
+ 
+ public abstract class JobService extends Service {
+ 	private static final String TAG = "JobService";
+ 
+-	public abstract boolean onStartJob(JobParameters params);
++	public static final int JOB_END_NOTIFICATION_POLICY_DETACH = 0;
++	public static final int JOB_END_NOTIFICATION_POLICY_REMOVE = 1;
+ 
+-	public abstract boolean onStopJob(JobParameters params);
++	private JobServiceEngine engine;
++
++	/* final on Android; JobScheduler drives the job through this engine */
++	public IBinder onBind(Intent intent) {
++		if (engine == null) {
++			engine = new JobServiceEngine(this) {
++				@Override
++				public boolean onStartJob(JobParameters params) {
++					return JobService.this.onStartJob(params);
++				}
+ 
+-	public void jobFinished(JobParameters params, boolean needsReschedule) {
+-		Slog.i(TAG, "jobFinished(" + params + ", " + needsReschedule + ") called");
+-		params.jobInfo.running = false;
+-		if (needsReschedule || params.jobInfo.periodicMillis != 0) {
+-			new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+ 				@Override
+-				public void run() {
+-					params.jobInfo.running = true;
+-					boolean result = onStartJob(params);
+-					Slog.i(TAG, "onStartJob() returned " + result);
++				public boolean onStopJob(JobParameters params) {
++					return JobService.this.onStopJob(params);
+ 				}
+-			}, needsReschedule ? params.jobInfo.initialBackoffMillis : params.jobInfo.periodicMillis);
+-		} else {
+-			JobScheduler.pendingJobs.remove(params.jobInfo.getId());
++
++				@Override
++				public void onNetworkChanged(JobParameters params) {
++					JobService.this.onNetworkChanged(params);
++				}
++			};
+ 		}
++		return engine.getBinder();
++	}
++
++	public abstract boolean onStartJob(JobParameters params);
++
++	public abstract boolean onStopJob(JobParameters params);
++
++	public void onNetworkChanged(JobParameters params) {}
++
++	public void jobFinished(JobParameters params, boolean needsReschedule) {
++		JobScheduler.finished(params, needsReschedule);
+ 	}
++
++	public final void setNotification(JobParameters params, int notificationId, android.app.Notification notification, int jobEndNotificationPolicy) {}
++
++	public final void updateEstimatedNetworkBytes(JobParameters params, long downloadBytes, long uploadBytes) {}
++
++	public final void updateEstimatedNetworkBytes(JobParameters params, JobWorkItem jobWorkItem, long downloadBytes, long uploadBytes) {}
++
++	public final void updateTransferredNetworkBytes(JobParameters params, long transferredDownloadBytes, long transferredUploadBytes) {}
++
++	public final void updateTransferredNetworkBytes(JobParameters params, JobWorkItem item, long transferredDownloadBytes, long transferredUploadBytes) {}
+ }
+diff --git a/src/api-impl/android/app/job/JobServiceEngine.java b/src/api-impl/android/app/job/JobServiceEngine.java
+new file mode 100644
+index 00000000..25fce1ab
+--- /dev/null
++++ b/src/api-impl/android/app/job/JobServiceEngine.java
+@@ -0,0 +1,48 @@
++package android.app.job;
++
++import android.app.Service;
++import android.os.Binder;
++import android.os.IBinder;
++
++/**
++ * Helper the system uses to drive a job service, as on Android: JobService is built on it, and
++ * androidx JobIntentService (API 26+) subclasses it directly. ATL's JobScheduler binds the job's service,
++ * takes the engine behind the returned binder and calls onStartJob/onStopJob on the main thread.
++ */
++public abstract class JobServiceEngine {
++	private final Service service;
++	private final EngineBinder binder;
++
++	static final class EngineBinder extends Binder {
++		final JobServiceEngine engine;
++
++		EngineBinder(JobServiceEngine engine) {
++			super("android.app.job.IJobService");
++			this.engine = engine;
++		}
++	}
++
++	public JobServiceEngine(Service service) {
++		this.service = service;
++		this.binder = new EngineBinder(this);
++	}
++
++	/* the engine behind a job service's binder, or null when the service did not return one */
++	static JobServiceEngine fromBinder(IBinder binder) {
++		return binder instanceof EngineBinder ? ((EngineBinder)binder).engine : null;
++	}
++
++	public final IBinder getBinder() {
++		return binder;
++	}
++
++	public abstract boolean onStartJob(JobParameters params);
++
++	public abstract boolean onStopJob(JobParameters params);
++
++	public void onNetworkChanged(JobParameters params) {}
++
++	public void jobFinished(JobParameters params, boolean wantsReschedule) {
++		JobScheduler.finished(params, wantsReschedule);
++	}
++}
+diff --git a/src/api-impl/android/app/job/JobWorkItem.java b/src/api-impl/android/app/job/JobWorkItem.java
+index 43478619..39758a9a 100644
+--- a/src/api-impl/android/app/job/JobWorkItem.java
++++ b/src/api-impl/android/app/job/JobWorkItem.java
+@@ -1,8 +1,52 @@
+ package android.app.job;
+ 
+ import android.content.Intent;
++import android.os.PersistableBundle;
+ 
+ final public class JobWorkItem {
++	private final Intent intent;
++	private final PersistableBundle extras;
++	int deliveryCount;
++	int workId;
++
+ 	public JobWorkItem(Intent intent) {
++		this.intent = intent;
++		this.extras = PersistableBundle.EMPTY;
++	}
++
++	public JobWorkItem(Intent intent, long downloadBytes, long uploadBytes) {
++		this(intent);
++	}
++
++	public JobWorkItem(Intent intent, long downloadBytes, long uploadBytes, long minimumChunkBytes) {
++		this(intent);
++	}
++
++	public Intent getIntent() {
++		return intent;
++	}
++
++	public PersistableBundle getExtras() {
++		return extras;
++	}
++
++	public int getDeliveryCount() {
++		return deliveryCount;
++	}
++
++	public long getEstimatedNetworkDownloadBytes() {
++		return JobInfo.NETWORK_BYTES_UNKNOWN;
++	}
++
++	public long getEstimatedNetworkUploadBytes() {
++		return JobInfo.NETWORK_BYTES_UNKNOWN;
++	}
++
++	public long getMinimumNetworkChunkBytes() {
++		return JobInfo.NETWORK_BYTES_UNKNOWN;
++	}
++
++	public String toString() {
++		return "JobWorkItem{id=" + workId + " intent=" + intent + " dcount=" + deliveryCount + "}";
+ 	}
+ }
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 0540c7e6..c8b258b6 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -91,6 +91,7 @@ srcs = [
+ 	'android/app/job/JobParameters.java',
+ 	'android/app/job/JobScheduler.java',
+ 	'android/app/job/JobService.java',
++	'android/app/job/JobServiceEngine.java',
+ 	'android/app/job/JobWorkItem.java',
+ 	'android/app/usage/UsageStatsManager.java',
+ 	'android/appwidget/AppWidgetManager.java',
+-- 
+2.43.0
+

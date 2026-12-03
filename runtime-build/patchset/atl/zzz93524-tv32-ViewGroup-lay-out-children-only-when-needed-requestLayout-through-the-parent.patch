@@ -1,0 +1,172 @@
+From 75787b85853ad073db5795309bbd68307a8b9a55 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:32:07 +0530
+Subject: [PATCH 3/4] ViewGroup: lay out children only when needed, requestLayout through the parent's own method
+
+Every GTK allocation of a ViewGroup called its onLayout, even when its size and position were unchanged and
+nothing asked for a layout. A RecyclerView then did a full layout pass whenever any parent was allocated: the
+focused item, scrolled off screen, was recycled, NewPipeRecyclerView.removeDetachedView gave the focus to the list,
+and the focus jumped back to the first card. A ViewGroup now calls onLayout only when its frame changed or it was
+measured or asked for a layout since the last pass; otherwise it puts its children back at their current places
+(ATL_LAYOUT_SKIP=0: the old behaviour).
+
+requestLayout went up the parents without calling their requestLayout, so a RecyclerView never saw the requests
+of its items and could not hold them back while it lays out (it does on Android). It now goes through
+parent.requestLayout(). addViewInternal and attachViewToParent set the child's layout params without a layout
+request of their own (as AOSP's addViewInner); attaching a recycled item no longer lays out the whole list.
+---
+ src/api-impl/android/view/View.java      | 68 +++++++++++++++++-------
+ src/api-impl/android/view/ViewGroup.java |  8 ++-
+ 2 files changed, 55 insertions(+), 21 deletions(-)
+
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index fa154652..1a97f7d4 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1259,7 +1259,16 @@ public class View implements Drawable.Callback {
+ 		return parent;
+ 	}
+ 
++	/* AOSP's setLayoutParams ends with requestLayout(): the new size only takes effect when the view is measured and
++	 * laid out again (a SurfaceView inflated as a 1dip placeholder and resized by its owner never grew without it) */
+ 	public void setLayoutParams(ViewGroup.LayoutParams params) {
++		atlApplyLayoutParams(params);
++		requestLayout();
++	}
++
++	/* setLayoutParams without the layout request: a ViewGroup that adds or attaches a child sets its params directly,
++	 * as AOSP does (mLayoutParams = params), and requests layout through its own requestLayout() if it has to */
++	final void atlApplyLayoutParams(ViewGroup.LayoutParams params) {
+ 		if (params == null) {
+ 			throw new NullPointerException("Layout parameters cannot be null");
+ 		}
+@@ -1283,17 +1292,6 @@ public class View implements Drawable.Callback {
+ 		native_setLayoutParams(widget, params.width, params.height, gravity, params.weight, leftMargin, topMargin, rightMargin, bottomMargin);
+ 
+ 		layout_params = params;
+-
+-		/* AOSP's setLayoutParams ends with requestLayout() — the new size only takes
+-		 * effect when the view is re-measured and re-laid-out. ATL stored the params (and
+-		 * updated the GTK size request) but never re-queued layout, so a view resized after
+-		 * its first layout via setLayoutParams kept its initial size forever: a secondary
+-		 * SurfaceView inflated tiny (1dip placeholder, 2x2 px at ATL_DENSITY=320) and resized
+-		 * by its owner once the content size was known never grew, its surfaceChanged never
+-		 * fired with a real size, and the client saw an invalid surface. The primary surface
+-		 * of the same layout survived only because it starts MATCH_PARENT. Request layout
+-		 * here, as AOSP does, so the new params are measured and laid out on the next frame. */
+-		requestLayout();
+ 	}
+ 
+ 	public ViewGroup.LayoutParams getLayoutParams() {
+@@ -1800,6 +1798,7 @@ public class View implements Drawable.Callback {
+ 			layoutRequested = false;
+ 			oldWidthMeasureSpec = widthMeasureSpec;
+ 			oldHeightMeasureSpec = heightMeasureSpec;
++			atl_layout_required = true; /* AOSP PFLAG_LAYOUT_REQUIRED: measured again, so laid out again */
+ 			onMeasure(widthMeasureSpec, heightMeasureSpec);
+ 		}
+ 	}
+@@ -1894,6 +1893,16 @@ public class View implements Drawable.Callback {
+ 		}
+ 	}
+ 
++	/* AOSP View.layout calls onLayout only when the view's frame changed or it was measured again since its last
++	 * layout (PFLAG_LAYOUT_REQUIRED). ATL called it on every GTK allocation, and GTK allocates a view again whenever its
++	 * parent is laid out, also when nothing about the view changed. For a RecyclerView every onLayout is a full layout
++	 * of its items: a focused item still scrolling into view was dropped as out of bounds and the focus jumped to the
++	 * first item (NewPipe: DOWN to the next row, then a sibling's layout). Such a view keeps its layout now and only
++	 * passes the allocation on to its children at their places. ATL_LAYOUT_SKIP=0: onLayout on every allocation. */
++	private static final boolean LAYOUT_SKIP = !"0".equals(System.getenv("ATL_LAYOUT_SKIP"));
++	private boolean atl_layout_required = true;
++	private int atl_laid_left = Integer.MIN_VALUE, atl_laid_top = Integer.MIN_VALUE;
++
+ 	private void layoutInternalBody(int width, int height) {
+ 		// if the layout is triggered from a native widget, we might not have measured yet
+ 		if (!(parent instanceof ViewGroup) && (width != getMeasuredWidth() || height != getMeasuredHeight())) {
+@@ -1901,6 +1910,21 @@ public class View implements Drawable.Callback {
+ 			measure(width | MeasureSpec.EXACTLY, height | MeasureSpec.EXACTLY);
+ 		}
+ 		boolean changed = oldWidth != width || oldHeight != height;
++		if (LAYOUT_SKIP && !changed && !atl_layout_required && !layoutRequested && atl_laid_left == left && atl_laid_top == top
++				&& this instanceof ViewGroup) {
++			bottom = top + height;
++			right = left + width;
++			for (View child : ((ViewGroup)this).children)
++				if (child.visibility != GONE)
++					child.layout(child.left, child.top, child.right, child.bottom);
++			if (!(parent instanceof ViewGroup))
++				atlFlushAfterLayout(this);
++			in_layout = false;
++			return;
++		}
++		atl_layout_required = false;
++		atl_laid_left = left;
++		atl_laid_top = top;
+ 		if (changed)
+ 			onSizeChanged(width, height, oldWidth, oldHeight);
+ 		bottom = top + height;
+@@ -1994,18 +2018,24 @@ public class View implements Drawable.Callback {
+ 		return true;
+ 	}
+ 
++	/* AOSP: the request goes up through each parent's requestLayout(), so a parent that overrides it can hold it back.
++	 * RecyclerView does while it scrolls or lays out (it adds and attaches items all the time then). ATL set the flag on
++	 * every ancestor directly, past such overrides: each item attached during a scroll laid out the whole RecyclerView
++	 * again, which dropped the focused item while it was still being scrolled into view and moved the focus to the
++	 * first item (NewPipe). */
+ 	public void requestLayout() {
+ 		native_requestLayout(widget);
+-		View view = this;
+-		while (!view.layoutRequested) {
+-			view.layoutRequested = true;
+-			if (view.parent instanceof View)
+-				view = (View)view.parent;
+-			else
+-				break;
+-		}
++		layoutRequested = true;
++		if (parent instanceof View && !((View)parent).layoutRequested)
++			parent.requestLayout();
+ 	};
+ 
++	/* a view just added to a parent needs measuring and layout (AOSP: PFLAG_FORCE_LAYOUT of a new view) */
++	final void atlMarkLayoutRequested() {
++		layoutRequested = true;
++		native_requestLayout(widget);
++	}
++
+ 	public void setOverScrollMode(int mode) {}
+ 
+ 	public int getId() { return id; }
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index d84f2925..1369f9ef 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -149,10 +149,14 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 			params = generateLayoutParams(params);
+ 
+ 		child.parent = this;
+-		child.setLayoutParams(params);
++		/* AOSP addView: the child's params are set directly and the parent asks for layout through its own
++		 * requestLayout(), which a RecyclerView holds back while it adds items during a scroll */
++		child.atlApplyLayoutParams(params);
++		child.atlMarkLayoutRequested();
+ 		if (index < 0)
+ 			index = children.size();
+ 		children.add(index, child);
++		requestLayout();
+ 		int sortedIndex = index;
+ 		for (View v : children) {
+ 			if (v.getZ() != 0.0f) {
+@@ -258,7 +262,7 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 			params = generateLayoutParams(params);
+ 
+ 		view.parent = this;
+-		view.setLayoutParams(params);
++		view.atlApplyLayoutParams(params); /* AOSP attachViewToParent requests no layout: RecyclerView attaches items as it scrolls */
+ 		if (index < 0)
+ 			index = children.size();
+ 		children.add(index, view);
+-- 
+2.43.0
+

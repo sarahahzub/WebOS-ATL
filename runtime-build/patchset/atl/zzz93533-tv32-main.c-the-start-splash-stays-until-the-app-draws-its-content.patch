@@ -1,0 +1,151 @@
+From 2a86d7832ba9a2fb446f9f584b321e6b23806cee Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 17:29:17 +0530
+Subject: [PATCH] main.c: the start splash stays in the app window until the app draws its content
+
+LG closes its launch splash at the ATL window first frame. An app that needs seconds more to draw showed a blank
+window that long (Flow on a 43UR7500: 12 s of #FAFAFA, its light window theme, before its Compose UI drew). With
+ATL_START_SPLASH=<png> (the manager sets it to the app splash.png, the picture LG shows) the picture covers the
+activity stack and is removed after a painted frame whose stack, rendered at 64x36, has more than 2% of pixels
+away from its top-left colour; also when an inline dialog opens over it, or after 20 s. No env: no change.
+---
+ src/main-executable/main.c | 109 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 109 insertions(+)
+
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 0ff45326..97647730 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -166,6 +166,113 @@ JNIEnv *create_vm(char *api_impl_jar, char *apk_classpath, char *framework_res_a
+ 	return env;
+ }
+ 
++/* the start splash. LG closes its launch splash at this window's first frame; an app that needs
++ * seconds more to draw (Flow: 12 s of its light window background) showed a blank window that long. With
++ * ATL_START_SPLASH=<png> the same picture covers the activity stack until a painted frame shows content: the stack
++ * rendered at 64x36 has more than 2% of pixels away from its top-left colour. An inline dialog over it, or 20 s,
++ * removes it as well. */
++static GtkWidget *atl_splash;
++static GtkWidget *atl_splash_stack;
++static gint64 atl_splash_t0, atl_splash_checked;
++static gulong atl_splash_paint_id;
++static GdkFrameClock *atl_splash_clock;
++
++static void atl_splash_remove(const char *why)
++{
++	if (!atl_splash)
++		return;
++	GtkWidget *ov = gtk_widget_get_parent(atl_splash);
++	if (ov)
++		gtk_overlay_remove_overlay(GTK_OVERLAY(ov), atl_splash);
++	atl_splash = NULL;
++	if (atl_splash_clock && atl_splash_paint_id)
++		g_signal_handler_disconnect(atl_splash_clock, atl_splash_paint_id);
++	atl_splash_paint_id = 0;
++	fprintf(stderr, "ATL: start splash removed after %.1f s (%s)\n", (g_get_monotonic_time() - atl_splash_t0) / 1e6, why);
++}
++
++static gboolean atl_splash_timeout(gpointer data)
++{
++	atl_splash_remove("20 s");
++	return G_SOURCE_REMOVE;
++}
++
++static gboolean atl_splash_has_content(void)
++{
++	GtkWidget *w = atl_splash_stack;
++	GtkNative *native = gtk_widget_get_native(w);
++	GskRenderer *r = native ? gtk_native_get_renderer(native) : NULL;
++	if (!r || !gtk_widget_get_mapped(w) || gtk_widget_get_width(w) <= 0 || gtk_widget_get_height(w) <= 0)
++		return FALSE;
++	enum { W = 64, H = 36 };
++	GdkPaintable *p = gtk_widget_paintable_new(w);
++	GtkSnapshot *s = gtk_snapshot_new();
++	gdk_paintable_snapshot(p, GDK_SNAPSHOT(s), W, H);
++	GskRenderNode *node = gtk_snapshot_free_to_node(s);
++	g_object_unref(p);
++	if (!node)
++		return FALSE;
++	GdkTexture *t = gsk_renderer_render_texture(r, node, &GRAPHENE_RECT_INIT(0, 0, W, H));
++	gsk_render_node_unref(node);
++	if (!t)
++		return FALSE;
++	guchar *px = g_malloc(W * H * 4);
++	gdk_texture_download(t, px, W * 4);
++	g_object_unref(t);
++	int differ = 0;
++	for (int i = 0; i < W * H; i++) {
++		int d = abs(px[i * 4] - px[0]) + abs(px[i * 4 + 1] - px[1]) + abs(px[i * 4 + 2] - px[2]) + abs(px[i * 4 + 3] - px[3]);
++		if (d > 48)
++			differ++;
++	}
++	g_free(px);
++	return differ > W * H / 50;
++}
++
++static void atl_splash_after_paint(GdkFrameClock *clock, gpointer data)
++{
++	if (!atl_splash)
++		return;
++	if (gtk_widget_get_last_child(gtk_widget_get_parent(atl_splash)) != atl_splash) {
++		atl_splash_remove("an overlay opened over it");
++		return;
++	}
++	gint64 now = g_get_monotonic_time();
++	if (now - atl_splash_checked < 200000)
++		return;
++	atl_splash_checked = now;
++	if (atl_splash_has_content())
++		atl_splash_remove("the app drew its content");
++}
++
++static void atl_splash_add(GtkOverlay *overlay, GtkWidget *stack)
++{
++	const char *png = getenv("ATL_START_SPLASH");
++	if (!png || !*png || !g_file_test(png, G_FILE_TEST_IS_REGULAR))
++		return;
++	GtkWidget *pic = gtk_picture_new_for_filename(png);
++	gtk_picture_set_content_fit(GTK_PICTURE(pic), GTK_CONTENT_FIT_COVER);
++	gtk_widget_set_can_target(pic, FALSE);
++	gtk_widget_set_can_focus(pic, FALSE);
++	gtk_widget_set_hexpand(pic, TRUE);
++	gtk_widget_set_vexpand(pic, TRUE);
++	gtk_overlay_add_overlay(overlay, pic);
++	atl_splash = pic;
++	atl_splash_stack = stack;
++	atl_splash_t0 = g_get_monotonic_time();
++}
++
++/* after the window is presented (realized): check the frames GTK paints */
++static void atl_splash_watch(GtkWidget *window)
++{
++	if (!atl_splash)
++		return;
++	atl_splash_clock = gtk_widget_get_frame_clock(window);
++	if (atl_splash_clock)
++		atl_splash_paint_id = g_signal_connect(atl_splash_clock, "after-paint", G_CALLBACK(atl_splash_after_paint), NULL);
++	g_timeout_add_seconds(20, atl_splash_timeout, NULL);
++}
++
+ void icon_override(GtkWidget *window, GList *icon_list)
+ {
+ 	GdkSurface *window_surface = gtk_native_get_surface(GTK_NATIVE(window));
+@@ -604,6 +711,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	gtk_window_set_child(GTK_WINDOW(window), atl_overlay);
+ 	g_object_set_data(G_OBJECT(window), "atl-stack", stack);
+ 	g_object_set_data(G_OBJECT(window), "atl-overlay", atl_overlay);
++	atl_splash_add(GTK_OVERLAY(atl_overlay), stack); /* start splash until content */
+ 	activity_install_key_controller(GTK_WINDOW(window));
+ 	activity_install_touch_controller(GTK_WINDOW(window)); /* unhandled touches -> Activity */
+ 
+@@ -882,6 +990,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	g_signal_connect(drop_target, "drop", G_CALLBACK(on_drop), NULL);
+ 	gtk_widget_add_controller(window, GTK_EVENT_CONTROLLER(drop_target));
+ 	gtk_window_present(GTK_WINDOW(window));
++	atl_splash_watch(window);
+ 
+ 	// set package name as application id for window icon on Wayland. Needs a {package_name}.desktop file defining the icon
+ 	const char *app_id = g_application_get_application_id(G_APPLICATION(app));
+-- 
+2.43.0
+

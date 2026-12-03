@@ -1,0 +1,114 @@
+From 5030ec79606084c837d01275527e4ff2783297a8 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 03:46:51 +0530
+Subject: [PATCH] TextView sets Pango markup text with gtk_label_set_markup
+
+96800 converted span colours to Pango markup, but gtk_label_set_text never
+parses markup, so the markup showed up literally (Nixplay login:
+"<span foreground=...>Username or email</span>"). Setting markup text needs
+gtk_label_set_markup, which parses it and enables use-markup. Adds
+native_setMarkupText (snapshot-safe, mirroring atl_safe_gtk_label_set_text)
+and uses it for the Spanned branch in setText. Also fixes the same latent
+issue for Html.fromHtml results (97300's AtlMarkup path).
+---
+ src/api-impl-jni/util.c                        | 18 ++++++++++++++++++
+ src/api-impl-jni/util.h                        |  1 +
+ .../widgets/android_widget_TextView.c          | 11 +++++++++++
+ src/api-impl/android/widget/TextView.java      |  4 +++-
+ 4 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index 7c6585d8..0b8d25ab 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -169,6 +169,14 @@ static gboolean queue_set_text(GtkWidget *label, GdkFrameClock *frame_clock, gpo
+ 	return G_SOURCE_REMOVE;
+ }
+ 
++static gboolean queue_set_markup(GtkWidget *label, GdkFrameClock *frame_clock, gpointer str)
++{
++	gtk_label_set_markup(GTK_LABEL(label), str);
++	/* we always call strdup so we always want to free */
++	free(str);
++	return G_SOURCE_REMOVE;
++}
++
+ static gboolean queue_queue_allocate(GtkWidget *widget, GdkFrameClock *frame_clock, gpointer user_data)
+ {
+ 	gtk_widget_queue_allocate(widget);
+@@ -216,6 +224,16 @@ void atl_safe_gtk_label_set_text(GtkLabel *label, const char *str)
+ 	}
+ }
+ 
++void atl_safe_gtk_label_set_markup(GtkLabel *label, const char *str)
++{
++	if (!snapshot_in_progress) {
++		gtk_label_set_markup(label, str);
++	} else {
++		/* strdup since the string may not exist by the time the callback runs */
++		gtk_widget_add_tick_callback(GTK_WIDGET(label), queue_set_markup, (gpointer)strdup(str), NULL);
++	}
++}
++
+ void atl_safe_gtk_widget_set_visible(GtkWidget *widget, gboolean visible)
+ {
+ 	gtk_widget_set_visible(widget, visible);
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index 2a2b64c9..8d9269a5 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -53,6 +53,7 @@ int get_nio_buffer_size(JNIEnv *env, jobject buffer);
+ 
+ void atl_ensure_widget_snapshotability(GtkWidget *widget);
+ void atl_safe_gtk_label_set_text(GtkLabel *label, const char *str);
++void atl_safe_gtk_label_set_markup(GtkLabel *label, const char *str);
+ void atl_safe_gtk_widget_set_visible(GtkWidget *widget, gboolean visible);
+ void atl_safe_gtk_widget_queue_allocate(GtkWidget *widget);
+ void atl_safe_gtk_widget_queue_resize(GtkWidget *widget);
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index e59b652d..12a3e2ce 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -48,6 +48,17 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setText(JNIEnv *env,
+ 		(*env)->ReleaseStringUTFChars(env, charseq, text);
+ }
+ 
++/* gtk_label_set_text never parses Pango markup, so a Spanned converted to markup
++ * shows up literally (Nixplay login: "<span foreground=...>Username or email</span>"). Setting markup text
++ * needs gtk_label_set_markup, which parses it and enables use-markup. Same snapshot-safe deferral as set_text. */
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setMarkupText(JNIEnv *env, jobject this, jobject charseq)
++{
++	const char *text = charseq ? (*env)->GetStringUTFChars(env, charseq, NULL) : NULL;
++	atl_safe_gtk_label_set_markup(box_get_label(env, _PTR(_GET_LONG_FIELD(this, "widget"))), text ?: "");
++	if (text)
++		(*env)->ReleaseStringUTFChars(env, charseq, text);
++}
++
+ /* we kinda need per-widget css */
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 1d62f368..767eaf77 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -126,7 +126,7 @@ public class TextView extends View {
+ 			 * ForegroundColorSpan ranges to Pango markup so the label paints the
+ 			 * intended colour. Markup must be enabled BEFORE the text is set. */
+ 			native_set_markup(1);
+-			native_setText(atl_spans_to_markup(text));
++			native_setMarkupText(atl_spans_to_markup(text));
+ 		} else {
+ 			native_setText(text != null ? text.toString() : null);
+ 		}
+@@ -211,6 +211,8 @@ public class TextView extends View {
+ 
+ 	public native final void native_setText(String text);
+ 
++	public native final void native_setMarkupText(String text);
++
+ 	/* AOSP's setTextSize(int, float) never calls the overridable setTextSize(float). Here it does, so a
+ 	 * subclass whose setTextSize(float) calls super.setTextSize(unit, size) recursed until StackOverflowError
+ 	 * (AnyDesk AutoResizeTextView). A nested call now sets the label size directly. */
+-- 
+2.43.0
+

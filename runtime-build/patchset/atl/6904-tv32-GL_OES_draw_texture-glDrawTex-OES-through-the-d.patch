@@ -1,0 +1,192 @@
+From 85b2ef99a852c08de06e4132945cccaee1a1ce85 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 09:15:14 +0000
+Subject: [PATCH 6904/6906] GL_OES_draw_texture: glDrawTex*OES through the driver or as a screen-aligned quad with the crop rect
+
+---
+ .../com_google_android_gles_jni_GLImpl_gen.c  | 148 ++++++++++++++++++
+ 1 file changed, 148 insertions(+)
+
+diff --git a/src/api-impl-jni/com_google_android_gles_jni_GLImpl_gen.c b/src/api-impl-jni/com_google_android_gles_jni_GLImpl_gen.c
+index dc93923..87dfe9a 100644
+--- a/src/api-impl-jni/com_google_android_gles_jni_GLImpl_gen.c
++++ b/src/api-impl-jni/com_google_android_gles_jni_GLImpl_gen.c
+@@ -4,6 +4,8 @@
+ #include <GLES3/gl3.h>
+ #include <jni.h>
+ #include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
+ #include "../libandroid/native_window.h"
+ 
+ #include "generated_headers/com_google_android_gles_jni_GLImpl.h"
+@@ -49,6 +51,144 @@ void glTexGenfv(GLenum, GLenum, const GLfloat *);
+ void glTexGeni(GLenum, GLenum, GLint);
+ void glTexGeniv(GLenum, GLenum, const GLint *);
+ 
++/* ---- GL_OES_draw_texture (MAME4droid and other GLES1 2D apps): the driver's glDrawTex*OES when it has one, else a
++ * screen-aligned textured quad with the crop rect set through glTexParameteriv(GL_TEXTURE_CROP_RECT_OES) ---- */
++#include <EGL/egl.h>
++#ifndef GL_TEXTURE_CROP_RECT_OES
++#define GL_TEXTURE_CROP_RECT_OES 0x8B9D
++#endif
++#define ATL_GL_MATRIX_MODE 0x0BA0
++#define ATL_GL_MODELVIEW 0x1700
++#define ATL_GL_PROJECTION 0x1701
++#define ATL_GL_TEXTURE_MTX 0x1702
++#define ATL_GL_VERTEX_ARRAY 0x8074
++#define ATL_GL_NORMAL_ARRAY 0x8075
++#define ATL_GL_COLOR_ARRAY 0x8076
++#define ATL_GL_TEXTURE_COORD_ARRAY 0x8078
++#define ATL_GL_TEXTURE_WIDTH 0x1000
++#define ATL_GL_TEXTURE_HEIGHT 0x1001
++#define ATL_GL_CLIENT_VERTEX_ARRAY_BIT 0x00000002
++void glMatrixMode(GLenum);
++void glLoadIdentity(void);
++void glEnableClientState(GLenum);
++void glDisableClientState(GLenum);
++void glPushClientAttrib(GLbitfield);
++void glPopClientAttrib(void);
++void glGetTexLevelParameteriv(GLenum, GLint, GLenum, GLint *);
++
++static GLint atl_crop[4];
++static int atl_crop_set;
++
++static int atl_tex_crop(GLenum pname, const GLint *v)
++{
++	if (pname != GL_TEXTURE_CROP_RECT_OES || !v)
++		return 0;
++	memcpy(atl_crop, v, sizeof(atl_crop));
++	atl_crop_set = 1;
++	typedef void (*texpiv_t)(GLenum, GLenum, const GLint *);
++	(void)sizeof(texpiv_t);
++	return 1; /* desktop GL rejects the pname; a native glDrawTex reads the crop from us below */
++}
++
++static void atl_draw_tex(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h)
++{
++	typedef void (*drawtex_t)(GLfloat, GLfloat, GLfloat, GLfloat, GLfloat);
++	typedef void (*texpiv_t)(GLenum, GLenum, const GLint *);
++	static drawtex_t real;
++	static texpiv_t real_crop;
++	static int tried;
++	if (!tried) {
++		tried = 1;
++		real = (drawtex_t)eglGetProcAddress("glDrawTexfOES");
++		real_crop = (texpiv_t)eglGetProcAddress("glTexParameteriv");
++	}
++	if (real && getenv("ATL_DRAWTEX_EMULATE") == NULL) {
++		if (atl_crop_set && real_crop)
++			real_crop(GL_TEXTURE_2D, GL_TEXTURE_CROP_RECT_OES, atl_crop);
++		glGetError();
++		real(x, y, z, w, h);
++		if (glGetError() == GL_NO_ERROR)
++			return;
++		real = NULL; /* the context does not support it: emulate from now on */
++	}
++	GLint vp[4] = {0, 0, 1, 1};
++	glGetIntegerv(GL_VIEWPORT, vp);
++	if (vp[2] <= 0 || vp[3] <= 0)
++		return;
++	GLint tw = 0, th = 0;
++	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, ATL_GL_TEXTURE_WIDTH, &tw);
++	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, ATL_GL_TEXTURE_HEIGHT, &th);
++	float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
++	if (atl_crop_set && tw > 0 && th > 0) {
++		u0 = (float)atl_crop[0] / tw;
++		v0 = (float)atl_crop[1] / th;
++		u1 = (float)(atl_crop[0] + atl_crop[2]) / tw;
++		v1 = (float)(atl_crop[1] + atl_crop[3]) / th;
++	}
++	float x0 = 2.0f * (x - vp[0]) / vp[2] - 1.0f, x1 = 2.0f * (x + w - vp[0]) / vp[2] - 1.0f;
++	float y0 = 2.0f * (y - vp[1]) / vp[3] - 1.0f, y1 = 2.0f * (y + h - vp[1]) / vp[3] - 1.0f;
++	float zz = z <= 0 ? -1.0f : (z >= 1 ? 1.0f : 2.0f * z - 1.0f);
++	GLfloat verts[12] = {x0, y0, zz, x1, y0, zz, x1, y1, zz, x0, y1, zz};
++	GLfloat tex[8] = {u0, v0, u1, v0, u1, v1, u0, v1};
++	GLint mode = ATL_GL_MODELVIEW, abuf = 0;
++	glGetIntegerv(ATL_GL_MATRIX_MODE, &mode);
++	glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abuf);
++	GLenum modes[3] = {ATL_GL_PROJECTION, ATL_GL_MODELVIEW, ATL_GL_TEXTURE_MTX};
++	for (int i = 0; i < 3; i++) {
++		glMatrixMode(modes[i]);
++		glPushMatrix();
++		glLoadIdentity();
++	}
++	glPushClientAttrib(ATL_GL_CLIENT_VERTEX_ARRAY_BIT);
++	if (abuf)
++		glBindBuffer(GL_ARRAY_BUFFER, 0);
++	glDisableClientState(ATL_GL_COLOR_ARRAY);
++	glDisableClientState(ATL_GL_NORMAL_ARRAY);
++	glEnableClientState(ATL_GL_VERTEX_ARRAY);
++	glEnableClientState(ATL_GL_TEXTURE_COORD_ARRAY);
++	glVertexPointer(3, GL_FLOAT, 0, verts);
++	glTexCoordPointer(2, GL_FLOAT, 0, tex);
++	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
++	if (abuf)
++		glBindBuffer(GL_ARRAY_BUFFER, abuf);
++	glPopClientAttrib();
++	for (int i = 2; i >= 0; i--) {
++		glMatrixMode(modes[i]);
++		glPopMatrix();
++	}
++	glMatrixMode(mode);
++}
++
++#define FX(v) ((GLfloat)(v) / 65536.0f)
++JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glDrawTexfOES(JNIEnv *env, jobject self, jfloat x, jfloat y, jfloat z, jfloat w, jfloat h) { atl_draw_tex(x, y, z, w, h); }
++JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glDrawTexiOES(JNIEnv *env, jobject self, jint x, jint y, jint z, jint w, jint h) { atl_draw_tex(x, y, z, w, h); }
++JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glDrawTexsOES(JNIEnv *env, jobject self, jshort x, jshort y, jshort z, jshort w, jshort h) { atl_draw_tex(x, y, z, w, h); }
++JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glDrawTexxOES(JNIEnv *env, jobject self, jint x, jint y, jint z, jint w, jint h) { atl_draw_tex(FX(x), FX(y), FX(z), FX(w), FX(h)); }
++JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glDrawTexfvOES___3FI(JNIEnv *env, jobject self, jfloatArray a, jint off)
++{
++	jfloat v[5] = {0};
++	if (a) (*env)->GetFloatArrayRegion(env, a, off, 5, v);
++	atl_draw_tex(v[0], v[1], v[2], v[3], v[4]);
++}
++JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glDrawTexivOES___3II(JNIEnv *env, jobject self, jintArray a, jint off)
++{
++	jint v[5] = {0};
++	if (a) (*env)->GetIntArrayRegion(env, a, off, 5, v);
++	atl_draw_tex(v[0], v[1], v[2], v[3], v[4]);
++}
++JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glDrawTexsvOES___3SI(JNIEnv *env, jobject self, jshortArray a, jint off)
++{
++	jshort v[5] = {0};
++	if (a) (*env)->GetShortArrayRegion(env, a, off, 5, v);
++	atl_draw_tex(v[0], v[1], v[2], v[3], v[4]);
++}
++JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glDrawTexxvOES___3II(JNIEnv *env, jobject self, jintArray a, jint off)
++{
++	jint v[5] = {0};
++	if (a) (*env)->GetIntArrayRegion(env, a, off, 5, v);
++	atl_draw_tex(FX(v[0]), FX(v[1]), FX(v[2]), FX(v[3]), FX(v[4]));
++}
++
+ JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glActiveTexture(JNIEnv *env, jobject self, jint a0)
+ {
+ 	glActiveTexture((GLenum)a0);
+@@ -531,6 +671,10 @@ JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glTexParameteri(
+ JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glTexParameteriv__II_3II(JNIEnv *env, jobject self, jint a0, jint a1, jintArray a2_ref, jint a2_off)
+ {
+ 	jint *a2 = a2_ref ? (*env)->GetIntArrayElements(env, a2_ref, NULL) : NULL;
++	if (atl_tex_crop((GLenum)a1, (const GLint *)(a2 ? a2 + a2_off : NULL))) {
++		if (a2) (*env)->ReleaseIntArrayElements(env, a2_ref, a2, 0);
++		return;
++	}
+ 	glTexParameteriv((GLenum)a0, (GLenum)a1, (const GLint *)(a2 ? a2 + a2_off : NULL));
+ 	if (a2) (*env)->ReleaseIntArrayElements(env, a2_ref, a2, 0);
+ }
+@@ -538,6 +682,10 @@ JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glTexParameteriv
+ JNIEXPORT void JNICALL Java_com_google_android_gles_1jni_GLImpl_glTexParameteriv__IILjava_nio_IntBuffer_2(JNIEnv *env, jobject self, jint a0, jint a1, jobject a2_buf)
+ {
+ 	jarray a2_aref; jbyte *a2_arr; void *a2 = get_nio_buffer(env, a2_buf, &a2_aref, &a2_arr);
++	if (atl_tex_crop((GLenum)a1, (const GLint *)a2)) {
++		release_nio_buffer(env, a2_aref, a2_arr);
++		return;
++	}
+ 	glTexParameteriv((GLenum)a0, (GLenum)a1, (const GLint *)a2);
+ 	release_nio_buffer(env, a2_aref, a2_arr);
+ }
+-- 
+2.50.1
+

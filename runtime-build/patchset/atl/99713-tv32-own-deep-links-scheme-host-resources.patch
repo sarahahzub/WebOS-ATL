@@ -1,0 +1,125 @@
+From 869dd352e03beb834fce3a41c8b7cdb290dc1c18 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 20:06:44 +0000
+Subject: [PATCH] own deep links: intent-filter scheme/host from string resources, host picks the activity
+
+---
+ src/api-impl/android/app/ContextImpl.java     | 15 +++++++++--
+ .../android/content/IntentFilter.java         | 27 ++++++++++++++++++-
+ .../android/content/pm/PackageParser.java     | 20 ++++++++++++--
+ 3 files changed, 57 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index d03304f..7fa2e6f 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -332,15 +332,26 @@ public final class ContextImpl extends Context {
+ 		if (pkg == null || intent.getAction() == null)
+ 			return null;
+ 		String scheme = intent.getData() != null ? intent.getData().getScheme() : null;
++		String host = intent.getData() != null ? intent.getData().getHost() : null;
++		String schemeOnly = null; /* a filter with the scheme but another host: only if no filter has the host */
+ 		for (PackageParser.Activity activity : pkg.activities) {
+ 			for (PackageParser.IntentInfo intentInfo : activity.intents) {
+ 				if (!intentInfo.matchAction(intent.getAction()))
+ 					continue;
+-				if (scheme != null ? intentInfo.hasDataScheme(scheme) : intentInfo.countDataSchemes() == 0)
++				if (scheme == null) {
++					if (intentInfo.countDataSchemes() == 0)
++						return activity.className;
++					continue;
++				}
++				if (!intentInfo.hasDataScheme(scheme))
++					continue;
++				if (intentInfo.atlMatchesHost(host))
+ 					return activity.className;
++				if (schemeOnly == null)
++					schemeOnly = activity.className;
+ 			}
+ 		}
+-		return null;
++		return schemeOnly;
+ 	}
+ 
+ 	@Override
+diff --git a/src/api-impl/android/content/IntentFilter.java b/src/api-impl/android/content/IntentFilter.java
+index ebe639d..6c7b2fb 100644
+--- a/src/api-impl/android/content/IntentFilter.java
++++ b/src/api-impl/android/content/IntentFilter.java
+@@ -50,7 +50,32 @@ public class IntentFilter {
+ 		dataSchemes.add(dataScheme);
+ 	}
+ 
+-	public void addDataAuthority(String host, String port) {}
++	/* hosts are kept for matching an app's own deep links (ContextImpl.resolveOwnActivity) */
++	private List<String> dataHosts = new ArrayList<>();
++
++	public void addDataAuthority(String host, String port) {
++		if (host != null)
++			dataHosts.add(host);
++	}
++
++	public int countDataAuthorities() {
++		return dataHosts.size();
++	}
++
++	/** @hide true when the filter names no host, or names this one ("*.example.com" matches subdomains) */
++	public boolean atlMatchesHost(String host) {
++		if (dataHosts.isEmpty())
++			return true;
++		if (host == null)
++			return false;
++		for (String h : dataHosts) {
++			if (h.equals("*") || h.equalsIgnoreCase(host))
++				return true;
++			if (h.startsWith("*") && host.toLowerCase().endsWith(h.substring(1).toLowerCase()))
++				return true;
++		}
++		return false;
++	}
+ 
+ 	public void addDataPath(String path, int type) {}
+ 
+diff --git a/src/api-impl/android/content/pm/PackageParser.java b/src/api-impl/android/content/pm/PackageParser.java
+index 1164a8b..8f61752 100644
+--- a/src/api-impl/android/content/pm/PackageParser.java
++++ b/src/api-impl/android/content/pm/PackageParser.java
+@@ -2241,6 +2241,17 @@ public class PackageParser {
+ 		return true;
+ 	}
+ 
++	private static String dataAttr(Resources res, AttributeSet attrs, String name) {
++		int ref = attrs.getAttributeResourceValue(ANDROID_RESOURCES, name, 0);
++		if (ref != 0) {
++			try {
++				return res.getString(ref);
++			} catch (RuntimeException e) {
++			}
++		}
++		return attrs.getAttributeValue(ANDROID_RESOURCES, name);
++	}
++
+ 	private boolean parseIntent(Resources res, XmlPullParser parser, AttributeSet attrs, boolean allowGlobs,
+ 	                            boolean allowAutoVerify, IntentInfo outInfo, String[] outError)
+ 	    throws XmlPullParserException, IOException {
+@@ -2286,10 +2297,15 @@ public class PackageParser {
+ 				XmlUtils.skipCurrentTag(parser);
+ 				outInfo.addCategory(value);
+ 			} else if (nodeName.equals("data")) {
+-				String scheme = parser.getAttributeValue(
+-				    ANDROID_RESOURCES, "scheme");
++				/* scheme and host may be string resources (Planet Marathi:
++				 * android:scheme="@string/schema" android:host="@string/host_splash"); the host is kept so an
++				 * app's own deep link reaches the activity of that host */
++				String scheme = dataAttr(res, attrs, "scheme");
+ 				if (!TextUtils.isEmpty(scheme))
+ 					outInfo.addDataScheme(scheme);
++				String host = dataAttr(res, attrs, "host");
++				if (!TextUtils.isEmpty(host))
++					outInfo.addDataAuthority(host, dataAttr(res, attrs, "port"));
+ 				XmlUtils.skipCurrentTag(parser);
+ 			} else if (!RIGID_PARSER) {
+ 				Slog.w(TAG, "Unknown element under <intent-filter>: "
+-- 
+2.50.1
+

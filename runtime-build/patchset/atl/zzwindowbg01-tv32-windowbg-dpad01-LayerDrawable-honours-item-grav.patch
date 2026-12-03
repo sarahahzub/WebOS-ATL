@@ -1,0 +1,268 @@
+From 629fd5b50e7d546d943708dd78160f5c63ccf580 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 12:47:35 +0530
+Subject: [PATCH 1/6] LayerDrawable honours item gravity/size, resolves ?attr items, guards null slots (CloudStream splash bg)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Iteration 3: the iteration-1 draw() addition is REMOVED — LayerDrawable
+already had an upstream draw() (pin 07c34aba:357, atlsrc 5765023d:414) and
+the duplicate failed the iteration-2 build at compile. The upstream draw()
+is kept and given the null-slot guard instead. Gravity /
+width / height and the ?attr hardening are unchanged from iteration 1.
+---
+ .../graphics/drawable/LayerDrawable.java      | 157 ++++++++++++++++--
+ 1 file changed, 143 insertions(+), 14 deletions(-)
+
+diff --git a/src/api-impl/android/graphics/drawable/LayerDrawable.java b/src/api-impl/android/graphics/drawable/LayerDrawable.java
+index b6f2270a..1994872e 100644
+--- a/src/api-impl/android/graphics/drawable/LayerDrawable.java
++++ b/src/api-impl/android/graphics/drawable/LayerDrawable.java
+@@ -25,6 +25,8 @@ import android.graphics.PixelFormat;
+ //import android.graphics.PixelFormat;
+ import android.graphics.Rect;
+ import android.util.AttributeSet;
++import android.util.TypedValue;
++import android.view.Gravity;
+ import android.view.View;
+ import java.io.IOException;
+ import org.xmlpull.v1.XmlPullParser;
+@@ -152,10 +154,29 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 			    com.android.internal.R.styleable.LayerDrawableItem_drawable, 0);
+ 			int id = a.getResourceId(com.android.internal.R.styleable.LayerDrawableItem_id,
+ 			                         View.NO_ID);
++			int gravity = a.getInt(
++			    com.android.internal.R.styleable.LayerDrawableItem_gravity, 0);
++			int width = a.getDimensionPixelSize(
++			    com.android.internal.R.styleable.LayerDrawableItem_width, -1);
++			int height = a.getDimensionPixelSize(
++			    com.android.internal.R.styleable.LayerDrawableItem_height, -1);
+ 
+ 			Drawable dr = null;
+-			if (drawableRes == 0 && a.hasValue(com.android.internal.R.styleable.LayerDrawableItem_drawable)) {
+-				// a color (android:drawable="#ff000000") or a theme attribute, which getResourceId doesn't give
++			/* the item's value may be a theme attribute (?attr/...).
++			 * getResourceId() can return the attribute id itself for such a value, so a
++			 * non-zero drawableRes is NOT proof of a drawable resource — handing the attr
++			 * id to getDrawable() as a resource id throws NotFoundException and the whole
++			 * layer-list fails to load. Resolve theme attributes against the theme first
++			 * (a colour becomes a ColorDrawable, a reference loads the referenced drawable);
++			 * only a genuine resource id goes to getDrawable(). A colour literal
++			 * (android:drawable="#ff000000") still goes through getDrawable(), as before. */
++			final TypedValue itemValue = new TypedValue();
++			if (a.getValue(com.android.internal.R.styleable.LayerDrawableItem_drawable, itemValue)
++			    && itemValue.type == TypedValue.TYPE_ATTRIBUTE) {
++				dr = drawableFromThemeAttr(r, theme, itemValue.data);
++			} else if (drawableRes != 0) {
++				dr = r.getDrawable(drawableRes, theme);
++			} else if (a.hasValue(com.android.internal.R.styleable.LayerDrawableItem_drawable)) {
+ 				try {
+ 					dr = a.getDrawable(com.android.internal.R.styleable.LayerDrawableItem_drawable);
+ 				} catch (RuntimeException e) {
+@@ -165,9 +186,10 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 
+ 			a.recycle();
+ 
+-			if (drawableRes != 0) {
+-				dr = r.getDrawable(drawableRes, theme);
+-			} else if (dr == null) {
++			if (dr == null && drawableRes == 0) {
++				/* No drawable attribute: a nested drawable tag (<shape>, <bitmap>, ...).
++				 * When an attribute was given but did not resolve there is no nested tag;
++				 * the item is skipped below, as before. */
+ 				while ((type = parser.next()) == XmlPullParser.TEXT) {
+ 				}
+ 				if (type == XmlPullParser.START_TAG) {
+@@ -182,13 +204,48 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 			}
+ 
+ 			if (dr != null)
+-				addLayer(dr, id, left, top, right, bottom);
++				addLayer(dr, id, left, top, right, bottom, gravity, width, height);
+ 		}
+ 
+ 		ensurePadding();
+ 		onStateChange(getState());
+ 	}
+ 
++	/* resolve a theme attribute (?attr/...) to a drawable. A colour
++	 * becomes a ColorDrawable, a reference loads the referenced drawable, a colour state
++	 * list becomes its default colour. Returns null when the theme does not define the
++	 * attribute (or it resolves to something that is not a drawable), so the caller can
++	 * skip the layer instead of failing the whole drawable. */
++	private static Drawable drawableFromThemeAttr(Resources r, Theme theme, int attr) {
++		if (theme == null)
++			return null;
++		final TypedValue value = new TypedValue();
++		if (!theme.resolveAttribute(attr, value, true))
++			return null;
++		if (value.type >= TypedValue.TYPE_FIRST_COLOR_INT
++		    && value.type <= TypedValue.TYPE_LAST_COLOR_INT) {
++			return new ColorDrawable(value.data);
++		}
++		if (value.type == TypedValue.TYPE_REFERENCE && value.resourceId != 0) {
++			try {
++				return r.getDrawable(value.resourceId, theme);
++			} catch (Resources.NotFoundException e) {
++				return null;
++			}
++		}
++		if (value.type == TypedValue.TYPE_STRING && value.resourceId != 0) {
++			try {
++				android.content.res.ColorStateList csl =
++				    r.getColorStateList(value.resourceId, theme);
++				if (csl != null)
++					return new ColorDrawable(csl.getDefaultColor());
++			} catch (RuntimeException e) {
++				return null;
++			}
++		}
++		return null;
++	}
++
+ 	/**
+ 	 * Add a new layer to this drawable. The new layer is identified by an id.
+ 	 *
+@@ -200,6 +257,13 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 	 * @param bottom The bottom padding of the new layer.
+ 	 */
+ 	private void addLayer(Drawable layer, int id, int left, int top, int right, int bottom) {
++		addLayer(layer, id, left, top, right, bottom, 0, -1, -1);
++	}
++
++	/* gravity/width/height from the <item> (a splash icon is a
++	 * centred 150dp layer, not a full-bleed one); 0 gravity fills the bounds, as on AOSP. */
++	private void addLayer(Drawable layer, int id, int left, int top, int right, int bottom,
++	                      int gravity, int width, int height) {
+ 		final LayerState st = mLayerState;
+ 		int N = st.mChildren != null ? st.mChildren.length : 0;
+ 		int i = st.mNum;
+@@ -222,6 +286,9 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 		childDrawable.mInsetT = top;
+ 		childDrawable.mInsetR = right;
+ 		childDrawable.mInsetB = bottom;
++		childDrawable.mGravity = gravity;
++		childDrawable.mWidth = width;
++		childDrawable.mHeight = height;
+ 		st.mNum++;
+ 
+ 		layer.setCallback(this);
+@@ -415,7 +482,15 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 		final ChildDrawable[] array = mLayerState.mChildren;
+ 		final int N = mLayerState.mNum;
+ 		for (int i = 0; i < N; i++) {
+-			array[i].mDrawable.draw(canvas);
++			/* null slots are real (fixer23
++			 * unresolvable drawables leave null ChildDrawable slots), so
++			 * guard the draw — an NPE here would kill the whole background.
++			 * (Iteration 1 added a second draw() here by mistake; this upstream
++			 * draw() is the one that draws, it was never missing.) */
++			final ChildDrawable r = array[i];
++			if (r != null && r.mDrawable != null) {
++				r.mDrawable.draw(canvas);
++			}
+ 		}
+ 	}
+ 
+@@ -587,10 +662,29 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 		int padL = 0, padT = 0, padR = 0, padB = 0;
+ 		for (int i = 0; i < N; i++) {
+ 			final ChildDrawable r = array[i];
+-			r.mDrawable.setBounds(bounds.left + r.mInsetL + padL,
+-			                      bounds.top + r.mInsetT + padT,
+-			                      bounds.right - r.mInsetR - padR,
+-			                      bounds.bottom - r.mInsetB - padB);
++			if (r == null || r.mDrawable == null) {
++				continue;
++			}
++			final int left = bounds.left + r.mInsetL + padL;
++			final int top = bounds.top + r.mInsetT + padT;
++			final int right = bounds.right - r.mInsetR - padR;
++			final int bottom = bounds.bottom - r.mInsetB - padB;
++			if (r.mGravity == 0) {
++				r.mDrawable.setBounds(left, top, right, bottom);
++			} else {
++				/* a layer with a gravity is sized to its explicit
++				 * size (or its intrinsic size) and placed by that gravity, as on AOSP —
++				 * without this a centred splash icon would stretch to the full window. */
++				int width = r.mWidth >= 0 ? r.mWidth : r.mDrawable.getIntrinsicWidth();
++				int height = r.mHeight >= 0 ? r.mHeight : r.mDrawable.getIntrinsicHeight();
++				if (width < 0)
++					width = right - left;
++				if (height < 0)
++					height = bottom - top;
++				final Rect container = new Rect(left, top, right, bottom);
++				Gravity.apply(r.mGravity, width, height, container, mTmpRect);
++				r.mDrawable.setBounds(mTmpRect);
++			}
+ 			padL += mPaddingL[i];
+ 			padR += mPaddingR[i];
+ 			padT += mPaddingT[i];
+@@ -695,11 +789,39 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 		super.setLayoutDirection(layoutDirection);
+ 	}*/
+ 
+-	public void setLayerWidth(int index, int width) {}
++	/* these were no-op stubs, so a layer's gravity/size could never
++	 * be set at runtime either. Store the value and re-lay the layers out. */
++	public void setLayerWidth(int index, int width) {
++		final ChildDrawable r = layerAt(index);
++		if (r != null) {
++			r.mWidth = width;
++			onBoundsChange(getBounds());
++		}
++	}
+ 
+-	public void setLayerHeight(int index, int height) {}
++	public void setLayerHeight(int index, int height) {
++		final ChildDrawable r = layerAt(index);
++		if (r != null) {
++			r.mHeight = height;
++			onBoundsChange(getBounds());
++		}
++	}
+ 
+-	public void setLayerGravity(int index, int gravity) {}
++	public void setLayerGravity(int index, int gravity) {
++		final ChildDrawable r = layerAt(index);
++		if (r != null) {
++			r.mGravity = gravity;
++			onBoundsChange(getBounds());
++		}
++	}
++
++	/* A layer slot, or null: the Drawable[] constructor keeps null layers in place
++	 *, so index accessors must not assume the slot is filled. */
++	private ChildDrawable layerAt(int index) {
++		if (index < 0 || mLayerState.mChildren == null || index >= mLayerState.mNum)
++			return null;
++		return mLayerState.mChildren[index];
++	}
+ 
+ 	public void setPaddingMode(int paddingMode) {}
+ 
+@@ -707,6 +829,10 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 		public Drawable mDrawable;
+ 		public int mInsetL, mInsetT, mInsetR, mInsetB;
+ 		public int mId;
++		/* per-item gravity/size from <item android:gravity/width/height> */
++		public int mGravity;
++		public int mWidth = -1;
++		public int mHeight = -1;
+ 	}
+ 
+ 	static class LayerState extends ConstantState {
+@@ -753,6 +879,9 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 					r.mInsetR = or.mInsetR;
+ 					r.mInsetB = or.mInsetB;
+ 					r.mId = or.mId;
++					r.mGravity = or.mGravity;
++					r.mWidth = or.mWidth;
++					r.mHeight = or.mHeight;
+ 				}
+ 
+ 				mHaveOpacity = orig.mHaveOpacity;
+-- 
+2.43.0
+

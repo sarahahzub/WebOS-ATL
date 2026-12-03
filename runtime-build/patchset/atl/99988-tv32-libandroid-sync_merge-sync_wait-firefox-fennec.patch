@@ -1,0 +1,107 @@
+From 68060bd4a4d019d9c1c765b08ec8ac66768209b0 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 09:40:51 +0530
+Subject: [PATCH] libandroid: provide libsync sync_merge/sync_wait (Firefox/Fennec libxul)
+
+---
+ meson.build           |  1 +
+ src/libandroid/sync.c | 75 +++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 76 insertions(+)
+ create mode 100644 src/libandroid/sync.c
+
+diff --git a/meson.build b/meson.build
+index ded19207..bd24a94d 100644
+--- a/meson.build
++++ b/meson.build
+@@ -68,6 +68,7 @@ libandroid_so = shared_library('android', [
+                                           	'src/libandroid/native_window.c',
+                                           	'src/libandroid/ndk_stubs.c',
+                                           	'src/libandroid/sensor.c',
++                                          	'src/libandroid/sync.c',
+                                           	'src/libandroid/system_fonts.c',
+                                           	'src/libandroid/trace.c',
+                                           ],
+diff --git a/src/libandroid/sync.c b/src/libandroid/sync.c
+new file mode 100644
+index 00000000..c607e881
+--- /dev/null
++++ b/src/libandroid/sync.c
+@@ -0,0 +1,75 @@
++/*
++ * Android sync-fence (libsync) API for ATL's libandroid.
++ *
++ * libxul.so (Gecko) has NEEDED
++ * libsync.so and exactly one undefined LIBSYNC symbol, sync_merge; without it
++ * the bionic linker refuses to link libxul.so ("cannot locate symbol
++ * \"sync_merge\""), so Gecko exits with System.exit(10) and Firefox/Fennec
++ * never start. ATL provides no libsync.so, and no libsync symbol anywhere in
++ * the runtime, so the symbol is provided here in libandroid.so (which libxul
++ * already links), where the bionic linker resolves it from the global scope.
++ *
++ * The implementation is the real thing, not a stub: it uses the Linux
++ * sync_file ioctls (SYNC_IOC_MERGE / SYNC_IOC_WAIT) directly on the fds,
++ * with the ABI-stable ioctl numbers and structs defined locally so no
++ * kernel header is needed. If the fd is not a sync file (or the kernel
++ * lacks sync_file), the ioctl fails and we return -1 with errno set, which
++ * is the documented error behaviour callers already handle.
++ */
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++/* <linux/sync_file.h> (UAPI, ABI-stable). Defined locally so this file does
++ * not depend on the kernel headers of the build container. */
++#define SYNC_IOC_MAGIC '>'
++#define SYNC_IOC_MERGE _IOWR(SYNC_IOC_MAGIC, 1, struct sync_merge_data)
++#define SYNC_IOC_WAIT _IOW(SYNC_IOC_MAGIC, 2, int32_t)
++
++struct sync_merge_data {
++	char name[32];
++	int32_t fd2;
++	int32_t fence;
++	uint32_t flags;
++	uint32_t pad;
++};
++
++/**
++ * Merge two sync fences into a new fence.
++ * (Android NDK: android/sync.h, libsync.so, API level 26+.)
++ * Returns the new fence fd, or -1 on error (errno set).
++ */
++int sync_merge(const char *name, int fd1, int fd2)
++{
++	struct sync_merge_data data;
++
++	memset(&data, 0, sizeof(data));
++	if (name)
++		strncpy(data.name, name, sizeof(data.name) - 1);
++	data.fd2 = fd2;
++	data.fence = -1;
++	data.flags = 0;
++
++	if (ioctl(fd1, SYNC_IOC_MERGE, &data) < 0)
++		return -1;
++	return data.fence;
++}
++
++/**
++ * Wait for a sync fence to signal, up to timeout ms (timeout < 0 waits
++ * forever, timeout == 0 returns immediately).
++ * (Android NDK: android/sync.h, libsync.so, API level 26+.)
++ * Returns 0 on success, -1 on error or timeout (errno set).
++ */
++int sync_wait(int fd, int timeout)
++{
++	int32_t to = timeout;
++
++	if (ioctl(fd, SYNC_IOC_WAIT, &to) < 0)
++		return -1;
++	return 0;
++}
+-- 
+2.43.0
+

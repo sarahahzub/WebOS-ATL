@@ -1,0 +1,69 @@
+From 8dcbaf9240cad1ff05fb7046f568697737d15859 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 14:48:03 +0530
+Subject: [PATCH] WebView.loadUrl(String,Map) must not virtual-dispatch to loadUrl(String)
+
+249 Flipboard dies with StackOverflowError on its first WebView load:
+FLWebView.loadUrl(String) adds X-Flipboard-App/Accept-Language headers and
+ends with super.loadUrl(url, headers) (invoke-super, dex-verified). ATL's
+loadUrl(String, Map) was just loadUrl(url) -- a virtual call on this,
+so it re-entered the FLWebView override, which called super 2-arg again,
+until the stack overflowed (trace is a pure 2-frame cycle: FLWebView.loadUrl
+:263 <-> WebView.loadUrl, 94x; no WebKit/client frames at all). On Android
+the provider loads the URL directly, so this pattern is safe there.
+
+Fix: inline the 1-arg body into the 2-arg method so it never
+virtual-dispatches. The 1-arg body is deliberately NOT factored into a
+helper: 99803's hunk anchors on its native_loadUrl line, so it must stay
+byte-identical. additionalHttpHeaders are still dropped (as before); sending
+them needs a native webkit_web_view_load_request change -- follow-up if 249's
+topic list needs the X-Flipboard-App header to load.
+---
+ src/api-impl/android/webkit/WebView.java | 31 +++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index e1e645d..d31f695 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -630,7 +630,36 @@ public class WebView extends ViewGroup {
+ 	}
+ 
+ 	public void loadUrl(String url, Map<String, String> additionalHttpHeaders) {
+-		loadUrl(url);
++		/* do NOT call loadUrl(url) here. That call is
++		 * virtual, so a subclass that overrides loadUrl(String) and ends with
++		 * super.loadUrl(url, headers) -- the normal pattern, e.g. 249 Flipboard's
++		 * FLWebView, which adds X-Flipboard-App/Accept-Language headers -- re-enters
++		 * its own override and recurses until StackOverflowError (the app dies on
++		 * its first WebView load). On Android the provider loads the URL directly;
++		 * here the 1-arg body is inlined so this method never virtual-dispatches.
++		 * The 1-arg body is deliberately NOT factored into a helper: 99803's hunk
++		 * anchors on its native_loadUrl line, so it must stay byte-identical.
++		 * additionalHttpHeaders are still dropped (as before); sending them needs
++		 * a native webkit_web_view_load_request change. */
++		if (url == null)
++			return;
++		if (url.startsWith("javascript:")) {
++			evaluateJavascript(url.substring("javascript:".length()), null);
++			return;
++		}
++		lastUrl = url;
++		// webkit doesn't allow overwriting the file:// uri scheme. So we replace it with the android-asset:// scheme
++		url = url.replace("file:///android_asset/", "android-asset:///assets/");
++		mainFrameUrl = url;
++		appLoadUrl = toEngineUrl(url);
++		/* an app's own page from its assets (Cordova) reaches its servers with XHR/fetch as on Android, where
++		 * file:///android_asset pages get universal access; WebKit applied CORS to the android-asset origin
++		 * ("Origin android-asset:// is not allowed by Access-Control-Allow-Origin") */
++		if (REAL && !assetCors && url.startsWith("android-asset:")) {
++			native_allowAssetCors(widget);
++			assetCors = true;
++		}
++		native_loadUrl(widget, appLoadUrl);
+ 	}
+ 
+ 	public void reload() {
+-- 
+2.43.0
+

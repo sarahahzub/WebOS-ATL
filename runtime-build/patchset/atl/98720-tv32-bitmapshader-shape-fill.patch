@@ -1,0 +1,146 @@
+diff --git a/src/api-impl/android/atl/GskCanvas.java b/src/api-impl/android/atl/GskCanvas.java
+index 43935d36..d0b3ef7f 100644
+--- a/src/api-impl/android/atl/GskCanvas.java
++++ b/src/api-impl/android/atl/GskCanvas.java
+@@ -114,6 +114,10 @@ public class GskCanvas extends DisplayListCanvas {
+ 
+ 	@Override
+ 	public void drawPath(Path path, Paint paint) {
++		if (path != null && paint != null && paint.getShader() instanceof BitmapShader) {
++			if (drawBitmapShader(paint, path))
++				return;
++		}
+ 		if (path != null)
+ 			native_drawPath(snapshot, path.getGskPath(), paint != null ? paint.paint : default_paint.paint);
+ 	}
+@@ -123,6 +127,12 @@ public class GskCanvas extends DisplayListCanvas {
+ 		// TODO: implement xfermode using gtk_snapshot_push_composite in GTK >= 4.22
+ 		if (paint != null && paint.getXfermode() != null)
+ 			return;
++		if (paint != null && paint.getShader() instanceof BitmapShader) {
++			Path clip = new Path();
++			clip.addRect(left, top, right, bottom, Path.Direction.CW);
++			if (drawBitmapShader(paint, clip))
++				return;
++		}
+ 		native_drawRect(snapshot, left, top, right, bottom, paint != null ? paint.paint : default_paint.paint);
+ 	}
+ 
+@@ -147,8 +157,44 @@ public class GskCanvas extends DisplayListCanvas {
+ 		native_drawLines(snapshot, points, offset, count, paint != null ? paint.paint : default_paint.paint);
+ 	}
+ 
++	/* BitmapShader fills. The native paint carries no
++	 * bitmap shader (Paint.setShader clears it for non-gradient shaders),
++	 * so a shader paint used to draw a solid shape in the paint's colour
++	 * (black by default) — every BitmapShader image came out black.
++	 * Fill the shape with the bitmap instead: clip to the shape, apply
++	 * the shader's local matrix, draw the bitmap at (0,0). Covers
++	 * drawRect, drawRoundRect (and drawCircle/drawOval via it) and
++	 * drawPath.
++	 * Limitation: CLAMP edge extension is not replicated — if the local
++	 * matrix does not cover the whole shape, the uncovered area stays
++	 * transparent. REPEAT/MIRROR tiling is not implemented either; the
++	 * bitmap is drawn once through the matrix. */
++	private boolean drawBitmapShader(Paint paint, Path clip) {
++		if (paint == null || !(paint.getShader() instanceof BitmapShader))
++			return false;
++		BitmapShader shader = (BitmapShader)paint.getShader();
++		Bitmap bitmap = shader.getBitmap();
++		if (bitmap == null)
++			return false;
++		int saveCount = save();
++		if (clip != null)
++			clipPath(clip);
++		Matrix matrix = shader.getLocalMatrix();
++		if (matrix != null)
++			concat(matrix);
++		drawBitmap(bitmap, null, new Rect(0, 0, bitmap.getWidth(), bitmap.getHeight()), paint);
++		restoreToCount(saveCount);
++		return true;
++	}
++
+ 	@Override
+ 	public void drawRoundRect(float left, float top, float right, float bottom, float rx, float ry, Paint paint) {
++		if (paint != null && paint.getShader() instanceof BitmapShader) {
++			Path clip = new Path();
++			clip.addRoundRect(new RectF(left, top, right, bottom), rx, ry, Path.Direction.CW);
++			if (drawBitmapShader(paint, clip))
++				return;
++		}
+ 		native_drawRoundRect(snapshot, left, top, right, bottom, rx, ry, paint != null ? paint.paint : default_paint.paint);
+ 	}
+ 
+diff --git a/src/api-impl/android/graphics/BitmapShader.java b/src/api-impl/android/graphics/BitmapShader.java
+index 79192ce8..c4aa7cec 100644
+--- a/src/api-impl/android/graphics/BitmapShader.java
++++ b/src/api-impl/android/graphics/BitmapShader.java
+@@ -3,10 +3,36 @@ package android.graphics;
+ public class BitmapShader extends Shader {
+ 
+ 	Bitmap bitmap;
++	private TileMode tileX;
++	private TileMode tileY;
++	private Matrix localMatrix;
+ 
+ 	public BitmapShader(Bitmap bitmap, TileMode tileX, TileMode tileY) {
+ 		this.bitmap = bitmap;
++		this.tileX = tileX;
++		this.tileY = tileY;
+ 	}
+ 
+-	public void setLocalMatrix(Matrix matrix) {}
++	/* AOSP stores the tile modes and the local matrix.
++	 * ATL dropped both (setLocalMatrix was an empty no-op), so every
++	 * shader fill ignored the app's scale/translate. */
++	public void setLocalMatrix(Matrix matrix) {
++		localMatrix = matrix == null ? null : new Matrix(matrix);
++	}
++
++	public Matrix getLocalMatrix() {
++		return localMatrix;
++	}
++
++	public Bitmap getBitmap() {
++		return bitmap;
++	}
++
++	public TileMode getTileX() {
++		return tileX;
++	}
++
++	public TileMode getTileY() {
++		return tileY;
++	}
+ }
+diff --git a/src/api-impl/android/graphics/Canvas.java b/src/api-impl/android/graphics/Canvas.java
+index 6e89150d..2b6c25ef 100644
+--- a/src/api-impl/android/graphics/Canvas.java
++++ b/src/api-impl/android/graphics/Canvas.java
+@@ -455,8 +455,25 @@ public class Canvas {
+ 	public void drawRoundRect(float left, float top, float right, float bottom, float rx, float ry, Paint paint) {
+ 		synchronized (bitmap) {
+ 			if (paint.getShader() instanceof BitmapShader) {
++				/* the old code drew the bitmap at (0,0)
++				 * at natural size, ignoring both the rounded rect and the
++				 * shader's local matrix. Clip to the rect and apply the
++				 * matrix, like the on-screen path in GskCanvas. */
+ 				BitmapShader shader = (BitmapShader)paint.getShader();
+-				drawBitmap(shader.bitmap, 0, 0, paint);
++				if (shader.getBitmap() != null) {
++					int saveCount = save();
++					Path clip = new Path();
++					clip.addRoundRect(new RectF(left, top, right, bottom), rx, ry, Path.Direction.CW);
++					clipPath(clip);
++					Matrix matrix = shader.getLocalMatrix();
++					if (matrix != null)
++						concat(matrix);
++					drawBitmap(shader.getBitmap(), 0, 0, paint);
++					restoreToCount(saveCount);
++				} else {
++					gsk_canvas.snapshot = bitmap.getSnapshot();
++					gsk_canvas.drawRoundRect(left, top, right, bottom, rx, ry, paint);
++				}
+ 			} else if (paint.getXfermode() instanceof PorterDuffXfermode && ((PorterDuffXfermode)paint.getXfermode()).porterDuffMode == PorterDuff.Mode.CLEAR.nativeInt) {
+ 				int oldSaveCount = gsk_canvas.getSaveCount();
+ 				gsk_canvas.restoreToCount(1);

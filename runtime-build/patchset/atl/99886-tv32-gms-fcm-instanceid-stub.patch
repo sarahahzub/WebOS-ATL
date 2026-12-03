@@ -1,0 +1,353 @@
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index 93351d7d..7dc7a20b 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -320,6 +320,17 @@ public final class ContextImpl extends Context {
+ 				}
+ 			}, new IntentFilter("com.google.android.c2dm.intent.REGISTRATION"));
+ 		}
++		// Wave-6 GMS stub: REGISTER goes to the in-process stub service, not the
++		// DBus gcm_service (see ATLLoadedAppManager.isFcmRegisterIntent). The REGISTER +
++		// google.messenger receiver above stays registered: the stub answers via that
++		// Messenger and via a REGISTRATION broadcast, and this receiver forwards the
++		// broadcast to it.
++		if (ATLLoadedAppManager.isFcmRegisterIntent(intent)) {
++			ComponentName stub = ATLLoadedAppManager.startFcmStubService(intent, null);
++			if (stub != null)
++				return stub;
++			// Stub unavailable: fall through to the DBus shim below (old behaviour).
++		}
+ 		// App Set / measurement / telemetry.
+ 		// The fake GMS package declares no services yet (glue piece 99696), so an
+ 		// implicit setPackage("com.google.android.gms") bind dies in ATLLoadedApp with
+@@ -359,6 +370,14 @@ public final class ContextImpl extends Context {
+ 		// Two way Messenger interface for GCM. Request and response are send over Messenger.
+ 		// Wrap it on top of the old intent interface for compatibility with our gcm_service
+ 		if ("com.google.android.c2dm.intent.REGISTER".equals(intent.getAction())) {
++			// Wave-6 GMS stub: REGISTER goes to the in-process stub service, not the
++			// DBus gcm_service shim below (see ATLLoadedAppManager.isFcmRegisterIntent).
++			if (ATLLoadedAppManager.isFcmRegisterIntent(intent)) {
++				ComponentName stub = ATLLoadedAppManager.startFcmStubService(intent, serviceConnection);
++				if (stub != null)
++					return true;
++				// Stub unavailable: fall through to the DBus shim below (old behaviour).
++			}
+ 			Messenger requestMessenger = new Messenger(new Handler(Looper.getMainLooper()) {
+ 				@Override
+ 				public void handleMessage(Message requestMessage) {
+diff --git a/src/api-impl/android/atl/ATLLoadedAppManager.java b/src/api-impl/android/atl/ATLLoadedAppManager.java
+index 28b05be9..1101342b 100644
+--- a/src/api-impl/android/atl/ATLLoadedAppManager.java
++++ b/src/api-impl/android/atl/ATLLoadedAppManager.java
+@@ -1,6 +1,9 @@
+ package android.atl;
+ 
+ import android.annotation.Nullable;
++import android.content.ComponentName;
++import android.content.Intent;
++import android.content.ServiceConnection;
+ import android.content.pm.PackageParser;
+ import android.util.DisplayMetrics;
+ import android.util.Slog;
+@@ -68,6 +71,34 @@ public final class ATLLoadedAppManager {
+ 		return loadApplication(packageName);
+ 	}
+ 
++	/* Wave-6 GMS stub: Firebase token (REGISTER) requests are answered
++	 * in-process by AtlInstanceIdService in the fake GMS package. Dex RE on 055/279/506
++	 * (DESIGN.md section 8 item 2) shows the apps send
++	 * Intent{action=com.google.android.c2dm.intent.REGISTER, package=com.google.android.gms}
++	 * and wait for a REGISTRATION reply carrying registration_id; the DBus gcm_service
++	 * the old code forwards to does not exist on the twin/TV (the com.google.android.gms
++	 * session-bus name is unowned), so requests vanished and the apps timed out
++	 * (MessengerIpcClient timeout, then SERVICE_NOT_AVAILABLE). Routing is by explicit
++	 * component, so no pkg.services declaration is needed (that declaration belongs to
++	 * piece 7's registry, 99696). These live here, not in ContextImpl, so no later
++	 * patch's ContextImpl context is disturbed by a helper block. */
++	public static boolean isFcmRegisterIntent(Intent intent) {
++		if (!"com.google.android.c2dm.intent.REGISTER".equals(intent.getAction()))
++			return false;
++		String pkg = intent.getPackage();
++		return pkg == null || "com.google.android.gms".equals(pkg);
++	}
++
++	public static ComponentName startFcmStubService(Intent intent, ServiceConnection serviceConnection) {
++		ATLLoadedApp gms = getAppFromPackageName("com.google.android.gms");
++		if (gms == null)
++			return null;
++		Intent stub = new Intent(intent);
++		stub.setComponent(new ComponentName("com.google.android.gms",
++		    "com.google.android.gms.iid.AtlInstanceIdService"));
++		return gms.startOrBindService(stub, serviceConnection);
++	}
++
+ 	private static PackageParser.Package loadPackage(String packageName) {
+ 		if (!isPackageVisible(ATLLoadedApp.getPrimaryApplication().pkg.packageName, packageName)) {
+ 			// No right to view this package.
+diff --git a/src/gstub/com/google/android/gms/iid/AtlFcmToken.java b/src/gstub/com/google/android/gms/iid/AtlFcmToken.java
+new file mode 100644
+index 00000000..8364cfea
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/iid/AtlFcmToken.java
+@@ -0,0 +1,85 @@
++package com.google.android.gms.iid;
++
++import android.atl.ATLPaths;
++import android.util.Slog;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.util.UUID;
++
++/**
++ * Wave-6 GMS stub: the local FCM token.
++ *
++ * <p>Dex RE (DESIGN.md §8 item 2) on 055 (firebase-iid 20.x), 279 (firebase-iid 20.x)
++ * and 506 (play-services-cloud-messaging Rpc): all three send a token request as an
++ * Intent {action=com.google.android.c2dm.intent.REGISTER, package=com.google.android.gms}
++ * and wait for a REGISTRATION reply carrying a {@code registration_id} extra. There is
++ * no {@code com.google.android.gms.iid} AIDL service in any of the three APKs — the
++ * IInstanceID hypothesis in DESIGN.md §3 piece 3 is refuted by the dex evidence — so
++ * the token is issued by AtlInstanceIdService in this package, not by an AIDL binder.
++ *
++ * <p>Token semantics (DESIGN.md §3 piece 3): {@code atl-stub-<uuid-v4>}, stable per
++ * install, persisted under the fake-GMS app-data dir (same location as the App Set ID,
++ * separate file). It is recognisably NOT a Google token, it is never registered with
++ * Google, and push notifications will never arrive — the token exists only so the
++ * app's startup gate completes. A backend that validates it against FCM server-side
++ * will reject it; that is out of scope. Never fake {@code google_api_key} /
++ * {@code google_app_id} (lesson).
++ */
++public final class AtlFcmToken {
++	private static final String TAG = "AtlFcmToken";
++	private static final String TOKEN_FILE = "fcm_token";
++	private static String token;
++
++	private AtlFcmToken() {
++	}
++
++	/** Returns the stable per-install stub token, issuing and persisting it on first use. */
++	public static synchronized String getToken() {
++		if (token != null)
++			return token;
++		File dir = new File(ATLPaths.app_data_dir_base, "com.google.android.gms");
++		File file = new File(dir, TOKEN_FILE);
++		try {
++			if (file.isFile()) {
++				FileInputStream in = new FileInputStream(file);
++				byte[] buf = new byte[(int) file.length()];
++				int read = 0;
++				while (read < buf.length) {
++					int n = in.read(buf, read, buf.length - read);
++					if (n < 0)
++						break;
++					read += n;
++				}
++				in.close();
++				String saved = new String(buf, 0, read, "UTF-8").trim();
++				if (saved.startsWith("atl-stub-") && saved.length() > 9) {
++					token = saved;
++					return token;
++				}
++				Slog.w(TAG, "saved FCM token has an unexpected format, issuing a new one");
++			}
++		} catch (IOException e) {
++			Slog.w(TAG, "could not read saved FCM token, issuing a new one: " + e);
++		}
++		token = "atl-stub-" + UUID.randomUUID().toString();
++		try {
++			if (!dir.isDirectory())
++				dir.mkdirs();
++			FileOutputStream out = new FileOutputStream(file);
++			out.write(token.getBytes("UTF-8"));
++			out.close();
++			file.setReadable(false, false);
++			file.setReadable(true, true);
++			file.setWritable(false, false);
++			file.setWritable(true, true);
++		} catch (IOException e) {
++			// Per-process fallback (same principle as DESIGN.md §3 piece 1 for the
++			// App Set ID): the token still unblocks startup, it just changes on
++			// the next launch. Apps keying server state on it will see a new id.
++			Slog.w(TAG, "could not persist FCM token, using a per-process token: " + e);
++		}
++		return token;
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/iid/AtlInstanceIdService.java b/src/gstub/com/google/android/gms/iid/AtlInstanceIdService.java
+new file mode 100644
+index 00000000..19dc32ad
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/iid/AtlInstanceIdService.java
+@@ -0,0 +1,157 @@
++package com.google.android.gms.iid;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.IBinder;
++import android.os.Looper;
++import android.os.Message;
++import android.os.Messenger;
++import android.os.RemoteException;
++import android.util.Slog;
++
++/**
++ * Wave-6 GMS stub: answers Firebase token requests in-process.
++ *
++ * <p>Dex evidence (DESIGN.md §8 item 2 — 055 classes.dex/classes2.dex, 279
++ * classes2.dex, 506 classes2.dex): the Firebase token clients in these apps
++ * (firebase-iid 20.x {@code com.google.firebase.iid} Rpc, play-services-cloud-messaging
++ * {@code com.google.android.gms.cloudmessaging.Rpc}) all use ONE wire protocol:
++ * <ul>
++ * <li>request: Intent {action=com.google.android.c2dm.intent.REGISTER,
++ *     package=com.google.android.gms}, extras {@code com.google.iid.TOKEN_REQUEST},
++ *     {@code kid}, {@code google.messenger} (reply Messenger), {@code app};
++ * <li>transport 1 (bind): {@code bindService(REGISTER)} — the app wraps the returned
++ *     binder in a Messenger and sends a Message whose data Bundle is
++ *     {@code {"data": <request extras>}}, {@code replyTo} set; the reply is a Message
++ *     {@code what=0, arg1=<request arg1>} whose data Bundle is
++ *     {@code {"data": {"registration_id": <token>}}};
++ * <li>transport 2 (fallback): {@code startService(REGISTER)} — the reply is an Intent
++ *     {action=com.google.android.c2dm.intent.REGISTRATION, extras
++ *     {@code registration_id=<token>}} delivered to the request's
++ *     {@code google.messenger} Messenger (as {@code Message.obj}) and broadcast so the
++ *     app's FirebaseInstanceIdReceiver sees it.
++ * <li>on failure the client logs {@code MessengerIpcClient: Timing out request} then
++ *     {@code SERVICE_NOT_AVAILABLE} / {@code MISSING_INSTANCEID_SERVICE} and either
++ *     retries forever (279/954) or gives up without advancing (506 "will not retry").
++ * </ul>
++ * There is no bindable {@code com.google.android.gms.iid.InstanceID} AIDL action in
++ * any of the three APKs, so there is no AIDL binder to implement; the service speaks
++ * the Messenger protocol above. It is reached by explicit component from
++ * ContextImpl (re-routes REGISTER there) — no {@code pkg.services} intent-filter
++ * declaration is needed for routing, and the declaration itself belongs to piece 7's
++ * registry, so this patch deliberately does not touch ATLGStub.
++ *
++ * <p>Honest limit (DESIGN.md §6): real push delivery is impossible — no Google
++ * servers, no registration. The stub token only completes startup. The service never
++ * blocks, never throws from onBind/onStartCommand, and never logs the token value
++ * (DESIGN.md §4).
++ */
++public class AtlInstanceIdService extends Service {
++	private static final String TAG = "AtlInstanceIdService";
++	public static final String ACTION_REGISTER = "com.google.android.c2dm.intent.REGISTER";
++	public static final String ACTION_REGISTRATION = "com.google.android.c2dm.intent.REGISTRATION";
++	private static final String EXTRA_MESSENGER = "google.messenger";
++	private static final String EXTRA_REGISTRATION_ID = "registration_id";
++	private static final String EXTRA_KID = "kid";
++
++	private Messenger messenger;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		ensureMessenger();
++		Slog.i(TAG, "AtlInstanceIdService created (FCM stub 99688)");
++	}
++
++	private void ensureMessenger() {
++		if (messenger != null)
++			return;
++		messenger = new Messenger(new Handler(Looper.getMainLooper()) {
++			@Override
++			public void handleMessage(Message request) {
++				replyToMessengerRequest(request);
++			}
++		});
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		ensureMessenger();
++		String app = intent != null ? intent.getStringExtra("app") : null;
++		Slog.i(TAG, "onBind for " + (intent != null ? intent.getAction() : null)
++		    + " from " + (app != null ? app : "unknown"));
++		return messenger.getBinder();
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		if (intent != null && ACTION_REGISTER.equals(intent.getAction()))
++			replyToStartServiceRequest(intent);
++		return 2; // START_NOT_STICKY (AOSP value; ATL's Service stub defines no constant)
++	}
++
++	/** Transport 1: reply to a bindService Messenger request. Mirrors the response
++	 * mapping ContextImpl's old DBus shim used (Message what=0, arg1 echoed, data
++	 * Bundle {"data": <response extras>}). */
++	private void replyToMessengerRequest(Message request) {
++		if (request == null || request.replyTo == null)
++			return;
++		Bundle reqData = request.getData() != null ? request.getData().getBundle("data") : null;
++		Bundle data = new Bundle();
++		data.putBundle("data", responseExtras(reqData));
++		Message response = Message.obtain(null, 0, request.arg1, 0);
++		response.setData(data);
++		try {
++			request.replyTo.send(response);
++			Slog.i(TAG, "answered Messenger token request (arg1=" + request.arg1 + ")");
++		} catch (RemoteException e) {
++			Slog.w(TAG, "failed to send Messenger token reply: " + e);
++		}
++	}
++
++	/** Transport 2: reply to a startService REGISTER request, both directly to the
++	 * Messenger the request carried and as a REGISTRATION broadcast (the app's
++	 * FirebaseInstanceIdReceiver and ContextImpl's startService bridge both listen
++	 * for it; the client dedups by request id). */
++	private void replyToStartServiceRequest(Intent intent) {
++		Intent response = buildRegistrationIntent(intent.getExtras());
++		Object extra = intent.getParcelableExtra(EXTRA_MESSENGER);
++		if (extra instanceof Messenger) {
++			try {
++				((Messenger) extra).send(Message.obtain(null, 0, response));
++			} catch (RemoteException e) {
++				Slog.w(TAG, "failed to send token reply to request Messenger: " + e);
++			}
++		}
++		try {
++			sendBroadcast(response);
++		} catch (RuntimeException e) {
++			Slog.w(TAG, "failed to broadcast token registration: " + e);
++		}
++		Slog.i(TAG, "answered startService token request for " + intent.getStringExtra("app"));
++	}
++
++	private static Intent buildRegistrationIntent(Bundle requestExtras) {
++		Intent response = new Intent(ACTION_REGISTRATION);
++		response.putExtra(EXTRA_REGISTRATION_ID, AtlFcmToken.getToken());
++		if (requestExtras != null) {
++			String kid = requestExtras.getString(EXTRA_KID);
++			if (kid != null)
++				response.putExtra(EXTRA_KID, kid);
++		}
++		return response;
++	}
++
++	private static Bundle responseExtras(Bundle requestExtras) {
++		Bundle extras = new Bundle();
++		extras.putString(EXTRA_REGISTRATION_ID, AtlFcmToken.getToken());
++		if (requestExtras != null) {
++			String kid = requestExtras.getString(EXTRA_KID);
++			if (kid != null)
++				extras.putString(EXTRA_KID, kid);
++		}
++		return extras;
++	}
++}
+diff --git a/src/gstub/meson.build b/src/gstub/meson.build
+index fd38c432..bffd8bfd 100644
+--- a/src/gstub/meson.build
++++ b/src/gstub/meson.build
+@@ -7,6 +7,8 @@ srcs = [
+ 	'com/google/android/gms/telemetry/internal/AtlTelemetryService.java',
+ 	'com/android/vending/billing/AtlBillingBinder.java',
+ 	'com/android/vending/billing/AtlBillingService.java',
++	'com/google/android/gms/iid/AtlFcmToken.java',
++	'com/google/android/gms/iid/AtlInstanceIdService.java',
+ 	'com/google/android/gms/maps/internal/CreatorImpl.java',
+ 	'com/google/android/gms/providerinstaller/ProviderInstallerImpl.java',
+ 	'com/google/android/gms/common/security/ProviderInstallerImpl.java',

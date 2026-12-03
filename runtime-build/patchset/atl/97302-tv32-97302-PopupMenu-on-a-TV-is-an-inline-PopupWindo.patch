@@ -1,0 +1,132 @@
+From 78bc70c5dfc5ec5356b7684a313a8598793dc792 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 20:10:37 +0530
+Subject: [PATCH 3/5] PopupMenu on a TV is an inline PopupWindow of focusable rows
+
+On a TV a GtkPopover never gets its xdg_popup configure, so PopupMenu.native_show blocked
+the main thread for good (465 LetterBox froze right after PopupMenu.show()). PopupWindow is
+already shown inside the main window there, so show the menu as a focusable
+PopupWindow: D-pad between rows, OK runs the item, submenus open as the next popup, BACK
+dismisses.
+---
+ src/api-impl/android/widget/PopupMenu.java | 95 ++++++++++++++++++++++
+ 1 file changed, 95 insertions(+)
+
+diff --git a/src/api-impl/android/widget/PopupMenu.java b/src/api-impl/android/widget/PopupMenu.java
+index 03e7b251..d7f63e3c 100644
+--- a/src/api-impl/android/widget/PopupMenu.java
++++ b/src/api-impl/android/widget/PopupMenu.java
+@@ -159,15 +159,110 @@ public class PopupMenu {
+ 	*/
+ 	public void show() {
+ 		System.out.println("PopupMenu.show() called");
++		if (atlInlinePopups()) {
++			atlShowInline(menu);
++			return;
++		}
+ 		native_show(popover, mAnchor.widget);
+ 	}
+ 
++	/* on a TV a GtkPopover never gets its xdg_popup configure, so native_show blocked the main
++	 * thread for good (465 LetterBox: "main loop watchdog: main thread blocked" right after PopupMenu.show(), the
++	 * app froze). PopupWindow is already shown inside the main window there (android_widget_PopupWindow.c),
++	 * so the menu is a focusable PopupWindow of focusable rows: D-pad moves between them, OK/click runs the item
++	 * (its own listener, then the PopupMenu's), a submenu opens as the next popup, BACK dismisses. */
++	private PopupWindow atlPopup;
++
++	private static boolean atlInlinePopups() {
++		String e = System.getenv("ATL_POPUP_INLINE");
++		return e != null ? !e.equals("0") : System.getenv("ATL_IS_TELEVISION") != null;
++	}
++
++	private void atlShowInline(MenuImpl m) {
++		if (atlPopup != null)
++			atlPopup.dismiss();
++		float d = mContext.getResources().getDisplayMetrics().density;
++		final android.widget.LinearLayout list = new android.widget.LinearLayout(mContext);
++		list.setOrientation(android.widget.LinearLayout.VERTICAL);
++		list.setBackgroundColor(0xFFFAFAFA);
++		list.setPadding(0, (int)(8 * d), 0, (int)(8 * d));
++		int longest = 0;
++		View first = null;
++		for (final MenuItemImpl item : m.items) {
++			if (!item.isVisible())
++				continue;
++			CharSequence title = item.getTitle();
++			TextView row = new TextView(mContext);
++			row.setText(title != null ? title.toString() : "");
++			row.setTextColor(item.isEnabled() ? 0xDE000000 : 0x61000000);
++			row.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
++			row.setPadding((int)(16 * d), (int)(12 * d), (int)(16 * d), (int)(12 * d));
++			row.setFocusable(true);
++			row.setClickable(true);
++			row.setEnabled(item.isEnabled());
++			row.setOnClickListener(new View.OnClickListener() {
++				@Override
++				public void onClick(View v) {
++					atlItemClicked(item);
++				}
++			});
++			list.addView(row, new android.widget.LinearLayout.LayoutParams(
++			                      android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
++			longest = Math.max(longest, title != null ? title.length() : 0);
++			if (first == null && item.isEnabled())
++				first = row;
++		}
++		int width = Math.max((int)(180 * d), Math.min((int)((longest * 10 + 48) * d), (int)(420 * d)));
++		PopupWindow popup = new PopupWindow();
++		popup.setWidth(width);
++		popup.setHeight(android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
++		popup.setFocusable(true);
++		popup.setContentView(list);
++		popup.setOnDismissListener(new PopupWindow.OnDismissListener() {
++			@Override
++			public void onDismiss() {
++				if (atlPopup == popup) {
++					atlPopup = null;
++					list.clearFocus(); /* the D-pad focus (and its outline) leaves the removed rows */
++					mAnchor.requestFocus();
++					if (mOnDismissListener != null)
++						mOnDismissListener.onDismiss(PopupMenu.this);
++				}
++			}
++		});
++		atlPopup = popup;
++		popup.showAsDropDown(mAnchor, 0, 0);
++		if (first != null)
++			first.requestFocus();
++	}
++
++	private void atlItemClicked(MenuItemImpl item) {
++		if (item.subMenu != null) {
++			atlShowInline(item.subMenu);
++			return;
++		}
++		dismiss();
++		if (item.clickListener != null && item.clickListener.onMenuItemClick(item))
++			return;
++		if (mMenuItemClickListener != null)
++			mMenuItemClickListener.onMenuItemClick(item);
++	}
++
+ 	public Menu getMenu() {
+ 		return menu;
+ 	}
+ 
+ 	public void dismiss() {
+ 		System.out.println("PopupMenu.dismiss() called");
++		if (atlPopup != null) {
++			PopupWindow p = atlPopup;
++			atlPopup = null;
++			p.getContentView().clearFocus(); /* the D-pad focus (and its outline) leaves the removed rows */
++			p.dismiss();
++			mAnchor.requestFocus();
++			if (mOnDismissListener != null)
++				mOnDismissListener.onDismiss(this);
++		}
+ 	}
+ 
+ 	/**
+-- 
+2.43.0
+

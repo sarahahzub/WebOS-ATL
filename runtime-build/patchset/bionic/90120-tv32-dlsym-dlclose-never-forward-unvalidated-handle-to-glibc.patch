@@ -1,0 +1,132 @@
+From bddbe376ba64e1d4711241871a7ebc71e4806f1f Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 03:30:26 +0530
+Subject: [PATCH] dlsym/dlclose never forward an unvalidated handle to glibc (ldlinux-1 90120)
+
+bionic_dlsym forwarded any handle that was not RTLD_DEFAULT / RTLD_NEXT /
+a known soinfo straight to glibc dlsym. A Bionic-side pseudo-handle such as
+(void*)-2 is not a glibc link_map, so glibc read map->l_local_scope from
+garbage and SIGSEGVd in _dl_lookup_symbol_x (ld-linux.so.3+0xa100, fault
+addr 0x1e2 = (void*)-2 + 0x1e4). Seen on LibreMemoryGame (Godot,
+GodotLib.initialize) and /Gecko (libmozglue putenv wrapper,
+mvn r0,#1 then blx dlsym). Real Bionic returns NULL + dlerror for an
+unknown handle; do the same.
+
+Track the genuine glibc handles bionic_dlopen hands out raw (its
+glibc_handle out-param, when apkenv_find_library finds the library via
+host dlopen but has no soinfo) in a small set, plus dlopen(NULL)'s
+glibc_main_handle; forward to glibc dlsym/dlclose only for handles in
+that set. The forward itself stays: apps that dlopen a host-only lib
+and dlsym on its handle need it. Same guard on bionic_dlclose, which
+had the identical unvalidated forward.
+
+Verification bar: gets past GodotLib.initialize with no
+ld-linux+0xa100 tombstone on the fix image; /get past
+libmozglue.so load.
+---
+ linker/dlfcn.c | 63 ++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 61 insertions(+), 2 deletions(-)
+
+diff --git a/linker/dlfcn.c b/linker/dlfcn.c
+index acf5a87..042990b 100644
+--- a/linker/dlfcn.c
++++ b/linker/dlfcn.c
+@@ -77,6 +77,52 @@ static void set_dlerror_symbol(int err, const char *symbol)
+  * set). dlsym on it searches the bionic_ overrides, glibc's global scope (libc, libm, ...) and then the bionic libs. */
+ static void *glibc_main_handle;
+ 
++/* the genuine glibc handles bionic_dlopen hands out raw.
++ * apkenv_find_library can find a library through the host dlopen but have no soinfo
++ * for it; bionic_dlopen then returns the raw glibc handle, and dlsym on such a handle
++ * must go to glibc dlsym (it is a real link_map*). But any OTHER handle that is not
++ * RTLD_DEFAULT / RTLD_NEXT / a known soinfo must never be forwarded to glibc dlsym:
++ * a Bionic-side pseudo-handle such as (void*)-2 is not a link_map*, so glibc reads
++ * map->l_local_scope from garbage and SIGSEGVs in _dl_lookup_symbol_x
++ * (ld-linux.so.3+0xa100; Godot, /Gecko putenv). Real Bionic returns
++ * NULL + dlerror for an unknown handle; do the same. The set is filled by
++ * bionic_dlopen and consulted by bionic_dlsym/bionic_dlclose, all under apkenv_dl_lock
++ * except the dlclose forget (best-effort: a handle being closed concurrently is
++ * use-after-close either way). */
++#define GLIBC_HANDLE_MAX 64
++static void *glibc_handles[GLIBC_HANDLE_MAX];
++static size_t glibc_handle_count;
++
++static void remember_glibc_handle(void *handle)
++{
++	if (!handle)
++		return;
++	for (size_t i = 0; i < glibc_handle_count; i++)
++		if (glibc_handles[i] == handle)
++			return;
++	if (glibc_handle_count < GLIBC_HANDLE_MAX)
++		glibc_handles[glibc_handle_count++] = handle;
++}
++
++static bool is_known_glibc_handle(void *handle)
++{
++	if (handle == glibc_main_handle)
++		return true;
++	for (size_t i = 0; i < glibc_handle_count; i++)
++		if (glibc_handles[i] == handle)
++			return true;
++	return false;
++}
++
++static void forget_glibc_handle(void *handle)
++{
++	for (size_t i = 0; i < glibc_handle_count; i++)
++		if (glibc_handles[i] == handle) {
++			glibc_handles[i] = glibc_handles[--glibc_handle_count];
++			return;
++		}
++}
++
+ /* webosATL fix64 g3: the names of cfg.d/bionic_translation.cfg, for dlopen() only. The runtime image does not ship
+  * share/bionic_translation/cfg.d, so lib_override_map is empty there and dlopen("libandroid.so") failed (only
+  * libandroid.so.0 exists; Flutter's engine FML_CHECKs that handle: FLauncher). DT_NEEDED is not affected: a missing
+@@ -134,6 +180,7 @@ void *bionic_dlopen(const char *filename, int flag)
+ 		ret->refcount++;
+ 	} else if (glibc_handle) {
+ 		ret = glibc_handle;
++		remember_glibc_handle(glibc_handle);
+ 	} else {
+ 		set_dlerror(DL_ERR_CANNOT_LOAD_LIBRARY);
+ 	}
+@@ -196,11 +243,15 @@ void *bionic_dlsym(void *handle, const char *symbol)
+ 		is_this_our_handle = do_we_have_this_handle(handle);
+ 
+ 	if (!is_this_our_handle) { // if the handle is not our handle, we can probably just try calling glibc dlsym
++		/* but only if it is a genuine glibc handle (see the registry above). Forwarding an
++		 * unvalidated handle (e.g. a Bionic-side pseudo-handle such as (void*)-2) makes glibc
++		 * dereference it as a link_map* and SIGSEGV in _dl_lookup_symbol_x. An unknown handle
++		 * falls through to the DL_ERR_SYMBOL_NOT_FOUND path below, as on real Bionic. */
+ 		if ((sym = dlsym(RTLD_DEFAULT, wrap_sym_name))) { // TODO: this is not ideal, we should probably translate all android system libary names to ..._android.so.0 and have those either be symlinks or small libs which depend on the actual lib and in addition implement bionic_ overrides
+ 			pthread_mutex_unlock(&apkenv_dl_lock);
+ 			verbose("system dlopen handle: found bionic_ version");
+ 			return wrapper_create(symbol, sym);
+-		} else if ((sym = dlsym(handle, symbol))) {
++		} else if (is_known_glibc_handle(handle) && (sym = dlsym(handle, symbol))) {
+ 			pthread_mutex_unlock(&apkenv_dl_lock);
+ 			verbose("system dlopen handle: found system version");
+ 			return wrapper_create(symbol, sym);
+@@ -307,8 +358,16 @@ int bionic_dladdr(const void *addr, Dl_info *info)
+ 
+ int bionic_dlclose(void *handle)
+ {
+-	if (!do_we_have_this_handle(handle))
++	if (!do_we_have_this_handle(handle)) {
++		/* same unvalidated-handle rule as dlsym above: glibc dlclose on a bogus
++		 * handle dereferences it as a link_map* too. */
++		if (!is_known_glibc_handle(handle)) {
++			set_dlerror(DL_ERR_INVALID_LIBRARY_HANDLE);
++			return -1;
++		}
++		forget_glibc_handle(handle);
+ 		return dlclose(handle);
++	}
+ 
+ #if 0
+ 	if (is_builtin_lib_handle(handle))
+-- 
+2.43.0
+

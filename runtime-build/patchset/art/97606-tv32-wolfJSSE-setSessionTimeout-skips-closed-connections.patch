@@ -1,0 +1,43 @@
+From 5047ed854340b2c9c5b3522517c9c49c3e806f34 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 09:31:02 +0530
+Subject: [PATCH] wolfJSSE SSLSessionContext.setSessionTimeout skips closed connections
+
+WolfSSLSessionContext.setSessionTimeout walks the cached sessions and sets the native timeout through each
+session's WolfSSLSession. A cached session outlives its connection; after that connection closed its WolfSSLSession
+is freed and setSessTimeout threw IllegalStateException (Object has been freed). Conscrypt never fails here, so
+apps that set the client session timeout after their first connection crashed (876 F-Droid: ktor/okhttp engine
+factory in HttpManager, ACRA dialog on every launch, repo sync dead). The Java-side expiry check still runs; the
+native update is skipped for freed connections.
+---
+ .../provider/jsse/WolfSSLImplementSSLSession.java  | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLImplementSSLSession.java b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLImplementSSLSession.java
+index 926dfb1..d8d7070 100644
+--- a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLImplementSSLSession.java
++++ b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLImplementSSLSession.java
+@@ -594,7 +594,19 @@ public class WolfSSLImplementSSLSession implements SSLSession {
+      * @param in timeout in seconds
+      */
+     protected void setNativeTimeout(long in) {
+-        ssl.setSessTimeout(in);
++        /* a cached session outlives its connection: once that connection is closed its WolfSSLSession is freed
++         * and setSessTimeout throws IllegalStateException. SSLSessionContext.setSessionTimeout must not fail for
++         * that (Conscrypt/AOSP just apply the timeout to the cached sessions; the Java-side expiry check in
++         * WolfSSLAuthStore.updateTimeouts already ran), so skip the native update of closed connections. */
++        if (ssl == null) {
++            return;
++        }
++        try {
++            ssl.setSessTimeout(in);
++        } catch (IllegalStateException e) {
++            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
++                "setNativeTimeout: connection already freed, native timeout not updated");
++        }
+     }
+ 
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,56 @@
+#!/bin/sh
+# bin/run of io.github.sarahahzub.webosatl: ATL WebOS without root (test build). SAM starts this jailed as the app's own user.
+# Everything lives in this app folder:
+#   rt/        the unpacked slim ATL runtime (no squashfs mount: the jail cannot mount). Its programs use the fixed
+#              prefix /tmp/atlnr/atl, which AppRun links to rt/atl (/tmp is shared with the jail and writable).
+#   apk/       bundled APKs; run/app.apk (if present) is started instead of apk/default.apk
+#   run/       writable (0777): HOME, app data, logs (run/app.log, run/shim.log, run/nr.log)
+# Optional run/apk.conf: APK=<path>, DPAD=keys, SOFTCURSOR=0, ENV_<NAME>=<value> (extra env for ATL).
+D=$(cd "$(dirname "$0")/.." && pwd)
+ID=$(basename "$D")
+R=$D/run
+mkdir -p "$R/home" "$R/data" 2>/dev/null
+L=$R/nr.log
+o() { echo "$(cut -d' ' -f1 /proc/uptime) $*" >> "$L"; }
+: > "$L"
+o "start $ID uid $(id -u) $(awk '/MemAvailable/{printf "avail=%dMB", $2/1024}' /proc/meminfo)"
+C=$R/apk.conf
+cv() { sed -n "s/^$1=//p" "$C" 2>/dev/null | head -1; }
+APK=$(cv APK)
+[ -z "$APK" ] && [ -f "$R/app.apk" ] && APK=$R/app.apk
+[ -z "$APK" ] && APK=$D/apk/default.apk
+o "apk $APK"
+# the prefix link: refuse to take over a /tmp/atlnr that belongs to someone else
+if [ -e /tmp/atlnr ] && [ ! -O /tmp/atlnr ] && [ "$(readlink /tmp/atlnr/atl 2>/dev/null)" != "$D/rt/atl" ]; then
+	o "/tmp/atlnr belongs to another user: $(ls -ld /tmp/atlnr 2>&1) -> $(readlink /tmp/atlnr/atl 2>&1)"
+fi
+mkdir -p /tmp/xdg 2>/dev/null
+S=/tmp/xdg/wayland-$(echo "$ID" | tr . -)
+DP=$(cv DPAD)
+SC=$(cv SOFTCURSOR)
+mv -f "$R/shim.log" "$R/shim.log.prev" 2>/dev/null
+env XDG_RUNTIME_DIR=/tmp/xdg XDGSHIM_APPID=$ID ${DP:+XDGSHIM_DPAD=$DP} ${SC:+XDGSHIM_SOFTCURSOR=$SC} \
+	"$D/bin/xdgshim" -1 "$S" 2> "$R/shim.log" &
+SHIM=$!
+i=0; while [ ! -S "$S" ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done
+o "wayland socket $( [ -S "$S" ] && echo ok || echo missing) after $i polls"
+EXTRA=$(sed -n 's/^ENV_//p' "$C" 2>/dev/null | tr '\n' ' ')
+mv -f "$R/app.log" "$R/app.log.prev" 2>/dev/null
+env XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$R/home" ANDROID_APP_DATA_DIR="$R/data" \
+	GSK_RENDERER=cairo PULSE_SERVER=unix:/var/run/pulse/native \
+	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$D/bin/atlfix32.so" \
+	ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$D/rt" \
+	GIO_EXTRA_MODULES= $EXTRA \
+	sh "$D/rt/AppRun" "$APK" > "$R/app.log" 2>&1 &
+ATL=$!
+o "ATL pid $ATL; /tmp/atlnr/atl -> $(readlink /tmp/atlnr/atl 2>&1)"
+stop() { o "$1"; kill $ATL 2>/dev/null; sleep 1; kill -9 $ATL 2>/dev/null; kill $SHIM 2>/dev/null; exit 0; }
+trap 'stop TERM' TERM
+trap 'stop INT' INT
+trap 'stop HUP' HUP
+# the window goes away when the Android app exits or SAM closes the app
+wait $SHIM
+o "shim exited rc=$?"
+kill $ATL 2>/dev/null
+wait $ATL 2>/dev/null
+o "ATL exited rc=$?"

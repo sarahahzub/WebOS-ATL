@@ -1,0 +1,147 @@
+From 4ee8a1836c61a36e7be7b7f95625ebdddc794873 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 17:40:31 +0000
+Subject: [PATCH] statvfs/fstatvfs convert to bionic's 32-bit struct statvfs; statfs/fstatfs use the statfs64 layout
+
+Error (625-app run on atl32-merged-atl32-fixes-41191082126; Flutter/Isar apps 479 Miru, 481 AnymeX,
+543 BloomeeTunes, 545 Dartotsu, 583 Finamp): SIGSEGV fault addr (nil) on thread isarworker (481: main)
+with r4 = 0xef53 and r5-r10 = 0. w07 diagnostic twin run 41224857158 (art 2701 register mappings): pc in
+libisar.so (vaddr 0x91708, "ldr r0, [r9]" right after a call to libmdbx's mmap helper at 0xa7910), r3 = the
+.isar lock-file mapping.
+Cause: the helper calls fstatvfs into a 44-byte bionic struct statvfs that sits just below its saved
+registers. fstatvfs/statvfs/fstatfs/statfs had no bionic_ wrappers on glibc (libc-musl.c's are musl-only),
+so they bound to glibc's 32-bit non-LFS functions; glibc's struct statvfs there is 72 bytes with f_type at
++48, so the call wrote f_type (0xef53, ext4) and spare zeros over the saved r4-r10, and the caller
+dereferenced r9 = NULL after the return.
+Fix (glibc, 32-bit): bionic_statvfs/fstatvfs(64) call glibc's LFS statvfs and copy the fields into
+bionic's 11-word layout (counts clamped to ULONG_MAX); bionic_statfs/fstatfs(64) call the LFS
+statfs/fstatfs, whose fields are bionic's 32-bit struct statfs, and copy its 84 bytes (glibc's struct has 4
+more bytes of tail padding; static asserts on the layouts).
+File: libc/libc.c. Apps: 479 481 543 545 583 (Isar/libmdbx); any 32-bit NDK code that calls statvfs/statfs.
+---
+ libc/libc.c | 109 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 109 insertions(+)
+
+diff --git a/libc/libc.c b/libc/libc.c
+index 829be7e..bba8c52 100644
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -235,6 +235,115 @@ int bionic_fstatat(int dirfd, const char *pathname, void *buf, int flags)
+ }
+ #endif
+ 
++#if defined(__GLIBC__) && !defined(__LP64__)
++#include <stddef.h>
++#include <sys/statvfs.h>
++#include <sys/vfs.h>
++
++/* statfs/statvfs had no wrappers, so the names bound to glibc's 32-bit non-LFS functions.
++ * glibc's struct statvfs there is 72 bytes (f_type at +48, then spare words), bionic's 32-bit one is 44: fstatvfs
++ * wrote 28 bytes past the app's buffer. libmdbx (Isar) keeps that buffer just below its saved registers, so
++ * f_type (0xef53, ext4) and zeros landed in r4-r10 and its caller faulted on a NULL register (625-run 479 481 543
++ * 545 583: SIGSEGV fault addr (nil), pc in libisar.so right after its mmap/madvise of the .isar lock file).
++ * bionic's 32-bit struct statfs has the fields of glibc's statfs64 (libc_bio is built with _FILE_OFFSET_BITS=64,
++ * so statfs()/fstatfs() here fill that), without glibc's 4 bytes of tail padding: copy 84 bytes. statvfs is
++ * converted field by field. */
++struct bionic_statvfs {
++	unsigned long f_bsize;
++	unsigned long f_frsize;
++	unsigned long f_blocks;
++	unsigned long f_bfree;
++	unsigned long f_bavail;
++	unsigned long f_files;
++	unsigned long f_ffree;
++	unsigned long f_favail;
++	unsigned long f_fsid;
++	unsigned long f_flag;
++	unsigned long f_namemax;
++};
++_Static_assert(sizeof(struct bionic_statvfs) == 44, "bionic 32-bit struct statvfs is 44 bytes");
++/* bionic's is the kernel's packed 84-byte ARM statfs64; glibc's statfs64 has the same fields plus 4 bytes of tail padding */
++#define BIONIC_STATFS_SIZE 84
++_Static_assert(offsetof(struct statfs, f_spare) + sizeof(((struct statfs *)0)->f_spare) == BIONIC_STATFS_SIZE,
++               "glibc statfs64 fields must match bionic's 32-bit struct statfs");
++
++static unsigned long clamp_ulong(unsigned long long v)
++{
++	return v > ULONG_MAX ? ULONG_MAX : (unsigned long)v;
++}
++
++static int statvfs_to_bionic(int ret, const struct statvfs *native, struct bionic_statvfs *buf)
++{
++	if (ret != 0)
++		return ret;
++	*buf = (struct bionic_statvfs) {
++		.f_bsize = native->f_bsize,
++		.f_frsize = native->f_frsize,
++		.f_blocks = clamp_ulong(native->f_blocks),
++		.f_bfree = clamp_ulong(native->f_bfree),
++		.f_bavail = clamp_ulong(native->f_bavail),
++		.f_files = clamp_ulong(native->f_files),
++		.f_ffree = clamp_ulong(native->f_ffree),
++		.f_favail = clamp_ulong(native->f_favail),
++		.f_fsid = native->f_fsid,
++		.f_flag = native->f_flag,
++		.f_namemax = native->f_namemax,
++	};
++	return ret;
++}
++
++int bionic_statvfs(const char *path, struct bionic_statvfs *buf)
++{
++	struct statvfs native;
++	return statvfs_to_bionic(statvfs(path, &native), &native, buf);
++}
++
++int bionic_fstatvfs(int fd, struct bionic_statvfs *buf)
++{
++	struct statvfs native;
++	return statvfs_to_bionic(fstatvfs(fd, &native), &native, buf);
++}
++
++int bionic_statvfs64(const char *path, struct bionic_statvfs *buf)
++{
++	return bionic_statvfs(path, buf);
++}
++
++int bionic_fstatvfs64(int fd, struct bionic_statvfs *buf)
++{
++	return bionic_fstatvfs(fd, buf);
++}
++
++static int statfs_to_bionic(int ret, const struct statfs *native, void *buf)
++{
++	if (ret == 0)
++		memcpy(buf, native, BIONIC_STATFS_SIZE);
++	return ret;
++}
++
++int bionic_statfs(const char *path, void *buf)
++{
++	struct statfs native;
++	return statfs_to_bionic(statfs(path, &native), &native, buf);
++}
++
++int bionic_fstatfs(int fd, void *buf)
++{
++	struct statfs native;
++	return statfs_to_bionic(fstatfs(fd, &native), &native, buf);
++}
++
++int bionic_statfs64(const char *path, void *buf)
++{
++	return bionic_statfs(path, buf);
++}
++
++int bionic_fstatfs64(int fd, void *buf)
++{
++	return bionic_fstatfs(fd, buf);
++}
++#endif
++
+ static void
+ glibc_dirent_to_bionic_dirent(const struct dirent *de, struct bionic_dirent *bde)
+ {
+-- 
+2.50.1
+

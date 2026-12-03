@@ -1,0 +1,114 @@
+From 6e2be8df175309637f60103c207c70125e0187eb Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 22:53:48 +0530
+Subject: [PATCH] ViewGroup.dispatchTouchEvent: a tap passed down clicks the clickable view under it
+
+An app ViewGroup that overrides dispatchTouchEvent and calls super (leanback BaseGridView: SmartTube's player
+controls) ends in ATL's native ViewGroup.dispatchTouchEvent, which offers the event to the Java views under the point.
+ATL's plain clickable views click through a GTK gesture, not onTouchEvent, so such a tap reached no one: the player
+buttons did nothing with the Magic Remote while the seek bar (its own onTouchEvent) worked. When no view took the
+DOWN and a clickable view is under it, the ViewGroup keeps the sequence, as Android's clickable views consume it, and
+an UP within 40 px calls that view's performClick().
+---
+ .../views/android_view_ViewGroup.c            | 78 ++++++++++++++++++-
+ 1 file changed, 77 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl-jni/views/android_view_ViewGroup.c b/src/api-impl-jni/views/android_view_ViewGroup.c
+index 8532e8a0..dbdcddb8 100644
+--- a/src/api-impl-jni/views/android_view_ViewGroup.c
++++ b/src/api-impl-jni/views/android_view_ViewGroup.c
+@@ -171,14 +171,90 @@ bool atl_propagate_synthetic_motionevent(GtkWidget *widget, jobject motionevent,
+ 	return handled_event;
+ }
+ 
++/* a tap an app's own dispatchTouchEvent passes down (super.dispatchTouchEvent) clicks the clickable
++ * view under it. ATL's clickable views click through a GTK gesture, not onTouchEvent, so the propagation above reached
++ * no one (SmartTube player buttons). As on Android, the clickable view consumes the sequence; a tap (< 40 px) clicks. */
++static GtkWidget *vg_tap_group;  /* the ViewGroup keeping the sequence (ref) */
++static WrapperWidget *vg_tap_view;
++static double vg_tap_x, vg_tap_y;
++
++static gboolean vg_view_clickable(WrapperWidget *o)
++{
++	GtkWidget *c = o->child;
++	return (c && g_object_get_data(G_OBJECT(c), "on_click_listener")) || g_object_get_data(G_OBJECT(o), "atl_click_override");
++}
++
++/* the view Android would give the touch to: children from the top one down (last child first), the deepest first,
++ * then the view itself; the first clickable one containing the point wins. GTK's pick gives only the topmost widget
++ * (a button's icon drawn over the clickable button view, SmartTube), so the search walks the views. A view with its
++ * own touch handling ends the search (it declined the touch already). */
++static WrapperWidget *vg_find_clickable(GtkWidget *w, GtkWidget *group, double x, double y, int depth)
++{
++	if (depth > 40 || !gtk_widget_get_visible(w))
++		return NULL;
++	graphene_rect_t r;
++	if (w != group && (!gtk_widget_compute_bounds(w, group, &r) || !graphene_rect_contains_point(&r, &GRAPHENE_POINT_INIT(x, y))))
++		return NULL;
++	for (GtkWidget *c = gtk_widget_get_last_child(w); c; c = gtk_widget_get_prev_sibling(c)) {
++		WrapperWidget *f = vg_find_clickable(c, group, x, y, depth + 1);
++		if (f)
++			return f;
++	}
++	if (w != group && WRAPPER_IS_WIDGET(w) && WRAPPER_WIDGET(w)->jobj) {
++		WrapperWidget *o = WRAPPER_WIDGET(w);
++		if (vg_view_clickable(o))
++			return o;
++	}
++	return NULL;
++}
++
++static void vg_tap_end(void)
++{
++	if (vg_tap_view)
++		g_object_unref(vg_tap_view);
++	if (vg_tap_group)
++		g_object_unref(vg_tap_group);
++	vg_tap_view = NULL;
++	vg_tap_group = NULL;
++}
++
+ JNIEXPORT jboolean JNICALL Java_android_view_ViewGroup_native_1dispatchTouchEvent(JNIEnv *env, jobject this, jlong widget_ptr, jobject motion_event, jdouble x, jdouble y)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
++	int action = _GET_INT_FIELD(motion_event, "action") & 0xff;
++	if (vg_tap_group == widget && action != 0 /* DOWN */) {
++		if (action == 1 /* UP */) {
++			double dx = x - vg_tap_x, dy = y - vg_tap_y;
++			if (dx * dx + dy * dy <= 40 * 40 && vg_tap_view && vg_tap_view->jobj) {
++				jboolean r = (*env)->CallBooleanMethod(env, vg_tap_view->jobj, handle_cache.view.performClick);
++				if ((*env)->ExceptionCheck(env))
++					atl_describe_exception(env, __func__);
++				if (getenv("ATL_TOUCH_DEBUG"))
++					fprintf(stderr, "ATLTOUCH group tap -> performClick %s\n", r ? "handled" : "not handled");
++			}
++			vg_tap_end();
++		} else if (action == 3 /* CANCEL */) {
++			vg_tap_end();
++		}
++		return TRUE;
++	}
+ 	GtkWidget *picked_child = gtk_widget_pick(widget, x, y, GTK_PICK_DEFAULT);
+ 	if (!picked_child)  /* only inert (transparent) views at this point: offer it to this view group */
+ 		picked_child = widget;
+ 
+-	return atl_propagate_synthetic_motionevent(picked_child, motion_event, widget);
++	gboolean r = atl_propagate_synthetic_motionevent(picked_child, motion_event, widget);
++	if (!r && action == 0) {
++		WrapperWidget *c = vg_find_clickable(widget, widget, x, y, 0);
++		if (c) {
++			vg_tap_end();
++			vg_tap_group = g_object_ref(widget);
++			vg_tap_view = g_object_ref(c);
++			vg_tap_x = x;
++			vg_tap_y = y;
++			r = TRUE;
++		}
++	}
++	return r;
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1offsetRect(JNIEnv *env, jobject this, jlong from_widget_ptr, jlong to_widget_ptr, jobject rect)
+-- 
+2.43.0
+

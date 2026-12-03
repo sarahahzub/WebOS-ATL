@@ -1,0 +1,89 @@
+From 203d7f58a10ffc983b6934d6f523944352637c8a Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 22:42:57 +0530
+Subject: [PATCH] WebView cordova_plugins.js reorder so SystemJS keeps the canonical entry id (Kanopy)
+
+Document-start user script in native_enableLocalOrigin, next to the
+OffscreenCanvas script, same mechanism (DOCUMENT_START, all frames,
+local-origin WebViews only). It wraps Node.prototype.appendChild /
+insertBefore: a <script> whose resolved src ends in /cordova_plugins.js,
+appended to document.head while readyState is loading, is inserted
+before the last <script src> in head instead of after it; everything
+else calls through exactly.
+
+Why: Cordova injects cordova_plugins.js on a setTimeout(0) while the
+1.25 MB Nuxt entry is still fetching, so SystemJSs named-register hook
+takes the module id from the last <script src> in the DOM and the entry
+registers under the cordova_plugins.js URL. The entry is then
+instantiated twice under two ids; the two instances fight over the
+shared globalThis.__unctx__ store (Context conflict), the router is
+never usable, and Nuxt renders the 500 page -- 1 in 4 launches. With
+the entry last again, the app registers under its canonical id, the
+route chunks resolve canonically, and there is a single instance.
+Patch 99946 (asset-basename fallback) stays as the safety net.
+
+Scoped to the Cordova-framework filename only, not Kanopy or any app
+path; inert for non-Cordova pages. Cordova never queries script order
+(0 querySelectorAll in cordova.js) and its plugin loading is chained
+on load events, not DOM order.
+
+Risk: DOM surgery in every local-origin WebView; needs twin
+verification (Kanopy >=4 launches, zero /cordova/*-legacy.js
+requests; a non-Kanopy Cordova app still reaches deviceready). The
+insertBefore-of-a-fetching-script behaviour in WebKitGTK is per-spec
+a no-op for the fetch, but is twin-verified, not assumed.
+---
+ .../widgets/android_webkit_WebView.c          | 37 +++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index 365e1a8e..225754f3 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -603,6 +603,43 @@ JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1enableLocalOrigin(JNI
+ 		                                                       WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+ 		webkit_user_content_manager_add_script(ucm, user_script);
+ 		webkit_user_script_unref(user_script);
++		/* Cordova apps (Kanopy ): cordova.js injects cordova_plugins.js into <head> on a
++		 * setTimeout(0) while the entry script is still fetching. SystemJS's named-register hook
++		 * takes the module id from the LAST <script src> in the DOM, so the entry registers under
++		 * the cordova_plugins.js URL and is instantiated twice (Context conflict -> 500 page,
++		 * 1 in 4 launches). Keep cordova_plugins.js from becoming the last <script src> in <head>
++		 * while parsing: insert it before the last one instead of after it. Scoped to the
++		 * Cordova-framework filename only; inert for non-Cordova pages. */
++		WebKitUserScript *cordova_plugins_script = webkit_user_script_new(
++			"(function () { try { "
++			"var origAppend = Node.prototype.appendChild; "
++			"var origInsert = Node.prototype.insertBefore; "
++			"function isCordovaPlugins(node) { "
++			"return node && node.nodeType === 1 && node.nodeName === 'SCRIPT' && "
++			"typeof node.src === 'string' && node.src.endsWith('/cordova_plugins.js'); } "
++			"function redirectTarget(parent, child) { "
++			"try { "
++			"if (parent !== document.head) return null; "
++			"if (!isCordovaPlugins(child)) return null; "
++			"if (document.readyState !== 'loading') return null; "
++			"var scripts = document.head.querySelectorAll('script[src]'); "
++			"var last = scripts[scripts.length - 1]; "
++			"if (!last || last === child) return null; "
++			"return last; "
++			"} catch (e) { return null; } } "
++			"Node.prototype.appendChild = function (child) { "
++			"var before = redirectTarget(this, child); "
++			"if (before) return origInsert.call(this, child, before); "
++			"return origAppend.call(this, child); }; "
++			"Node.prototype.insertBefore = function (child, ref) { "
++			"var before = redirectTarget(this, child); "
++			"if (before) return origInsert.call(this, child, before); "
++			"return origInsert.call(this, child, ref); }; "
++			"} catch (e) {} })(); ",
++			WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
++			WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
++		webkit_user_content_manager_add_script(ucm, cordova_plugins_script);
++		webkit_user_script_unref(cordova_plugins_script);
+ 		g_object_set_data(G_OBJECT(webview), "atl-local-origin-scripts", GINT_TO_POINTER(1));
+ 	}
+ }
+-- 
+2.43.0
+

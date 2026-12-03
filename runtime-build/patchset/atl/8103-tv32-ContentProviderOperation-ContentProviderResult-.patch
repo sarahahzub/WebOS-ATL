@@ -1,0 +1,471 @@
+From b38f1fdfa56007a7b368211fbac1dce6b014c72b Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 05:43:43 +0000
+Subject: [PATCH 8103/8105] ContentProviderOperation, ContentProviderResult and applyBatch (ContentResolver, ContentProvider)
+
+---
+ .../android/content/ContentProvider.java      |  12 +
+ .../content/ContentProviderClient.java        |   8 +
+ .../content/ContentProviderOperation.java     | 314 ++++++++++++++++++
+ .../content/ContentProviderResult.java        |  53 +++
+ .../android/content/ContentResolver.java      |   7 +
+ src/api-impl/meson.build                      |   2 +
+ 6 files changed, 396 insertions(+)
+ create mode 100644 src/api-impl/android/content/ContentProviderOperation.java
+ create mode 100644 src/api-impl/android/content/ContentProviderResult.java
+
+diff --git a/src/api-impl/android/content/ContentProvider.java b/src/api-impl/android/content/ContentProvider.java
+index 0fc1003..263ae59 100644
+--- a/src/api-impl/android/content/ContentProvider.java
++++ b/src/api-impl/android/content/ContentProvider.java
+@@ -87,6 +87,18 @@ public abstract class ContentProvider {
+ 		return inserted;
+ 	}
+ 
++	public ContentProviderResult[] applyBatch(java.util.ArrayList<ContentProviderOperation> operations) throws OperationApplicationException {
++		final int numOperations = operations.size();
++		final ContentProviderResult[] results = new ContentProviderResult[numOperations];
++		for (int i = 0; i < numOperations; i++)
++			results[i] = operations.get(i).apply(this, results, i);
++		return results;
++	}
++
++	public ContentProviderResult[] applyBatch(String authority, java.util.ArrayList<ContentProviderOperation> operations) throws OperationApplicationException {
++		return applyBatch(operations);
++	}
++
+ 	/* call() is how apps reach a provider for RPC-style work (e.g. androidx SavedState, GMS). Default returns
+ 	 * null and is overridden by the provider; the authority overload (API 29) delegates to the 3-arg one. */
+ 	public android.os.Bundle call(String method, String arg, android.os.Bundle extras) {
+diff --git a/src/api-impl/android/content/ContentProviderClient.java b/src/api-impl/android/content/ContentProviderClient.java
+index 6d06523..81559f9 100644
+--- a/src/api-impl/android/content/ContentProviderClient.java
++++ b/src/api-impl/android/content/ContentProviderClient.java
+@@ -71,6 +71,14 @@ public class ContentProviderClient implements AutoCloseable {
+ 		return fd != null ? new ParcelFileDescriptor.AutoCloseOutputStream(fd) : null;
+ 	}
+ 
++	public ContentProviderResult[] applyBatch(java.util.ArrayList<ContentProviderOperation> operations) throws RemoteException, OperationApplicationException {
++		return getLocalContentProvider().applyBatch(operations);
++	}
++
++	public ContentProviderResult[] applyBatch(String authority, java.util.ArrayList<ContentProviderOperation> operations) throws RemoteException, OperationApplicationException {
++		return getLocalContentProvider().applyBatch(authority, operations);
++	}
++
+ 	public boolean release() {
+ 		return true;
+ 	}
+diff --git a/src/api-impl/android/content/ContentProviderOperation.java b/src/api-impl/android/content/ContentProviderOperation.java
+new file mode 100644
+index 0000000..9eaa516
+--- /dev/null
++++ b/src/api-impl/android/content/ContentProviderOperation.java
+@@ -0,0 +1,314 @@
++package android.content;
++
++import android.database.Cursor;
++import android.net.Uri;
++import java.util.ArrayList;
++import java.util.Map;
++
++/**
++ * One insert, update, delete or assert against a ContentProvider, used with
++ * ContentResolver.applyBatch / ContentProvider.applyBatch. Follows AOSP (API 29 subset):
++ * values, selection and back references (results of earlier operations in the batch).
++ */
++public class ContentProviderOperation {
++	public static final int TYPE_INSERT = 1;
++	public static final int TYPE_UPDATE = 2;
++	public static final int TYPE_DELETE = 3;
++	public static final int TYPE_ASSERT = 4;
++
++	private final int mType;
++	private final Uri mUri;
++	private final String mSelection;
++	private final String[] mSelectionArgs;
++	private final ContentValues mValues;
++	private final Integer mExpectedCount;
++	private final ContentValues mValuesBackReferences;
++	private final Map<Integer, Integer> mSelectionArgsBackReferences;
++	private final boolean mYieldAllowed;
++	private final boolean mExceptionAllowed;
++
++	private ContentProviderOperation(Builder builder) {
++		mType = builder.mType;
++		mUri = builder.mUri;
++		mValues = builder.mValues;
++		mSelection = builder.mSelection;
++		mSelectionArgs = builder.mSelectionArgs;
++		mExpectedCount = builder.mExpectedCount;
++		mSelectionArgsBackReferences = builder.mSelectionArgsBackReferences;
++		mValuesBackReferences = builder.mValuesBackReferences;
++		mYieldAllowed = builder.mYieldAllowed;
++		mExceptionAllowed = builder.mExceptionAllowed;
++	}
++
++	public static Builder newInsert(Uri uri) {
++		return new Builder(TYPE_INSERT, uri);
++	}
++
++	public static Builder newUpdate(Uri uri) {
++		return new Builder(TYPE_UPDATE, uri);
++	}
++
++	public static Builder newDelete(Uri uri) {
++		return new Builder(TYPE_DELETE, uri);
++	}
++
++	public static Builder newAssertQuery(Uri uri) {
++		return new Builder(TYPE_ASSERT, uri);
++	}
++
++	public Uri getUri() {
++		return mUri;
++	}
++
++	public int getType() {
++		return mType;
++	}
++
++	public boolean isYieldAllowed() {
++		return mYieldAllowed;
++	}
++
++	public boolean isExceptionAllowed() {
++		return mExceptionAllowed;
++	}
++
++	public boolean isInsert() {
++		return mType == TYPE_INSERT;
++	}
++
++	public boolean isUpdate() {
++		return mType == TYPE_UPDATE;
++	}
++
++	public boolean isDelete() {
++		return mType == TYPE_DELETE;
++	}
++
++	public boolean isAssertQuery() {
++		return mType == TYPE_ASSERT;
++	}
++
++	public boolean isWriteOperation() {
++		return mType == TYPE_DELETE || mType == TYPE_INSERT || mType == TYPE_UPDATE;
++	}
++
++	public boolean isReadOperation() {
++		return mType == TYPE_ASSERT;
++	}
++
++	public ContentProviderResult apply(ContentProvider provider, ContentProviderResult[] backRefs, int numBackRefs) throws OperationApplicationException {
++		ContentValues values = resolveValueBackReferences(backRefs, numBackRefs);
++		String[] selectionArgs = resolveSelectionArgsBackReferences(backRefs, numBackRefs);
++
++		if (mType == TYPE_INSERT) {
++			Uri newUri = provider.insert(mUri, values);
++			if (newUri == null)
++				throw new OperationApplicationException("insert failed");
++			return new ContentProviderResult(newUri);
++		}
++
++		int numRows;
++		if (mType == TYPE_DELETE) {
++			numRows = provider.delete(mUri, mSelection, selectionArgs);
++		} else if (mType == TYPE_UPDATE) {
++			numRows = provider.update(mUri, values, mSelection, selectionArgs);
++		} else if (mType == TYPE_ASSERT) {
++			String[] projection = null;
++			if (values != null) {
++				ArrayList<String> projectionList = new ArrayList<String>();
++				for (Map.Entry<String, Object> entry : values.valueSet())
++					projectionList.add(entry.getKey());
++				projection = projectionList.toArray(new String[projectionList.size()]);
++			}
++			Cursor cursor = provider.query(mUri, projection, mSelection, selectionArgs, null);
++			if (cursor == null)
++				throw new OperationApplicationException("assert query returned no cursor");
++			try {
++				numRows = cursor.getCount();
++				if (projection != null) {
++					while (cursor.moveToNext()) {
++						for (int i = 0; i < projection.length; i++) {
++							String cursorValue = cursor.getString(i);
++							Object expected = values.get(projection[i]);
++							String expectedValue = expected == null ? null : expected.toString();
++							if (cursorValue == null ? expectedValue != null : !cursorValue.equals(expectedValue))
++								throw new OperationApplicationException("Found value " + cursorValue + " when expected " + expectedValue + " for column " + projection[i]);
++						}
++					}
++				}
++			} finally {
++				cursor.close();
++			}
++		} else {
++			throw new IllegalStateException("bad type, " + mType);
++		}
++
++		if (mExpectedCount != null && mExpectedCount != numRows)
++			throw new OperationApplicationException("wrong number of rows: " + numRows);
++		return new ContentProviderResult(numRows);
++	}
++
++	public ContentValues resolveValueBackReferences(ContentProviderResult[] backRefs, int numBackRefs) {
++		if (mValuesBackReferences == null)
++			return mValues;
++		ContentValues values = mValues == null ? new ContentValues() : new ContentValues(mValues);
++		for (Map.Entry<String, Object> entry : mValuesBackReferences.valueSet()) {
++			String key = entry.getKey();
++			Integer backRefIndex = mValuesBackReferences.getAsInteger(key);
++			if (backRefIndex == null)
++				throw new IllegalArgumentException("values backref " + key + " is not an integer");
++			values.put(key, backRefToValue(backRefs, numBackRefs, backRefIndex));
++		}
++		return values;
++	}
++
++	public String[] resolveSelectionArgsBackReferences(ContentProviderResult[] backRefs, int numBackRefs) {
++		if (mSelectionArgsBackReferences == null)
++			return mSelectionArgs;
++		String[] newArgs = new String[mSelectionArgs.length];
++		System.arraycopy(mSelectionArgs, 0, newArgs, 0, mSelectionArgs.length);
++		for (Map.Entry<Integer, Integer> entry : mSelectionArgsBackReferences.entrySet())
++			newArgs[entry.getKey()] = String.valueOf(backRefToValue(backRefs, numBackRefs, entry.getValue()));
++		return newArgs;
++	}
++
++	private long backRefToValue(ContentProviderResult[] backRefs, int numBackRefs, Integer backRefIndex) {
++		if (backRefIndex >= numBackRefs)
++			throw new ArrayIndexOutOfBoundsException("asked for back ref " + backRefIndex + " but there are only " + numBackRefs + " back refs");
++		ContentProviderResult backRef = backRefs[backRefIndex];
++		if (backRef.uri != null)
++			return ContentUris.parseId(backRef.uri);
++		return backRef.count;
++	}
++
++	@Override
++	public String toString() {
++		return "mType: " + mType + ", mUri: " + mUri + ", mSelection: " + mSelection + ", mExpectedCount: " + mExpectedCount + ", mYieldAllowed: " + mYieldAllowed + ", mValues: " + mValues;
++	}
++
++	public static class Builder {
++		private final int mType;
++		private final Uri mUri;
++		private String mSelection;
++		private String[] mSelectionArgs;
++		private ContentValues mValues;
++		private Integer mExpectedCount;
++		private ContentValues mValuesBackReferences;
++		private Map<Integer, Integer> mSelectionArgsBackReferences;
++		private boolean mYieldAllowed;
++		private boolean mExceptionAllowed;
++
++		private Builder(int type, Uri uri) {
++			if (uri == null)
++				throw new IllegalArgumentException("uri must not be null");
++			mType = type;
++			mUri = uri;
++		}
++
++		public ContentProviderOperation build() {
++			if (mType == TYPE_UPDATE) {
++				if ((mValues == null || mValues.size() == 0) && (mValuesBackReferences == null || mValuesBackReferences.size() == 0))
++					throw new IllegalArgumentException("Empty values");
++			}
++			if (mType == TYPE_ASSERT) {
++				if ((mValues == null || mValues.size() == 0) && (mValuesBackReferences == null || mValuesBackReferences.size() == 0) && (mExpectedCount == null))
++					throw new IllegalArgumentException("Empty values");
++			}
++			return new ContentProviderOperation(this);
++		}
++
++		public Builder withValueBackReferences(ContentValues backReferences) {
++			if (mType != TYPE_INSERT && mType != TYPE_UPDATE && mType != TYPE_ASSERT)
++				throw new IllegalArgumentException("only inserts, updates, and asserts can have value back-references");
++			mValuesBackReferences = backReferences;
++			return this;
++		}
++
++		public Builder withValueBackReference(String key, int previousResult) {
++			if (mType != TYPE_INSERT && mType != TYPE_UPDATE && mType != TYPE_ASSERT)
++				throw new IllegalArgumentException("only inserts, updates, and asserts can have value back-references");
++			if (mValuesBackReferences == null)
++				mValuesBackReferences = new ContentValues();
++			mValuesBackReferences.put(key, previousResult);
++			return this;
++		}
++
++		public Builder withSelectionBackReference(int selectionArgIndex, int previousResult) {
++			if (mType != TYPE_UPDATE && mType != TYPE_DELETE && mType != TYPE_ASSERT)
++				throw new IllegalArgumentException("only updates, deletes, and asserts can have selection back-references");
++			if (mSelectionArgsBackReferences == null)
++				mSelectionArgsBackReferences = new java.util.HashMap<Integer, Integer>();
++			mSelectionArgsBackReferences.put(selectionArgIndex, previousResult);
++			return this;
++		}
++
++		public Builder withValues(ContentValues values) {
++			if (mType != TYPE_INSERT && mType != TYPE_UPDATE && mType != TYPE_ASSERT)
++				throw new IllegalArgumentException("only inserts, updates, and asserts can have values");
++			if (mValues == null)
++				mValues = new ContentValues();
++			mValues.putAll(values);
++			return this;
++		}
++
++		public Builder withValue(String key, Object value) {
++			if (mType != TYPE_INSERT && mType != TYPE_UPDATE && mType != TYPE_ASSERT)
++				throw new IllegalArgumentException("only inserts and updates can have values");
++			if (mValues == null)
++				mValues = new ContentValues();
++			if (value == null)
++				mValues.putNull(key);
++			else if (value instanceof String)
++				mValues.put(key, (String)value);
++			else if (value instanceof Byte)
++				mValues.put(key, (Byte)value);
++			else if (value instanceof Short)
++				mValues.put(key, (Short)value);
++			else if (value instanceof Integer)
++				mValues.put(key, (Integer)value);
++			else if (value instanceof Long)
++				mValues.put(key, (Long)value);
++			else if (value instanceof Float)
++				mValues.put(key, (Float)value);
++			else if (value instanceof Double)
++				mValues.put(key, (Double)value);
++			else if (value instanceof Boolean)
++				mValues.put(key, (Boolean)value);
++			else if (value instanceof byte[])
++				mValues.put(key, (byte[])value);
++			else
++				throw new IllegalArgumentException("bad value type: " + value.getClass().getName());
++			return this;
++		}
++
++		public Builder withSelection(String selection, String[] selectionArgs) {
++			if (mType != TYPE_UPDATE && mType != TYPE_DELETE && mType != TYPE_ASSERT)
++				throw new IllegalArgumentException("only updates, deletes, and asserts can have selections");
++			mSelection = selection;
++			if (selectionArgs == null) {
++				mSelectionArgs = null;
++			} else {
++				mSelectionArgs = new String[selectionArgs.length];
++				System.arraycopy(selectionArgs, 0, mSelectionArgs, 0, selectionArgs.length);
++			}
++			return this;
++		}
++
++		public Builder withExpectedCount(int count) {
++			if (mType != TYPE_UPDATE && mType != TYPE_DELETE && mType != TYPE_ASSERT)
++				throw new IllegalArgumentException("only updates, deletes, and asserts can have expected counts");
++			mExpectedCount = count;
++			return this;
++		}
++
++		public Builder withYieldAllowed(boolean yieldAllowed) {
++			mYieldAllowed = yieldAllowed;
++			return this;
++		}
++
++		public Builder withExceptionAllowed(boolean exceptionAllowed) {
++			mExceptionAllowed = exceptionAllowed;
++			return this;
++		}
++	}
++}
+diff --git a/src/api-impl/android/content/ContentProviderResult.java b/src/api-impl/android/content/ContentProviderResult.java
+new file mode 100644
+index 0000000..330dd68
+--- /dev/null
++++ b/src/api-impl/android/content/ContentProviderResult.java
+@@ -0,0 +1,53 @@
++package android.content;
++
++import android.net.Uri;
++import android.os.Bundle;
++
++/**
++ * The result of applying a {@link ContentProviderOperation}: a uri (insert), a count (update,
++ * delete, assert), an extras Bundle (call) or an exception.
++ */
++public class ContentProviderResult {
++	public final Uri uri;
++	public final Integer count;
++	public final Bundle extras;
++	public final Throwable exception;
++
++	public ContentProviderResult(Uri uri) {
++		this(uri, null, null, null);
++	}
++
++	public ContentProviderResult(int count) {
++		this(null, count, null, null);
++	}
++
++	public ContentProviderResult(Bundle extras) {
++		this(null, null, extras, null);
++	}
++
++	public ContentProviderResult(Throwable exception) {
++		this(null, null, null, exception);
++	}
++
++	public ContentProviderResult(Uri uri, Integer count, Bundle extras, Throwable exception) {
++		this.uri = uri;
++		this.count = count;
++		this.extras = extras;
++		this.exception = exception;
++	}
++
++	@Override
++	public String toString() {
++		StringBuilder sb = new StringBuilder("ContentProviderResult(");
++		if (uri != null)
++			sb.append("uri=").append(uri).append(' ');
++		if (count != null)
++			sb.append("count=").append(count).append(' ');
++		if (extras != null)
++			sb.append("extras=").append(extras).append(' ');
++		if (exception != null)
++			sb.append("exception=").append(exception).append(' ');
++		sb.setLength(sb.length() - 1);
++		return sb.append(')').toString();
++	}
++}
+diff --git a/src/api-impl/android/content/ContentResolver.java b/src/api-impl/android/content/ContentResolver.java
+index d893996..415899b 100644
+--- a/src/api-impl/android/content/ContentResolver.java
++++ b/src/api-impl/android/content/ContentResolver.java
+@@ -170,6 +170,13 @@ public class ContentResolver {
+ 		return provider != null ? provider.bulkInsert(uri, values) : 0;
+ 	}
+ 
++	public ContentProviderResult[] applyBatch(String authority, java.util.ArrayList<ContentProviderOperation> operations) throws android.os.RemoteException, OperationApplicationException {
++		ContentProvider provider = ContentProvider.atl_get_content_provider(authority);
++		if (provider == null)
++			throw new IllegalArgumentException("Unknown authority " + authority);
++		return provider.applyBatch(authority, operations);
++	}
++
+ 	public void takePersistableUriPermission(Uri uri, int modeFlags) {
+ 	}
+ 
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 515fe1f..ee64409 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -121,6 +121,8 @@ srcs = [
+ 	'android/content/ContentCaptureOptions.java',
+ 	'android/content/ContentProvider.java',
+ 	'android/content/ContentProviderClient.java',
++	'android/content/ContentProviderOperation.java',
++	'android/content/ContentProviderResult.java',
+ 	'android/content/ContentResolver.java',
+ 	'android/content/ContentUris.java',
+ 	'android/content/ContentValues.java',
+-- 
+2.50.1
+

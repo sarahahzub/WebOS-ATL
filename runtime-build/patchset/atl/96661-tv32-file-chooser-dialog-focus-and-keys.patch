@@ -1,0 +1,120 @@
+From 38a9159ec79841d8fa0b6ccc2108d3d909ed2399 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 23:43:44 +0530
+Subject: [PATCH] 96661 file chooser dialog takes focus and keys (Anikku)
+
+Iteration 3: Build 2 (96340v2+96660) opens the picker but D-pad keys
+still do nothing in it and BACK does not dismiss it. The modal dialog
+eats keys before the main window controller sees them, forwarding to
+the dialog toplevel dies with no focused child, and 'file-activated'
+does not exist on GtkFileChooserWidget in this GTK (CRITICAL at open).
+Give the file list keyboard focus, attach a key controller to the
+dialog itself that forwards straight to the chooser widget, BACK
+cancels (Escape/Back keysyms checked too), and drop the invalid
+signal connect. 96660's main-window forward stays as fallback.
+Regenerated for merged-everything (2026-11-16): rebased onto the post-90444 tree -- 90440 already contains the plain dialog, the atl_filechooser_dialog global and 96660's key forwarding verbatim, and 90441 already grab-focuses the chooser, so this regen keeps only 96661's distinct additions (atl_filechooser_widget, BACK-cancel + forward-to-widget merged into 90440's Enter-accept handler, key-released forwarding, filechooser_key retargeted at the widget). 96660 is dropped as subsumed by 90440; 96662's handler move is folded in via the atl_map_key_code forward declaration.
+---
+ src/api-impl-jni/app/android_app_Activity.c | 40 
+ 1 file changed, 36 insertions(+), 4 deletions(-)
+
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -360,6 +360,7 @@
+ #define RESULT_CANCELED 0
+ 
+ static GtkWidget *atl_filechooser_dialog = NULL; /* the open picker, if any (its keys arrive at the main window) */
++static GtkWidget *atl_filechooser_widget = NULL; /* the embedded chooser list (keys are forwarded straight to it) */
+ 
+ static void file_dialog_response(GtkDialog *dialog, gint response_id, gpointer data)
+ {
+@@ -399,21 +400,38 @@
+ 		(*env)->CallVoidMethod(env, d->activity, fileChooserResultCallback, d->request_code, RESULT_CANCELED, d->action, NULL);
+ 	}
+ 	atl_filechooser_dialog = NULL;
++	atl_filechooser_widget = NULL;
+ 	gtk_window_destroy(GTK_WINDOW(dialog));
+ 	free(d);
+ }
+ 
++int atl_map_key_code(guint keyval, guint keycode); /* forward: the merged dialog handler below needs it; the keys-section prototype further down is the same declaration */
++
+ /* Enter/KP_Enter on the dialog accepts the focused item,
+  * as the stock chooser does. GTK 4 removed the GtkFileChooserWidget
+  * "file-activated" signal, so double-click/Enter on a file otherwise has no
+  * handler at all. A focused folder is left to the widget itself (it
+  * navigates into it on Enter); a file -- or, for a folder picker, no
+  * selection at all (accept the current folder) -- accepts. */
++/* one dialog key handler. BACK/Escape
++ * cancels the picker; Return/KP_Enter accepts per 90440/90444; any
++ * other key is forwarded straight to the chooser widget (the modal
++ * dialog eats keys before the main window's controller sees them, and
++ * forwarding to the dialog toplevel dies with no focused child). Keeps
++ * 90440's callback_data (chooser + action) so the Enter logic is unchanged. */
+ static gboolean filechooser_dialog_key_pressed(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer data)
+ {
+ 	struct filechooser_callback_data *d = data;
+-	if (keyval != GDK_KEY_Return && keyval != GDK_KEY_KP_Enter && keyval != GDK_KEY_ISO_Enter)
+-		return FALSE;
++	if (atl_map_key_code(keyval, keycode) == 4 /* KEYCODE_BACK */ || keyval == GDK_KEY_Escape || keyval == GDK_KEY_Back)
++	{
++		gtk_dialog_response(GTK_DIALOG(atl_filechooser_dialog), GTK_RESPONSE_CANCEL);
++		return TRUE;
++	}
++	if (keyval != GDK_KEY_Return && keyval != GDK_KEY_KP_Enter && keyval != GDK_KEY_ISO_Enter) {
++		if (atl_filechooser_widget)
++			gtk_event_controller_key_forward(c, atl_filechooser_widget);
++		return TRUE;
++	}
+ 	GListModel *sel = gtk_file_chooser_get_files(GTK_FILE_CHOOSER(d->chooser));
+ 	GFile *file = g_list_model_get_n_items(sel) ? G_FILE(g_list_model_get_item(sel, 0)) : NULL;
+ 	g_object_unref(sel);
+@@ -443,6 +461,14 @@
+ 	return TRUE;
+ }
+ 
++/* key releases go straight to the chooser widget too. */
++static gboolean filechooser_dialog_key_released(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
++{
++	if (atl_filechooser_widget)
++		gtk_event_controller_key_forward(c, atl_filechooser_widget);
++	return TRUE;
++}
++
+ /* GTK 4 has no global tooltip switch, so kill
+  * tooltips widget-by-widget on the file-chooser dialog. Hovering a row
+  * for ~500 ms makes GTK create an xdg_popup tooltip; the Wayland proxy
+@@ -527,6 +553,7 @@
+ 	 * bubble-phase handler on the dialog never sees it. */
+ 	gtk_event_controller_set_propagation_phase(key, GTK_PHASE_CAPTURE);
+ 	g_signal_connect(key, "key-pressed", G_CALLBACK(filechooser_dialog_key_pressed), callback_data);
++	g_signal_connect(key, "key-released", G_CALLBACK(filechooser_dialog_key_released), callback_data);
+ 	gtk_widget_add_controller(dialog, key);
+ 	/* second net -- the same CAPTURE handler on the
+ 	 * chooser itself, in case the dialog-level controller is bypassed. */
+@@ -545,6 +572,7 @@
+ 	gtk_widget_grab_focus(chooser);
+ 	filechooser_disable_tooltips(dialog);
+ 	atl_filechooser_dialog = dialog;
++	atl_filechooser_widget = chooser;
+ 	g_timeout_add(200, filechooser_tooltip_watchdog, dialog);
+ }
+ 
+@@ -736,12 +764,16 @@
+  * (the twin sends BACK as a private keyval GTK would not treat as Escape). */
+ static gboolean filechooser_key(GtkEventControllerKey *c, guint keyval, guint keycode, int action)
+ {
+-	if (atl_map_key_code(keyval, keycode) == 4 /* KEYCODE_BACK */) {
++	/* BACK may arrive as Escape without ATL_IS_TELEVISION set, so
++	 * check the keysyms too; forward to the chooser widget itself, not
++	 * the dialog toplevel (with no focused child the dialog drops keys). */
++	if (atl_map_key_code(keyval, keycode) == 4 /* KEYCODE_BACK */ || keyval == GDK_KEY_Escape || keyval == GDK_KEY_Back) {
+ 		if (action == 0)
+ 			gtk_dialog_response(GTK_DIALOG(atl_filechooser_dialog), GTK_RESPONSE_CANCEL);
+ 		return TRUE;
+ 	}
+-	gtk_event_controller_key_forward(c, atl_filechooser_dialog);
++	if (atl_filechooser_widget)
++		gtk_event_controller_key_forward(c, atl_filechooser_widget);
+ 	return TRUE;
+ }
+ 

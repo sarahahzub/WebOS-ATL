@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 04:05:00 +0530
+Subject: [PATCH] DpadFocus dialog inner focus
+
+A Compose view that already holds the native focus never activates its
+inner focus. AndroidComposeView.requestFocus() returns at once when
+isFocused() — and ATL's isFocused() is true once the view holds the GTK
+focus, which a focusable window (Dialog, Compose Popup) grants at show
+time through the native key-window grab, without any Java requestFocus().
+The FocusOwner stays inactive, so no arrow ever moves the inner focus and
+no button is reachable (410 GoL Wallpaper preview dialog: the dialog's own
+AndroidComposeView got the GTK focus on show; set() then no-ops, the
+outline stays full-window, enter() stays null and OK does nothing). AOSP
+grants the window focus through requestFocus(), while the view is still
+unfocused, so the override runs its activation branch. Restore that order:
+move the native focus off the view first (to its window root), so the
+requestFocus below runs while isFocused() is false and the FocusOwner
+takes the first item; the override's super.requestFocus() grabs the native
+focus back. Only when the inner focus is actually missing — a view whose
+inner focus already exists is left alone.
+
+The root.requestFocus() above only works because nativeRequestFocus() is
+fixed in the same patch: a container view (Dialog decor) is not itself
+focusable, and neither is its window wrapper when the window's key focus
+already landed on a focusable child, so the grab was a silent no-op and
+the native focus never moved. The wrapper is made focusable first.
+
+---
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -438,6 +438,37 @@
+ 		if (old == v)
+ 			return;
+ 		current = v;
++		/* a Compose view that already holds the native focus never
++		 * activates its inner focus. AndroidComposeView.requestFocus() returns at once when
++		 * isFocused() — and ATL's isFocused() is true once the view holds the GTK focus, which
++		 * a focusable window (Dialog, Compose Popup) grants at show time through the native
++		 * key-window grab, without any Java requestFocus(). The FocusOwner stays inactive, so
++		 * no arrow ever moves the inner focus and no button is reachable (410 GoL Wallpaper
++		 * preview dialog: the dialog's own AndroidComposeView got the GTK focus on show; set()
++		 * then no-ops, the outline stays full-window, enter() stays null and OK does nothing).
++		 * AOSP grants the window focus through requestFocus(), while the view is still
++		 * unfocused, so the override runs its activation branch. Restore that order: move the
++		 * native focus off the view first (to its window root), so the requestFocus below runs
++		 * while isFocused() is false and the FocusOwner takes the first item; the override's
++		 * super.requestFocus() grabs the native focus back. Only when the inner focus is
++		 * actually missing — a view whose inner focus already exists is left alone. Placed at
++		 * the top of set(), ahead of the requestFocus call 99922 adds below: that call runs too
++		 * late for a view that already holds the native focus, and this block sits outside
++		 * 99922's context so that patch still applies. */
++		if (v != null && v.atlInnerFocus() && v.atlGtkFocused() && innerRect(v) == null) {
++			View root = v.getRootView();
++			Log.i(TAG, "90320 diag set inner=true gtk=true innerRect=null root=" + root + " vIsFocused=" + v.isFocused());
++			if (root != null && root != v)
++				root.requestFocus(d);
++			Log.i(TAG, "90320 diag after root.requestFocus vIsFocused=" + v.isFocused() + " rootIsFocused=" + (root != null && root.isFocused()));
++			boolean ok90320 = false;
++			try {
++				ok90320 = v.requestFocus(d);
++			} catch (RuntimeException e) {
++				Log.w(TAG, "requestFocus on " + v + " threw: " + e);
++			}
++			Log.i(TAG, "90320 diag after v.requestFocus ok=" + ok90320 + " vIsFocused=" + v.isFocused() + " innerRect=" + innerRect(v));
++		}
+ 		if (DEBUG)
+ 			Log.i(TAG, "focus " + old + " -> " + v + (v != null ? " custom=" + v.atlCustomKeys() + " gtk=" + v.atlGtkFocused() + " " + rect(v) : ""));
+ 		if (traceLeft > 0)
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1276,7 +1276,19 @@
+ 	if (gtk_widget_get_focusable(widget))
+ 		gtk_widget_grab_focus(widget);
+ 	else
++	{
++		/* a container view (e.g. a Dialog decor) is not itself
++		 * focusable, and neither is its window wrapper when the window's key focus
++		 * already landed on a focusable child (key_window_focus's child_focus found
++		 * one, so the wrapper was never made focusable) — the grab below was then a
++		 * silent no-op and the native focus never moved off the previous view, so a
++		 * Compose view that already holds it could never activate its inner focus.
++		 * Make the wrapper focusable so requestFocus() on a container actually moves
++		 * the GTK focus. The wrapper is only a target for explicit grabs;
++		 * gtk_widget_child_focus still descends to the first focusable child. */
++		gtk_widget_set_focusable(wrapper, TRUE);
+ 		gtk_widget_grab_focus(wrapper);
++	}
+ }
+ 
+ JNIEXPORT jboolean JNICALL Java_android_view_View_nativeIsFocused(JNIEnv *env, jobject this, jlong widget_ptr)

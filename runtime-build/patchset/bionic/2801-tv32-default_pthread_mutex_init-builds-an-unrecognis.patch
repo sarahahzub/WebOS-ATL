@@ -1,0 +1,65 @@
+From 96cd2f8c198b8b25ebaccc69f30fb6354de33dfc Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 15:47:14 +0000
+Subject: [PATCH] default_pthread_mutex_init builds an unrecognised static mutex instead of abort()
+
+A statically initialised bionic mutex whose bit pattern is not one of the
+three listed static initialisers (NORMAL/RECURSIVE/ERRORCHECK) made
+default_pthread_mutex_init() abort() with "no such default initializer???".
+A PTHREAD_PROCESS_SHARED static mutex sets bionic's shared bit (0x2000), so
+the exact memcmp never matches. Now decode the type from bionic's state word
+(bits 14-15) and pthread_mutex_init() a glibc mutex of that type. Converts a
+SIGABRT into working behaviour.
+625-run com.iqiyi.i18n.tv (503, MMKV); candidate for the Realm family
+090/206/736 and other native process-shared mutexes.
+---
+ pthread_wrapper/libpthread.c | 33 +++++++++++++++++++++++++++++++--
+ 1 file changed, 31 insertions(+), 2 deletions(-)
+
+diff --git a/pthread_wrapper/libpthread.c b/pthread_wrapper/libpthread.c
+index c69b179..bcd3e75 100644
+--- a/pthread_wrapper/libpthread.c
++++ b/pthread_wrapper/libpthread.c
+@@ -469,8 +469,37 @@ static void default_pthread_mutex_init(bionic_mutex_t *mutex)
+ 		return;
+ 	}
+ 
+-	// We might have been mapped by another thread in the meantime, otherwise fail
+-	assert(IS_MAPPED(mutex) && "no such default initializer???");
++	// We might have been mapped by another thread in the meantime.
++	if (IS_MAPPED(mutex))
++		return;
++
++	// Not one of the three static initialisers above. A statically
++	// initialised bionic mutex that we do not list exactly (e.g. a
++	// PTHREAD_PROCESS_SHARED mutex: the shared bit 0x2000 is set, so the
++	// memcmp never matches) used to abort() here with "no such default
++	// initializer???". Instead, build a glibc mutex from the type encoded in
++	// bionic's state word (bits 14-15), which is the best we can do for a
++	// static initialiser we do not recognise. Seen as SIGABRT in MMKV
++	// (../pthread_wrapper/libpthread.c:514 default_pthread_mutex_init
++	// assertion, 625-run com.iqiyi.i18n.tv) and candidate for other native
++	// libraries with process-shared or otherwise non-listed static mutexes.
++	int32_t state = mutex->__private[0];
++	pthread_mutexattr_t attr;
++	pthread_mutexattr_init(&attr);
++	switch ((state >> 14) & 3) {
++	case PTHREAD_MUTEX_RECURSIVE:
++		pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
++		break;
++	case PTHREAD_MUTEX_ERRORCHECK:
++		pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK);
++		break;
++	default:
++		pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_NORMAL);
++		break;
++	}
++	mutex->glibc = mmap(NULL, sizeof(*mutex->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	pthread_mutex_init(mutex->glibc, &attr);
++	pthread_mutexattr_destroy(&attr);
+ }
+ 
+ int bionic_pthread_mutex_destroy(bionic_mutex_t *mutex)
+-- 
+2.50.1
+

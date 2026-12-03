@@ -1,0 +1,759 @@
+From 79c42f1029da6cb5409ec5b33727f287e27dc394 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 12:51:23 +0530
+Subject: [PATCH] SAF file picker — resolveActivity reports the SAF actions, GTK chooser returns content:// URIs backed by a filesystem DocumentsProvider (UNNUMBERED)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+ATL has no DocumentsUI app, so PackageManager.resolveActivity (own activities
+only) returned null for ACTION_OPEN_DOCUMENT / ACTION_OPEN_DOCUMENT_TREE and
+apps that pre-check it (melonDS 746) show 'Your device does not have a file
+picker' without ever firing the intent. Activity.startActivityForResult already
+handles those actions via the GTK file chooser, but returned file:// URIs,
+which make DocumentsContract.getTreeDocumentId throw.
+
+- PackageManager.resolveActivity: synthetic ResolveInfo for the four SAF
+  actions (same pattern as the atl.browser fake for http VIEW).
+- New android.provider.DocumentsProvider base class (query/openFile/getType/call
+  routing) + android.atl.ATLDocumentsProvider: filesystem-backed provider at
+  authority com.android.externalstorage.documents, document IDs are absolute
+  paths; registered as a built-in provider.
+- Activity.fileChooserResultCallback: convert the GTK file:// URI to a
+  content:// document/tree URI.
+- DocumentsContract: isDocumentsProvider now checks for a DocumentsProvider
+  (DocumentFile.fromSingleUri returned null for every ATL URI before),
+  buildTreeDocumentUri, real create/delete/rename/isChildDocument via
+  provider call(), Root columns.
+- Verified by: melonDS 746 + Lemuroid (pending build).
+---
+ src/api-impl/android/app/Activity.java        |  22 +-
+ .../android/atl/ATLDocumentsProvider.java     | 256 ++++++++++++++++++
+ .../android/content/ContentProvider.java      |   3 +
+ .../android/content/pm/PackageManager.java    |  20 ++
+ .../android/provider/DocumentsContract.java   |  68 ++++-
+ .../android/provider/DocumentsProvider.java   | 215 +++++++++++++++
+ src/api-impl/meson.build                      |   2 +
+ 7 files changed, 580 insertions(+), 6 deletions(-)
+ create mode 100644 src/api-impl/android/atl/ATLDocumentsProvider.java
+ create mode 100644 src/api-impl/android/provider/DocumentsProvider.java
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 8a7238ed..36e7583f 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -1,6 +1,7 @@
+ package android.app;
+ 
+ import android.app.ActionBar;
++import android.atl.ATLDocumentsProvider;
+ import android.atl.ATLLoadedApp;
+ import android.content.BroadcastReceiver;
+ import android.content.ComponentName;
+@@ -15,6 +16,7 @@ import android.os.Build;
+ import android.os.Bundle;
+ import android.os.Handler;
+ import android.os.Looper;
++import android.provider.DocumentsContract;
+ import android.util.AttributeSet;
+ import android.util.Slog;
+ import android.view.ContextThemeWrapper;
+@@ -449,7 +451,25 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 
+ 	// callback from native code
+ 	protected void fileChooserResultCallback(int requestCode, int resultCode, int action, String uri) {
+-		onActivityResult(requestCode, resultCode, new Intent(FILE_CHOOSER_ACTIONS.get(action), uri != null ? Uri.parse(uri) : null));
++		/* the GTK dialog returns a file:// URI, but SAF callers expect a
++		 * content:// document/tree URI they can use with DocumentFile and ContentResolver
++		 * (a file:// tree URI makes DocumentsContract.getTreeDocumentId throw). Convert
++		 * here; the provider backs it with the real file. */
++		String resultUri = uri;
++		if (uri != null) {
++			Uri picked = Uri.parse(uri);
++			if ("file".equals(picked.getScheme()) && picked.getPath() != null) {
++				String path = picked.getPath();
++				if (action == 2 /* GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER */) {
++					resultUri = DocumentsContract.buildTreeDocumentUri(
++							ATLDocumentsProvider.AUTHORITY, path).toString();
++				} else {
++					resultUri = DocumentsContract.buildDocumentUri(
++							ATLDocumentsProvider.AUTHORITY, path).toString();
++				}
++			}
++		}
++		onActivityResult(requestCode, resultCode, new Intent(FILE_CHOOSER_ACTIONS.get(action), resultUri != null ? Uri.parse(resultUri) : null));
+ 	}
+ 
+ 	public void startActivityForResult(Intent intent, int requestCode, Bundle options) {
+diff --git a/src/api-impl/android/atl/ATLDocumentsProvider.java b/src/api-impl/android/atl/ATLDocumentsProvider.java
+new file mode 100644
+index 00000000..02f25992
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLDocumentsProvider.java
+@@ -0,0 +1,256 @@
++package android.atl;
++
++import android.database.Cursor;
++import android.database.MatrixCursor;
++import android.net.Uri;
++import android.os.Environment;
++import android.os.ParcelFileDescriptor;
++import android.provider.DocumentsContract;
++import android.provider.DocumentsProvider;
++import java.io.File;
++import java.io.FileNotFoundException;
++import java.io.IOException;
++import java.nio.file.Files;
++
++/**
++ * Filesystem-backed Storage Access Framework provider for ATL.
++ *
++ * Authority {@code com.android.externalstorage.documents} (the standard external-storage
++ * documents provider): document IDs are absolute filesystem paths, so a tree URI picked
++ * in the GTK file chooser round-trips to the real directory and
++ * {@code DocumentFile.fromTreeUri/fromSingleUri} work on it.
++ *
++ * ATL has no DocumentsUI app. The GTK file chooser is the picker
++ * (Activity.startActivityForResult) and it returns content:// URIs backed by this
++ * provider, so melonDS (746) and Lemuroid can select ROM files/folders.
++ * Registered as a built-in provider in ContentProvider.createContentProviders().
++ */
++public class ATLDocumentsProvider extends DocumentsProvider {
++
++	public static final String AUTHORITY = "com.android.externalstorage.documents";
++
++	private static final String ROOT_ID = "primary";
++
++	/** The storage root the single "primary" root points at. */
++	static File storageRoot() {
++		try {
++			File ext = Environment.getExternalStorageDirectory();
++			if (ext != null) {
++				return ext;
++			}
++		} catch (Throwable t) {
++		}
++		File sdcard = new File("/sdcard");
++		if (sdcard.isDirectory()) {
++			return sdcard;
++		}
++		return new File("/");
++	}
++
++	@Override
++	public Cursor queryRoots(String[] projection) {
++		File root = storageRoot();
++		String[] cols = projection != null ? projection : defaultRootProjection();
++		MatrixCursor cursor = new MatrixCursor(cols);
++		Object[] row = new Object[cols.length];
++		for (int i = 0; i < cols.length; i++) {
++			switch (cols[i]) {
++			case DocumentsContract.Root.COLUMN_ROOT_ID:
++				row[i] = ROOT_ID;
++				break;
++			case DocumentsContract.Root.COLUMN_FLAGS:
++				row[i] = DocumentsContract.Root.FLAG_SUPPORTS_CREATE
++						| DocumentsContract.Root.FLAG_LOCAL_ONLY
++						| DocumentsContract.Root.FLAG_SUPPORTS_IS_CHILD;
++				break;
++			case DocumentsContract.Root.COLUMN_TITLE:
++				row[i] = "Internal storage";
++				break;
++			case DocumentsContract.Root.COLUMN_DOCUMENT_ID:
++				row[i] = root.getAbsolutePath();
++				break;
++			case DocumentsContract.Root.COLUMN_AVAILABLE_BYTES:
++				row[i] = root.getFreeSpace();
++				break;
++			default:
++				row[i] = null;
++				break;
++			}
++		}
++		cursor.addRow(row);
++		return cursor;
++	}
++
++	@Override
++	public Cursor queryDocument(String documentId, String[] projection) throws FileNotFoundException {
++		File file = new File(documentId);
++		if (!file.exists()) {
++			throw new FileNotFoundException("no such document: " + documentId);
++		}
++		String[] cols = projection != null ? projection : defaultDocumentProjection();
++		MatrixCursor cursor = new MatrixCursor(cols);
++		cursor.addRow(documentRow(file, cols));
++		return cursor;
++	}
++
++	@Override
++	public Cursor queryChildDocuments(String parentDocumentId, String[] projection, String sortOrder)
++			throws FileNotFoundException {
++		File parent = new File(parentDocumentId);
++		if (!parent.isDirectory()) {
++			throw new FileNotFoundException("not a directory: " + parentDocumentId);
++		}
++		String[] cols = projection != null ? projection : defaultDocumentProjection();
++		MatrixCursor cursor = new MatrixCursor(cols);
++		File[] children = parent.listFiles();
++		if (children != null) {
++			/* No lambda here: javac 1.8 emits invokedynamic for lambdas and ATL's
++			 * dx rejects it (min-sdk-version < 26). Anonymous class instead. */
++			java.util.Arrays.sort(children, new java.util.Comparator<File>() {
++				@Override public int compare(File a, File b) {
++					return a.getName().compareToIgnoreCase(b.getName());
++				}
++			});
++			for (File child : children) {
++				cursor.addRow(documentRow(child, cols));
++			}
++		}
++		return cursor;
++	}
++
++	@Override
++	public ParcelFileDescriptor openDocument(String documentId, String mode) throws FileNotFoundException {
++		File file = new File(documentId);
++		if (!file.exists()) {
++			if (mode != null && mode.indexOf('w') >= 0) {
++				try {
++					if (!file.createNewFile()) {
++						throw new FileNotFoundException("could not create " + documentId);
++					}
++				} catch (IOException e) {
++					throw new FileNotFoundException("could not create " + documentId + ": " + e);
++				}
++			} else {
++				throw new FileNotFoundException("no such document: " + documentId);
++			}
++		}
++		return ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(mode));
++	}
++
++	@Override
++	public Uri createDocument(String parentDocumentId, String mimeType, String displayName)
++			throws FileNotFoundException {
++		File parent = new File(parentDocumentId);
++		if (!parent.isDirectory()) {
++			throw new FileNotFoundException("parent is not a directory: " + parentDocumentId);
++		}
++		boolean isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mimeType);
++		File out = uniqueChild(parent, displayName, isDir);
++		try {
++			if (!(isDir ? out.mkdir() : out.createNewFile())) {
++				throw new FileNotFoundException("could not create " + displayName);
++			}
++		} catch (IOException e) {
++			throw new FileNotFoundException("could not create " + displayName + ": " + e);
++		}
++		return DocumentsContract.buildDocumentUri(AUTHORITY, out.getAbsolutePath());
++	}
++
++	@Override
++	public boolean deleteDocument(String documentId) {
++		return new File(documentId).delete();
++	}
++
++	@Override
++	public Uri renameDocument(String documentId, String displayName) throws FileNotFoundException {
++		File file = new File(documentId);
++		File target = new File(file.getParentFile(), displayName);
++		if (!file.renameTo(target)) {
++			throw new FileNotFoundException("could not rename " + documentId + " to " + displayName);
++		}
++		return DocumentsContract.buildDocumentUri(AUTHORITY, target.getAbsolutePath());
++	}
++
++	@Override
++	public boolean isChildDocument(String parentDocumentId, String documentId) {
++		String parent = new File(parentDocumentId).getAbsolutePath();
++		String child = new File(documentId).getAbsolutePath();
++		return !child.equals(parent) && child.startsWith(parent + File.separator);
++	}
++
++	private static Object[] documentRow(File file, String[] cols) {
++		Object[] row = new Object[cols.length];
++		for (int i = 0; i < cols.length; i++) {
++			switch (cols[i]) {
++			case DocumentsContract.Document.COLUMN_DOCUMENT_ID:
++				row[i] = file.getAbsolutePath();
++				break;
++			case DocumentsContract.Document.COLUMN_MIME_TYPE:
++				row[i] = mimeOf(file);
++				break;
++			case DocumentsContract.Document.COLUMN_DISPLAY_NAME:
++				String name = file.getName();
++				row[i] = name.isEmpty() ? file.getAbsolutePath() : name;
++				break;
++			case DocumentsContract.Document.COLUMN_SIZE:
++				row[i] = file.isDirectory() ? 0 : file.length();
++				break;
++			case DocumentsContract.Document.COLUMN_LAST_MODIFIED:
++				row[i] = file.lastModified();
++				break;
++			case DocumentsContract.Document.COLUMN_FLAGS:
++				row[i] = file.isDirectory()
++						? DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE
++								| DocumentsContract.Document.FLAG_SUPPORTS_WRITE
++								| DocumentsContract.Document.FLAG_SUPPORTS_DELETE
++								| DocumentsContract.Document.FLAG_SUPPORTS_RENAME
++						: DocumentsContract.Document.FLAG_SUPPORTS_WRITE
++								| DocumentsContract.Document.FLAG_SUPPORTS_DELETE
++								| DocumentsContract.Document.FLAG_SUPPORTS_RENAME;
++				break;
++			default:
++				row[i] = null;
++				break;
++			}
++		}
++		return row;
++	}
++
++	private static String mimeOf(File file) {
++		if (file.isDirectory()) {
++			return DocumentsContract.Document.MIME_TYPE_DIR;
++		}
++		try {
++			String mime = Files.probeContentType(file.toPath());
++			if (mime != null) {
++				return mime;
++			}
++		} catch (IOException e) {
++		}
++		return "application/octet-stream";
++	}
++
++	/** A non-colliding child name under parent (appends " (1)", " (2)", ... like AOSP). */
++	private static File uniqueChild(File parent, String displayName, boolean isDir) {
++		File out = new File(parent, displayName);
++		if (!out.exists()) {
++			return out;
++		}
++		String base = displayName;
++		String ext = "";
++		if (!isDir) {
++			int dot = displayName.lastIndexOf('.');
++			if (dot > 0) {
++				base = displayName.substring(0, dot);
++				ext = displayName.substring(dot);
++			}
++		}
++		for (int i = 1; i < 1000; i++) {
++			out = new File(parent, base + " (" + i + ")" + ext);
++			if (!out.exists()) {
++				return out;
++			}
++		}
++		return out;
++	}
++}
+diff --git a/src/api-impl/android/content/ContentProvider.java b/src/api-impl/android/content/ContentProvider.java
+index 4f564342..067ffae9 100644
+--- a/src/api-impl/android/content/ContentProvider.java
++++ b/src/api-impl/android/content/ContentProvider.java
+@@ -1,5 +1,6 @@
+ package android.content;
+ 
++import android.atl.ATLDocumentsProvider;
+ import android.atl.ATLLoadedApp;
+ import android.atl.ATLMediaContentProvider;
+ import android.atl.ATLProvider;
+@@ -24,3 +25,5 @@ public abstract class ContentProvider {
+ 		ATLLoadedApp primary = ATLLoadedApp.getPrimaryApplication();
++		/* filesystem-backed SAF provider (no DocumentsUI app on ATL) */
++		atl_providers.put(ATLDocumentsProvider.AUTHORITY, new ATLProvider(new ATLDocumentsProvider()));
+ 		/* Android installs providers by android:initOrder, highest first (stable for equal values, manifest order).
+ 		 * The HashMap below lost every order, so e.g. ReactNativeFirebase*InitProvider or a coroutine started by
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index b23cce6d..79d42ff8 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2352,6 +2352,26 @@ public class PackageManager {
+ 		}
+ 
+ 		if (activity_info == null) {
++			/* ATL has no DocumentsUI app, but Activity.startActivityForResult
++			 * handles the Storage Access Framework actions itself (GTK file chooser) — so report
++			 * them as resolvable, as for http VIEW (atl.browser) in queryIntentActivities.
++			 * Otherwise apps that pre-check resolveActivity (melonDS) conclude the device has
++			 * no file picker and never fire the intent. */
++			if (intent.getAction() != null) {
++				switch (intent.getAction()) {
++				case Intent.ACTION_OPEN_DOCUMENT:
++				case Intent.ACTION_CREATE_DOCUMENT:
++				case Intent.ACTION_OPEN_DOCUMENT_TREE:
++				case Intent.ACTION_GET_CONTENT:
++					info = new ResolveInfo();
++					info.activityInfo.packageName = "com.android.documentsui";
++					info.activityInfo.name = "com.android.documentsui.DocumentsActivity";
++					info.activityInfo.exported = true;
++					info.filter.addAction(intent.getAction());
++					info.filter.addCategory(Intent.CATEGORY_DEFAULT);
++					return info;
++				}
++			}
+ 			return null;
+ 		}
+ 
+diff --git a/src/api-impl/android/provider/DocumentsContract.java b/src/api-impl/android/provider/DocumentsContract.java
+index edf06272..a4f5c87f 100644
+--- a/src/api-impl/android/provider/DocumentsContract.java
++++ b/src/api-impl/android/provider/DocumentsContract.java
+@@ -16,11 +16,13 @@
+ 
+ package android.provider;
+ 
++import android.content.ContentProviderClient;
+ import android.content.ContentResolver;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.content.pm.ResolveInfo;
+ import android.net.Uri;
++import android.os.Bundle;
+ import java.util.List;
+ 
+ public final class DocumentsContract {
+@@ -78,7 +80,24 @@ public final class DocumentsContract {
+ 	}
+ 
+ 	private static boolean isDocumentsProvider(Context context, String authority) {
+-		return false;
++		/* true when the authority is served by a DocumentsProvider — the
++		 * ATL external-storage provider backs the SAF content:// URIs, so
++		 * DocumentFile.fromSingleUri must accept them (it returns null otherwise, which
++		 * breaks melonDS ROM launch, icon loading and cached-ROM checks). */
++		try {
++			ContentProviderClient client = context.getContentResolver()
++					.acquireContentProviderClient(authority);
++			if (client == null) {
++				return false;
++			}
++			try {
++				return client.getLocalContentProvider() instanceof DocumentsProvider;
++			} finally {
++				client.close();
++			}
++		} catch (Exception e) {
++			return false;
++		}
+ 	}
+ 
+ 	public static boolean isDocumentUri(Context context, Uri uri) {
+@@ -126,25 +145,46 @@ public final class DocumentsContract {
+ 	}
+ 
+ 	public static Uri createDocument(ContentResolver content, Uri parentDocumentUri, String mimeType, String displayName) {
+-		throw new RuntimeException("DocumentsContract.createDocument not implemented yet");
++		Bundle in = new Bundle();
++		in.putString(Document.COLUMN_MIME_TYPE, mimeType);
++		in.putString(Document.COLUMN_DISPLAY_NAME, displayName);
++		Bundle out = content.call(parentDocumentUri.getAuthority(), METHOD_CREATE_DOCUMENT, getDocumentId(parentDocumentUri), in);
++		if (out == null) {
++			throw new IllegalStateException("documents provider returned null for createDocument");
++		}
++		return out.getParcelable(EXTRA_URI, Uri.class);
+ 	}
+ 
+ 	public static boolean deleteDocument(ContentResolver content, Uri documentUri) {
+-		throw new RuntimeException("DocumentsContract.deleteDocument not implemented yet");
++		Bundle out = content.call(documentUri.getAuthority(), METHOD_DELETE_DOCUMENT, getDocumentId(documentUri), null);
++		return out != null && out.getBoolean(EXTRA_RESULT);
+ 	}
+ 
+ 	public static Uri renameDocument(ContentResolver content, Uri documentUri, String displayName) {
+-		throw new RuntimeException("DocumentsContract.renameDocument not implemented yet");
++		Bundle in = new Bundle();
++		in.putString(Document.COLUMN_DISPLAY_NAME, displayName);
++		Bundle out = content.call(documentUri.getAuthority(), METHOD_RENAME_DOCUMENT, getDocumentId(documentUri), in);
++		if (out == null) {
++			throw new IllegalStateException("documents provider returned null for renameDocument");
++		}
++		return out.getParcelable(EXTRA_URI, Uri.class);
+ 	}
+ 
+ 	public static boolean isChildDocument(ContentResolver content, Uri parentDocumentUri, Uri childDocumentUri) {
+-		throw new RuntimeException("DocumentsContract.isChildDocument not implemented yet");
++		Bundle in = new Bundle();
++		in.putParcelable(EXTRA_URI, childDocumentUri);
++		Bundle out = content.call(parentDocumentUri.getAuthority(), METHOD_IS_CHILD_DOCUMENT, getDocumentId(parentDocumentUri), in);
++		return out != null && out.getBoolean(EXTRA_RESULT);
+ 	}
+ 
+ 	public static Uri buildDocumentUri(String authority, String documentId) {
+ 		return new Uri.Builder().scheme(ContentResolver.SCHEME_CONTENT).authority(authority).appendPath(PATH_DOCUMENT).appendPath(documentId).build();
+ 	}
+ 
++	public static Uri buildTreeDocumentUri(String authority, String treeDocumentId) {
++		return new Uri.Builder().scheme(ContentResolver.SCHEME_CONTENT).authority(authority).appendPath(PATH_TREE).appendPath(treeDocumentId).build();
++	}
++
+ 	public final static class Document {
+ 		public static final String COLUMN_DOCUMENT_ID = "document_id";
+ 		public static final String COLUMN_MIME_TYPE = "mime_type";
+@@ -173,4 +213,22 @@ public final class DocumentsContract {
+ 		public static final int FLAG_SUPPORTS_METADATA = 1 << 14;
+ 		public static final int FLAG_DIR_BLOCKS_OPEN_DOCUMENT_TREE = 1 << 15;
+ 	}
++
++	public final static class Root {
++		public static final String COLUMN_ROOT_ID = "root_id";
++		public static final String COLUMN_FLAGS = "flags";
++		public static final String COLUMN_ICON = "icon";
++		public static final String COLUMN_TITLE = "title";
++		public static final String COLUMN_SUMMARY = "summary";
++		public static final String COLUMN_DOCUMENT_ID = "document_id";
++		public static final String COLUMN_AVAILABLE_BYTES = "available_bytes";
++		public static final String COLUMN_MIME_TYPES = "mime_types";
++
++		public static final int FLAG_LOCAL_ONLY = 1;
++		public static final int FLAG_SUPPORTS_CREATE = 1 << 1;
++		public static final int FLAG_SUPPORTS_RECENTS = 1 << 2;
++		public static final int FLAG_SUPPORTS_SEARCH = 1 << 3;
++		public static final int FLAG_SUPPORTS_IS_CHILD = 1 << 4;
++		public static final int FLAG_SUPPORTS_EJECT = 1 << 5;
++	}
+ }
+diff --git a/src/api-impl/android/provider/DocumentsProvider.java b/src/api-impl/android/provider/DocumentsProvider.java
+new file mode 100644
+index 00000000..aa771571
+--- /dev/null
++++ b/src/api-impl/android/provider/DocumentsProvider.java
+@@ -0,0 +1,215 @@
++package android.provider;
++
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.database.Cursor;
++import android.database.MatrixCursor;
++import android.net.Uri;
++import android.os.Bundle;
++import android.os.ParcelFileDescriptor;
++import java.io.FileNotFoundException;
++import java.util.List;
++
++/**
++ * Minimal base class for a Storage Access Framework documents provider, mirroring the
++ * AOSP DocumentsProvider API surface that androidx DocumentFile talks to.
++ *
++ * The provider answers only through {@link android.content.ContentResolver}: apps never
++ * instantiate it directly. {@link #query} routes the standard DocumentsContract URI
++ * shapes (root / document / tree / children) to the query* methods; {@link #openFile}
++ * routes to {@link #openDocument}; {@link #call} routes the METHOD_* RPCs.
++ *
++ * ATL ships no DocumentsUI app, so the GTK file chooser is the picker
++ * (see Activity.startActivityForResult) and this provider backs the content:// URIs it
++ * returns. The filesystem implementation lives in {@code android.atl.ATLDocumentsProvider}.
++ */
++public class DocumentsProvider extends ContentProvider {
++
++	public Cursor queryRoots(String[] projection) throws FileNotFoundException {
++		return emptyCursor(projection, defaultRootProjection());
++	}
++
++	public Cursor queryDocument(String documentId, String[] projection) throws FileNotFoundException {
++		throw new FileNotFoundException("no such document: " + documentId);
++	}
++
++	public Cursor queryChildDocuments(String parentDocumentId, String[] projection, String sortOrder)
++			throws FileNotFoundException {
++		return emptyCursor(projection, defaultDocumentProjection());
++	}
++
++	public Cursor queryRecentDocuments(String rootId, String[] projection) throws FileNotFoundException {
++		return emptyCursor(projection, defaultDocumentProjection());
++	}
++
++	public ParcelFileDescriptor openDocument(String documentId, String mode) throws FileNotFoundException {
++		throw new FileNotFoundException("no such document: " + documentId);
++	}
++
++	public Uri createDocument(String parentDocumentId, String mimeType, String displayName)
++			throws FileNotFoundException {
++		throw new UnsupportedOperationException("createDocument not supported by this provider");
++	}
++
++	public boolean deleteDocument(String documentId) throws FileNotFoundException {
++		throw new UnsupportedOperationException("deleteDocument not supported by this provider");
++	}
++
++	public Uri renameDocument(String documentId, String displayName) throws FileNotFoundException {
++		throw new UnsupportedOperationException("renameDocument not supported by this provider");
++	}
++
++	public boolean isChildDocument(String parentDocumentId, String documentId) {
++		return false;
++	}
++
++	/* ---- ContentProvider plumbing: route DocumentsContract URIs to the methods above ---- */
++
++	@Override
++	public final Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs,
++			String sortOrder) {
++		try {
++			List<String> paths = uri.getPathSegments();
++			if (paths.size() == 1 && "root".equals(paths.get(0))) {
++				return queryRoots(projection);
++			}
++			if (paths.size() == 1 && "recent".equals(paths.get(0))) {
++				return queryRecentDocuments(null, projection);
++			}
++			if (paths.size() == 2 && "document".equals(paths.get(0))) {
++				return queryDocument(paths.get(1), projection);
++			}
++			if (paths.size() == 2 && "tree".equals(paths.get(0))) {
++				return queryDocument(paths.get(1), projection);
++			}
++			if (paths.size() == 4 && "tree".equals(paths.get(0)) && "document".equals(paths.get(2))) {
++				return queryDocument(paths.get(3), projection);
++			}
++			if (paths.size() == 5 && "tree".equals(paths.get(0)) && "document".equals(paths.get(2))
++					&& "children".equals(paths.get(4))) {
++				return queryChildDocuments(paths.get(3), projection, sortOrder);
++			}
++		} catch (FileNotFoundException e) {
++			/* A missing document reads as "not found" (empty cursor), as in AOSP's
++			 * DocumentsProvider, so DocumentFile.exists() is false instead of crashing. */
++			return emptyCursor(projection, defaultDocumentProjection());
++		}
++		return emptyCursor(projection, defaultDocumentProjection());
++	}
++
++	@Override
++	public final ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
++		return openDocument(documentIdFromUri(uri), mode);
++	}
++
++	@Override
++	public final String getType(Uri uri) {
++		try {
++			Cursor cursor = queryDocument(documentIdFromUri(uri),
++					new String[] { DocumentsContract.Document.COLUMN_MIME_TYPE });
++			if (cursor != null && cursor.moveToFirst()) {
++				return cursor.getString(0);
++			}
++		} catch (FileNotFoundException e) {
++		}
++		return null;
++	}
++
++	@Override
++	public Bundle call(String method, String arg, Bundle extras) {
++		try {
++			if (DocumentsContract.METHOD_CREATE_DOCUMENT.equals(method)) {
++				String mimeType = extras != null
++						? extras.getString(DocumentsContract.Document.COLUMN_MIME_TYPE) : null;
++				String displayName = extras != null
++						? extras.getString(DocumentsContract.Document.COLUMN_DISPLAY_NAME) : null;
++				Bundle out = new Bundle();
++				out.putParcelable(DocumentsContract.EXTRA_URI,
++						createDocument(arg, mimeType, displayName));
++				return out;
++			}
++			if (DocumentsContract.METHOD_DELETE_DOCUMENT.equals(method)) {
++				Bundle out = new Bundle();
++				out.putBoolean(DocumentsContract.EXTRA_RESULT, deleteDocument(arg));
++				return out;
++			}
++			if (DocumentsContract.METHOD_RENAME_DOCUMENT.equals(method)) {
++				String displayName = extras != null
++						? extras.getString(DocumentsContract.Document.COLUMN_DISPLAY_NAME) : null;
++				Bundle out = new Bundle();
++				out.putParcelable(DocumentsContract.EXTRA_URI, renameDocument(arg, displayName));
++				return out;
++			}
++			if (DocumentsContract.METHOD_IS_CHILD_DOCUMENT.equals(method)) {
++				Uri childUri = extras != null
++						? extras.getParcelable(DocumentsContract.EXTRA_URI, Uri.class) : null;
++				Bundle out = new Bundle();
++				out.putBoolean(DocumentsContract.EXTRA_RESULT, childUri != null
++						&& isChildDocument(arg, documentIdFromUri(childUri)));
++				return out;
++			}
++		} catch (FileNotFoundException e) {
++			return null;
++		}
++		return null;
++	}
++
++	@Override
++	public Uri insert(Uri uri, ContentValues values) {
++		throw new UnsupportedOperationException("insert not supported by a documents provider");
++	}
++
++	@Override
++	public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
++		throw new UnsupportedOperationException("update not supported by a documents provider");
++	}
++
++	@Override
++	public int delete(Uri uri, String selection, String[] selectionArgs) {
++		try {
++			return deleteDocument(documentIdFromUri(uri)) ? 1 : 0;
++		} catch (FileNotFoundException e) {
++			return 0;
++		}
++	}
++
++	/** The document ID encoded in a document or tree-document URI. */
++	static String documentIdFromUri(Uri uri) {
++		List<String> paths = uri.getPathSegments();
++		if (paths.size() == 2 && "document".equals(paths.get(0))) {
++			return paths.get(1);
++		}
++		if (paths.size() == 2 && "tree".equals(paths.get(0))) {
++			return paths.get(1);
++		}
++		if (paths.size() >= 4 && "tree".equals(paths.get(0)) && "document".equals(paths.get(2))) {
++			return paths.get(3);
++		}
++		throw new IllegalArgumentException("Invalid document URI: " + uri);
++	}
++
++	public static String[] defaultDocumentProjection() {
++		return new String[] {
++				DocumentsContract.Document.COLUMN_DOCUMENT_ID,
++				DocumentsContract.Document.COLUMN_MIME_TYPE,
++				DocumentsContract.Document.COLUMN_DISPLAY_NAME,
++				DocumentsContract.Document.COLUMN_LAST_MODIFIED,
++				DocumentsContract.Document.COLUMN_FLAGS,
++				DocumentsContract.Document.COLUMN_SIZE,
++		};
++	}
++
++	public static String[] defaultRootProjection() {
++		return new String[] {
++				DocumentsContract.Root.COLUMN_ROOT_ID,
++				DocumentsContract.Root.COLUMN_FLAGS,
++				DocumentsContract.Root.COLUMN_TITLE,
++				DocumentsContract.Root.COLUMN_DOCUMENT_ID,
++				DocumentsContract.Root.COLUMN_AVAILABLE_BYTES,
++		};
++	}
++
++	static MatrixCursor emptyCursor(String[] projection, String[] fallback) {
++		return new MatrixCursor(projection != null ? projection : fallback);
++	}
++}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 95641a16..499d3756 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -90,6 +90,7 @@ srcs = [
+ 	'android/app/usage/UsageStatsManager.java',
+ 	'android/appwidget/AppWidgetManager.java',
+ 	'android/appwidget/AppWidgetProvider.java',
++	'android/atl/ATLDocumentsProvider.java',
+ 	'android/atl/ATLGStub.java',
+ 	'android/atl/ATLKeyboardDialog.java',
+ 	'android/atl/ATLKeyboardViewer.java',
+@@ -517,6 +518,7 @@ srcs = [
+ 	'android/provider/Contacts.java',
+ 	'android/provider/ContactsContract.java',
+ 	'android/provider/DocumentsContract.java',
++	'android/provider/DocumentsProvider.java',
+ 	'android/provider/MediaStore.java',
+ 	'android/provider/Settings.java',
+ 	'android/provider/Telephony.java',
+-- 
+2.43.0
+

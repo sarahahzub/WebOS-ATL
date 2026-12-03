@@ -1,0 +1,57 @@
+From 6cce61805eaf7b3600ab173c12a877e7277df751 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 09:28:44 +0530
+Subject: [PATCH] Java EGL eglChooseConfig/eglCreatePbufferSurface use bionic Wayland workarounds (for 528 Ani)
+
+---
+ .../egl/com_google_android_gles_jni_EGLImpl.c | 20 +++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c b/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c
+index f9b2ce6..b2890b4 100644
+--- a/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c
++++ b/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c
+@@ -8,6 +8,11 @@
+ 
+ #include "../generated_headers/com_google_android_gles_jni_EGLImpl.h"
+ 
++/* bionic EGL wrappers (libandroid/egl.c) used by the
++   Wayland workarounds below; declared up here so every function sees them. */
++EGLBoolean bionic_eglChooseConfig(EGLDisplay display, EGLint *attrib_list, EGLConfig *configs, EGLint config_size, EGLint *num_config);
++EGLSurface bionic_eglCreatePbufferSurface(EGLDisplay display, EGLConfig config, EGLint const *attrib_list);
++
+ // helpers from android source (TODO: either use GetIntArrayElements, or figure out if GetPrimitiveArrayCritical is superior and use it everywhere if so)
+ static jint *get_int_array_crit(JNIEnv *env, jintArray array)
+ {
+@@ -97,7 +102,16 @@ JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1egl
+ 	 * Pinball: null EGLConfig in eglCreateContext; ScummVM "No EGL configs"). Choose into an EGLConfig array. */
+ 	EGLConfig *tmp = (egl_configs && config_size > 0) ? calloc(config_size, sizeof(EGLConfig)) : NULL;
+ 	EGLint n = 0;
+-	ret = eglChooseConfig(_PTR(egl_display), attrib_base, tmp, tmp ? config_size : 0, &n);
++	/* the Java EGL path called Mesa eglChooseConfig directly, bypassing
++	 * bionic_eglChooseConfig's Wayland workaround that rewrites EGL_PBUFFER_BIT to
++	 * EGL_WINDOW_BIT (Wayland has no pbuffer configs). Apps querying an offscreen config
++	 * (528 Ani / Sketch OpenGLTextureHelper) got num_config=0 and a null EGLConfig, then
++	 * NPE'd in EGL14.eglCreatePbufferSurface. Route through bionic; Mesa handles a NULL
++	 * attrib list itself, bionic does not, so keep Mesa for that case. */
++	if (attrib_base)
++		ret = bionic_eglChooseConfig(_PTR(egl_display), attrib_base, tmp, tmp ? config_size : 0, &n);
++	else
++		ret = eglChooseConfig(_PTR(egl_display), attrib_base, tmp, tmp ? config_size : 0, &n);
+ 	if (num_config_base)
+ 		num_config_base[0] = n;
+ 	if (tmp) {
+@@ -168,7 +182,9 @@ JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1egl
+ JNIEXPORT jlong JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglCreatePbufferSurface(JNIEnv *env, jobject this, jlong display, jlong config, jintArray _attrib_list)
+ {
+ 	EGLint *attrib_list = get_int_array_crit(env, _attrib_list);
+-	EGLSurface ret = eglCreatePbufferSurface(_PTR(display), _PTR(config), attrib_list);
++	/* Mesa has no pbuffer surfaces on Wayland; bionic substitutes a
++	 * wl_surface-backed window surface, as the native path already does. */
++	EGLSurface ret = bionic_eglCreatePbufferSurface(_PTR(display), _PTR(config), attrib_list);
+ 	release_int_array_crit(env, _attrib_list, attrib_list);
+ 	return _INTPTR(ret);
+ }
+-- 
+2.43.0
+

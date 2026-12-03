@@ -1,0 +1,304 @@
+From 958f9ca53a95e89d772f6f0ed6b027f027d4fb45 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 14:29:02 +0530
+Subject: [PATCH 3/6] ListView takes D-pad keys (getFocusedChild is a stub) and restores row-by-row arrow focus
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Iteration 4 (fix iteration 4 of 5): the iteration-3 mechanism was wrong — the
+key DID reach commonKey, and resurrect/arrowScroll marched the SELECTION
+invisibly while the outline stayed put (proof dpad4a, twin run 44885191361:
+6x DOWN moved focus row 1 -> row 2 only, selection 1 -> 4; mItemsCanFocus
+is always false so arrowScrollFocused never runs). commonKey now returns
+false for UP/DOWN when the visible rows take D-pad focus themselves, so
+the key falls through to DpadFocus.search (one row per press, list scrolls
+to follow). The same defect also swallowed CloudStream's language-list keys
+at the ListView wrapper's own GTK key controller (proof dpad4d). CENTER/ENTER
+now performItemClick()s the focused row first, since the selection no longer
+tracks focus. Non-focusable-row lists keep resurrect + arrowScroll;
+mItemsCanFocus lists keep arrowScrollFocused.
+---
+ src/api-impl/android/widget/ListView.java | 230 +++++++++++++++-------
+ 1 file changed, 161 insertions(+), 69 deletions(-)
+
+diff --git a/src/api-impl/android/widget/ListView.java b/src/api-impl/android/widget/ListView.java
+index 2df103e..9a1e3cd 100644
+--- a/src/api-impl/android/widget/ListView.java
++++ b/src/api-impl/android/widget/ListView.java
+@@ -2111,10 +2111,15 @@ public class ListView extends AbsListView {
+ 		boolean handled = super.dispatchKeyEvent(event);
+ 		if (!handled) {
+ 			// If we didn't handle it...
+-			View focused = getFocusedChild();
+-			if (focused != null && event.getAction() == KeyEvent.ACTION_DOWN) {
+-				// ... and our focused child didn't handle it
+-				// ... give it to ourselves so we can scroll if necessary
++			// ... and our focused child didn't handle it
++			// ... give it to ourselves so we can scroll if necessary
++			/* AOSP asks getFocusedChild() here, but ATL's
++			 * ViewGroup.getFocusedChild() is an unimplemented stub (always null), so
++			 * this method never ran and D-pad keys the focused row did not handle fell
++			 * straight through to DpadFocus's focus search instead of the list's own
++			 * arrow handling. hasFocus() is the working equivalent: DpadFocus tracks
++			 * the focus, and it is true when the focus is this list or inside it. */
++			if (event.getAction() == KeyEvent.ACTION_DOWN && hasFocus()) {
+ 				handled = onKeyDown(event.getKeyCode(), event);
+ 			}
+ 		}
+@@ -2151,6 +2156,26 @@ public class ListView extends AbsListView {
+ 			switch (keyCode) {
+ 				case KeyEvent.KEYCODE_DPAD_UP:
+ 					if (event.hasNoModifiers()) {
++						/* when the visible rows take
++						 * D-pad focus themselves, the list's selection is not the
++						 * navigation state — DpadFocus's geometric search is. Do not
++						 * consume the key here: return false so it falls through to
++						 * DpadFocus.search, which moves the outline one row per press
++						 * and scrolls the list to follow (DpadFocus.reveal). Iteration 3
++						 * kept the key and marched the selection instead:
++						 * resurrectSelectionIfNeeded() swallowed the first press (the
++						 * selection is invalid — focus entered through the search, which
++						 * never sets it), and arrowScroll then moved the selection while
++						 * the outline stayed put, because mItemsCanFocus is always false
++						 * (default, and setItemsCanFocus is never called in src/) so
++						 * arrowScrollFocused never runs. Proof dpad4a: 6x DOWN moved
++						 * focus row 1 -> row 2 only, while the selection marched 1 -> 4.
++						 * Lists whose rows are not focusable keep the old resurrect +
++						 * arrowScroll path below, and lists that opted into
++						 * mItemsCanFocus keep arrowScrollFocused. */
++						if (!mItemsCanFocus && hasFocusableRows()) {
++							return false;
++						}
+ 						handled = resurrectSelectionIfNeeded();
+ 						if (!handled) {
+ 							while (count-- > 0) {
+@@ -2168,6 +2193,26 @@ public class ListView extends AbsListView {
+ 
+ 				case KeyEvent.KEYCODE_DPAD_DOWN:
+ 					if (event.hasNoModifiers()) {
++						/* when the visible rows take
++						 * D-pad focus themselves, the list's selection is not the
++						 * navigation state — DpadFocus's geometric search is. Do not
++						 * consume the key here: return false so it falls through to
++						 * DpadFocus.search, which moves the outline one row per press
++						 * and scrolls the list to follow (DpadFocus.reveal). Iteration 3
++						 * kept the key and marched the selection instead:
++						 * resurrectSelectionIfNeeded() swallowed the first press (the
++						 * selection is invalid — focus entered through the search, which
++						 * never sets it), and arrowScroll then moved the selection while
++						 * the outline stayed put, because mItemsCanFocus is always false
++						 * (default, and setItemsCanFocus is never called in src/) so
++						 * arrowScrollFocused never runs. Proof dpad4a: 6x DOWN moved
++						 * focus row 1 -> row 2 only, while the selection marched 1 -> 4.
++						 * Lists whose rows are not focusable keep the old resurrect +
++						 * arrowScroll path below, and lists that opted into
++						 * mItemsCanFocus keep arrowScrollFocused. */
++						if (!mItemsCanFocus && hasFocusableRows()) {
++							return false;
++						}
+ 						handled = resurrectSelectionIfNeeded();
+ 						if (!handled) {
+ 							while (count-- > 0) {
+@@ -2198,11 +2243,32 @@ public class ListView extends AbsListView {
+ 				case KeyEvent.KEYCODE_DPAD_CENTER:
+ 				case KeyEvent.KEYCODE_ENTER:
+ 					if (event.hasNoModifiers()) {
+-						handled = resurrectSelectionIfNeeded();
+-						if (!handled
+-						    && event.getRepeatCount() == 0 && getChildCount() > 0) {
+-							keyPressed();
+-							handled = true;
++						/* with focusable rows the
++						 * outline — not the selection — is the navigation state (the
++						 * UP/DOWN bypass above leaves the selection where it was, and
++						 * keyPressed() below only ever presses the selected row — and
++						 * early-returns when that row has focusable children). So OK
++						 * activates the row D-pad focus is on. Falls through to the
++						 * old path when no row is focused (selection-based lists),
++						 * and when no OnItemClickListener is assigned (performItemClick
++						 * returns false then; a row with its own click listener was
++						 * already handled by dispatchToFocused before this point). */
++						final View focusedRow = findFocusedChild();
++						if (focusedRow != null) {
++							final int focusedPos = getPositionForView(focusedRow);
++							if (focusedPos != INVALID_POSITION
++							    && performItemClick(focusedRow, focusedPos,
++								    getItemIdAtPosition(focusedPos))) {
++								handled = true;
++							}
++						}
++						if (!handled) {
++							handled = resurrectSelectionIfNeeded();
++							if (!handled
++							    && event.getRepeatCount() == 0 && getChildCount() > 0) {
++								keyPressed();
++								handled = true;
++							}
+ 						}
+ 					}
+ 					break;
+@@ -2512,6 +2578,20 @@ public class ListView extends AbsListView {
+ 			scrollListItemsBy((direction == View.FOCUS_UP) ? amountToScroll : -amountToScroll);
+ 			needToRedraw = true;
+ 		}
++		/* the next row was off-screen when
++		 * arrowScrollFocused() ran above, so focus stayed behind while selection
++		 * and the scroll moved on (a 6th press on a 5-visible-row list scrolled
++		 * without moving the outline). The scroll above has now laid the next
++		 * row out (scrollListItemsBy fills the gap), so retry once: focus
++		 * follows selection onto the newly visible row. The result is
++		 * discarded — selection and scroll are already applied; only the
++		 * focus move inside matters. Refresh selectedView so the selector
++		 * tracks the newly focused row too. */
++		if (mItemsCanFocus && focusResult == null && nextSelectedPosition != INVALID_POSITION) {
++			arrowScrollFocused(direction);
++			if (selectedView == null)
++				selectedView = getSelectedView();
++		}
+ 
+ 		// if we didn't find a new focusable, make sure any existing focused
+ 		// item that was panned off screen gives up focus.
+@@ -2800,67 +2880,79 @@ public class ListView extends AbsListView {
+ 	 * @return The result if focus has changed, or <code>null</code>.
+ 	 */
+ 	private ArrowScrollFocusResult arrowScrollFocused(final int direction) {
+-		// final View selectedView = getSelectedView();
+-		// View newFocus;
+-		// if (selectedView != null && selectedView.hasFocus()) {
+-		// 	View oldFocus = selectedView.findFocus();
+-		// 	newFocus = FocusFinder.getInstance().findNextFocus(this, oldFocus, direction);
+-		// } else {
+-		// 	if (direction == View.FOCUS_DOWN) {
+-		// 		final boolean topFadingEdgeShowing = (mFirstPosition > 0);
+-		// 		final int listTop = mListPadding.top +
+-		// 				(topFadingEdgeShowing ? getArrowScrollPreviewLength() : 0);
+-		// 		final int ySearchPoint =
+-		// 				(selectedView != null && selectedView.getTop() > listTop) ?
+-		// 						selectedView.getTop() :
+-		// 						listTop;
+-		// 		mTempRect.set(0, ySearchPoint, 0, ySearchPoint);
+-		// 	} else {
+-		// 		final boolean bottomFadingEdgeShowing =
+-		// 				(mFirstPosition + getChildCount() - 1) < mItemCount;
+-		// 		final int listBottom = getHeight() - mListPadding.bottom -
+-		// 				(bottomFadingEdgeShowing ? getArrowScrollPreviewLength() : 0);
+-		// 		final int ySearchPoint =
+-		// 				(selectedView != null && selectedView.getBottom() < listBottom) ?
+-		// 						selectedView.getBottom() :
+-		// 						listBottom;
+-		// 		mTempRect.set(0, ySearchPoint, 0, ySearchPoint);
+-		// 	}
+-		// 	newFocus = FocusFinder.getInstance().findNextFocusFromRect(this, mTempRect, direction);
+-		// }
++		/* AOSP moves the focus row by
++		 * row here with FocusFinder, but this whole body was commented out, so
++		 * arrowScrollImpl could never move focus when the rows are focusable
++		 * (mItemsCanFocus): it moved the selection and then cleared the focused child
++		 * (arrowScrollImpl clears focus when focusResult == null), and the next key fell
++		 * out of the list to the bottom-bar button — two presses per row. Restore the
++		 * move using the list's own children instead of FocusFinder: find the focused
++		 * row, step one selectable position, and give that row focus. An off-screen
++		 * target returns null so the caller's scroll path brings it into view. */
++		final View focused = findFocusedChild();
++		if (focused == null)
++			return null;
++		final int pos = getPositionForView(focused);
++		if (pos == INVALID_POSITION)
++			return null;
++		final boolean down = direction == FOCUS_DOWN;
++		final int nextPos = lookForSelectablePosition(down ? pos + 1 : pos - 1, down);
++		if (nextPos == INVALID_POSITION)
++			return null;
++		final View nextView = getChildAt(nextPos - mFirstPosition);
++		if (nextView == null)
++			return null;
++		final View nextFocus = focusableDescendant(nextView);
++		if (nextFocus == null || !nextFocus.requestFocus(direction, null))
++			return null;
++		final ArrowScrollFocusResult result = new ArrowScrollFocusResult();
++		result.mSelectedPosition = nextPos;
++		result.mAmountToScroll = amountToScroll(direction, nextPos);
++		return result;
++	}
++
++	/* Whether any visible row takes D-pad focus itself: the row is focusable, or
++	 * it contains a focusable, enabled descendant (see focusableDescendant). */
++	private boolean hasFocusableRows() {
++		for (int i = 0; i < getChildCount(); i++) {
++			final View child = getChildAt(i);
++			if (child != null && focusableDescendant(child) != null)
++				return true;
++		}
++		return false;
++	}
+ 
+-		// if (newFocus != null) {
+-		// 	final int positionOfNewFocus = positionOfNewFocus(newFocus);
+-
+-		// 	// if the focus change is in a different new position, make sure
+-		// 	// we aren't jumping over another selectable position
+-		// 	if (mSelectedPosition != INVALID_POSITION && positionOfNewFocus != mSelectedPosition) {
+-		// 		final int selectablePosition = lookForSelectablePositionOnScreen(direction);
+-		// 		if (selectablePosition != INVALID_POSITION
+-		// 				&& ((direction == View.FOCUS_DOWN && selectablePosition < positionOfNewFocus)
+-		// 				|| (direction == View.FOCUS_UP && selectablePosition > positionOfNewFocus))) {
+-		// 			return null;
+-		// 		}
+-		// 	}
+-
+-		// 	int focusScroll = amountToScrollToNewFocus(direction, newFocus, positionOfNewFocus);
+-
+-		// 	final int maxScrollAmount = getMaxScrollAmount();
+-		// 	if (focusScroll < maxScrollAmount) {
+-		// 		// not moving too far, safe to give next view focus
+-		// 		newFocus.requestFocus(direction);
+-		// 		mArrowScrollFocusResult.populate(positionOfNewFocus, focusScroll);
+-		// 		return mArrowScrollFocusResult;
+-		// 	} else if (distanceToView(newFocus) < maxScrollAmount){
+-		// 		// Case to consider:
+-		// 		// too far to get entire next focusable on screen, but by going
+-		// 		// max scroll amount, we are getting it at least partially in view,
+-		// 		// so give it focus and scroll the max ammount.
+-		// 		newFocus.requestFocus(direction);
+-		// 		mArrowScrollFocusResult.populate(positionOfNewFocus, maxScrollAmount);
+-		// 		return mArrowScrollFocusResult;
+-		// 	}
+-		// }
++	/* The currently focused row child, if any: the selected view when it holds the
++	 * focus, else the visible child DpadFocus currently sits on. View.findFocus() is
++	 * a stub in ATL (returns this), so walk the children instead. */
++	private View findFocusedChild() {
++		final View selected = getSelectedView();
++		if (selected != null && selected.hasFocus())
++			return selected;
++		for (int i = 0; i < getChildCount(); i++) {
++			final View child = getChildAt(i);
++			if (child != null && child.hasFocus())
++				return child;
++		}
++		return null;
++	}
++
++	/* The view inside a row that should take D-pad focus: the row itself when it is
++	 * focusable, else its first focusable, enabled descendant. */
++	private static View focusableDescendant(View row) {
++		if (row.isFocusable() && row.isEnabled())
++			return row;
++		if (row instanceof ViewGroup) {
++			final ViewGroup group = (ViewGroup) row;
++			for (int i = 0; i < group.getChildCount(); i++) {
++				final View child = group.getChildAt(i);
++				if (child == null)
++					continue;
++				final View found = focusableDescendant(child);
++				if (found != null)
++					return found;
++			}
++		}
+ 		return null;
+ 	}
+ 
+-- 
+2.43.0
+

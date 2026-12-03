@@ -1,0 +1,109 @@
+From 76132849f6fba3f6ea9ef0e0eeb589100703efdc Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 09:35:49 +0000
+Subject: [PATCH] D-pad focus frame falls back to the view's window rect when GTK cannot place it
+
+---
+ src/api-impl-jni/views/android_view_View.c | 33 ++++++++++++++++++++--
+ src/api-impl/android/view/View.java        |  7 ++++-
+ 2 files changed, 36 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 963c3a3..0988a0d 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1381,6 +1381,9 @@ __attribute__((constructor)) static void atltree_init(void)
+ static GtkWidget *dpad_frame, *dpad_target;
+ /* a part of the target (Compose's inner focus): view coordinates and the view size they refer to; sub_w 0: whole target */
+ static int dpad_sub_on, dpad_sub_l, dpad_sub_t, dpad_sub_r, dpad_sub_b, dpad_sub_w, dpad_sub_h;
++/* the focused view's rect in window coordinates from Java (getGlobalVisibleRect); used when GTK cannot
++ * compute the widget's bounds in the overlay (the frame stayed hidden for every focus move in 11 no-input apps) */
++static int dpad_glob_on, dpad_glob_l, dpad_glob_t, dpad_glob_r, dpad_glob_b;
+ 
+ static void dpad_target_gone(gpointer data, GObject *where_the_object_was)
+ {
+@@ -1393,12 +1396,23 @@ static gboolean dpad_tick(GtkWidget *frame, GdkFrameClock *clock, gpointer data)
+ {
+ 	GtkWidget *ov = gtk_widget_get_parent(frame);
+ 	graphene_rect_t b;
+-	if (!dpad_target || !ov || !gtk_widget_get_mapped(dpad_target) || !gtk_widget_compute_bounds(dpad_target, ov, &b)
+-	    || b.size.width < 2 || b.size.height < 2) {
++	gboolean have_b = dpad_target && ov && gtk_widget_get_mapped(dpad_target) && gtk_widget_compute_bounds(dpad_target, ov, &b)
++	                  && b.size.width >= 2 && b.size.height >= 2;
++	if (!have_b && dpad_target && ov && dpad_glob_on && dpad_glob_r - dpad_glob_l >= 2 && dpad_glob_b - dpad_glob_t >= 2) {
++		graphene_point_t o;
++		if (!gtk_widget_compute_point(ov, GTK_WIDGET(gtk_widget_get_root(ov)), &GRAPHENE_POINT_INIT(0, 0), &o))
++			o = GRAPHENE_POINT_INIT(0, 0);
++		b = GRAPHENE_RECT_INIT(dpad_glob_l - o.x, dpad_glob_t - o.y, dpad_glob_r - dpad_glob_l, dpad_glob_b - dpad_glob_t);
++		have_b = TRUE;
++	}
++	if (!have_b) {
+ 		static GtkWidget *last_hidden;
+ 		if (dpad_target && last_hidden != dpad_target) {
+ 			last_hidden = dpad_target;
+-			fprintf(stderr, "DPADOUTLINE hidden: target %s mapped=%d ov=%p\n", G_OBJECT_TYPE_NAME(dpad_target), gtk_widget_get_mapped(dpad_target), ov);
++			graphene_rect_t bb = GRAPHENE_RECT_INIT(0, 0, 0, 0);
++			gboolean ok = ov && gtk_widget_compute_bounds(dpad_target, ov, &bb);
++			fprintf(stderr, "DPADOUTLINE hidden: target %s mapped=%d ov=%p bounds_ok=%d %.0fx%.0f alloc=%dx%d glob=%d\n", G_OBJECT_TYPE_NAME(dpad_target),
++			        gtk_widget_get_mapped(dpad_target), ov, ok, bb.size.width, bb.size.height, gtk_widget_get_width(dpad_target), gtk_widget_get_height(dpad_target), dpad_glob_on);
+ 		}
+ 		if (gtk_widget_get_opacity(frame) != 0)
+ 			gtk_widget_set_opacity(frame, 0);
+@@ -1454,6 +1468,7 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env,
+ 	if (!on) {
+ 		if (dpad_target == w || dpad_target == GTK_WIDGET(_PTR(widget_ptr))) {
+ 			dpad_sub_on = 0;
++			dpad_glob_on = 0;
+ 			g_object_weak_unref(G_OBJECT(dpad_target), dpad_target_gone, NULL);
+ 			dpad_target = NULL;
+ 			if (dpad_frame)
+@@ -1487,10 +1502,22 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env,
+ 	if (dpad_target)
+ 		g_object_weak_unref(G_OBJECT(dpad_target), dpad_target_gone, NULL);
+ 	dpad_sub_on = 0;
++	dpad_glob_on = 0;
+ 	dpad_target = w;
+ 	g_object_weak_ref(G_OBJECT(w), dpad_target_gone, NULL);
+ }
+ 
++JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutlineGlobal(JNIEnv *env, jobject this, jlong widget_ptr, jint l, jint t, jint r, jint b)
++{
++	if (!widget_ptr || !dpad_target)
++		return;
++	dpad_glob_l = l;
++	dpad_glob_t = t;
++	dpad_glob_r = r;
++	dpad_glob_b = b;
++	dpad_glob_on = 1;
++}
++
+ /* the frame around a part of the view (android.atl.DpadFocus: Compose's focused item from getFocusedRect) */
+ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutlineRect(JNIEnv *env, jobject this, jlong widget_ptr, jint l, jint t, jint r, jint b, jint vw, jint vh)
+ {
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 6a81752..0a76a79 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -2625,13 +2625,18 @@ public class View implements Drawable.Callback {
+ 	private native void nativeSetDpadOutlineRect(long widget, int left, int top, int right, int bottom, int width, int height);
+ 	protected void onFocusChanged(boolean gainFocus, int direction, android.graphics.Rect previouslyFocusedRect) {}
+ 	private native void nativeSetDpadOutline(long widget, boolean on);
++	private native void nativeSetDpadOutlineGlobal(long widget, int left, int top, int right, int bottom);
+ 	public void atlSetDpadFocused(boolean focused, int direction) {
+ 		if (atl_dpad_focused == focused)
+ 			return;
+ 		atl_dpad_focused = focused;
+ 		refreshDrawableState();
+-		if (!focused || (android.atl.DpadFocus.OUTLINE && !atlCustomKeys()))
++		if (!focused || (android.atl.DpadFocus.OUTLINE && !atlCustomKeys())) {
+ 			nativeSetDpadOutline(widget, focused);
++			android.graphics.Rect g = new android.graphics.Rect();
++			if (focused && getGlobalVisibleRect(g))
++				nativeSetDpadOutlineGlobal(widget, g.left, g.top, g.right, g.bottom);
++		}
+ 		invalidate();
+ 		atlNotifyFocus(focused || (atlCustomKeys() && atlGtkFocused()), direction); /* GTK focus: atlGtkFocusChanged */
+ 	}
+-- 
+2.50.1
+

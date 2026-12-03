@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 02:45:00 +0530
+Subject: [PATCH] TextView applies ForegroundColorSpan colour via Pango markup; ForegroundColorSpan keeps its colour
+
+440 Nixplay (React Native) on atl32-opus-merged-r2: the language-picker
+bottom sheet (and the login screen's dark/teal texts) never paint - the
+labels exist, are visible and correctly sized, but render zero content
+pixels, while white texts (Login, Confirm) paint fine.
+
+Mechanism: React Native styles text with spans, and ATL dropped them twice:
+TextView.setText passed text.toString() to the label (spans gone), and
+ForegroundColorSpan was a stub whose constructor discarded the colour.
+opus3 97203 already proved the same span-drop for AbsoluteSizeSpan (RN
+0.76+ passes font size only as a span). Fix the same way for colour:
+ForegroundColorSpan keeps its colour, and setText converts a Spanned to
+Pango markup (ForegroundColorSpan ranges -> <span foreground="#rrggbb">,
+innermost wins; text with no colour spans comes back as escaped plain
+text, identical rendering to before). Markup is enabled before the text
+is set. This also fixes span-coloured text for every other app.
+
+---
+diff --git a/src/api-impl/android/text/style/ForegroundColorSpan.java b/src/api-impl/android/text/style/ForegroundColorSpan.java
+index 9f76d2a6..cee5052f 100644
+--- a/src/api-impl/android/text/style/ForegroundColorSpan.java
++++ b/src/api-impl/android/text/style/ForegroundColorSpan.java
+@@ -1,5 +1,13 @@
+ package android.text.style;
+ 
+ public class ForegroundColorSpan extends CharacterStyle {
+-	public ForegroundColorSpan(int dummy) {}
++	private final int mColor;
++
++	public ForegroundColorSpan(int color) {
++		mColor = color;
++	}
++
++	public int getForegroundColor() {
++		return mColor;
++	}
+ }
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 5dc06f88..d10896a0 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -119,14 +119,82 @@ public class TextView extends View {
+ 
+ 	public void setText(CharSequence text, BufferType type) {
+ 		this.text = text == null ? "" : text;
+-		native_setText(text != null ? text.toString() : null);
+-
+-		if (text instanceof android.text.Spanned)
++		if (text instanceof android.text.Spanned) {
++			/* apps style text with spans; ATL dropped them
++			 * via toString() and the span stubs discarded the values, so span-coloured
++			 * text painted the theme default (invisible on Nixplay). Convert
++			 * ForegroundColorSpan ranges to Pango markup so the label paints the
++			 * intended colour. Markup must be enabled BEFORE the text is set. */
+ 			native_set_markup(1);
++			native_setText(atl_spans_to_markup(text));
++		} else {
++			native_setText(text != null ? text.toString() : null);
++		}
+ 		if (!isLayoutRequested())
+ 			requestLayout();
+ 	}
+ 
++	/* Convert a Spanned to Pango markup, preserving ForegroundColorSpan colours
++	 * (innermost span wins on nested ranges). Text with no colour spans comes back
++	 * as escaped plain text, i.e. identical rendering to before. */
++	private static String atl_spans_to_markup(CharSequence text) {
++		android.text.Spanned sp = (android.text.Spanned) text;
++		String s = text.toString();
++		int n = s.length();
++		android.text.style.ForegroundColorSpan[] spans =
++			sp.getSpans(0, n, android.text.style.ForegroundColorSpan.class);
++		if (spans == null || spans.length == 0)
++			return atl_escape_markup(s);
++		int[] b = new int[spans.length * 2 + 2];
++		b[0] = 0; b[1] = n;
++		int m = 2;
++		for (android.text.style.ForegroundColorSpan span : spans) {
++			int st = sp.getSpanStart(span), en = sp.getSpanEnd(span);
++			if (st < 0) st = 0; if (en > n) en = n;
++			if (st < en) { b[m++] = st; b[m++] = en; }
++		}
++		java.util.Arrays.sort(b, 0, m);
++		StringBuilder out = new StringBuilder();
++		int prev = -1;
++		for (int i = 0; i < m; i++) {
++			int cur = b[i];
++			if (cur == prev) continue;
++			if (prev >= 0 && cur > prev) {
++				android.text.style.ForegroundColorSpan best = null;
++				int bestStart = -1;
++				for (android.text.style.ForegroundColorSpan span : spans) {
++					int st = sp.getSpanStart(span), en = sp.getSpanEnd(span);
++					if (st <= prev && en >= cur && st >= bestStart) {
++						best = span; bestStart = st;
++					}
++				}
++				String seg = atl_escape_markup(s.substring(prev, cur));
++				if (best != null) {
++					int c = best.getForegroundColor();
++					out.append("<span foreground=\"#")
++					   .append(String.format("%06x", c & 0xffffff))
++					   .append("\">").append(seg).append("</span>");
++				} else {
++					out.append(seg);
++				}
++			}
++			prev = cur;
++		}
++		return out.toString();
++	}
++
++	private static String atl_escape_markup(String s) {
++		StringBuilder out = new StringBuilder(s.length());
++		for (int i = 0; i < s.length(); i++) {
++			char c = s.charAt(i);
++			if (c == '&') out.append("&amp;");
++			else if (c == '<') out.append("&lt;");
++			else if (c == '>') out.append("&gt;");
++			else out.append(c);
++		}
++		return out.toString();
++	}
++
+ 	public void setText(char[] text, int start, int len) {
+ 		setText(new String(text, start, len));
+ 	}
+-- 
+2.43.0

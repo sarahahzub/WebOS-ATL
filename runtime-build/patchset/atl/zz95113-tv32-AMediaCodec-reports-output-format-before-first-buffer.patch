@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 13:29:50 +0530
+Subject: [PATCH] AMediaCodec reports the output format before the first buffer
+
+AOSP dequeueOutputBuffer returns INFO_OUTPUT_FORMAT_CHANGED once after start, before the first output buffer.
+Players set up their output on it: VLC dropped every buffer ("Buffers returned before output format is set")
+and stalled after the first frame.
+---
+--- a/src/libandroid/media.c
++++ b/src/libandroid/media.c
+@@ -450,6 +450,7 @@
+ 	struct ANativeWindow *window; /* not owned; set at configure */
+ 	struct ndk_hwdec *hw; /* NULL until the helper session is open */
+ 	int state; /* 0 created, 1 configured, 2 started, 3 stopped */
++	int format_sent; /* INFO_OUTPUT_FORMAT_CHANGED reported since start */
+ };
+ 
+ struct ndk_avd_hdr {
+@@ -918,6 +919,16 @@
+ /* lock must be held; pop the earliest-pts token into a free output slot.
+  * Returns the slot index, or -1 when no token is ready / no slot is free.
+  * A token of INT64_MAX is the end-of-stream marker. */
++/* true when ndk_hwdec_pop_token_locked would hand out a buffer */
++static gboolean ndk_hwdec_has_token_locked(struct ndk_hwdec *hw)
++{
++	if (hw->n_win > NDK_HW_WINDOW || (hw->eos && hw->n_win > 0) || (hw->eos && !hw->eos_sent))
++		for (int i = 0; i < NDK_OUT_SLOTS; i++)
++			if (!hw->out[i].in_use)
++				return TRUE;
++	return FALSE;
++}
++
+ static int ndk_hwdec_pop_token_locked(struct ndk_hwdec *hw, AMediaCodecBufferInfo *info)
+ {
+ 	int64_t token, tok_pts = 0;
+@@ -1216,6 +1227,7 @@
+ 		}
+ 	}
+ 	c->state = 2;
++	c->format_sent = 0;
+ 	return AMEDIA_OK;
+ }
+ 
+@@ -1446,6 +1458,13 @@
+ 			g_mutex_unlock(&hw->lock);
+ 			return -1;
+ 		}
++		if (!c->format_sent && ndk_hwdec_has_token_locked(hw)) {
++			/* AOSP reports the output format before the first buffer; players set up their output on it
++			 * (VLC drops every buffer that comes first) */
++			c->format_sent = 1;
++			g_mutex_unlock(&hw->lock);
++			return AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED;
++		}
+ 		slot = ndk_hwdec_pop_token_locked(hw, info);
+ 		if (slot >= 0) {
+ 			g_mutex_unlock(&hw->lock);
+-- 
+2.43.0
+

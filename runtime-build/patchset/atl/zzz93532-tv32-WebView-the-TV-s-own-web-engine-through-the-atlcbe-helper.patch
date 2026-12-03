@@ -1,0 +1,716 @@
+From e43dc79ea79ba82eedd11bba3409d41d8d886cc8 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 19:42:27 +0530
+Subject: [PATCH] WebView: the TV's own web engine (LG's libcbe.so) through the atlcbe helper
+
+With ATL_WEBVIEW_ENGINE=lg (the manager sets it with ATL_CBE_EXE, ATL_CBE_DATA, ATL_CBE_GROUP, ATL_CBE_LDPATH)
+the first WebView starts the app's bin/run as the web engine helper (atlcbe: the engine webOS's WebAppMgr runs on,
+in a window on top of the ATL window) and android.webkit.CbeEngine drives it over loopback: loadUrl,
+loadDataWithBaseURL (a file with <base>), file:///android_asset (unpacked once), evaluateJavascript with results,
+addJavascriptInterface (synchronous calls through the helper's bridge), page events, title, progress, history,
+BACK on the first page to the app, and the window shown only while its WebView is. If the helper does not start
+(unknown engine build), WebKit is used as before. One engine view per app; shouldInterceptRequest and request
+headers are not supported there.
+---
+ src/api-impl/android/webkit/CbeEngine.java | 444 +++++++++++++++++++++
+ src/api-impl/android/webkit/WebView.java   | 117 +++++-
+ src/api-impl/meson.build                   |   1 +
+ 3 files changed, 558 insertions(+), 4 deletions(-)
+ create mode 100644 src/api-impl/android/webkit/CbeEngine.java
+
+diff --git a/src/api-impl/android/webkit/CbeEngine.java b/src/api-impl/android/webkit/CbeEngine.java
+new file mode 100644
+index 00000000..c01bbded
+--- /dev/null
++++ b/src/api-impl/android/webkit/CbeEngine.java
+@@ -0,0 +1,444 @@
++package android.webkit;
++
++import android.content.Context;
++import android.os.Handler;
++import android.os.Looper;
++
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.InputStream;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.lang.ref.WeakReference;
++import java.net.Socket;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Enumeration;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipFile;
++
++import org.json.JSONObject;
++
++/* ATL: WebViews rendered by the TV's own web engine (LG's libcbe.so, the Chromium that webOS's WebAppMgr runs on)
++ * instead of WebKitGTK. The engine runs in a helper process, the app's bin/run started with --atlcbe=tcp (atlcbe,
++ * webos-atl/native/atlcbe in the WebOS-ATL tree): only bin/run has the app's luna role, which LG's media player
++ * needs. Its window joins the surface group xdgshim made the ATL window own (layer "webview", shown on top) and
++ * this class drives it over a loopback line protocol (load, js, show, hide, focus, ...; events started, finished,
++ * title, progress, history, call). The manager switches it on per app with:
++ *   ATL_WEBVIEW_ENGINE=lg  ATL_CBE_EXE=<app>/bin/run  ATL_CBE_DATA=<dir>  ATL_CBE_GROUP=<app id>
++ *   ATL_CBE_LDPATH=<the TV's library path for the engine>
++ * One engine view per app: the first WebView that loads something while visible owns it; others stay empty
++ * placeholders. Not supported (yet): shouldInterceptRequest, request headers, partial-screen placement (the
++ * compositor shows the layer full-screen). */
++final class CbeEngine {
++	private static final String TAG = "WebView/cbe: ";
++	private static CbeEngine instance;
++	private static boolean failed;
++
++	/* the manager asked for the TV engine and gave us the helper */
++	static boolean wanted() {
++		String e = System.getenv("ATL_WEBVIEW_ENGINE"), exe = System.getenv("ATL_CBE_EXE");
++		return "lg".equals(e) && exe != null && new File(exe).canExecute() && new File("/usr/lib/libcbe.so").exists();
++	}
++
++	/* the engine, started on first use; null if it could not start (unknown engine build, missing helper) */
++	static synchronized CbeEngine get() {
++		if (instance != null || failed)
++			return instance;
++		try {
++			instance = new CbeEngine();
++		} catch (Throwable t) {
++			failed = true;
++			System.err.println(TAG + "engine not available: " + t);
++		}
++		return instance;
++	}
++
++	/* callbacks run on the main thread. The engine can start in WebView's class init, early and on any thread, when
++	 * ATL's Looper.getMainLooper() may still be null (and new Handler(null) throws): the handler is made at the first
++	 * post, from the main looper, else the starting thread's; with neither the callback runs on the caller. */
++	private final Looper startLooper = Looper.myLooper();
++	private Handler main;
++
++	private void post(Runnable r, long delayMs) {
++		Handler h;
++		synchronized (this) {
++			if (main == null) {
++				Looper l = Looper.getMainLooper();
++				if (l == null)
++					l = startLooper;
++				if (l != null)
++					main = new Handler(l);
++			}
++			h = main;
++		}
++		if (h != null)
++			h.postDelayed(r, delayMs);
++		else
++			r.run();
++	}
++	private final Process proc;
++	private final OutputStream out;
++	private final String data;
++	private WeakReference<WebView> owner = new WeakReference<WebView>(null);
++	private boolean shown;
++	volatile String title, url;
++	volatile boolean canGoBack;
++	private int nextEval = 1;
++	private final Map<Integer, ValueCallback<String>> evals = new HashMap<Integer, ValueCallback<String>>();
++	private final ArrayList<String> scripts = new ArrayList<String>();
++
++	private CbeEngine() throws Exception {
++		data = System.getenv("ATL_CBE_DATA");
++		new File(data).mkdirs();
++		File portFile = new File(data, "control.port");
++		portFile.delete();
++		ProcessBuilder pb = new ProcessBuilder(System.getenv("ATL_CBE_EXE"), "--atlcbe=tcp", "--data=" + data,
++		                                       "--group=" + System.getenv("ATL_CBE_GROUP"),
++		                                       "--appid=" + System.getenv("ATL_CBE_GROUP"), "--app-path=" + data);
++		Map<String, String> env = pb.environment();
++		env.remove("LD_PRELOAD");
++		String ld = System.getenv("ATL_CBE_LDPATH");
++		if (ld != null)
++			env.put("LD_LIBRARY_PATH", ld);
++		else
++			env.remove("LD_LIBRARY_PATH");
++		env.put("HOME", data);
++		pb.redirectErrorStream(true);
++		boolean redirected = false;
++		try {
++			pb.redirectOutput(ProcessBuilder.Redirect.appendTo(new File(data, "cbe.log")));
++			redirected = true;
++		} catch (Throwable t) {
++			System.err.println(TAG + "no output redirect (" + t + "): the helper's output is drained");
++		}
++		long t0 = System.currentTimeMillis();
++		proc = pb.start();
++		if (!redirected) {
++			final InputStream po = proc.getInputStream();
++			Thread d = new Thread("cbe-out") {
++				public void run() {
++					byte[] b = new byte[4096];
++					try {
++						FileOutputStream f = new FileOutputStream(new File(data, "cbe.log"), true);
++						int n;
++						while ((n = po.read(b)) > 0)
++							f.write(b, 0, n);
++						f.close();
++					} catch (Exception e) {
++					}
++				}
++			};
++			d.setDaemon(true);
++			d.start();
++		}
++		int port = 0;
++		for (int i = 0; i < 150 && port == 0; i++) {  // up to 15 s: the engine starts in 1-3 s
++			try {
++				int code = proc.exitValue();
++				throw new IllegalStateException("helper exited with " + code + " (see " + data + "/atlcbe.log)");
++			} catch (IllegalThreadStateException running) {
++			}
++			if (portFile.exists()) {
++				try {
++					port = Integer.parseInt(new String(readAll(portFile), StandardCharsets.UTF_8).trim());
++				} catch (NumberFormatException e) {
++				}
++			}
++			if (port == 0)
++				Thread.sleep(100);
++		}
++		if (port == 0) {
++			proc.destroy();
++			throw new IllegalStateException("helper did not open its control port");
++		}
++		Socket s = new Socket("127.0.0.1", port);
++		out = s.getOutputStream();
++		final BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
++		Thread t = new Thread("cbe-events") {
++			public void run() {
++				try {
++					String line;
++					while ((line = in.readLine()) != null)
++						event(line);
++				} catch (Exception e) {
++				}
++				System.err.println(TAG + "helper connection closed");
++			}
++		};
++		t.setDaemon(true);
++		t.start();
++		System.err.println(TAG + "engine up in " + (System.currentTimeMillis() - t0) + " ms (port " + port + ")");
++	}
++
++	private static byte[] readAll(File f) throws Exception {
++		InputStream in = new java.io.FileInputStream(f);
++		try {
++			java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
++			byte[] buf = new byte[8192];
++			int n;
++			while ((n = in.read(buf)) > 0)
++				b.write(buf, 0, n);
++			return b.toByteArray();
++		} finally {
++			in.close();
++		}
++	}
++
++	private synchronized void send(String cmd, String arg) {
++		try {
++			String line = arg == null ? cmd : cmd + " " + arg.replace('\n', ' ').replace('\r', ' ');
++			out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
++			out.flush();
++		} catch (Exception e) {
++			System.err.println(TAG + "send " + cmd + ": " + e);
++		}
++	}
++
++	/* a script as one line: newlines inside it (comments, template strings) survive as JSON escapes */
++	private static String oneLine(String script) {
++		return "(0,eval)(" + JSONObject.quote(script) + ")";
++	}
++
++	/* the WebView that shows the engine; false if another live, attached WebView already has it */
++	synchronized boolean claim(WebView v) {
++		WebView cur = owner.get();
++		if (cur != null && cur != v && cur.isAttachedToWindow() && cur.getVisibility() == android.view.View.VISIBLE)
++			return false;
++		if (cur != v) {
++			owner = new WeakReference<WebView>(v);
++			System.err.println(TAG + "engine view now belongs to " + v);
++		}
++		return true;
++	}
++
++	boolean owns(WebView v) {
++		return owner.get() == v;
++	}
++
++	void load(WebView v, String u) {
++		if (!claim(v))
++			return;
++		url = u;
++		send("load", mapUrl(v, u));
++		show(v);
++	}
++
++	void loadData(WebView v, String baseUrl, String html) {
++		if (!claim(v))
++			return;
++		try {
++			File dir = new File(data, "pages");
++			dir.mkdirs();
++			File f = new File(dir, "page-" + System.nanoTime() + ".html");
++			String base = baseUrl != null && (baseUrl.startsWith("http://") || baseUrl.startsWith("https://"))
++			                  ? "<base href=\"" + baseUrl.replace("\"", "%22") + "\">" : "";
++			FileOutputStream o = new FileOutputStream(f);
++			o.write((base + html).getBytes(StandardCharsets.UTF_8));
++			o.close();
++			for (File old : dir.listFiles())  // keep the last few
++				if (old.lastModified() < System.currentTimeMillis() - 600000)
++					old.delete();
++			url = baseUrl;
++			send("load", "file://" + f.getAbsolutePath());
++			show(v);
++		} catch (Exception e) {
++			System.err.println(TAG + "loadData: " + e);
++		}
++	}
++
++	/* file:///android_asset/... is inside the APK, which the engine can't read: the assets are unpacked once */
++	private String mapUrl(WebView v, String u) {
++		String p = "file:///android_asset/";
++		if (u == null || !u.startsWith(p))
++			return u;
++		try {
++			Context c = v.getContext();
++			String apk = c.getApplicationInfo().sourceDir;
++			File dir = new File(data, "assets-" + new File(apk).lastModified());
++			if (!new File(dir, ".done").exists()) {
++				ZipFile z = new ZipFile(apk);
++				for (Enumeration<? extends ZipEntry> en = z.entries(); en.hasMoreElements();) {
++					ZipEntry e = en.nextElement();
++					if (e.isDirectory() || !e.getName().startsWith("assets/") || e.getName().contains(".."))
++						continue;
++					File f = new File(dir, e.getName().substring(7));
++					f.getParentFile().mkdirs();
++					InputStream in = z.getInputStream(e);
++					FileOutputStream o = new FileOutputStream(f);
++					byte[] b = new byte[16384];
++					int n;
++					while ((n = in.read(b)) > 0)
++						o.write(b, 0, n);
++					o.close();
++					in.close();
++				}
++				z.close();
++				new File(dir, ".done").createNewFile();
++			}
++			return "file://" + dir.getAbsolutePath() + "/" + u.substring(p.length());
++		} catch (Exception e) {
++			System.err.println(TAG + "assets: " + e);
++			return u;
++		}
++	}
++
++	/* the engine's window covers the whole screen (the compositor shows the layer full-screen), so it is shown only
++	 * for a WebView that is the app's page: attached, visible and at least 60% of the window in both directions.
++	 * Hidden WebViews (script runners such as YouTube clients' PoToken pages) and small ones still load and run in
++	 * the engine, without a window. Before layout the size is 0: checked again a few times. */
++	void show(final WebView v) {
++		show(v, 8);
++	}
++
++	private void show(final WebView v, final int tries) {
++		if (!owns(v) || shown)
++			return;
++		android.view.View root = v.getRootView();
++		int w = v.getWidth(), h = v.getHeight();
++		int rw = root != null ? root.getWidth() : 0, rh = root != null ? root.getHeight() : 0;
++		boolean big = w > 0 && h > 0 && rw > 0 && rh > 0 && w * 10 >= rw * 6 && h * 10 >= rh * 6;
++		if (v.isAttachedToWindow() && v.getVisibility() == android.view.View.VISIBLE && big) {
++			shown = true;
++			System.err.println(TAG + "window shown for " + v + " (" + w + "x" + h + " of " + rw + "x" + rh + ")");
++			send("show", null);
++		} else if (tries > 0) {
++			post(new Runnable() {
++				public void run() { show(v, tries - 1); }
++			}, 250);
++		}
++	}
++
++	void hide(WebView v) {
++		if (!owns(v) || !shown)
++			return;
++		shown = false;
++		send("hide", null);
++	}
++
++	void evaluate(WebView v, String script, ValueCallback<String> cb) {
++		if (!owns(v))
++			return;
++		if (cb == null) {
++			send("js", oneLine(script));
++			return;
++		}
++		int id;
++		synchronized (evals) {
++			id = nextEval++;
++			evals.put(id, cb);
++		}
++		send("js", "(function(){var r;try{r=" + oneLine(script) + ";}catch(e){r=null}" +
++		           "if(r===undefined)r=null;window.atlBridge&&atlBridge.call('__jsr',{i:" + id + ",v:r});})()");
++	}
++
++	/* addJavascriptInterface: the object, on every page, calling back through the bridge (synchronous XHR) */
++	void addInterface(WebView v, String name, ArrayList<String> methods) {
++		StringBuilder js = new StringBuilder("(function(){var n=").append(JSONObject.quote(name)).append(",o={};[");
++		for (int i = 0; i < methods.size(); i++)
++			js.append(i > 0 ? "," : "").append(JSONObject.quote(methods.get(i)));
++		js.append("].forEach(function(m){o[m]=function(){if(!window.atlBridge)return undefined;" +
++		          "var r=atlBridge.call('__jsi',{o:n,m:m,a:Array.prototype.slice.call(arguments)});" +
++		          "if(r==null||r==='')return undefined;r=JSON.parse(r);if(r.e!==undefined)throw new Error(r.e);return r.v;};});" +
++		          "try{Object.defineProperty(window,n,{value:o,configurable:true,writable:true});}catch(e){window[n]=o;}})()");
++		synchronized (scripts) {
++			scripts.add(js.toString());
++		}
++		send("addscript", oneLine(js.toString()));
++	}
++
++	void command(WebView v, String cmd) {
++		if (owns(v))
++			send(cmd, null);
++	}
++
++	/* one helper event, on the reader thread */
++	private void event(String line) {
++		int sp = line.indexOf(' ');
++		final String ev = sp < 0 ? line : line.substring(0, sp);
++		final String arg = sp < 0 ? "" : line.substring(sp + 1);
++		if (ev.equals("call")) {  // call <id> <name> <json>: answered here (JS waits in a synchronous XHR)
++			String[] p = arg.split(" ", 3);
++			String ret = "";
++			try {
++				if (p.length == 3 && p[1].equals("__jsi")) {
++					WebView v = owner.get();
++					ret = v != null ? v.internalJavascriptInterfaceCall(p[2]) : "";
++				} else if (p.length == 3 && p[1].equals("__jsr")) {
++					JSONObject o = new JSONObject(p[2]);
++					final ValueCallback<String> cb;
++					synchronized (evals) {
++						cb = evals.remove(o.getInt("i"));
++					}
++					Object val = o.opt("v");
++					final String json = val == null || val == JSONObject.NULL ? "null"
++					                    : val instanceof String ? JSONObject.quote((String)val) : val.toString();
++					if (cb != null)
++						post(new Runnable() {
++							public void run() { cb.onReceiveValue(json); }
++						}, 0);
++				}
++			} catch (Throwable t) {
++				System.err.println(TAG + "call " + arg + ": " + t);
++			}
++			send("ret", p[0] + " " + ret);
++			return;
++		}
++		post(new Runnable() {
++			public void run() {
++				WebView v = owner.get();
++				if (v == null)
++					return;
++				switch (ev) {
++				case "started":
++					v.internalLoadChanged(2, url);
++					break;
++				case "finished": {
++					String u = arg;
++					int a = u.indexOf("/assets-");
++					if (u.startsWith("file://" + data + "/assets-") && u.indexOf('/', a + 8) > 0)
++						u = "file:///android_asset/" + u.substring(u.indexOf('/', a + 8) + 1);  // the app's own URL
++					if (!u.startsWith("file://" + data))
++						url = u;
++					v.internalLoadChanged(3, url);
++					v.internalProgressChanged(100);
++					break;
++				}
++				case "failed": {
++					int s2 = arg.indexOf(' ');
++					v.internalLoadFailed(s2 > 0 ? arg.substring(s2 + 1) : url, WebViewClient.ERROR_UNKNOWN,
++					                     "net error " + (s2 > 0 ? arg.substring(0, s2) : arg));
++					break;
++				}
++				case "title":
++					title = arg;
++					v.internalTitleChanged(arg);
++					break;
++				case "progress":
++					try {
++						v.internalProgressChanged((int)(Double.parseDouble(arg) * 100));
++					} catch (NumberFormatException e) {
++					}
++					break;
++				case "history":
++					canGoBack = "1".equals(arg);
++					break;
++				case "backtop": {  // BACK on the page's first history entry: the app gets it, as on Android
++					Context c = v.getContext();
++					while (c instanceof android.content.ContextWrapper && !(c instanceof android.app.Activity))
++						c = ((android.content.ContextWrapper)c).getBaseContext();
++					if (c instanceof android.app.Activity)
++						((android.app.Activity)c).onBackPressed();
++					break;
++				}
++				case "gone":
++					System.err.println(TAG + "renderer gone");
++					break;
++				}
++			}
++		}, 0);
++	}
++}
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index 64eade5a..c934a68a 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -39,7 +39,10 @@ public class WebView extends ViewGroup {
+ 	 * WebView: the library loads on the first WebView; a stale false skipped addJavascriptInterface for a
+ 	 * real WebKit view. The manager may still set ATL_UGLY_ENABLE_WEBVIEW for listed apps; it is no longer
+ 	 * required. */
+-	static boolean REAL = lib();
++	/* ATL: the TV's own web engine (CbeEngine) when the manager asks for it and its helper starts; WebKit stays
++	 * unloaded then. Decided once, at the first WebView (the helper starts in 1-3 s). */
++	static final boolean CBE = CbeEngine.wanted() && CbeEngine.get() != null;
++	static boolean REAL = !CBE && lib();
+ 
+ 	/* the WebKit side is libtranslation_layer_webview.so (WebKitGTK, libsoup, JavaScriptCore), loaded on the
+ 	 * first real WebView only; without it the placeholder view needs none of them */
+@@ -86,7 +89,7 @@ public class WebView extends ViewGroup {
+ 
+ 	public WebView(Context context, AttributeSet attrs, int defStyleAttr) {
+ 		super(context, attrs, defStyleAttr);
+-		REAL = lib();
++		REAL = !CBE && lib();
+ 		Looper l = Looper.myLooper();
+ 		looper = l != null ? l : Looper.getMainLooper();
+ 	}
+@@ -205,6 +208,10 @@ public class WebView extends ViewGroup {
+ 	}
+ 
+ 	public String getTitle() {
++		if (CBE) {
++			CbeEngine e = CbeEngine.get();
++			return e != null && e.owns(this) ? e.title : null;
++		}
+ 		return REAL ? native_getTitle(widget) : null;
+ 	}
+ 
+@@ -213,6 +220,10 @@ public class WebView extends ViewGroup {
+ 	/* the placeholder WebView (no ATL_UGLY_ENABLE_WEBVIEW) answers the last loadUrl() URL instead of null:
+ 	 * p018 Twitch StarshotActivity.onBackPressed does Uri.parse(webView.getUrl()) (NullPointerException: uriString) */
+ 	public String getUrl() {
++		if (CBE) {
++			CbeEngine e = CbeEngine.get();
++			return e != null && e.owns(this) && e.url != null ? e.url : lastUrl;
++		}
+ 		return REAL ? fromEngineUrl(native_getUrl(widget)) : lastUrl;
+ 	}
+ 
+@@ -578,7 +589,20 @@ public class WebView extends ViewGroup {
+ 	public void addJavascriptInterface(Object object, String name) {
+ 		if (object == null || name == null)
+ 			return;
+-		System.err.println("WebView: addJavascriptInterface " + name + " real=" + REAL);
++		System.err.println("WebView: addJavascriptInterface " + name + " real=" + REAL + " cbe=" + CBE);
++		if (CBE) {
++			CbeEngine e = CbeEngine.get();
++			if (e == null)
++				return;
++			jsInterfaces.put(name, object);
++			RETAINED.add(this);
++			ArrayList<String> methods = new ArrayList<String>();
++			for (Method m : exposedMethods(object.getClass()))
++				if (!methods.contains(m.getName()))
++					methods.add(m.getName());
++			e.addInterface(this, name, methods);
++			return;
++		}
+ 		if (!REAL) {
+ 			// HACK: directly call onRenderingDone for OctoDroid, as there is no page to call the interface
+ 			if (object.getClass().getName().startsWith("com.gh4a") && "NativeClient".equals(name)) {
+@@ -737,9 +761,20 @@ public class WebView extends ViewGroup {
+ 
+ 	public void destroy() {
+ 		RETAINED.remove(this);
++		if (CBE) {
++			CbeEngine e = CbeEngine.get();
++			if (e != null)
++				e.hide(this);
++		}
+ 	}
+ 
+ 	public void loadDataWithBaseURL(String baseUrl, String data, String mimeType, String encoding, String historyUrl) {
++		if (CBE) {
++			CbeEngine e = CbeEngine.get();
++			if (e != null && data != null)
++				e.loadData(this, baseUrl, "base64".equals(encoding) ? new String(Base64.decode(data, 0)) : data);
++			return;
++		}
+ 		if ("base64".equals(encoding)) {
+ 			data = new String(Base64.decode(data, 0));
+ 		}
+@@ -762,6 +797,12 @@ public class WebView extends ViewGroup {
+ 			return;
+ 		}
+ 		lastUrl = url;
++		if (CBE) {
++			CbeEngine e = CbeEngine.get();
++			if (e != null)
++				e.load(this, url);
++			return;
++		}
+ 		// webkit doesn't allow overwriting the file:// uri scheme. So we replace it with the android-asset:// scheme
+ 		url = url.replace("file:///android_asset/", "android-asset:///assets/");
+ 		mainFrameUrl = url;
+@@ -828,6 +869,12 @@ public class WebView extends ViewGroup {
+ 			return;
+ 		}
+ 		lastUrl = url;
++		if (CBE) {
++			CbeEngine e = CbeEngine.get();
++			if (e != null)
++				e.load(this, url);
++			return;
++		}
+ 		// webkit doesn't allow overwriting the file:// uri scheme. So we replace it with the android-asset:// scheme
+ 		url = url.replace("file:///android_asset/", "android-asset:///assets/");
+ 		mainFrameUrl = url;
+@@ -845,29 +892,51 @@ public class WebView extends ViewGroup {
+ 	}
+ 
+ 	public void reload() {
++		if (CBE) {
++			CbeEngine e = CbeEngine.get();
++			if (e != null)
++				e.command(this, "reload");
++			return;
++		}
+ 		if (REAL)
+ 			native_reload(widget);
+ 	}
+ 
+ 	public boolean canGoBack() {
++		if (CBE) {
++			CbeEngine e = CbeEngine.get();
++			return e != null && e.owns(this) && e.canGoBack;
++		}
+ 		return REAL && native_canGoBack(widget);
+ 	}
+ 
+ 	public void goBack() {
++		if (CBE) {
++			CbeEngine e = CbeEngine.get();
++			if (e != null)
++				e.command(this, "back");
++			return;
++		}
+ 		if (REAL)
+ 			native_goBack(widget);
+ 	}
+ 
+ 	public boolean canGoForward() {
++		if (CBE)
++			return false;
+ 		return REAL && native_canGoForward(widget);
+ 	}
+ 
+ 	public void goForward() {
++		if (CBE)
++			return;
+ 		if (REAL)
+ 			native_goForward(widget);
+ 	}
+ 
+ 	public void stopLoading() {
++		if (CBE)
++			return;
+ 		if (REAL)
+ 			native_stopLoading(widget);
+ 	}
+@@ -879,6 +948,40 @@ public class WebView extends ViewGroup {
+ 
+ 	public void onPause() {}
+ 
++	@Override
++	protected void onDetachedFromWindow() {
++		super.onDetachedFromWindow();
++		if (CBE) {
++			CbeEngine e = CbeEngine.get();
++			if (e != null)
++				e.hide(this);
++		}
++	}
++
++	@Override
++	protected void onAttachedToWindow() {
++		super.onAttachedToWindow();
++		if (CBE && lastUrl != null) {
++			CbeEngine e = CbeEngine.get();
++			if (e != null)
++				e.show(this);
++		}
++	}
++
++	@Override
++	public void setVisibility(int visibility) {
++		super.setVisibility(visibility);
++		if (CBE && lastUrl != null) {
++			CbeEngine e = CbeEngine.get();
++			if (e != null) {
++				if (visibility == VISIBLE)
++					e.show(this);
++				else
++					e.hide(this);
++			}
++		}
++	}
++
+ 	public void onResume() {}
+ 
+ 	public boolean isPaused() {
+@@ -892,6 +995,12 @@ public class WebView extends ViewGroup {
+ 	}
+ 
+ 	public void evaluateJavascript(String script, ValueCallback<String> resultCallback) {
++		if (CBE) {
++			CbeEngine e = CbeEngine.get();
++			if (e != null && script != null)
++				e.evaluate(this, script, resultCallback);
++			return;
++		}
+ 		if (!REAL || script == null)
+ 			return;
+ 		native_evaluateJavascript(widget, script, resultCallback);
+@@ -922,7 +1031,7 @@ public class WebView extends ViewGroup {
+ 	@Override
+ 	/* called from View's constructor, before ours: the real (WebKit) widget only with the WebView library */
+ 	protected long native_constructor(Context context, AttributeSet attrs) {
+-		if (lib())
++		if (!CBE && lib())
+ 			return native_constructorReal(context, attrs);
+ 		return super.native_constructor(context, attrs);
+ 	}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index dae50c34..a512e6fb 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -842,6 +842,7 @@ srcs = [
+ 	'android/view/inputmethod/InputMethodSubtype.java',
+ 	'android/view/textservice/TextServicesManager.java',
+ 	'android/view/translation/ViewTranslationCallback.java',
++	'android/webkit/CbeEngine.java',
+ 	'android/webkit/CookieManager.java',
+ 	'android/webkit/CookieSyncManager.java',
+ 	'android/webkit/DownloadListener.java',
+-- 
+2.43.0
+

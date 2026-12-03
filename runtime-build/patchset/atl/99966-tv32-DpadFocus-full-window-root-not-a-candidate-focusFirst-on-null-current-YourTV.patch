@@ -1,0 +1,83 @@
+From 9d9b18bd753a648701f3eaef5b3f936e4bdc1a99 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 23:40:26 +0530
+Subject: [PATCH] DpadFocus full-window root is not a candidate; focusFirst when current is null (YourTV)
+
+YourTV: three linked DpadFocus defects.
+(1) The full-screen root ViewGroup (1920x1080) was a focus candidate (ATL
+isFocusable() defaults true for every view and clickable sets atl_takes_focus);
+once focus was on the root, searchFrom could never leave it. candidate() now
+excludes a ViewGroup whose rect covers the whole window when a usable
+candidate sits under it. Leaf full-screen views (WebView, Compose) still
+qualify: they have no usable focusable descendant.
+(2) Once focus was null it could never re-engage: activity_key called
+atl_dpad_unhandled only if (!ret), and in the stuck state every direction
+key-down returned window -> true with dpad=null. When current is null, a
+direction key-down now reaches focusFirst even if the window dispatch claims
+the key (skipped while a GTK widget owns the keys, or inside a focused
+WindowManager window); a direction key-up also tries focusFirst.
+(3) Toolbar-button probe: focusFirst now dumps the hierarchy once per root,
+so a later run shows whether the toolbar buttons measure 0 or merely fail
+candidate(). (clickable-candidate + 99926 GTK-size valid() fallback,
+already on this branch, may already cover them; the diagnosis ran on build-4
+without those.)
+---
+
+STRIPPED by wave-6 merge Helper A: DpadFocus hunks folded into 99922 merged patch.
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index f892573..2c87dfe 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -510,6 +510,33 @@ static gboolean atl_dpad_unhandled(JNIEnv *env, jobject target, jobject key_even
+ 	return r;
+ }
+ 
++/* whether DpadFocus currently has a view (YourTV : a direction key the window dispatch
++ * consumed must still reach focusFirst when there is none) */
++static gboolean dpad_has_current(JNIEnv *env)
++{
++	static jclass cls;
++	static jmethodID m;
++	if (!m) {
++		jclass c = (*env)->FindClass(env, "android/atl/DpadFocus");
++		if (!c) {
++			(*env)->ExceptionClear(env);
++			return TRUE; /* unknown: keep the old behaviour (no recovery) */
++		}
++		cls = _REF(c);
++		m = (*env)->GetStaticMethodID(env, cls, "hasCurrent", "()Z");
++		if (!m) {
++			(*env)->ExceptionClear(env);
++			return TRUE;
++		}
++	}
++	gboolean r = (*env)->CallStaticBooleanMethod(env, cls, m);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		return TRUE;
++	}
++	return r;
++}
++
+ /* a GTK-focused widget left the key alone (a leanback grid or a ViewGroup that requested the focus has its own
+  * key controller, but ATL does not pass keys on to a focused child). GTK's own arrow navigation runs after the window
+  * controller; when it did not move the GTK focus either, DpadFocus gets the key (it never did, so such a screen
+@@ -628,6 +655,16 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 		l->key_event = (*env)->NewGlobalRef(env, key_event);
+ 		g_idle_add_full(G_PRIORITY_DEFAULT, dpad_later_cb, l, NULL);
+ 	}
++	/* DpadFocus has no current focus and the window dispatch consumed a direction key-down
++	 * (YourTV : once focus is null the Activity/RecyclerView swallows every arrow, so focusFirst never
++	 * runs and the D-pad is dead). Give DpadFocus the key anyway so it can acquire its first focus; the key
++	 * stays consumed either way. Skipped while a GTK widget owns the keys, or inside a focused WindowManager
++	 * window (keys never leave it). */
++	if (ret && action == 0 && code >= 19 /* KEYCODE_DPAD_UP */ && code <= 22 /* KEYCODE_DPAD_RIGHT */
++	    && !in_key_window && !(gf && gf != atl_key_window) && !dpad_has_current(env)) {
++		atl_dpad_unhandled(env, target, key_event);
++		trace_where = "window+dpad-null";
++	}
+ 	/* keys never leave a focused window (Android): GTK's own arrow navigation would move the GTK focus to the screen
+ 	 * behind the popup (WuPlay: RIGHT inside "Update Available" focused the main AndroidComposeView) */
+ 	if (in_key_window && !ret && ((code >= 19 && code <= 23) || code == 66 /* KEYCODE_ENTER */)) {
+-- 
+2.43.0

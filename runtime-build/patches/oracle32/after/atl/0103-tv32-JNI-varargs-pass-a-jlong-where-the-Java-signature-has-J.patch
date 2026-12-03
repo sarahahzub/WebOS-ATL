@@ -1,0 +1,87 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] JNI varargs pass a jlong where the Java signature has J
+
+On 32-bit ARM, JNI's va_list reader takes 8 bytes (8-byte aligned) for every J argument. A 4-byte int or pointer
+there shifts the following arguments and gives the long a garbage high word. On 64-bit both are 8 bytes, so the
+bug only shows on the 32-bit runtime. Found in twin2: Fossify Calculator died with SIGSEGV in g_object_set_data
+(obj=0x35, key "jobject") from Window.set_jobject, because main.c passed the GtkWindow pointer to
+Context.createApplication(J) as a 4-byte value and Application.native_window got garbage.
+Fixed: createApplication (main.c), MotionEvent(IIJ...) from touch/hover/scroll events (View.c),
+Spinner onItemSelected(...IJ), Canvas(J) in WrapperWidget.c.
+
+---
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+--- a/src/main-executable/main.c	2026-10-30 13:38:13.116436251 +0530
++++ b/src/main-executable/main.c	2026-10-30 13:38:13.116513692 +0530
+@@ -525,7 +525,7 @@
+ 
+ 	// construct Application
+ 	application_object = (*env)->CallStaticObjectMethod(env, handle_cache.context.class,
+-	                                                    _STATIC_METHOD(handle_cache.context.class, "createApplication", "(J)Landroid/app/Application;"), window);
++	                                                    _STATIC_METHOD(handle_cache.context.class, "createApplication", "(J)Landroid/app/Application;"), _INTPTR(window));
+ 	if ((*env)->ExceptionCheck(env))
+ 		(*env)->ExceptionDescribe(env);
+ 
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+--- a/src/api-impl-jni/views/android_view_View.c	2026-10-30 13:38:13.118542186 +0530
++++ b/src/api-impl-jni/views/android_view_View.c	2026-10-30 13:38:13.118627507 +0530
+@@ -128,7 +128,7 @@
+ 		(*env)->SetFloatArrayRegion(env, coords, 4 * i, 4, &pointer->coord_x);
+ 	}
+ 
+-	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor, SOURCE_TOUCHSCREEN, action, timestamp, ids, coords);
++	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor, SOURCE_TOUCHSCREEN, action, (jlong)timestamp, ids, coords);
+ 
+ 	ret = view_dispatch_motionevent(env, wrapper, phase, motion_event, event, action);
+ 
+@@ -140,7 +140,7 @@
+ static gboolean call_hover_callback(jobject this, int action, float x, float y, float raw_x, float raw_y)
+ {
+ 	JNIEnv *env = get_jni_env();
+-	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single, SOURCE_CLASS_POINTER, action, 0, x, y, x, y);
++	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single, SOURCE_CLASS_POINTER, action, (jlong)0, x, y, x, y);
+ 	jboolean ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchHoverEvent, motion_event);
+ 	if ((*env)->ExceptionCheck(env))
+ 		(*env)->ExceptionDescribe(env);
+@@ -591,7 +591,7 @@
+ 	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class,
+ 	                                         handle_cache.motion_event.constructor_scroll,
+ 	                                         SOURCE_CLASS_POINTER, ACTION_SCROLL,
+-	                                         gdk_event_get_time(event), x, y, raw_x, raw_y, dx, -dy);
++	                                         (jlong)gdk_event_get_time(event), x, y, raw_x, raw_y, dx, -dy);
+ 
+ 	gboolean ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchGenericMotionEvent, motion_event);
+ 	if ((*env)->ExceptionCheck(env))
+@@ -605,7 +605,7 @@
+ 			if (!gtk_widget_compute_point(widget, GTK_WIDGET(o), &GRAPHENE_POINT_INIT(x, y), &p))
+ 				continue;
+ 			jobject ev2 = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_scroll,
+-			                                SOURCE_CLASS_POINTER, ACTION_SCROLL, gdk_event_get_time(event), p.x, p.y, raw_x, raw_y, dx, -dy);
++			                                SOURCE_CLASS_POINTER, ACTION_SCROLL, (jlong)gdk_event_get_time(event), p.x, p.y, raw_x, raw_y, dx, -dy);
+ 			ret = (*env)->CallBooleanMethod(env, o->jobj, handle_cache.view.dispatchGenericMotionEvent, ev2);
+ 			if ((*env)->ExceptionCheck(env))
+ 				(*env)->ExceptionDescribe(env);
+diff --git a/src/api-impl-jni/widgets/android_widget_Spinner.c b/src/api-impl-jni/widgets/android_widget_Spinner.c
+--- a/src/api-impl-jni/widgets/android_widget_Spinner.c	2026-10-30 13:38:13.120944283 +0530
++++ b/src/api-impl-jni/widgets/android_widget_Spinner.c	2026-10-30 13:38:13.120992483 +0530
+@@ -100,7 +100,7 @@
+ 		return;
+ 	RangeListModel *model = RANGE_LIST_ITEM(selected)->model;
+ 	jmethodID onItemSelected = _METHOD(_CLASS(listener), "onItemSelected", "(Landroid/widget/AdapterView;Landroid/view/View;IJ)V");
+-	(*env)->CallVoidMethod(env, listener, onItemSelected, model->jobject, NULL, index, (long)0);
++	(*env)->CallVoidMethod(env, listener, onItemSelected, model->jobject, NULL, index, (jlong)0);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_Spinner_setOnItemSelectedListener(JNIEnv *env, jobject this, jobject listener)
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+--- a/src/api-impl-jni/widgets/WrapperWidget.c	2026-10-30 13:38:13.122255012 +0530
++++ b/src/api-impl-jni/widgets/WrapperWidget.c	2026-10-30 13:38:13.122322893 +0530
+@@ -593,7 +593,7 @@
+ 		wrapper->draw_method = draw_method;
+ 		jclass canvas_class = (*env)->FindClass(env, "android/atl/GskCanvas");
+ 		jmethodID canvas_constructor = _METHOD(canvas_class, "<init>", "(J)V");
+-		wrapper->canvas = _REF((*env)->NewObject(env, canvas_class, canvas_constructor, 0));
++		wrapper->canvas = _REF((*env)->NewObject(env, canvas_class, canvas_constructor, (jlong)0));
+ 		(*env)->DeleteLocalRef(env, canvas_class);
+ 	}
+ 

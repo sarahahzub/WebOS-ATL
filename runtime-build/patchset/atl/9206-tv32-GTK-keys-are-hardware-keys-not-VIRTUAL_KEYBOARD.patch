@@ -1,0 +1,75 @@
+From 608787ba90007aafb2a9b3d3835a6e33000604bb Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 12:15:24 +0000
+Subject: [PATCH] keys from GTK are hardware keys (deviceId 0, source KEYBOARD|DPAD, evdev scan code), not VIRTUAL_KEYBOARD (Flutter focus highlights)
+
+---
+ src/api-impl-jni/app/android_app_Activity.c |  2 ++
+ src/api-impl-jni/widgets/WrapperWidget.c    | 18 ++++++++++++++++++
+ 2 files changed, 20 insertions(+)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 9b9bdc9..eb1bc5b 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -439,6 +439,7 @@ JNIEXPORT jboolean JNICALL Java_android_app_Activity_isTaskRoot(JNIEnv *env, job
+ int atl_map_key_code(guint keyval, guint keycode);
+ jobject atl_inline_dialog_top(void);
+ int atl_map_meta_state(GdkModifierType state);
++void atl_key_event_set_hw(JNIEnv *env, jobject key_event, guint keycode);
+ 
+ 
+ static GtkWidget *atl_key_window; /* the window whose key controller is running */
+@@ -560,6 +561,7 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 		atl_describe_exception(env, "activity_key: pending from an earlier call");
+ 	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, down_time, now, action, code, 0, atl_map_meta_state(state));
+ 	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
++	atl_key_event_set_hw(env, key_event, keycode);
+ 	jobject target = atl_inline_dialog_top(); /* a dialog shown inside the window gets keys first (BACK cancels it) */
+ 	if (!target)
+ 		target = activity_current;
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index d651f3e..c28ba0f 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -558,12 +558,29 @@ static int map_meta_state(GdkModifierType state)
+ 
+ void atl_key_trace(JNIEnv *env, const char *where, jobject target, jobject key_event, gboolean handled, GtkWidget *gtk_focus);
+ 
++/* a key from GTK is a hardware key (remote/keyboard), not a soft-keyboard key: the KeyEvent
++ * constructor ATL uses sets deviceId KeyCharacterMap.VIRTUAL_KEYBOARD (-1). Flutter treats deviceId -1 as an IME key
++ * and then never switches FocusManager.highlightMode to traditional, so D-pad focus moved invisibly in every Flutter
++ * app (frames re-rendered, screen unchanged). Device 0 (InputDevice.getDeviceIds), source KEYBOARD|DPAD (a TV
++ * remote), scan code = the Linux evdev code. */
++void atl_key_event_set_hw(JNIEnv *env, jobject key_event, guint keycode)
++{
++	if (!key_event)
++		return;
++	_SET_INT_FIELD(key_event, "mDeviceId", 0);
++	_SET_INT_FIELD(key_event, "mSource", 0x00000101 | 0x00000201); /* SOURCE_KEYBOARD | SOURCE_DPAD */
++	_SET_INT_FIELD(key_event, "mScanCode", keycode >= 8 ? (int)keycode - 8 : 0);
++	if ((*env)->ExceptionCheck(env))
++		(*env)->ExceptionClear(env);
++}
++
+ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, WrapperWidget *wrapper)
+ {
+ 	JNIEnv *env = get_jni_env();
+ 
+ 	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0, ACTION_DOWN, atl_map_key_code(keyval, keycode), 0, map_meta_state(state));
+ 	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
++	atl_key_event_set_hw(env, key_event, keycode);
+ 	gboolean ret = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.dispatchKeyEvent, key_event);
+ 	if ((*env)->ExceptionCheck(env)) { /* ART keeps it pending after Describe: the next JNI call would abort */
+ 		atl_describe_exception(env, __func__);
+@@ -581,6 +598,7 @@ static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval,
+ 
+ 	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0, ACTION_UP, atl_map_key_code(keyval, keycode), 0, map_meta_state(state));
+ 	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
++	atl_key_event_set_hw(env, key_event, keycode);
+ 	gboolean ret = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.dispatchKeyEvent, key_event);
+ 	if ((*env)->ExceptionCheck(env)) { /* ART keeps it pending after Describe: the next JNI call would abort */
+ 		atl_describe_exception(env, __func__);
+-- 
+2.50.1
+

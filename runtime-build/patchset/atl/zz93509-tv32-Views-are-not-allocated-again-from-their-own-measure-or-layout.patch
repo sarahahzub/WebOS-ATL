@@ -1,0 +1,172 @@
+From 6cc46239974acfd049c1131e2d0f4b2753568d11 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:47:32 +0530
+Subject: [PATCH 4/4] Views laid out by GTK are not allocated again from their own measure/layout
+
+setOnClickListener(), setBackgroundColor()/setBackground() (widget_set_needs_allocation) and setOnTouchListener()
+give an already laid-out widget its real size at once with gtk_widget_size_allocate(). When the view's own Java
+onMeasure()/onLayout() did that (a view setting a listener or background on itself while it is laid out, an
+adapter binding it), GTK was in the middle of measuring or allocating that same widget: gtk_widget_allocate() had
+cleared alloc_needed for the allocation in progress but not yet resize_needed, so the nested call took the
+"nothing changed" path and GTK aborted the app:
+
+  Gtk:ERROR:gtkwidget.c:4024:gtk_widget_ensure_allocate_on_children: assertion failed: (!priv->resize_needed)
+  Fatal signal 6 (SIGABRT)
+
+(Animad at start on the headless harness, every launch; SunNXT after its language screen on the TV.) The native
+stack under gdb: gtk_widget_allocate <- gtk_widget_size_allocate <- widget_set_needs_allocation <- Java <-
+android_layout_allocate <- gtk_widget_allocate.
+
+AndroidLayout and WrapperWidget count their measure/allocate calls in progress; while one runs for a widget, its
+immediate allocation is replaced by a gtk_widget_queue_allocate() of its parent on the next frame (also during a
+snapshot). Every other call allocates at once as before.
+---
+ src/api-impl-jni/views/AndroidLayout.c     | 29 +++++++++++++++++++++-
+ src/api-impl-jni/views/AndroidLayout.h     |  2 ++
+ src/api-impl-jni/views/android_view_View.c |  2 +-
+ src/api-impl-jni/widgets/WrapperWidget.c   |  4 +++
+ src/api-impl-jni/widgets/WrapperWidget.h   |  1 +
+ 5 files changed, 36 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/views/AndroidLayout.c b/src/api-impl-jni/views/AndroidLayout.c
+index 57a37ef1..065fa3d9 100644
+--- a/src/api-impl-jni/views/AndroidLayout.c
++++ b/src/api-impl-jni/views/AndroidLayout.c
+@@ -31,6 +31,7 @@ static void android_layout_measure(GtkLayoutManager *layout_manager, GtkWidget *
+ 	if (snapshot_in_progress)
+ 		return;
+ 
++	layout->busy++;
+ 	// If the parent widget is also an AndroidLayout, the measurement will already have happened in Java
+ 	if (!ATL_IS_ANDROID_LAYOUT(gtk_widget_get_layout_manager(gtk_widget_get_parent(gtk_widget_get_parent(widget))))) {
+ 		widthMeasureSpec = make_measure_spec(layout->width, orientation == GTK_ORIENTATION_VERTICAL ? for_size : -1);
+@@ -64,6 +65,7 @@ static void android_layout_measure(GtkLayoutManager *layout_manager, GtkWidget *
+ 
+ 	*minimum_baseline = -1;
+ 	*natural_baseline = -1;
++	layout->busy--;
+ }
+ 
+ static void android_layout_allocate(GtkLayoutManager *layout_manager, GtkWidget *widget, int width, int height, int baseline)
+@@ -79,7 +81,9 @@ static void android_layout_allocate(GtkLayoutManager *layout_manager, GtkWidget
+ 		height = layout->real_height;
+ 	}
+ 
++	layout->busy++;
+ 	(*env)->CallVoidMethod(env, layout->view, handle_cache.view.layoutInternal, width, height);
++	layout->busy--;
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		/* layoutInternal threw (e.g. 272 RSS Reader: ArrayIndexOutOfBoundsException
+ 		 * in a Compose AnimatedVisibility measure during a menu open). atl_describe_exception
+@@ -142,11 +146,34 @@ void android_layout_set_params(AndroidLayout *layout, int width, int height)
+ 	layout->height = height;
+ }
+ 
++static gboolean deferred_queue_allocate(GtkWidget *widget, GdkFrameClock *frame_clock, gpointer user_data)
++{
++	gtk_widget_queue_allocate(widget);
++	return G_SOURCE_REMOVE;
++}
++
++/* widget_set_needs_allocation() and View.setOnTouchListener() give a laid-out widget its real size at once with
++ * gtk_widget_size_allocate(). That must not happen while GTK measures or allocates that same widget, i.e. from the
++ * view's own onMeasure()/onLayout() (a view that sets a click listener or background on itself while it is laid
++ * out, an adapter binding it): gtk_widget_allocate() has already cleared alloc_needed for the allocation in progress
++ * but not yet resize_needed, so the nested call takes the "nothing changed" path and GTK aborts the app in
++ * gtk_widget_ensure_allocate_on_children ("assertion failed: (!priv->resize_needed)", SIGABRT; SunNXT after the
++ * language screen, Animad at start). Then the parent re-allocates the widget on the next frame instead.
++ * Returns TRUE when the allocation was deferred. */
++gboolean atl_size_allocate_later(GtkWidget *widget, gboolean busy)
++{
++	if (!busy && !snapshot_in_progress)
++		return FALSE;
++	GtkWidget *parent = gtk_widget_get_parent(widget);
++	gtk_widget_add_tick_callback(parent ? parent : widget, deferred_queue_allocate, NULL, NULL);
++	return TRUE;
++}
++
+ void widget_set_needs_allocation(GtkWidget *widget)
+ {
+ 	if (ATL_IS_ANDROID_LAYOUT(gtk_widget_get_layout_manager(widget))) {
+ 		AndroidLayout *layout = ATL_ANDROID_LAYOUT(gtk_widget_get_layout_manager(widget));
+-		if (!layout->needs_allocation && (layout->real_width || layout->real_height))
++		if (!layout->needs_allocation && (layout->real_width || layout->real_height) && !atl_size_allocate_later(widget, layout->busy > 0))
+ 			gtk_widget_size_allocate(widget, &(GtkAllocation){.x = 0, .y = 0, .width = layout->real_width, .height = layout->real_height}, 0);
+ 		layout->needs_allocation = true;
+ 	}
+diff --git a/src/api-impl-jni/views/AndroidLayout.h b/src/api-impl-jni/views/AndroidLayout.h
+index 1dc70a94..6ddc9dce 100644
+--- a/src/api-impl-jni/views/AndroidLayout.h
++++ b/src/api-impl-jni/views/AndroidLayout.h
+@@ -22,11 +22,13 @@ struct _AndroidLayout {
+ 	int real_width;
+ 	int real_height;
+ 	gboolean needs_allocation;
++	int busy; /* the view's Java measure or layout runs (GTK is measuring or allocating this widget) */
+ };
+ 
+ GtkLayoutManager *android_layout_new(jobject view);
+ void android_layout_set_params(AndroidLayout *layout, int width, int height);
+ 
+ void widget_set_needs_allocation(GtkWidget *widget);
++gboolean atl_size_allocate_later(GtkWidget *widget, gboolean busy);
+ 
+ #endif // ANDROID_LAYOUT_H
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 9edc5798..31dd5973 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -888,7 +888,7 @@ void _setOnTouchListener(JNIEnv *env, jobject this, GtkWidget *widget)
+ 		g_object_set_data(G_OBJECT(widget), "on_intercept_touch_listener", controller);
+ 	}
+ 
+-	if (!wrapper->needs_allocation && (wrapper->real_width || wrapper->real_height))
++	if (!wrapper->needs_allocation && (wrapper->real_width || wrapper->real_height) && !atl_size_allocate_later(GTK_WIDGET(wrapper), wrapper->busy > 0))
+ 		gtk_widget_size_allocate(GTK_WIDGET(wrapper), &(GtkAllocation){.x = 0, .y = 0, .width = wrapper->real_width, .height = wrapper->real_height}, 0);
+ 
+ 	wrapper->needs_allocation = true;
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 96e473b0..6c51875e 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -124,7 +124,9 @@ GtkSizeRequestMode wrapper_widget_get_request_mode(GtkWidget *widget)
+ void wrapper_widget_measure(GtkWidget *widget, GtkOrientation orientation, int for_size, int *minimum, int *natural, int *minimum_baseline, int *natural_baseline)
+ {
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(widget);
++	wrapper->busy++;
+ 	gtk_widget_measure(wrapper->child, orientation, for_size, minimum, natural, minimum_baseline, natural_baseline);
++	wrapper->busy--;
+ 	if (orientation == GTK_ORIENTATION_HORIZONTAL && (wrapper->layout_width > 0)) {
+ 		*minimum = *natural = wrapper->layout_width;
+ 	} else if (orientation == GTK_ORIENTATION_VERTICAL && (wrapper->layout_height > 0)) {
+@@ -146,6 +148,7 @@ void wrapper_widget_allocate(GtkWidget *widget, int width, int height, int basel
+ 		.height = height,
+ 	};
+ 
++	wrapper->busy++; /* see atl_size_allocate_later */
+ 	if (wrapper->computeScroll_method) {
+ 		// The child needs to know its size before calling computeScroll, so we allocate it twice.
+ 		// second allocate will not trigger onLayout, because of unchanged size
+@@ -177,6 +180,7 @@ void wrapper_widget_allocate(GtkWidget *widget, int width, int height, int basel
+ 	}
+ 	if (wrapper->background)
+ 		gtk_widget_size_allocate(wrapper->background, &allocation, baseline);
++	wrapper->busy--;
+ }
+ 
+ /* the view's size as View.getWidth()/getHeight() see it. The wrapper's own GTK size is often
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index e006a153..91d377d0 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -21,6 +21,7 @@ struct _WrapperWidget {
+ 	int real_width;
+ 	int real_height;
+ 	gboolean needs_allocation;
++	int busy; /* GTK is measuring or allocating this wrapper (see atl_size_allocate_later) */
+ 	gboolean attached; /* 99461 - View is currently attached to a window */
+ 	gboolean intercepting_touch;
+ 	gboolean custom_dispatch_touch;
+-- 
+2.43.0
+

@@ -1,0 +1,181 @@
+From 76e56db2e642e65d1c6fc6f972a23cce1801fe6b Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 05:31:32 +0530
+Subject: [PATCH 4/4] ViewTreeObserver: OnDrawListener and frame commit callbacks run
+
+ViewTreeObserver.addOnDrawListener() kept the listener and never called it, and registerFrameCommitCallback() (hidden
+API) was a generated stub. Code that waits for the first draw waited forever: the CTS uirendering DrawActivity
+failed every test with "Timeout waiting for draw" (and its onPause then threw "Failed to reset() after running
+test"); Firebase Performance's first-draw and JankStats listen the same way.
+
+The frame-clock "paint" hook that ran the pre-draw listeners now calls atl_dispatch_frame(): pre-draw listeners,
+then draw listeners, then the frame commit callbacks once each, posted to the main looper after the paint. The hook
+exists while any of the three is registered (merge() of a detached view's observer carries draw listeners and
+commit callbacks over too). Draw listeners are called from a copy of the list, so one that removes itself does not
+break the dispatch.
+---
+ src/api-impl-jni/handle_cache.c               |  2 +-
+ .../android/view/ViewTreeObserver.java        | 82 ++++++++++++++++---
+ 2 files changed, 73 insertions(+), 11 deletions(-)
+
+diff --git a/src/api-impl-jni/handle_cache.c b/src/api-impl-jni/handle_cache.c
+index 18d6f430..5ea1dfd8 100644
+--- a/src/api-impl-jni/handle_cache.c
++++ b/src/api-impl-jni/handle_cache.c
+@@ -172,7 +172,7 @@ void set_up_handle_cache(JNIEnv *env)
+ 
+ 	handle_cache.view_tree_observer.class = _REF((*env)->FindClass(env, "android/view/ViewTreeObserver"));
+ 	handle_cache.view_tree_observer.dispatchOnGlobalLayout = _METHOD(handle_cache.view_tree_observer.class, "dispatchOnGlobalLayout", "()V");
+-	handle_cache.view_tree_observer.dispatchOnPreDraw = _METHOD(handle_cache.view_tree_observer.class, "dispatchOnPreDraw", "()Z");
++	handle_cache.view_tree_observer.dispatchOnPreDraw = _METHOD(handle_cache.view_tree_observer.class, "atl_dispatch_frame", "()Z"); /* pre-draw + draw listeners + frame commit callbacks */
+ 
+ 	handle_cache.time_picker.class = _REF((*env)->FindClass(env, "android/widget/TimePicker"));
+ 	handle_cache.time_picker.onTimeChange = _METHOD(handle_cache.time_picker.class, "onTimeChange", "()V");
+diff --git a/src/api-impl/android/view/ViewTreeObserver.java b/src/api-impl/android/view/ViewTreeObserver.java
+index 06880648..ed15628e 100644
+--- a/src/api-impl/android/view/ViewTreeObserver.java
++++ b/src/api-impl/android/view/ViewTreeObserver.java
+@@ -49,6 +49,9 @@ public final class ViewTreeObserver {
+ 	// These listeners cannot be mutated during dispatch
+ 	private ArrayList<OnDrawListener> mOnDrawListeners;
+ 
++	// one-shot, run after the next frame (registerFrameCommitCallback)
++	private ArrayList<Runnable> mFrameCommitCallbacks;
++
+ 	private boolean mAlive = true;
+ 
+ 	// accessed from native code
+@@ -353,9 +356,6 @@ public final class ViewTreeObserver {
+ 
+ 		if (observer.mOnPreDrawListeners != null && observer.mOnPreDrawListeners.size() > 0) {
+ 			System.err.println("ViewTreeObserver: " + observer.mOnPreDrawListeners.size() + " predraw listener(s) moved to the window observer");
+-			if (mOnPreDrawListeners == null || mOnPreDrawListeners.size() == 0)
+-				native_set_have_predraw_listeners(true);
+-
+ 			if (mOnPreDrawListeners != null) {
+ 				mOnPreDrawListeners.addAll(observer.mOnPreDrawListeners);
+ 			} else {
+@@ -387,6 +387,21 @@ public final class ViewTreeObserver {
+ 			}
+ 		}
+ 
++		if (observer.mOnDrawListeners != null) {
++			if (mOnDrawListeners != null)
++				mOnDrawListeners.addAll(observer.mOnDrawListeners);
++			else
++				mOnDrawListeners = observer.mOnDrawListeners;
++		}
++
++		if (observer.mFrameCommitCallbacks != null) {
++			if (mFrameCommitCallbacks != null)
++				mFrameCommitCallbacks.addAll(observer.mFrameCommitCallbacks);
++			else
++				mFrameCommitCallbacks = observer.mFrameCommitCallbacks;
++		}
++
++		atl_update_frame_hook();
+ 		observer.kill();
+ 	}
+ 
+@@ -563,11 +578,8 @@ public final class ViewTreeObserver {
+ 			mOnPreDrawListeners = new CopyOnWriteArray<OnPreDrawListener>();
+ 		}
+ 
+-		if (mOnPreDrawListeners.size() == 0) {
+-			native_set_have_predraw_listeners(true);
+-		}
+-
+ 		mOnPreDrawListeners.add(listener);
++		atl_update_frame_hook();
+ 		// NOTE: AOSP only registers the listener here; it is invoked by
+ 		// dispatchOnPreDraw() during the next draw pass. Firing it
+ 		// synchronously on registration recursed infinitely for listeners
+@@ -591,9 +603,57 @@ public final class ViewTreeObserver {
+ 			return;
+ 		}
+ 
+-		if (mOnPreDrawListeners.remove(victim) && mOnPreDrawListeners.size() == 0) {
++		mOnPreDrawListeners.remove(victim);
++		atl_update_frame_hook();
++	}
++
++	/* ATL: one frame-clock "paint" hook runs the pre-draw listeners, the draw listeners and the frame commit
++	 * callbacks (atl_dispatch_frame). OnDrawListener and registerFrameCommitCallback() were never called before:
++	 * code that waits for the first draw (androidx.test and CTS DrawActivity: "Timeout waiting for draw", Firebase
++	 * Performance first-draw, JankStats) waited forever. The hook exists while any of the three is registered. */
++	private void atl_update_frame_hook() {
++		boolean need = (mOnPreDrawListeners != null && mOnPreDrawListeners.size() > 0)
++		            || (mOnDrawListeners != null && !mOnDrawListeners.isEmpty())
++		            || (mFrameCommitCallbacks != null && !mFrameCommitCallbacks.isEmpty());
++		boolean hooked = onPreDraw_signal_handle != 0;
++		if (need && !hooked && window != 0)
++			native_set_have_predraw_listeners(true);
++		else if (!need && hooked)
+ 			native_set_have_predraw_listeners(false);
++	}
++
++	/* called from native code on every frame while the hook exists, after GTK painted the window */
++	final boolean atl_dispatch_frame() {
++		boolean cancel = dispatchOnPreDraw();
++		dispatchOnDraw();
++		if (mFrameCommitCallbacks != null && !mFrameCommitCallbacks.isEmpty()) {
++			final ArrayList<Runnable> callbacks = new ArrayList<Runnable>(mFrameCommitCallbacks);
++			mFrameCommitCallbacks.clear();
++			/* the frame is on screen once this paint returns; run them after it, as Android does */
++			android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
++			for (Runnable r : callbacks)
++				h.post(r);
+ 		}
++		atl_update_frame_hook();
++		return cancel;
++	}
++
++	/**
++	 * Runs the callback once after the next frame was committed (hidden API; androidx.test and CTS use it).
++	 */
++	public void registerFrameCommitCallback(Runnable callback) {
++		checkIsAlive();
++		if (mFrameCommitCallbacks == null)
++			mFrameCommitCallbacks = new ArrayList<Runnable>();
++		mFrameCommitCallbacks.add(callback);
++		atl_update_frame_hook();
++	}
++
++	public boolean unregisterFrameCommitCallback(Runnable callback) {
++		checkIsAlive();
++		boolean removed = mFrameCommitCallbacks != null && mFrameCommitCallbacks.remove(callback);
++		atl_update_frame_hook();
++		return removed;
+ 	}
+ 
+ 	/**
+@@ -613,6 +673,7 @@ public final class ViewTreeObserver {
+ 		}
+ 
+ 		mOnDrawListeners.add(listener);
++		atl_update_frame_hook();
+ 	}
+ 
+ 	/**
+@@ -632,6 +693,7 @@ public final class ViewTreeObserver {
+ 			return;
+ 		}
+ 		mOnDrawListeners.remove(victim);
++		atl_update_frame_hook();
+ 	}
+ 
+ 	/**
+@@ -891,8 +953,8 @@ public final class ViewTreeObserver {
+ 	 * Notifies registered listeners that the drawing pass is about to start.
+ 	 */
+ 	public final void dispatchOnDraw() {
+-		if (mOnDrawListeners != null) {
+-			final ArrayList<OnDrawListener> listeners = mOnDrawListeners;
++		if (mOnDrawListeners != null && !mOnDrawListeners.isEmpty()) {
++			final ArrayList<OnDrawListener> listeners = new ArrayList<OnDrawListener>(mOnDrawListeners);
+ 			int numListeners = listeners.size();
+ 			for (int i = 0; i < numListeners; ++i) {
+ 				listeners.get(i).onDraw();
+-- 
+2.43.0
+

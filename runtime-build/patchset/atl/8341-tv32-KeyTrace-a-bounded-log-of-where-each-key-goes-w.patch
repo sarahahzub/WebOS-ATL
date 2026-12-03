@@ -1,0 +1,236 @@
+From 98622c5f6487d8a359bc571d825bb5450b78b9e7 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 05:46:35 +0000
+Subject: [PATCH 8341/8342] KeyTrace: a bounded log of where each key goes (no-input)
+
+The no-input apps of the wave-2 run show no trace of the key path: DpadFocus
+logs only with ATL_DPAD_DEBUG=1, and the GTK key controllers of views with their
+own key handling (Compose, Flutter, leanback) log nothing. So it is not known
+whether a key reached the GTK-focused view, the window controller, DpadFocus,
+or nobody (no-input apps 187 197 252 315 Compose, 216 412 434 456 478
+Flutter, 207 218 465 470 Views).
+
+KeyTrace lines (tag KeyTrace, at most ATL_KEY_TRACE per process, default 400,
+ATL_KEY_TRACE=0: off):
+- view CODE/ACTION <view> -> handled: the GTK key controller of a view
+- window[+dpad|+later|+none] CODE/ACTION <target> -> handled gtk=<view of the
+  GTK focus> dpad=<DpadFocus.current>: activity_key
+- focused / dpad / focus / enter / click: the DpadFocus decisions
+No behaviour change.
+
+[w3 merge: regenerated against the merged series (all earlier wave-3 patches applied); context: f05 5401 extended the same DEBUG focus log line; f05's line and f15's trace() call both kept]
+---
+ src/api-impl-jni/app/android_app_Activity.c | 46 ++++++++++++++++++-
+ src/api-impl-jni/widgets/WrapperWidget.c    |  6 +++
+ src/api-impl/android/atl/DpadFocus.java     | 50 ++++++++++++++++++++-
+ 3 files changed, 99 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 219c770..9b9bdc9 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -11,6 +11,7 @@
+ #include "../generated_headers/android_app_Activity.h"
+ #include "../../main-executable/back_button.h"
+ #include "android_app_Activity.h"
++#include "../widgets/WrapperWidget.h"
+ 
+ extern GtkWindow *window;
+ 
+@@ -442,6 +443,43 @@ int atl_map_meta_state(GdkModifierType state);
+ 
+ static GtkWidget *atl_key_window; /* the window whose key controller is running */
+ 
++/* KeyTrace (android.atl.DpadFocus.traceKey): where a key went; bounded on the Java side (ATL_KEY_TRACE) */
++void atl_key_trace(JNIEnv *env, const char *where, jobject target, jobject key_event, gboolean handled, GtkWidget *gtk_focus)
++{
++	static jclass cls;
++	static jmethodID m;
++	static gboolean off;
++	if (off || !key_event)
++		return;
++	if (!m) {
++		const char *e = getenv("ATL_KEY_TRACE");
++		jclass c;
++		if ((e && strcmp(e, "0") == 0) || !(c = (*env)->FindClass(env, "android/atl/DpadFocus"))) {
++			(*env)->ExceptionClear(env);
++			off = TRUE;
++			return;
++		}
++		cls = _REF(c);
++		m = (*env)->GetStaticMethodID(env, cls, "traceKey", "(Ljava/lang/String;Ljava/lang/Object;Landroid/view/KeyEvent;ZLjava/lang/Object;)V");
++		if (!m) {
++			(*env)->ExceptionClear(env);
++			off = TRUE;
++			return;
++		}
++	}
++	jobject focus_view = NULL; /* the view of the GTK-focused widget (its WrapperWidget), else NULL */
++	for (GtkWidget *w = gtk_focus; w; w = gtk_widget_get_parent(w))
++		if (WRAPPER_IS_WIDGET(w)) {
++			focus_view = WRAPPER_WIDGET(w)->jobj;
++			break;
++		}
++	jstring jwhere = (*env)->NewStringUTF(env, where);
++	(*env)->CallStaticVoidMethod(env, cls, m, jwhere, target, key_event, handled, focus_view);
++	if ((*env)->ExceptionCheck(env))
++		(*env)->ExceptionClear(env);
++	(*env)->DeleteLocalRef(env, jwhere);
++}
++
+ /* arrows / OK that no view and no Activity consumed -> android.atl.DpadFocus (Android: ViewRootImpl focus navigation) */
+ static gboolean atl_dpad_unhandled(JNIEnv *env, jobject target, jobject key_event)
+ {
+@@ -535,9 +573,12 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 	/* a GTK widget with focus (a view that requested focus and has its own key handling): GTK's own arrow navigation
+ 	 * runs after this controller and must keep working (SmartTube's grid), so DpadFocus only acts without one */
+ 	GtkWidget *gf = atl_key_window ? gtk_root_get_focus(GTK_ROOT(atl_key_window)) : NULL;
+-	if (!ret && !(gf && gf != atl_key_window && gtk_widget_get_focusable(gf)))
++	const char *trace_where = ret ? "window" : "window+none";
++	if (!ret && !(gf && gf != atl_key_window && gtk_widget_get_focusable(gf))) {
+ 		ret = atl_dpad_unhandled(env, target, key_event);
+-	else if (!ret && dpad_later_enabled()) {
++		trace_where = "window+dpad";
++	} else if (!ret && dpad_later_enabled()) {
++		trace_where = "window+later";
+ 		struct dpad_later *l = g_new0(struct dpad_later, 1);
+ 		l->code = code;
+ 		l->window = g_object_ref(atl_key_window);
+@@ -546,6 +587,7 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 		l->key_event = (*env)->NewGlobalRef(env, key_event);
+ 		g_idle_add_full(G_PRIORITY_DEFAULT, dpad_later_cb, l, NULL);
+ 	}
++	atl_key_trace(env, trace_where, target, key_event, ret, gf);
+ 	(*env)->DeleteLocalRef(env, key_event);
+ 	return ret;
+ }
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 7f4daed..efe1935 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -539,6 +539,8 @@ static int map_meta_state(GdkModifierType state)
+ #define ACTION_DOWN 0
+ #define ACTION_UP   1
+ 
++void atl_key_trace(JNIEnv *env, const char *where, jobject target, jobject key_event, gboolean handled, GtkWidget *gtk_focus);
++
+ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, WrapperWidget *wrapper)
+ {
+ 	JNIEnv *env = get_jni_env();
+@@ -551,6 +553,8 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval,
+ 		(*env)->ExceptionClear(env);
+ 		ret = FALSE; /* not consumed: the key bubbles on (window -> Activity: BACK -> onBackPressed) */
+ 	}
++	atl_key_trace(env, "view", wrapper->jobj, key_event, ret, GTK_WIDGET(wrapper));
++	(*env)->DeleteLocalRef(env, key_event);
+ 	return ret;
+ }
+ 
+@@ -566,6 +570,8 @@ static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval,
+ 		(*env)->ExceptionClear(env);
+ 		ret = FALSE; /* not consumed: the key bubbles on (window -> Activity: BACK -> onBackPressed) */
+ 	}
++	atl_key_trace(env, "view", wrapper->jobj, key_event, ret, GTK_WIDGET(wrapper));
++	(*env)->DeleteLocalRef(env, key_event);
+ 	return ret;
+ }
+ 
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index 7aa61b3..78380c3 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -31,6 +31,43 @@ public final class DpadFocus {
+ 
+ 	private DpadFocus() {}
+ 
++	/* a bounded trace of the key path, so app runs show where each key went (KeyTrace lines; at most
++	 * ATL_KEY_TRACE lines per process, default 400; ATL_KEY_TRACE=0: off) */
++	private static int traceLeft = traceBudget();
++	private static int traceBudget() {
++		String s = System.getenv("ATL_KEY_TRACE");
++		if (s == null)
++			return 400;
++		try {
++			return Integer.parseInt(s.trim());
++		} catch (NumberFormatException e) {
++			return 400;
++		}
++	}
++
++	static void trace(String s) {
++		if (traceLeft <= 0)
++			return;
++		if (--traceLeft == 0)
++			s += " (KeyTrace budget used up)";
++		Log.i("KeyTrace", s);
++	}
++
++	private static String name(Object o) {
++		return o == null ? "null" : o.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(o));
++	}
++
++	/* native: activity_key ("window ...") and the GTK key controllers of views with their own key handling ("view") */
++	public static void traceKey(String where, Object target, KeyEvent e, boolean handled, Object gtkFocus) {
++		if (traceLeft <= 0 || e == null)
++			return;
++		try {
++			trace(where + " " + e.getKeyCode() + "/" + e.getAction() + " " + name(target) + " -> " + handled
++			      + " gtk=" + name(gtkFocus) + " dpad=" + name(current));
++		} catch (RuntimeException ex) {
++		}
++	}
++
+ 	/* View.requestFocus(): the app's choice for the first focus */
+ 	public static void requested(View v) {
+ 		if (!ENABLED)
+@@ -71,6 +108,8 @@ public final class DpadFocus {
+ 				handler.post(innerTick); /* Compose moved its own focus: the frame follows */
+ 			if (DEBUG)
+ 				Log.i(TAG, "key " + e.getKeyCode() + "/" + e.getAction() + " -> " + v.getClass().getName() + ": " + h);
++			if (traceLeft > 0)
++				trace("focused " + e.getKeyCode() + "/" + e.getAction() + " " + name(v) + " -> " + h);
+ 			if (h)
+ 				return true;
+ 			/* then parents with their own key handling (players, leanback rows), deepest first: ATL's ViewGroup does not
+@@ -104,7 +143,10 @@ public final class DpadFocus {
+ 		if (!ENABLED)
+ 			return false;
+ 		try {
+-			return unhandled0(target, e);
++			boolean r = unhandled0(target, e);
++			if (traceLeft > 0)
++				trace("dpad " + e.getKeyCode() + "/" + e.getAction() + " " + name(target) + " -> " + r + " focus=" + name(current));
++			return r;
+ 		} catch (RuntimeException ex) {
+ 			Log.w(TAG, "unhandled key " + e.getKeyCode() + ": " + ex);
+ 			return false;
+@@ -319,6 +361,8 @@ public final class DpadFocus {
+ 		}
+ 		if (DEBUG)
+ 			Log.i(TAG, "enter " + v + " -> " + innerRect(v));
++		if (traceLeft > 0)
++			trace("enter " + name(v) + " inner=" + innerRect(v));
+ 		handler.post(innerTick);
+ 	}
+ 
+@@ -377,6 +421,8 @@ public final class DpadFocus {
+ 		current = v;
+ 		if (DEBUG)
+ 			Log.i(TAG, "focus " + old + " -> " + v + (v != null ? " custom=" + v.atlCustomKeys() + " gtk=" + v.atlGtkFocused() + " " + rect(v) : ""));
++		if (traceLeft > 0)
++			trace("focus " + name(old) + " -> " + name(v) + (v != null ? " " + rect(v) + " gtk=" + v.atlGtkFocused() : ""));
+ 		if (old != null)
+ 			old.atlSetDpadFocused(false, d);
+ 		if (v != null) {
+@@ -428,6 +474,8 @@ public final class DpadFocus {
+ 
+ 	private static void click(View v) {
+ 		AdapterView a = v.atlTakesFocus() ? null : listOf(v);
++		if (traceLeft > 0)
++			trace("click " + name(v) + (a != null ? " item of " + name(a) : ""));
+ 		if (a != null) {
+ 			int pos = a.getPositionForView(v);
+ 			if (DEBUG)
+-- 
+2.50.1
+

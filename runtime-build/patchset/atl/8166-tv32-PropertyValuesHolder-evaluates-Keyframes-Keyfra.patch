@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 05:42:33 +0000
+Subject: [PATCH 06/11] PropertyValuesHolder evaluates Keyframes; Keyframe ofInt/ofObject/interpolator
+
+---
+ src/api-impl/android/animation/Keyframe.java  | 54 ++++++++++++++++++-
+ .../animation/PropertyValuesHolder.java       | 43 ++++++++++++++-
+ 2 files changed, 94 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl/android/animation/Keyframe.java b/src/api-impl/android/animation/Keyframe.java
+index 60d8231..60ba885 100644
+--- a/src/api-impl/android/animation/Keyframe.java
++++ b/src/api-impl/android/animation/Keyframe.java
+@@ -1,12 +1,15 @@
+ package android.animation;
+ 
+-public class Keyframe {
++public class Keyframe implements Cloneable {
+ 	private float fraction;
+ 	private Object value;
++	private Class type = Object.class;
++	private TimeInterpolator interpolator;
+ 
+ 	public static Keyframe ofFloat(float fraction) {
+ 		Keyframe kf = new Keyframe();
+ 		kf.setFraction(fraction);
++		kf.type = float.class;
+ 		return kf;
+ 	}
+ 
+@@ -16,6 +19,33 @@ public class Keyframe {
+ 		return kf;
+ 	}
+ 
++	public static Keyframe ofInt(float fraction) {
++		Keyframe kf = new Keyframe();
++		kf.setFraction(fraction);
++		kf.type = int.class;
++		return kf;
++	}
++
++	public static Keyframe ofInt(float fraction, int value) {
++		Keyframe kf = ofInt(fraction);
++		kf.setValue(value);
++		return kf;
++	}
++
++	public static Keyframe ofObject(float fraction) {
++		Keyframe kf = new Keyframe();
++		kf.setFraction(fraction);
++		return kf;
++	}
++
++	public static Keyframe ofObject(float fraction, Object value) {
++		Keyframe kf = ofObject(fraction);
++		kf.setValue(value);
++		if (value != null)
++			kf.type = value.getClass();
++		return kf;
++	}
++
+ 	public float getFraction() {
+ 		return fraction;
+ 	}
+@@ -35,4 +65,26 @@ public class Keyframe {
+ 	public void setValue(Object value) {
+ 		this.value = value;
+ 	}
++
++	public Class getType() {
++		return type;
++	}
++
++	public TimeInterpolator getInterpolator() {
++		return interpolator;
++	}
++
++	public void setInterpolator(TimeInterpolator interpolator) {
++		this.interpolator = interpolator;
++	}
++
++	@Override
++	public Keyframe clone() {
++		Keyframe kf = new Keyframe();
++		kf.fraction = fraction;
++		kf.value = value;
++		kf.type = type;
++		kf.interpolator = interpolator;
++		return kf;
++	}
+ }
+diff --git a/src/api-impl/android/animation/PropertyValuesHolder.java b/src/api-impl/android/animation/PropertyValuesHolder.java
+index b29feee..b1fe692 100644
+--- a/src/api-impl/android/animation/PropertyValuesHolder.java
++++ b/src/api-impl/android/animation/PropertyValuesHolder.java
+@@ -46,7 +46,7 @@ public class PropertyValuesHolder {
+ 		PropertyValuesHolder propertyValuesHolder = new PropertyValuesHolder();
+ 		propertyValuesHolder.values_keyframe = values;
+ 		propertyValuesHolder.property_name = propertyName;
+-		propertyValuesHolder.value = values[0];
++		propertyValuesHolder.value = values[0].getValue();
+ 		return propertyValuesHolder;
+ 	}
+ 
+@@ -83,7 +83,7 @@ public class PropertyValuesHolder {
+ 		propertyValuesHolder.values_keyframe = values;
+ 		propertyValuesHolder.property_name = property.getName();
+ 		propertyValuesHolder.property = property;
+-		propertyValuesHolder.value = values[0];
++		propertyValuesHolder.value = values[0].getValue();
+ 		return propertyValuesHolder;
+ 	}
+ 
+@@ -146,11 +146,47 @@ public class PropertyValuesHolder {
+ 			int i = (int)(fraction * (values_int.length - 1));
+ 			float f = fraction * (values_int.length - 1) - i;
+ 			value = (int)(values_int[i] * (1 - f) + ((f != 0.f) ? values_int[i + 1] * f : 0.f) + 0.5f);
++		} else if (values_keyframe != null && values_keyframe.length > 0) {
++			value = keyframeValue(fraction);
+ 		} else {
+ 			Log.e("PropertyValuesHolder", "No values set");
+ 		}
+ 	}
+ 
++	/* ofKeyframe(): interpolate between the two keyframes around fraction (KeyframeSet.getValue on Android).
++	 * Before, value stayed the Keyframe object itself and Property.set() threw "Keyframe cannot be cast to
++	 * java.lang.Float" (209 Wiseplay, SpinKitView). */
++	private Object keyframeValue(float fraction) {
++		Keyframe[] kfs = values_keyframe;
++		int n = kfs.length;
++		if (n == 1)
++			return kfs[0].getValue();
++		if (fraction <= kfs[0].getFraction())
++			return kfs[0].getValue();
++		for (int i = 1; i < n; i++) {
++			Keyframe next = kfs[i];
++			if (fraction < next.getFraction() || i == n - 1) {
++				Keyframe prev = kfs[i - 1];
++				float span = next.getFraction() - prev.getFraction();
++				float f = span > 0f ? (fraction - prev.getFraction()) / span : 1f;
++				if (f > 1f)
++					f = 1f;
++				TimeInterpolator interp = next.getInterpolator();
++				if (interp != null)
++					f = interp.getInterpolation(f);
++				Object a = prev.getValue(), b = next.getValue();
++				if (evaluator != null)
++					return evaluator.evaluate(f, a, b);
++				if (a instanceof Float && b instanceof Float)
++					return (Float)a + f * ((Float)b - (Float)a);
++				if (a instanceof Integer && b instanceof Integer)
++					return (int)((Integer)a + f * ((Integer)b - (Integer)a) + 0.5f);
++				return f < 1f ? a : b;
++			}
++		}
++		return kfs[n - 1].getValue();
++	}
++
+ 	public PropertyValuesHolder clone() {
+ 		PropertyValuesHolder propertyValuesHolder = new PropertyValuesHolder();
+ 		propertyValuesHolder.property = property;
+@@ -182,6 +218,9 @@ public class PropertyValuesHolder {
+ 				clazz = float.class;
+ 			} else if (values_int != null) {
+ 				clazz = int.class;
++			} else if (values_object == null && values_keyframe != null) {
++				Object v = values_keyframe[values_keyframe.length - 1].getValue();
++				clazz = v instanceof Float ? float.class : v instanceof Integer ? int.class : v.getClass();
+ 			} else {
+ 				clazz = values_object[0].getClass();
+ 			}
+-- 
+2.50.1
+

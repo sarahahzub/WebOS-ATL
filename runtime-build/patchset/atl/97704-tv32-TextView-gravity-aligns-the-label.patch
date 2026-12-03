@@ -1,0 +1,108 @@
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index 417a44f1..0dfa9fbd 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -138,3 +138,21 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setCompoundDrawables
+ 		gtk_widget_insert_before(picture, box, NULL);
+ 	}
+ }
++
++/* TextView gravity -> label alignment (xalign < 0: leave the horizontal alignment alone) */
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setGravityAlign(JNIEnv *env, jobject this, jfloat xalign, jfloat yalign, jint justify)
++{
++	GtkWidget *box = GTK_WIDGET(_PTR(_GET_LONG_FIELD(this, "widget")));
++	if (!GTK_IS_BOX(box)) /* subclasses with their own widget (Button, EditText, ...) */
++		return;
++	GtkWidget *label = gtk_widget_get_last_child(box);
++	if (label && !GTK_IS_LABEL(label))
++		label = gtk_widget_get_prev_sibling(label);
++	if (!label || !GTK_IS_LABEL(label))
++		return;
++	if (xalign >= 0.f) {
++		gtk_label_set_xalign(GTK_LABEL(label), xalign);
++		gtk_label_set_justify(GTK_LABEL(label), (GtkJustification)justify);
++	}
++	gtk_label_set_yalign(GTK_LABEL(label), yalign);
++}
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 745bb8bb..d1a7b22e 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -37,7 +37,10 @@ public class TextView extends View {
+ 	private boolean include_padding = false;
+ 	private int break_strategy = 0 /*BREAK_STRATEGY_SIMPLE*/;
+ 	private int hyphenation_frequency = 0 /*HYPHENATION_FREQUENCY_NONE*/;
+-	private int gravity = Gravity.CENTER;
++	/* AOSP default TOP|START; android:gravity / setGravity now align the label */
++	private int gravity = Gravity.TOP | Gravity.START;
++	private int atlTextAlignment; /* no initializer: View's constructor sets it via setTextAlignment */
++	private boolean atlCtorDone;
+ 
+ 	public TextView(Context context, AttributeSet attrs) {
+ 		this(context, attrs, 0);
+@@ -93,6 +96,8 @@ public class TextView extends View {
+ 				maxLines = a.getInt(com.android.internal.R.styleable.TextView_lines, Integer.MAX_VALUE);
+ 			if (a.getBoolean(com.android.internal.R.styleable.TextView_singleLine, false))
+ 				maxLines = 1;
++			if (a.hasValue(com.android.internal.R.styleable.TextView_gravity))
++				gravity = a.getInt(com.android.internal.R.styleable.TextView_gravity, gravity);
+ 			/* TextView size limits, applied in onMeasure like AOSP */
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_width))
+ 				atlMinWidth = atlMaxWidth = a.getDimensionPixelSize(com.android.internal.R.styleable.TextView_width, 0);
+@@ -117,8 +122,56 @@ public class TextView extends View {
+ 
+ 		a.recycle();
+ 		haveCustomMeasure = false;
++		atlCtorDone = true;
++		atlApplyGravity();
+ 	}
+ 
++	/* android:gravity was stored nowhere and the GtkLabel was always top-left (xalign 0,
++	 * justify left), so centred/end-aligned text (empty states, titles, badges) drew at the left edge. Map the
++	 * gravity to the label's xalign/justify (horizontal; a textAlignment other than GRAVITY wins, as in AOSP; the
++	 * ATL-text-align CSS classes have no effect on a GTK4 label) and yalign (vertical). */
++	public void setGravity(int gravity) {
++		if ((gravity & Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK) == 0)
++			gravity |= Gravity.START;
++		if ((gravity & Gravity.VERTICAL_GRAVITY_MASK) == 0)
++			gravity |= Gravity.TOP;
++		this.gravity = gravity;
++		atlApplyGravity();
++	}
++
++	@Override
++	public void setTextAlignment(int textAlignment) {
++		super.setTextAlignment(textAlignment);
++		atlTextAlignment = textAlignment;
++		atlApplyGravity();
++	}
++
++	private void atlApplyGravity() {
++		if (!atlCtorDone || widget == 0)
++			return;
++		float x = -1f;
++		int justify = 0; /* GTK_JUSTIFY_LEFT */
++		if (atlTextAlignment == TEXT_ALIGNMENT_INHERIT || atlTextAlignment == TEXT_ALIGNMENT_GRAVITY) {
++			int h = Gravity.getAbsoluteGravity(gravity, getLayoutDirection()) & Gravity.HORIZONTAL_GRAVITY_MASK;
++			if (h == Gravity.CENTER_HORIZONTAL) { x = 0.5f; justify = 2; /* GTK_JUSTIFY_CENTER */ }
++			else if (h == Gravity.RIGHT) { x = 1f; justify = 1; /* GTK_JUSTIFY_RIGHT */ }
++			else x = 0f;
++		} else if (atlTextAlignment == TEXT_ALIGNMENT_CENTER) {
++			x = 0.5f; justify = 2;
++		} else {
++			/* TEXT_START/VIEW_START (LTR) -> left, TEXT_END/VIEW_END -> right */
++			boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
++			boolean end = atlTextAlignment == TEXT_ALIGNMENT_TEXT_END || atlTextAlignment == TEXT_ALIGNMENT_VIEW_END;
++			boolean right = end != rtl;
++			x = right ? 1f : 0f; justify = right ? 1 : 0;
++		}
++		int v = gravity & Gravity.VERTICAL_GRAVITY_MASK;
++		float y = v == Gravity.CENTER_VERTICAL ? 0.5f : v == Gravity.BOTTOM ? 1f : 0f;
++		native_setGravityAlign(x, y, justify);
++	}
++
++	private native void native_setGravityAlign(float xalign, float yalign, int justify);
++
+ 	@Override
+ 	protected native long native_constructor(Context context, AttributeSet attrs);
+ 

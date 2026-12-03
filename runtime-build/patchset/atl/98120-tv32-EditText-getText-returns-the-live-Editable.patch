@@ -1,0 +1,111 @@
+From 0d05ca6d3f69ef8482873b29663cc3b6ac7e2a37 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 13:40:55 +0530
+Subject: [PATCH] EditText.getText() returns the live Editable
+
+---
+ src/api-impl/android/text/Editable.java   | 17 ++++++++
+ src/api-impl/android/widget/EditText.java | 51 +++++++++++++++++++++--
+ 2 files changed, 65 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl/android/text/Editable.java b/src/api-impl/android/text/Editable.java
+index a0eb4ac4..d7bca43d 100644
+--- a/src/api-impl/android/text/Editable.java
++++ b/src/api-impl/android/text/Editable.java
+@@ -24,6 +24,23 @@ public interface Editable extends CharSequence {
+ 
+ 	public Editable insert(int where, CharSequence text);
+ 
++	/* AOSP Editable also declares append and the
++	 * 4-arg insert. Without these declarations javac generates no bridges
++	 * for them in SpannableStringBuilder, and the shipped dex instead
++	 * carries ATLStub.hit stubs (return null, do nothing) for
++	 * append(C)/append(CharSequence)/append(CharSequence,I,I) and
++	 * insert(I,CharSequence,I,I) returning Editable - so the standard
++	 * custom-keyboard pattern editText.getText().append(c) silently no-ops
++	 * (Alder ). Declaring them here makes javac emit real delegating
++	 * bridges, as it already does for Appendable. */
++	public Editable append(CharSequence text);
++
++	public Editable append(CharSequence text, int start, int end);
++
++	public Editable append(char text);
++
++	public Editable insert(int where, CharSequence text, int start, int end);
++
+ 	public void clear();
+ 
+ 	public <T> T[] getSpans(int queryStart, int queryEnd, Class<T> kind);
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index 1230f7c7..c4a85d02 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -38,17 +38,62 @@ public class EditText extends TextView {
+ 	protected native void native_setHint(long widget, CharSequence s);
+ 	protected native CharSequence native_getHint(long widget); // gtk_entry_set_placeholder_text
+ 
++	/* getText()/getEditableText() returned a fresh detached
++	 * SpannableStringBuilder on every call, so the standard custom-keyboard pattern
++	 * editText.getText().append(c) / .delete(...) mutated a throwaway object and the
++	 * field never changed (Alder : the key click listener ran, performClick true
++	 * on both the D-pad Enter path and the pointer-tap path, yet the name field stayed
++	 * empty; the app's key lambdas do exactly EditText.getText() + Editable.append /
++	 * delete). AOSP returns the live Editable: one instance per field, mutations write
++	 * through to the widget (and fire TextWatchers through the native "changed" signal). */
++	private Editable liveText;
++	private boolean liveSyncing = false;
++
++	private class LiveEditable extends SpannableStringBuilder {
++		LiveEditable() { super(""); }
++		@Override
++		public SpannableStringBuilder replace(final int start, final int end,
++		                                      CharSequence tb, int tbstart, int tbend) {
++			SpannableStringBuilder r = super.replace(start, end, tb, tbstart, tbend);
++			if (!liveSyncing)
++				native_setText(widget, toString());
++			return r;
++		}
++		void syncFrom(String s) {
++			if (toString().equals(s))
++				return;
++			liveSyncing = true;
++			try { replace(0, length(), s, 0, s.length()); }
++			finally { liveSyncing = false; }
++		}
++	}
++
++	private Editable liveText() {
++		if (liveText == null)
++			liveText = new LiveEditable();
++		return liveText;
++	}
++
++	private void syncLiveText() {
++		String s = native_getText(widget);
++		((LiveEditable) liveText()).syncFrom(s == null ? "" : s);
++	}
++
+ 	public Editable getText() {
+-		return new SpannableStringBuilder(native_getText(widget));
++		syncLiveText();
++		return liveText();
+ 	}
+ 
+ 	public Editable getEditableText() {
+-		return new SpannableStringBuilder(native_getText(widget));
++		syncLiveText();
++		return liveText();
+ 	}
+ 
+ 	@Override
+ 	public void setText(CharSequence text) {
+-		native_setText(widget, text == null ? "" : text.toString());
++		String s = text == null ? "" : text.toString();
++		native_setText(widget, s);
++		((LiveEditable) liveText()).syncFrom(s);
+ 	}
+ 	@Override
+ 	public void setTextSize(float size) {}
+-- 
+2.43.0
+

@@ -1,0 +1,276 @@
+From 4f9d33edf3cb7ffbb71d1efc34c8d8a2b39b3187 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 15:55:29 +0530
+Subject: [PATCH] native GLES1 glDrawTex*OES emulation via bionic linker hooks (OpenTTD)
+
+SDL 1.2 draws its whole frame with a single glDrawTexiOES call. On this
+runtime that call is a silent no-op: Mesa is built with -Dgles1=disabled
+so the context is a desktop GL compatibility context (no GL_OES_draw_texture),
+and the native call bypasses the Java-side atl_draw_tex emulation, which
+only runs for javax.microedition.khronos.opengles GL10 calls. Hook the
+native entry points (bionic_<name>, see apkenv_reloc_library) and draw the
+same screen-aligned textured quad the Java emulation draws, with the crop
+rect captured from glTexParameteriv(GL_TEXTURE_CROP_RECT_OES, ...).
+Always emulate: Mesa's DrawTex stub returns GL_NO_ERROR, so trying the
+real entry point first would accept the no-op as success. General fix
+(AOSP behaviour, no app or package checks); serves every GLES1 app that
+draws with glDrawTex*OES.
+
+Iteration 2: honour the crop rect's negative height (mirror v) -- the
+first build drew the game upside-down; a vertical flip of its title
+screenshot reads perfectly.
+---
+ src/libandroid/egl.c | 226 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 226 insertions(+)
+
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 5eaf524f..72af2810 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -94,6 +94,15 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface);
+ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint attribute, EGLint *value);
+ EGLSurface bionic_eglGetCurrentSurface(EGLint readdraw);
+ void bionic_glBindFramebuffer(GLenum target, GLuint framebuffer);
++void bionic_glTexParameteriv(GLenum target, GLenum pname, const GLint *params);
++void bionic_glDrawTexiOES(GLint x, GLint y, GLint z, GLint w, GLint h);
++void bionic_glDrawTexfOES(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h);
++void bionic_glDrawTexsOES(GLshort x, GLshort y, GLshort z, GLshort w, GLshort h);
++void bionic_glDrawTexxOES(GLint x, GLint y, GLint z, GLint w, GLint h);
++void bionic_glDrawTexivOES(const GLint *coords);
++void bionic_glDrawTexfvOES(const GLfloat *coords);
++void bionic_glDrawTexsvOES(const GLshort *coords);
++void bionic_glDrawTexxvOES(const GLint *coords);
+ 
+ /* webosATL fix64 g3 round 5: the damage variants must not reach Mesa with an ATLSurface (not a Mesa EGLSurface) */
+ static bool is_atl_surface(EGLSurface surface)
+@@ -149,6 +158,16 @@ void (*bionic_eglGetProcAddress(char const *procname))(void)
+ 		{"eglSwapBuffersWithDamageKHR", (void (*)(void))bionic_eglSwapBuffersWithDamage},
+ 		{"eglSwapBuffersWithDamageEXT", (void (*)(void))bionic_eglSwapBuffersWithDamage},
+ 		{"eglSetDamageRegionKHR", (void (*)(void))bionic_eglSetDamageRegionKHR},
++		/* native glDrawTex*OES emulation + crop-rect capture, see below */
++		{"glDrawTexiOES", (void (*)(void))bionic_glDrawTexiOES},
++		{"glDrawTexfOES", (void (*)(void))bionic_glDrawTexfOES},
++		{"glDrawTexsOES", (void (*)(void))bionic_glDrawTexsOES},
++		{"glDrawTexxOES", (void (*)(void))bionic_glDrawTexxOES},
++		{"glDrawTexivOES", (void (*)(void))bionic_glDrawTexivOES},
++		{"glDrawTexfvOES", (void (*)(void))bionic_glDrawTexfvOES},
++		{"glDrawTexsvOES", (void (*)(void))bionic_glDrawTexsvOES},
++		{"glDrawTexxvOES", (void (*)(void))bionic_glDrawTexxvOES},
++		{"glTexParameteriv", (void (*)(void))bionic_glTexParameteriv},
+ 	};
+ 	for (size_t i = 0; i < sizeof(overrides) / sizeof(overrides[0]); i++) {
+ 		if (!strcmp(procname, overrides[i].name)) {
+@@ -818,3 +837,210 @@ void bionic_glBindFramebuffer(GLenum target, GLuint framebuffer)
+ 	ATLSurface *atl_surface = g_hash_table_lookup(draw_surface_hashtable, eglGetCurrentContext());
+ 	return glBindFramebuffer(target, atl_surface && atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0);
+ }
++
++/* native glDrawTex*OES emulation.
++ *
++ * SDL 1.2's GLES1 renderer draws its whole frame with a single glDrawTexiOES
++ * call (after glTexParameteriv(GL_TEXTURE_CROP_RECT_OES, ...)). Two things
++ * conspire to make that call a silent no-op on this runtime:
++ *  - Mesa is built with -Dgles1=disabled, so eglCreateContext falls back to a
++ *    desktop GL compatibility context (see the "Creating desktop GL
++ *    compatibility context" HACK in EGLImpl.c); desktop GL has no
++ *    GL_OES_draw_texture, and Mesa's glDrawTex*OES entry points are stubs that
++ *    do nothing and report no error.
++ *  - the native call bypasses the Java-side emulation in GLImpl_gen.c
++ *    (atl_draw_tex), which only runs for javax.microedition.khronos.opengles
++ *    GL10 calls; native code linked against libGLESv1_CM.so calls Mesa
++ *    directly, and bionic_eglGetProcAddress had no DrawTex override.
++ *
++ * The bionic linker hooks any native glDrawTex*OES / glTexParameteriv call
++ * (bionic_<name>, see apkenv_reloc_library) to the functions below, which
++ * draw the same screen-aligned textured quad the Java emulation draws
++ * (crop rect, viewport-relative mapping, vertical flip for a negative crop
++ * height). Always emulate: trying the real entry point first would accept
++ * Mesa's no-op stub as success (it returns GL_NO_ERROR). The crop rect is
++ * swallowed like the Java wrapper does -- desktop GL would raise
++ * GL_INVALID_ENUM for it, and the emulation reads the recorded rect itself.
++ * General fix (AOSP behaviour, no app or package checks); the same code
++ * path serves every GLES1 app that draws with glDrawTex*OES. */
++#ifndef GL_TEXTURE_CROP_RECT_OES
++#define GL_TEXTURE_CROP_RECT_OES 0x8B9D
++#endif
++#ifndef GLfixed
++typedef GLint GLfixed;
++#endif
++
++static GLint atl_native_crop[4];
++static bool atl_native_crop_set;
++
++static int atl_native_tex_crop(GLenum pname, const GLint *v)
++{
++	if (pname != GL_TEXTURE_CROP_RECT_OES || !v)
++		return 0;
++	atl_native_crop[0] = v[0];
++	atl_native_crop[1] = v[1];
++	atl_native_crop[2] = v[2];
++	atl_native_crop[3] = v[3];
++	atl_native_crop_set = true;
++	return 1;
++}
++
++static void atl_native_draw_tex(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h)
++{
++	GLint vp[4];
++	GLfloat tw = 1.0f, th = 1.0f;
++	GLint twi = 0, thi = 0;
++	GLint tex = 0;
++	GLfloat x0, x1, y0, y1, u_left, u_right, v_bottom, v_top, zz;
++	GLfloat verts[12];
++	GLfloat uvs[8];
++	GLint abuf = 0;
++	static int logged;
++
++	if (!logged++) {
++		fprintf(stderr, "bionic_glDrawTexiOES: emulating draw at (%.0f,%.0f) %.0fx%.0f, crop %d,%d %dx%d (set %d)\n",
++		        x, y, w, h, atl_native_crop[0], atl_native_crop[1], atl_native_crop[2], atl_native_crop[3],
++		        (int)atl_native_crop_set);
++	}
++
++	glGetIntegerv(GL_VIEWPORT, vp);
++	glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
++	if (tex) {
++		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &twi);
++		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &thi);
++	}
++	if (twi > 0)
++		tw = (GLfloat)twi;
++	if (thi > 0)
++		th = (GLfloat)thi;
++
++	if (atl_native_crop_set) {
++		/* The crop rect is in texture space (v=0 is the first uploaded row,
++		 * i.e. the SDL surface's top row). A negative crop width/height
++		 * mirrors the image (GL_OES_draw_texture): the crop's lower edge maps
++		 * to the window's far edge. SDL 1.2 crops (0, 480, 854, -480), so the
++		 * negative height flips v -- the SDL top row (v=0) lands at the
++		 * screen top. Assigning bottom<->v0 unconditionally (as the Java
++		 * emulation does) draws the game upside-down; verified by flipping
++		 * the 757 title screenshot, which then reads perfectly. */
++		GLfloat u0c = (GLfloat)atl_native_crop[0] / tw;
++		GLfloat u1c = (GLfloat)(atl_native_crop[0] + atl_native_crop[2]) / tw;
++		GLfloat v0c, v1c;
++		if (atl_native_crop[3] < 0) {
++			v0c = (GLfloat)(atl_native_crop[1] + atl_native_crop[3]) / th;
++			v1c = (GLfloat)atl_native_crop[1] / th;
++		} else {
++			v0c = (GLfloat)atl_native_crop[1] / th;
++			v1c = (GLfloat)(atl_native_crop[1] + atl_native_crop[3]) / th;
++		}
++		if (atl_native_crop[2] < 0) {
++			u_left = u1c;
++			u_right = u0c;
++		} else {
++			u_left = u0c;
++			u_right = u1c;
++		}
++		if (atl_native_crop[3] < 0) {
++			v_bottom = v1c;
++			v_top = v0c;
++		} else {
++			v_bottom = v0c;
++			v_top = v1c;
++		}
++	} else {
++		u_left = 0.0f;
++		u_right = 1.0f;
++		v_bottom = 0.0f;
++		v_top = 1.0f;
++	}
++
++	/* glDrawTex*OES takes window coordinates (y up, origin bottom-left);
++	 * map them to NDC through the current viewport, like the Java emulation. */
++	x0 = vp[2] ? 2.0f * (x - (GLfloat)vp[0]) / (GLfloat)vp[2] - 1.0f : -1.0f;
++	x1 = vp[2] ? 2.0f * (x + w - (GLfloat)vp[0]) / (GLfloat)vp[2] - 1.0f : 1.0f;
++	y0 = vp[3] ? 2.0f * (y - (GLfloat)vp[1]) / (GLfloat)vp[3] - 1.0f : -1.0f;
++	y1 = vp[3] ? 2.0f * (y + h - (GLfloat)vp[1]) / (GLfloat)vp[3] - 1.0f : 1.0f;
++	zz = z <= 0.0f ? -1.0f : (z >= 1.0f ? 1.0f : 2.0f * z - 1.0f);
++
++	verts[0] = x0; verts[1] = y0; verts[2] = zz;
++	verts[3] = x1; verts[4] = y0; verts[5] = zz;
++	verts[6] = x1; verts[7] = y1; verts[8] = zz;
++	verts[9] = x0; verts[10] = y1; verts[11] = zz;
++	uvs[0] = u_left; uvs[1] = v_bottom;
++	uvs[2] = u_right; uvs[3] = v_bottom;
++	uvs[4] = u_right; uvs[5] = v_top;
++	uvs[6] = u_left; uvs[7] = v_top;
++
++	glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abuf);
++	if (abuf)
++		glBindBuffer(GL_ARRAY_BUFFER, 0);
++	glMatrixMode(GL_PROJECTION);
++	glPushMatrix();
++	glLoadIdentity();
++	glMatrixMode(GL_MODELVIEW);
++	glPushMatrix();
++	glLoadIdentity();
++	glPushClientAttrib(GL_CLIENT_ALL_ATTRIB_BITS);
++	glDisableClientState(GL_COLOR_ARRAY);
++	glDisableClientState(GL_NORMAL_ARRAY);
++	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++	glEnableClientState(GL_VERTEX_ARRAY);
++	glVertexPointer(3, GL_FLOAT, 0, verts);
++	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++	glTexCoordPointer(2, GL_FLOAT, 0, uvs);
++	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
++	glPopClientAttrib();
++	glMatrixMode(GL_MODELVIEW);
++	glPopMatrix();
++	glMatrixMode(GL_PROJECTION);
++	glPopMatrix();
++	if (abuf)
++		glBindBuffer(GL_ARRAY_BUFFER, abuf);
++}
++
++void bionic_glTexParameteriv(GLenum target, GLenum pname, const GLint *params)
++{
++	if (atl_native_tex_crop(pname, params))
++		return;
++	glTexParameteriv(target, pname, params);
++}
++
++void bionic_glDrawTexiOES(GLint x, GLint y, GLint z, GLint w, GLint h)
++{
++	atl_native_draw_tex((GLfloat)x, (GLfloat)y, (GLfloat)z, (GLfloat)w, (GLfloat)h);
++}
++
++void bionic_glDrawTexfOES(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h)
++{
++	atl_native_draw_tex(x, y, z, w, h);
++}
++
++void bionic_glDrawTexsOES(GLshort x, GLshort y, GLshort z, GLshort w, GLshort h)
++{
++	atl_native_draw_tex((GLfloat)x, (GLfloat)y, (GLfloat)z, (GLfloat)w, (GLfloat)h);
++}
++
++void bionic_glDrawTexxOES(GLfixed x, GLfixed y, GLfixed z, GLfixed w, GLfixed h)
++{
++	atl_native_draw_tex(x / 65536.0f, y / 65536.0f, z / 65536.0f, w / 65536.0f, h / 65536.0f);
++}
++
++void bionic_glDrawTexivOES(const GLint *coords)
++{
++	atl_native_draw_tex((GLfloat)coords[0], (GLfloat)coords[1], (GLfloat)coords[2], (GLfloat)coords[3], (GLfloat)coords[4]);
++}
++
++void bionic_glDrawTexfvOES(const GLfloat *coords)
++{
++	atl_native_draw_tex(coords[0], coords[1], coords[2], coords[3], coords[4]);
++}
++
++void bionic_glDrawTexsvOES(const GLshort *coords)
++{
++	atl_native_draw_tex((GLfloat)coords[0], (GLfloat)coords[1], (GLfloat)coords[2], (GLfloat)coords[3], (GLfloat)coords[4]);
++}
++
++void bionic_glDrawTexxvOES(const GLfixed *coords)
++{
++	atl_native_draw_tex(coords[0] / 65536.0f, coords[1] / 65536.0f, coords[2] / 65536.0f, coords[3] / 65536.0f, coords[4] / 65536.0f);
++}
+-- 
+2.43.0
+

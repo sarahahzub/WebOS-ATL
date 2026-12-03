@@ -1,0 +1,230 @@
+From 45a51ee98ff1f1d8221a8be2d69ffc68048269a9 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 09:01:43 +0000
+Subject: [PATCH 208/213] stat family and sigset functions convert to bionic's 32-bit layouts
+
+The 32-bit runtime is built with Debian trixie's defaults (_FILE_OFFSET_BITS=64, _TIME_BITS=64).
+
+1. bionic_fstat/lstat/fstatat passed the app's bionic struct stat (104 bytes, 32-bit times) to glibc, which
+   writes struct __stat64_t64 (112 bytes). st_ctim.tv_nsec (offset 104) landed on the caller's saved r4 and
+   st_size was read from glibc's st_blksize/st_blocks. Skia's SkData::MakeFromFILE (fonts) returned to
+   SkStream::MakeFromFile with r4 = a nanosecond value, which stored through it: SIGSEGV on flutter-worker,
+   fault addr = r4 < 1e9 (109 Tentkotta 0x25cf8314, 228 DW 0x34747f65, 297 Feeel 0x2f3ef202, 479 Miru
+   0x0fc04632, 540 PiliPala 0x36d48776, 574 NK Live TV 0x091070b7; COMPARISON xg13 HTV, xg30 LTV Launcher
+   0x2e57de0d). bionic_stat also never filled st_size/st_ino. All four now convert, only on success.
+2. bionic's 32-bit sigset_t is one word; glibc's sigemptyset/sigfillset/sigdelset and the old mask of
+   sigprocmask/pthread_sigmask write 64 bits. Dart's ThreadSignalBlocker in Crypto::GetRandomBytes (sigset at
+   sp+4, saved r4 at sp+8) came back with r4 = 0 and Dart::DartInit crashed in Random::Initialize(nullptr):
+   main-thread SIGSEGV at addr 0 right after libapp.so loads (359 BeActiveTV, 468 Nihonoari, 517 Clipious,
+   612 Polaris). Added 32-bit bionic_sigemptyset/sigfillset/sigdelset/sigprocmask/pthread_sigmask; for
+   SIG_SETMASK the signals above 32, which a bionic set cannot name, keep their current state.
+
+Found from the crash registers and the unstripped engine symbols (flutter_infra_release symbols.zip).
+Checked: gcc -fsyntax-only of libc/libc.c (both __LP64__ branches). Untested on apps.
+---
+ libc/libc.c | 163 +++++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 143 insertions(+), 20 deletions(-)
+
+diff --git a/libc/libc.c b/libc/libc.c
+index c5c203e..829be7e 100644
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -152,30 +152,62 @@ struct bionic_stat {
+ 	unsigned long long st_ino;
+ };
+ 
++/* bionic's 32-bit struct stat is the kernel's stat64 (104 bytes, 32-bit times). The 32-bit runtime is built with
++ * Debian trixie's defaults (_FILE_OFFSET_BITS=64, _TIME_BITS=64), so glibc's struct stat here is __stat64_t64
++ * (112 bytes, 64-bit times). Passing the app's buffer straight to glibc overran it by 8 bytes (st_ctim.tv_nsec
++ * landed on the caller's saved registers) and put st_size/st_blocks at the wrong offsets. Convert instead. */
++static int stat_to_bionic(int ret, const struct stat *native_stat, struct bionic_stat *buf)
++{
++	if (ret != 0)
++		return ret;
++	*buf = (struct bionic_stat) {
++		.st_dev = native_stat->st_dev,
++		.__st_ino = (unsigned long)native_stat->st_ino,
++		.st_ino = native_stat->st_ino,
++		.st_mode = native_stat->st_mode,
++		.st_nlink = native_stat->st_nlink,
++		.st_uid = native_stat->st_uid,
++		.st_gid = native_stat->st_gid,
++		.st_rdev = native_stat->st_rdev,
++		.st_size = native_stat->st_size,
++		.st_blksize = native_stat->st_blksize,
++		.st_blocks = native_stat->st_blocks,
++		.st_atim.tv_sec = (bionic_time_t)native_stat->st_atim.tv_sec,
++		.st_atim.tv_nsec = native_stat->st_atim.tv_nsec,
++		.st_mtim.tv_sec = (bionic_time_t)native_stat->st_mtim.tv_sec,
++		.st_mtim.tv_nsec = native_stat->st_mtim.tv_nsec,
++		.st_ctim.tv_sec = (bionic_time_t)native_stat->st_ctim.tv_sec,
++		.st_ctim.tv_nsec = native_stat->st_ctim.tv_nsec,
++	};
++	return ret;
++}
++
+ int bionic_stat(const char *restrict path, struct bionic_stat *restrict buf)
+ {
+ 	verbose("%s", path);
+ 	struct stat native_stat;
++	return stat_to_bionic(stat(path, &native_stat), &native_stat, buf);
++}
+ 
+-	int ret = stat(path, &native_stat);
+-	*buf = (struct bionic_stat) {
+-		.st_dev = native_stat.st_dev,
+-		.st_ino = native_stat.st_ino,
+-		.st_mode = native_stat.st_mode,
+-		.st_nlink = native_stat.st_nlink,
+-		.st_uid = native_stat.st_uid,
+-		.st_gid = native_stat.st_gid,
+-		.st_rdev = native_stat.st_rdev,
+-		.st_blksize = native_stat.st_blksize,
+-		.st_blocks = native_stat.st_blocks,
+-		.st_atim.tv_sec = (bionic_time_t)native_stat.st_atim.tv_sec,
+-		.st_atim.tv_nsec = native_stat.st_atim.tv_nsec,
+-		.st_mtim.tv_sec = (bionic_time_t)native_stat.st_mtim.tv_sec,
+-		.st_mtim.tv_nsec = native_stat.st_mtim.tv_nsec,
+-		.st_ctim.tv_sec = (bionic_time_t)native_stat.st_ctim.tv_sec,
+-		.st_ctim.tv_nsec = native_stat.st_ctim.tv_nsec,
+-	};
+-	return ret;
++int bionic_lstat(const char *restrict path, struct bionic_stat *restrict buf)
++{
++	verbose("%s", path);
++	struct stat native_stat;
++	return stat_to_bionic(lstat(path, &native_stat), &native_stat, buf);
++}
++
++int bionic_fstat(int fd, struct bionic_stat *buf)
++{
++	verbose("%d", fd);
++	struct stat native_stat;
++	return stat_to_bionic(fstat(fd, &native_stat), &native_stat, buf);
++}
++
++int bionic_fstatat(int dirfd, const char *pathname, struct bionic_stat *buf, int flags)
++{
++	verbose("%d, %s", dirfd, pathname);
++	struct stat native_stat;
++	return stat_to_bionic(fstatat(dirfd, pathname, &native_stat, flags), &native_stat, buf);
+ }
+ #else
+ int bionic_stat(const char *restrict path, struct stat *restrict buf)
+@@ -183,7 +215,6 @@ int bionic_stat(const char *restrict path, struct stat *restrict buf)
+ 	verbose("%s", path);
+ 	return stat(path, buf);
+ }
+-#endif
+ 
+ int bionic_lstat(const char *restrict path, struct stat *restrict buf)
+ {
+@@ -202,6 +233,7 @@ int bionic_fstatat(int dirfd, const char *pathname, void *buf, int flags)
+ 	verbose("%d, %s", dirfd, pathname);
+ 	return fstatat(dirfd, pathname, buf, flags);
+ }
++#endif
+ 
+ static void
+ glibc_dirent_to_bionic_dirent(const struct dirent *de, struct bionic_dirent *bde)
+@@ -275,6 +307,97 @@ int bionic_sigismember(const bionic_sigset_t *set, int sig)
+ 	return (int)((local_set[bit / LONG_BIT] >> (bit % LONG_BIT)) & 1);
+ }
+ 
++#ifndef __LP64__
++/* bionic's 32-bit sigset_t is one 32-bit word, glibc's functions write the kernel's 64-bit set (sigemptyset,
++ * sigfillset, sigdelset of a signal > 32, and the old mask of sigprocmask/pthread_sigmask). On an app's 4-byte
++ * stack slot that zeroes or overwrites the next word, typically a saved register: Dart's ThreadSignalBlocker in
++ * Crypto::GetRandomBytes came back with r4 = 0, and Dart::DartInit then crashed in Random::Initialize(nullptr). */
++int bionic_sigemptyset(bionic_sigset_t *set)
++{
++	if (!set) {
++		errno = EINVAL;
++		return -1;
++	}
++	*set = 0;
++	return 0;
++}
++
++int bionic_sigfillset(bionic_sigset_t *set)
++{
++	if (!set) {
++		errno = EINVAL;
++		return -1;
++	}
++	*set = ~0UL;
++	return 0;
++}
++
++int bionic_sigdelset(bionic_sigset_t *set, int sig)
++{
++	int bit = sig - 1;
++	if (!set || bit < 0 || bit >= (int)(8 * sizeof(*set))) {
++		errno = EINVAL;
++		return -1;
++	}
++	*set &= ~(1UL << bit);
++	return 0;
++}
++
++static void sigset_from_bionic(const bionic_sigset_t *bset, sigset_t *set)
++{
++	sigemptyset(set);
++	for (int sig = 1; sig <= (int)(8 * sizeof(*bset)); sig++)
++		if ((*bset >> (sig - 1)) & 1)
++			sigaddset(set, sig);
++}
++
++static void sigset_to_bionic(const sigset_t *set, bionic_sigset_t *bset)
++{
++	bionic_sigset_t out = 0;
++	for (int sig = 1; sig <= (int)(8 * sizeof(*bset)); sig++)
++		if (sigismember(set, sig) == 1)
++			out |= 1UL << (sig - 1);
++	*bset = out;
++}
++
++/* A bionic set cannot name signals above 32: for SIG_SETMASK keep the caller's current state of those. */
++static int sigmask_from_bionic(int how, const bionic_sigset_t *bset, sigset_t *set)
++{
++	sigset_t cur;
++	sigset_from_bionic(bset, set);
++	if (how != SIG_SETMASK)
++		return 0;
++	if (pthread_sigmask(SIG_BLOCK, NULL, &cur) != 0)
++		return -1;
++	for (int sig = 8 * sizeof(*bset) + 1; sig < NSIG; sig++)
++		if (sigismember(&cur, sig) == 1)
++			sigaddset(set, sig);
++	return 0;
++}
++
++int bionic_pthread_sigmask(int how, const bionic_sigset_t *bset, bionic_sigset_t *boldset)
++{
++	sigset_t set, oldset;
++	if (bset && sigmask_from_bionic(how, bset, &set) != 0)
++		return errno;
++	int ret = pthread_sigmask(how, bset ? &set : NULL, &oldset);
++	if (ret == 0 && boldset)
++		sigset_to_bionic(&oldset, boldset);
++	return ret;
++}
++
++int bionic_sigprocmask(int how, const bionic_sigset_t *bset, bionic_sigset_t *boldset)
++{
++	sigset_t set, oldset;
++	if (bset && sigmask_from_bionic(how, bset, &set) != 0)
++		return -1;
++	int ret = sigprocmask(how, bset ? &set : NULL, &oldset);
++	if (ret == 0 && boldset)
++		sigset_to_bionic(&oldset, boldset);
++	return ret;
++}
++#endif
++
+ static void diag_signal_handler(int sig, siginfo_t *si, void *ucontext);
+ static void (*diag_app_handler[NSIG])(int);
+ 
+-- 
+2.50.1
+

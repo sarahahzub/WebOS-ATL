@@ -1,0 +1,86 @@
+From 7cc745caca015ed9d06efb2af316998e068ebf74 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 09:45:11 +0000
+Subject: [PATCH 212/213] fgetpos/fsetpos use bionic's long fpos_t also with _FILE_OFFSET_BITS=64; fgetpos64/fsetpos64 on glibc
+
+Fixes after/bionic/0204: the 32-bit runtime is built with _FILE_OFFSET_BITS=64 (Debian trixie default, see f6's
+0208), so glibc's off_t is 8 bytes and 0204 still wrote 8 bytes into bionic's 4-byte 32-bit fpos_t. Use long
+(bionic's off_t) and return EOVERFLOW past 2 GiB. fgetpos64/fsetpos64 were only built for musl, so apps reached
+glibc's (16-byte fpos64_t) over bionic's 8-byte one; now wrapped on glibc too.
+File: libc/libc-musl.c. Untested.
+---
+ libc/libc-musl.c | 40 +++++++++++++++++++++++++++++++++-------
+ 1 file changed, 33 insertions(+), 7 deletions(-)
+
+diff --git a/libc/libc-musl.c b/libc/libc-musl.c
+index 949d04c..53bca49 100644
+--- a/libc/libc-musl.c
++++ b/libc/libc-musl.c
+@@ -10,6 +10,7 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <stdio_ext.h>
++#include <errno.h>
+ #include <string.h>
+ #include <sys/mman.h>
+ #include <sys/resource.h>
+@@ -690,24 +691,49 @@ size_t bionic_fwrite_unlocked(const void *data, size_t size, size_t count, FILE
+ 	return fwrite_unlocked(data, size, count, bionic_file_to_glibc_file(stream));
+ }
+ 
+-/* bionic's fpos_t is an off_t (4 bytes on 32-bit ARM, 8 on arm64), glibc's is a struct with the
+- * offset and an mbstate (12 / 16 bytes), so glibc's fgetpos would write past the app's fpos_t. Use the offset only, as
+- * bionic does. */
++/* bionic's fpos_t is its off_t, a long (4 bytes on 32-bit ARM, 8 on arm64), and its fpos64_t an
++ * off64_t (8 bytes). glibc's fpos_t / fpos64_t are a struct with the offset and an mbstate (12-16 bytes), so glibc's
++ * fgetpos would write past the app's variable. Keep the offset only, as bionic does. Not off_t: the 32-bit runtime is
++ * built with _FILE_OFFSET_BITS=64, where glibc's off_t is 8 bytes. */
+ int bionic_fgetpos(FILE *stream, fpos_t *position)
+ {
+-	off_t pos = ftello(bionic_file_to_glibc_file(stream));
++	off64_t pos = ftello64(bionic_file_to_glibc_file(stream));
++	long bpos = (long)pos;
+ 	if (pos == -1)
+ 		return -1;
+-	memcpy(position, &pos, sizeof(pos));
++	if (bpos != pos) {
++		errno = EOVERFLOW;
++		return -1;
++	}
++	memcpy(position, &bpos, sizeof(bpos));
+ 	return 0;
+ }
+ 
+ int bionic_fsetpos(FILE *stream, const fpos_t *position)
+ {
+-	off_t pos;
++	long bpos;
++	memcpy(&bpos, position, sizeof(bpos));
++	return fseeko64(bionic_file_to_glibc_file(stream), bpos, SEEK_SET);
++}
++
++#ifdef __GLIBC__
++/* the 64-bit variants were only built for musl, so on glibc apps reached glibc's fgetpos64 (16-byte fpos64_t) */
++int bionic_fgetpos64(FILE *stream, fpos_t *position)
++{
++	off64_t pos = ftello64(bionic_file_to_glibc_file(stream));
++	if (pos == -1)
++		return -1;
++	memcpy(position, &pos, sizeof(pos));
++	return 0;
++}
++
++int bionic_fsetpos64(FILE *stream, const fpos_t *position)
++{
++	off64_t pos;
+ 	memcpy(&pos, position, sizeof(pos));
+-	return fseeko(bionic_file_to_glibc_file(stream), pos, SEEK_SET);
++	return fseeko64(bionic_file_to_glibc_file(stream), pos, SEEK_SET);
+ }
++#endif
+ 
+ int bionic_vfscanf(FILE *stream, const char *template, va_list ap)
+ {
+-- 
+2.50.1
+

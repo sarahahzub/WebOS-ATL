@@ -1,0 +1,531 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 13:30:00 +0530
+Subject: [PATCH] GradientDrawable gradient-colors fix (UNNUMBERED)
+
+906-com.atomczak.notepat (Notepad Free 1.45.1): the note list card + note
+editor paint solid black. Both share one background drawable (res/_p.xml),
+a GradientDrawable <shape> with rounded corners + 1dp stroke + <gradient>
+startColor ?7F040315 endColor ?7F040314 angle 270. Two defects combine:
+
+1. LinearGradient/RadialGradient were empty stubs: they stored nothing, and
+   Paint.setShader kept the shader Java-only, so the native GSK renderer
+   filled with the paint color - which GradientDrawable.ensureValidRect sets
+   to Color.BLACK when there is no solid color. Stroke (own paint/color)
+   and corners rendered; the fill was opaque black.
+2. Wave-5 patch 7807's extractThemeAttrs() nulls every ?attr entry at inflate
+   time, so the gradient colors (and stroke/solid colors) read as 0 whenever
+   the XML uses theme attributes.
+
+Fix:
+- LinearGradient/RadialGradient store geometry + colors (+ ColorLong
+  decoding, same as Paint.setColor(long), 0905).
+- Paint.setShader hands linear/radial gradients to the native paint
+  (native_set_shader_linear/radial/clear_shader).
+- AndroidPaint carries the gradient inline (clone-safe, no heap); GskCanvas
+  renders it: gtk_snapshot_append_linear/radial_gradient for drawRect and
+  drawRoundRect (under the rounded clip), and a cairo linear/radial pattern
+  fill for drawPath (GTK >= 4.14 gsk_path_get_bounds/gsk_path_to_cairo;
+  solid-color fallback otherwise). Stop alphas are scaled by the paint
+  alpha. Only CLAMP is rendered (MIRROR/REPEAT fall back to it).
+- GradientDrawable re-reads just the gradient/solid/stroke COLORS from an
+  un-nulled TypedArray (getColor resolves ?attr via the theme and never
+  throws); the throwing getters (angle/type/useLevel, dimensions) still use
+  the nulled array, preserving 7807's protection for 036.
+
+Check: 906 note list card + note editor render the real gradient (readable
+note content, visible stroke) instead of a solid black rounded rect.
+
+Files: Shader/LinearGradient/RadialGradient/Paint/GradientDrawable.java,
+AndroidPaint.h, android_graphics_Paint.c, android_atl_GskCanvas.c,
+generated_headers/android_graphics_Paint.h.
+diff --git a/src/api-impl/android/graphics/Shader.java b/src/api-impl/android/graphics/Shader.java
+--- a/src/api-impl/android/graphics/Shader.java
++++ b/src/api-impl/android/graphics/Shader.java
+@@ -11,6 +11,37 @@
+ 	protected void init(long ni) {
+ 	}
+ 
++	/* ColorLong (android.graphics.Color) to ARGB int. sRGB (space id 0)
++	 * has the ARGB int in the high 32 bits; other spaces carry half-float R,
++	 * G, B, a 10-bit alpha and a 6-bit id, clamped to 8 bits as if sRGB (same
++	 * decoding as Paint.setColor(long), 0905). */
++	public static int colorLongToArgb(long color) {
++		if ((color & 0x3f) == 0) {
++			return (int)(color >>> 32);
++		}
++		int r = unitTo8(halfToFloat((int)(color >>> 48) & 0xffff));
++		int g = unitTo8(halfToFloat((int)(color >>> 32) & 0xffff));
++		int b = unitTo8(halfToFloat((int)(color >>> 16) & 0xffff));
++		int a = Math.round(((color >>> 6) & 0x3ff) * 255 / 1023.0f);
++		return (a << 24) | (r << 16) | (g << 8) | b;
++	}
++
++	private static int unitTo8(float v) {
++		return Math.round(Math.max(0f, Math.min(1f, v)) * 255);
++	}
++
++	private static float halfToFloat(int h) {
++		int sign = (h >>> 15) & 1, exp = (h >>> 10) & 0x1f, mant = h & 0x3ff;
++		float v;
++		if (exp == 0)
++			v = mant / 1024f / 16384f; // subnormal: mant * 2^-24
++		else if (exp == 31)
++			v = mant == 0 ? Float.POSITIVE_INFINITY : Float.NaN;
++		else
++			v = (1 + mant / 1024f) * (float)Math.pow(2, exp - 15);
++		return sign != 0 ? -v : v;
++	}
++
+ 	public void setLocalMatrix(Matrix matrix) {}
+ 
+ 	protected void copyLocalMatrix(Shader dest) {}
+diff --git a/src/api-impl/android/graphics/LinearGradient.java b/src/api-impl/android/graphics/LinearGradient.java
+--- a/src/api-impl/android/graphics/LinearGradient.java
++++ b/src/api-impl/android/graphics/LinearGradient.java
+@@ -2,7 +2,39 @@
+ 
+ public class LinearGradient extends Shader {
+ 
+-	public LinearGradient(float x0, float y0, float x1, float y1, int[] colors, float[] positions, TileMode mode) {}
+-	public LinearGradient(float x0, float y0, float x1, float y1, long[] colors, float[] positions, TileMode tile) {}
+-	public LinearGradient(float x0, float y0, float x1, float y1, int color0, int color1, TileMode tile) {}
++	// gradient geometry + colors. ATL previously stored nothing here, so
++	// Paint.setShader had nothing to hand to native code and every gradient
++	// fill painted the fallback Color.BLACK (906 note card/editor solid black).
++	public final float x0;
++	public final float y0;
++	public final float x1;
++	public final float y1;
++	public final int[] colors;
++	public final float[] positions;
++	public final TileMode tileMode;
++
++	public LinearGradient(float x0, float y0, float x1, float y1, int[] colors, float[] positions, TileMode mode) {
++		this.x0 = x0;
++		this.y0 = y0;
++		this.x1 = x1;
++		this.y1 = y1;
++		this.colors = colors == null ? null : colors.clone();
++		this.positions = positions == null ? null : positions.clone();
++		this.tileMode = mode;
++	}
++	public LinearGradient(float x0, float y0, float x1, float y1, long[] colors, float[] positions, TileMode tile) {
++		this(x0, y0, x1, y1, toArgbArray(colors), positions, tile);
++	}
++	public LinearGradient(float x0, float y0, float x1, float y1, int color0, int color1, TileMode tile) {
++		this(x0, y0, x1, y1, new int[] {color0, color1}, null, tile);
++	}
++
++	private static int[] toArgbArray(long[] colors) {
++		if (colors == null)
++			return null;
++		int[] out = new int[colors.length];
++		for (int i = 0; i < colors.length; i++)
++			out[i] = Shader.colorLongToArgb(colors[i]);
++		return out;
++	}
+ }
+diff --git a/src/api-impl/android/graphics/RadialGradient.java b/src/api-impl/android/graphics/RadialGradient.java
+--- a/src/api-impl/android/graphics/RadialGradient.java
++++ b/src/api-impl/android/graphics/RadialGradient.java
+@@ -2,9 +2,39 @@
+ 
+ public class RadialGradient extends Shader {
+ 
+-	public RadialGradient(float x, float y, float radius, int[] colors, float[] positions, android.graphics.Shader.TileMode tileMode) {}
++	// gradient geometry + colors (see LinearGradient).
++	public final float x;
++	public final float y;
++	public final float radius;
++	public final int[] colors;
++	public final float[] positions;
++	public final TileMode tileMode;
++
++	public RadialGradient(float x, float y, float radius, int[] colors, float[] positions, android.graphics.Shader.TileMode tileMode) {
++		this.x = x;
++		this.y = y;
++		this.radius = radius;
++		this.colors = colors == null ? null : colors.clone();
++		this.positions = positions == null ? null : positions.clone();
++		this.tileMode = tileMode;
++	}
+ 	/* the other AOSP constructors were ATLSTUBs (625 app 767 OpenNow: RadialGradient(FFF[J[F TileMode)) */
+-	public RadialGradient(float x, float y, float radius, long[] colors, float[] positions, android.graphics.Shader.TileMode tileMode) {}
+-	public RadialGradient(float x, float y, float radius, int centerColor, int edgeColor, android.graphics.Shader.TileMode tileMode) {}
+-	public RadialGradient(float x, float y, float radius, long centerColor, long edgeColor, android.graphics.Shader.TileMode tileMode) {}
++	public RadialGradient(float x, float y, float radius, long[] colors, float[] positions, android.graphics.Shader.TileMode tileMode) {
++		this(x, y, radius, toArgbArray(colors), positions, tileMode);
++	}
++	public RadialGradient(float x, float y, float radius, int centerColor, int edgeColor, android.graphics.Shader.TileMode tileMode) {
++		this(x, y, radius, new int[] {centerColor, edgeColor}, null, tileMode);
++	}
++	public RadialGradient(float x, float y, float radius, long centerColor, long edgeColor, android.graphics.Shader.TileMode tileMode) {
++		this(x, y, radius, new int[] {Shader.colorLongToArgb(centerColor), Shader.colorLongToArgb(edgeColor)}, null, tileMode);
++	}
++
++	private static int[] toArgbArray(long[] colors) {
++		if (colors == null)
++			return null;
++		int[] out = new int[colors.length];
++		for (int i = 0; i < colors.length; i++)
++			out[i] = Shader.colorLongToArgb(colors[i]);
++		return out;
++	}
+ }
+diff --git a/src/api-impl/android/graphics/Paint.java b/src/api-impl/android/graphics/Paint.java
+--- a/src/api-impl/android/graphics/Paint.java
++++ b/src/api-impl/android/graphics/Paint.java
+@@ -169,6 +169,20 @@
+ 
+ 	public Shader setShader(Shader shader) {
+ 		this.shader = shader;
++		// hand linear/radial gradients to the native paint so the GSK
++		// renderer can paint them. Previously the shader was Java-only and the
++		// native side filled with the paint color (Color.BLACK for gradient
++		// drawables, 906). Other shader types keep the old solid-color
++		// fallback; only CLAMP is rendered (MIRROR/REPEAT fall back to it).
++		if (shader instanceof LinearGradient) {
++			LinearGradient g = (LinearGradient) shader;
++			native_set_shader_linear(paint, g.x0, g.y0, g.x1, g.y1, g.colors, g.positions);
++		} else if (shader instanceof RadialGradient) {
++			RadialGradient g = (RadialGradient) shader;
++			native_set_shader_radial(paint, g.x, g.y, g.radius, g.colors, g.positions);
++		} else {
++			native_clear_shader(paint);
++		}
+ 		return shader;
+ 	}
+ 
+@@ -483,6 +497,9 @@
+ 	private static native void native_set_text_size(long paint, float size);
+ 	private static native float native_get_text_size(long paint);
+ 	private static native void native_set_color_filter(long paint, int mode, int color);
++	private static native void native_set_shader_linear(long paint, float x0, float y0, float x1, float y1, int[] colors, float[] positions);
++	private static native void native_set_shader_radial(long paint, float cx, float cy, float radius, int[] colors, float[] positions);
++	private static native void native_clear_shader(long paint);
+ 	private static native void native_get_text_bounds(long paint, String text, Rect bounds);
+ 	private static native void native_set_text_align(long paint, int align);
+ 	private static native float native_get_font_metrics(long paint, FontMetrics metrics);
+diff --git a/src/api-impl/android/graphics/drawable/GradientDrawable.java b/src/api-impl/android/graphics/drawable/GradientDrawable.java
+--- a/src/api-impl/android/graphics/drawable/GradientDrawable.java
++++ b/src/api-impl/android/graphics/drawable/GradientDrawable.java
+@@ -953,6 +953,23 @@
+ 				    com.android.internal.R.styleable.GradientDrawableGradient_useLevel, false);
+ 				st.mGradient = gradientType;
+ 
++				// 7807's extractThemeAttrs() nulls every ?attr entry, so the
++				// colors read above are 0 whenever the XML uses theme attributes
++				// (906 _p.xml: startColor ?7F040315, endColor ?7F040314). getColor()
++				// resolves theme attributes against the theme and never throws,
++				// so re-read just the colors from an un-nulled array. The other
++				// getters (angle/type/useLevel), which throw on ?attr, still use
++				// the nulled array, preserving 7807's protection for 036.
++				TypedArray ta = obtainAttributes(r, theme, attrs,
++				                     com.android.internal.R.styleable.GradientDrawableGradient);
++				startColor = ta.getColor(
++				    com.android.internal.R.styleable.GradientDrawableGradient_startColor, startColor);
++				centerColor = ta.getColor(
++				    com.android.internal.R.styleable.GradientDrawableGradient_centerColor, centerColor);
++				endColor = ta.getColor(
++				    com.android.internal.R.styleable.GradientDrawableGradient_endColor, endColor);
++				ta.recycle();
++
+ 				if (gradientType == LINEAR_GRADIENT) {
+ 					int angle = (int)a.getFloat(
+ 					    com.android.internal.R.styleable.GradientDrawableGradient_angle, 0);
+@@ -1025,6 +1042,12 @@
+ 				                     com.android.internal.R.styleable.GradientDrawableSolid);
+ 				int argb = a.getColor(
+ 				    com.android.internal.R.styleable.GradientDrawableSolid_color, 0);
++				// same ?attr re-read as <gradient> (see above).
++				TypedArray tsa = obtainAttributes(r, theme, attrs,
++				                     com.android.internal.R.styleable.GradientDrawableSolid);
++				argb = tsa.getColor(
++				    com.android.internal.R.styleable.GradientDrawableSolid_color, argb);
++				tsa.recycle();
+ 				a.recycle();
+ 				setColor(argb);
+ 			} else if (name.equals("stroke")) {
+@@ -1034,6 +1057,13 @@
+ 				    com.android.internal.R.styleable.GradientDrawableStroke_width, 0);
+ 				int color = a.getColor(
+ 				    com.android.internal.R.styleable.GradientDrawableStroke_color, 0);
++				// same ?attr re-read as <gradient> (see above); 906's 1dp
++				// stroke (?7F0400FD) was nulled to transparent by 7807.
++				TypedArray tsa = obtainAttributes(r, theme, attrs,
++				                     com.android.internal.R.styleable.GradientDrawableStroke);
++				color = tsa.getColor(
++				    com.android.internal.R.styleable.GradientDrawableStroke_color, color);
++				tsa.recycle();
+ 				float dashWidth = a.getDimension(
+ 				    com.android.internal.R.styleable.GradientDrawableStroke_dashWidth, 0);
+ 				if (dashWidth != 0.0f) {
+diff --git a/src/api-impl-jni/graphics/AndroidPaint.h b/src/api-impl-jni/graphics/AndroidPaint.h
+--- a/src/api-impl-jni/graphics/AndroidPaint.h
++++ b/src/api-impl-jni/graphics/AndroidPaint.h
+@@ -3,6 +3,14 @@
+ #include <gsk/gsk.h>
+ #include <pango/pango.h>
+ 
++/* gradient shader carried from Paint.setShader (LinearGradient /
++ * RadialGradient). Stored inline (no heap) so native_clone's g_memdup2
++ * copies it and native_recycle needs no extra free. */
++#define ATL_MAX_GRADIENT_STOPS 16
++#define ATL_SHADER_NONE 0
++#define ATL_SHADER_LINEAR 1
++#define ATL_SHADER_RADIAL 2
++
+ struct AndroidPaint {
+ 	GdkRGBA color;
+ 	GskStroke *gsk_stroke;
+@@ -13,4 +21,9 @@
+ 	bool is_fill : 1;
+ 	bool is_stroke : 1;
+ 	bool use_color_filter : 1;
++	int shader_type;
++	float shader_x0, shader_y0, shader_x1, shader_y1; /* linear endpoints */
++	float shader_cx, shader_cy, shader_radius; /* radial center + radius */
++	GskColorStop shader_stops[ATL_MAX_GRADIENT_STOPS];
++	int shader_nstops;
+ };
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -45,6 +45,66 @@
+ 	paint->color.alpha = ((color >> 24) & 0xFF) / 255.f;
+ }
+ 
++/* gradient shaders from Paint.setShader. Colors arrive as ARGB ints;
++ * positions may be NULL (even spacing). More than ATL_MAX_GRADIENT_STOPS
++ * colors are clamped to the first stops (GradientDrawable uses 2-3). */
++static void atl_set_shader_stops(struct AndroidPaint *paint, JNIEnv *env, jintArray colors_arr, jfloatArray positions_arr)
++{
++	jsize n = colors_arr ? (*env)->GetArrayLength(env, colors_arr) : 0;
++	if (n <= 0) {
++		paint->shader_type = ATL_SHADER_NONE;
++		paint->shader_nstops = 0;
++		return;
++	}
++	if (n > ATL_MAX_GRADIENT_STOPS)
++		n = ATL_MAX_GRADIENT_STOPS;
++	jint *colors = (*env)->GetIntArrayElements(env, colors_arr, NULL);
++	jfloat *positions = positions_arr ? (*env)->GetFloatArrayElements(env, positions_arr, NULL) : NULL;
++	jsize npos = positions_arr ? (*env)->GetArrayLength(env, positions_arr) : 0;
++	for (jsize i = 0; i < n; i++) {
++		jint c = colors[i];
++		paint->shader_stops[i].offset = (positions && i < npos) ? positions[i]
++			: (n > 1 ? (float)i / (float)(n - 1) : 0.0f);
++		paint->shader_stops[i].color.red = ((c >> 16) & 0xFF) / 255.f;
++		paint->shader_stops[i].color.green = ((c >> 8) & 0xFF) / 255.f;
++		paint->shader_stops[i].color.blue = ((c >> 0) & 0xFF) / 255.f;
++		paint->shader_stops[i].color.alpha = ((c >> 24) & 0xFF) / 255.f;
++	}
++	paint->shader_nstops = n;
++	if (colors)
++		(*env)->ReleaseIntArrayElements(env, colors_arr, colors, JNI_ABORT);
++	if (positions)
++		(*env)->ReleaseFloatArrayElements(env, positions_arr, positions, JNI_ABORT);
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1shader_1linear(JNIEnv *env, jclass clazz, jlong paint_ptr, jfloat x0, jfloat y0, jfloat x1, jfloat y1, jintArray colors, jfloatArray positions)
++{
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	paint->shader_type = ATL_SHADER_LINEAR;
++	paint->shader_x0 = x0;
++	paint->shader_y0 = y0;
++	paint->shader_x1 = x1;
++	paint->shader_y1 = y1;
++	atl_set_shader_stops(paint, env, colors, positions);
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1shader_1radial(JNIEnv *env, jclass clazz, jlong paint_ptr, jfloat cx, jfloat cy, jfloat radius, jintArray colors, jfloatArray positions)
++{
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	paint->shader_type = ATL_SHADER_RADIAL;
++	paint->shader_cx = cx;
++	paint->shader_cy = cy;
++	paint->shader_radius = radius;
++	atl_set_shader_stops(paint, env, colors, positions);
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1clear_1shader(JNIEnv *env, jclass clazz, jlong paint_ptr)
++{
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	paint->shader_type = ATL_SHADER_NONE;
++	paint->shader_nstops = 0;
++}
++
+ JNIEXPORT jint JNICALL Java_android_graphics_Paint_native_1get_1color(JNIEnv *env, jclass clazz, jlong paint_ptr)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -1,5 +1,6 @@
+ #include <graphene.h>
+ #include <math.h>
++#include <cairo.h>
+ #include <gtk/gtk.h>
+ #include <pango/pango.h>
+ 
+@@ -9,6 +10,85 @@
+ 
+ #include "../generated_headers/android_atl_GskCanvas.h"
+ 
++/* gradient fills. The paint alpha (set by Paint.setAlpha, e.g. by
++ * GradientDrawable's alpha modulation) scales the stop alphas. */
++static int atl_paint_has_gradient(struct AndroidPaint *paint)
++{
++	return paint->shader_type != ATL_SHADER_NONE && paint->shader_nstops > 0;
++}
++
++static void atl_gradient_stops(struct AndroidPaint *paint, GskColorStop *stops)
++{
++	for (int i = 0; i < paint->shader_nstops; i++) {
++		stops[i] = paint->shader_stops[i];
++		stops[i].color.alpha *= paint->color.alpha;
++	}
++}
++
++static void atl_append_linear_gradient(GtkSnapshot *snapshot, const graphene_rect_t *bounds, struct AndroidPaint *paint)
++{
++	GskColorStop stops[ATL_MAX_GRADIENT_STOPS];
++	atl_gradient_stops(paint, stops);
++	gtk_snapshot_append_linear_gradient(snapshot, bounds,
++		&GRAPHENE_POINT_INIT(paint->shader_x0, paint->shader_y0),
++		&GRAPHENE_POINT_INIT(paint->shader_x1, paint->shader_y1),
++		stops, paint->shader_nstops);
++}
++
++static void atl_append_radial_gradient(GtkSnapshot *snapshot, const graphene_rect_t *bounds, struct AndroidPaint *paint)
++{
++	GskColorStop stops[ATL_MAX_GRADIENT_STOPS];
++	atl_gradient_stops(paint, stops);
++	gtk_snapshot_append_radial_gradient(snapshot, bounds,
++		&GRAPHENE_POINT_INIT(paint->shader_cx, paint->shader_cy),
++		paint->shader_radius, paint->shader_radius, 0.0f, 1.0f,
++		stops, paint->shader_nstops);
++}
++
++static void atl_append_gradient(GtkSnapshot *snapshot, const graphene_rect_t *bounds, struct AndroidPaint *paint)
++{
++	if (paint->shader_type == ATL_SHADER_LINEAR)
++		atl_append_linear_gradient(snapshot, bounds, paint);
++	else if (paint->shader_type == ATL_SHADER_RADIAL)
++		atl_append_radial_gradient(snapshot, bounds, paint);
++}
++
++#if GTK_CHECK_VERSION(4, 14, 0)
++/* Fill a path with the paint's gradient via a cairo node: GSK has no
++ * "fill path with gradient" node, but cairo patterns do. Returns false when
++ * the path has no bounds or the shader type is unsupported (caller falls
++ * back to the solid color). */
++static gboolean atl_draw_path_gradient(GtkSnapshot *snapshot, GskPath *path, struct AndroidPaint *paint)
++{
++	graphene_rect_t bounds;
++	if (!gsk_path_get_bounds(path, &bounds))
++		return FALSE;
++	cairo_t *cr = gtk_snapshot_append_cairo(snapshot, &bounds);
++	cairo_pattern_t *pat = NULL;
++	if (paint->shader_type == ATL_SHADER_LINEAR) {
++		pat = cairo_pattern_create_linear(paint->shader_x0, paint->shader_y0,
++			paint->shader_x1, paint->shader_y1);
++	} else if (paint->shader_type == ATL_SHADER_RADIAL) {
++		pat = cairo_pattern_create_radial(paint->shader_cx, paint->shader_cy, 0,
++			paint->shader_cx, paint->shader_cy, paint->shader_radius);
++	} else {
++		cairo_destroy(cr);
++		return FALSE;
++	}
++	for (int i = 0; i < paint->shader_nstops; i++) {
++		GdkRGBA c = paint->shader_stops[i].color;
++		cairo_pattern_add_color_stop_rgba(pat, paint->shader_stops[i].offset,
++			c.red, c.green, c.blue, c.alpha * paint->color.alpha);
++	}
++	cairo_set_source(cr, pat);
++	gsk_path_to_cairo(path, cr);
++	cairo_fill(cr);
++	cairo_pattern_destroy(pat);
++	cairo_destroy(cr);
++	return TRUE;
++}
++#endif
++
+ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawBitmap__JJIIIIJ(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong texture_ptr, jint x, jint y, jint width, jint height, jlong paint_ptr)
+ {
+ 	GdkSnapshot *snapshot = (GdkSnapshot *)_PTR(snapshot_ptr);
+@@ -48,7 +128,10 @@
+ 	graphene_rect_t bounds = GRAPHENE_RECT_INIT(left, top, right - left, bottom - top);
+ 	if (paint->use_color_filter)
+ 		gtk_snapshot_push_color_matrix(snapshot, &paint->color_matrix, &paint->color_offset);
+-	gtk_snapshot_append_color(snapshot, &paint->color, &bounds);
++	if (atl_paint_has_gradient(paint))
++		atl_append_gradient(snapshot, &bounds, paint);
++	else
++		gtk_snapshot_append_color(snapshot, &paint->color, &bounds);
+ 	if (paint->use_color_filter)
+ 		gtk_snapshot_pop(snapshot);
+ }
+@@ -64,7 +147,12 @@
+ 		gtk_snapshot_append_stroke(snapshot, path, paint->gsk_stroke, &paint->color);
+ 	}
+ 	if (paint->is_fill) {
+-		gtk_snapshot_append_fill(snapshot, path, GSK_FILL_RULE_WINDING, &paint->color);
++#if GTK_CHECK_VERSION(4, 14, 0)
++		if (atl_paint_has_gradient(paint) && atl_draw_path_gradient(snapshot, path, paint)) {
++			/* filled with the gradient above */
++		} else
++#endif
++			gtk_snapshot_append_fill(snapshot, path, GSK_FILL_RULE_WINDING, &paint->color);
+ 	}
+ 	if (paint->use_color_filter)
+ 		gtk_snapshot_pop(snapshot);
+@@ -170,7 +258,10 @@
+ 		gtk_snapshot_push_color_matrix(snapshot, &paint->color_matrix, &paint->color_offset);
+ 	if (paint->is_fill) {
+ 		gtk_snapshot_push_rounded_clip(snapshot, &round_rect);
+-		gtk_snapshot_append_color(snapshot, gdk_color, &round_rect.bounds);
++		if (atl_paint_has_gradient(paint))
++			atl_append_gradient(snapshot, &round_rect.bounds, paint);
++		else
++			gtk_snapshot_append_color(snapshot, gdk_color, &round_rect.bounds);
+ 		gtk_snapshot_pop(snapshot);
+ 	}
+ 	if (paint->is_stroke) {
+diff --git a/src/api-impl-jni/generated_headers/android_graphics_Paint.h b/src/api-impl-jni/generated_headers/android_graphics_Paint.h
+--- a/src/api-impl-jni/generated_headers/android_graphics_Paint.h
++++ b/src/api-impl-jni/generated_headers/android_graphics_Paint.h
+@@ -209,6 +209,30 @@
+ JNIEXPORT jint JNICALL Java_android_graphics_Paint_native_1get_1font_1metrics_1int
+   (JNIEnv *, jclass, jlong, jobject);
+ 
++/*
++ * Class:     android_graphics_Paint
++ * Method:    native_set_shader_linear
++ * Signature: (JFFFF[I[F)V
++ */
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1shader_1linear
++  (JNIEnv *, jclass, jlong, jfloat, jfloat, jfloat, jfloat, jintArray, jfloatArray);
++
++/*
++ * Class:     android_graphics_Paint
++ * Method:    native_set_shader_radial
++ * Signature: (JFFF[I[F)V
++ */
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1shader_1radial
++  (JNIEnv *, jclass, jlong, jfloat, jfloat, jfloat, jintArray, jfloatArray);
++
++/*
++ * Class:     android_graphics_Paint
++ * Method:    native_clear_shader
++ * Signature: (J)V
++ */
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1clear_1shader
++  (JNIEnv *, jclass, jlong);
++
+ #ifdef __cplusplus
+ }
+ #endif
+-- 
+2.50.1

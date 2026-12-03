@@ -1,0 +1,326 @@
+From f97ee06beb330e7d151c56a780119f731ae7996f Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 15:31:19 +0530
+Subject: [PATCH] MediaFormat: createVideoFormat, createAudioFormat and the
+ getters with defaults; MediaCodec: max-input-size 0 means the codec chooses,
+ direct buffers, dequeue timeouts honoured, thread-safe
+
+---
+ src/api-impl/android/media/MediaCodec.java  | 70 ++++++++++++---
+ src/api-impl/android/media/MediaFormat.java | 99 +++++++++++++++++++--
+ 2 files changed, 149 insertions(+), 20 deletions(-)
+
+diff --git a/src/api-impl/android/media/MediaCodec.java b/src/api-impl/android/media/MediaCodec.java
+index b41c47f1..7590cd39 100644
+--- a/src/api-impl/android/media/MediaCodec.java
++++ b/src/api-impl/android/media/MediaCodec.java
+@@ -41,8 +41,10 @@ public class MediaCodec {
+ 		System.out.println("MediaCodec.configure(" + format + ", " + surface + ", " + crypto + ", " + flags + "): codecName=" + codecName);
+ 		this.mediaFormat = format;
+ 
+-		int maxInputSize = 262144;
+-		if (format.containsKey("max-input-size")) {
++		/* max-input-size 0 (VLC) or absent: the codec chooses. A 0-byte buffer took no data, every access unit
++		 * reached the decoder empty and the TV refused them; big enough for a 4K key frame */
++		int maxInputSize = 2 << 20;
++		if (format.containsKey("max-input-size") && format.getInteger("max-input-size") > 0) {
+ 			maxInputSize = format.getInteger("max-input-size");
+ 		}
+ 		inputBuffers = new ByteBuffer[1];
+@@ -50,13 +52,15 @@ public class MediaCodec {
+ 		freeInputBuffers = new ArrayDeque<>(inputBuffers.length);
+ 		queuedInputBuffers = new ArrayDeque<>(inputBuffers.length);
+ 		for (int i = 0; i < inputBuffers.length; i++) {
+-			inputBuffers[i] = ByteBuffer.allocate(maxInputSize).order(ByteOrder.LITTLE_ENDIAN);
++			/* direct, as on Android: native callers (VLC) write through GetDirectBufferAddress, which is NULL for a
++			 * heap buffer (memcpy to NULL: SIGSEGV) */
++			inputBuffers[i] = ByteBuffer.allocateDirect(maxInputSize).order(ByteOrder.LITTLE_ENDIAN);
+ 			freeInputBuffers.add(i);
+ 		}
+ 		outputBuffers = new ByteBuffer[4];
+ 		freeOutputBuffers = new ArrayDeque<>(outputBuffers.length);
+ 		for (int i = 0; i < outputBuffers.length; i++) {
+-			outputBuffers[i] = ByteBuffer.allocate(16384).order(ByteOrder.LITTLE_ENDIAN);
++			outputBuffers[i] = ByteBuffer.allocateDirect(16384).order(ByteOrder.LITTLE_ENDIAN);
+ 			freeOutputBuffers.add(i);
+ 		}
+ 
+@@ -85,7 +89,7 @@ public class MediaCodec {
+ 		}
+ 	}
+ 
+-	public void start() {
++	public synchronized void start() {
+ 		System.out.println("MediaCodec.start(): codecName=" + codecName);
+ 		native_start(native_codec);
+ 	}
+@@ -106,7 +110,37 @@ public class MediaCodec {
+ 		return outputBuffers[index];
+ 	}
+ 
++	/* tv32: timeoutUs is honoured as on Android (< 0: wait until an output is there). VLC dequeues output on its own
++	 * thread with -1 and ends that thread on INFO_TRY_AGAIN_LATER, so an immediate -1 stopped its video after one
++	 * frame ("OutThread stopped", "buffer deadlock prevented"). flush, stop and release end a wait. The codec is then
++	 * used from two threads (input and output): every entry point holds its lock, and a wait gives it up between
++	 * attempts. */
++	private int waitGeneration;
++
+ 	public int dequeueOutputBuffer(BufferInfo info, long timeoutUs) {
++		long deadline = timeoutUs > 0 ? System.nanoTime() + timeoutUs * 1000 : 0;
++		synchronized (this) {
++			int gen = waitGeneration;
++			for (;;) {
++				int ret = dequeueOutputBufferOnce(info);
++				if (ret != -1 || timeoutUs == 0 || native_codec == 0 || gen != waitGeneration)
++					return ret;
++				long left = timeoutUs > 0 ? deadline - System.nanoTime() : 4000000;
++				if (left <= 0)
++					return ret;
++				tryProcessInputBuffer();
++				try {
++					wait(Math.max(1, Math.min(4, left / 1000000)));
++				} catch (InterruptedException e) {
++					return ret;
++				}
++			}
++		}
++	}
++
++	private int dequeueOutputBufferOnce(BufferInfo info) {
++		if (native_codec == 0)
++			return /*INFO_TRY_AGAIN_LATER*/ -1;
+ 		if (!outputFormatSet) {
+ 			outputFormatSet = true;
+ 			return /*INFO_OUTPUT_FORMAT_CHANGED*/ -2;
+@@ -126,22 +160,26 @@ public class MediaCodec {
+ 		return ret;
+ 	}
+ 
+-	public void releaseOutputBuffer(int index, boolean render) {
++	public synchronized void releaseOutputBuffer(int index, boolean render) {
+ 		native_releaseOutputBuffer(native_codec, outputBuffers[index], render, 0);
+ 		freeOutputBuffers.add(index);
++		notifyAll();
+ 	}
+ 
+ 	// AOSP calls the parameter `presentationTimeUs`, but actually it is nanoseconds
+-	public void releaseOutputBuffer(int index, long releaseTimeNs) {
++	public synchronized void releaseOutputBuffer(int index, long releaseTimeNs) {
+ 		native_releaseOutputBuffer(native_codec, outputBuffers[index], true, releaseTimeNs);
+ 		freeOutputBuffers.add(index);
++		notifyAll();
+ 	}
+ 
+ 	public MediaFormat getOutputFormat() {
+ 		return mediaFormat;
+ 	}
+ 
+-	public void flush() {
++	public synchronized void flush() {
++		waitGeneration++;
++		notifyAll();
+ 		native_flush(native_codec);
+ 		freeInputBuffers.clear();
+ 		for (int i = 0; i < inputBuffers.length; i++)
+@@ -170,7 +208,7 @@ public class MediaCodec {
+ 		}
+ 	}
+ 
+-	public int dequeueInputBuffer(long timeoutUs) {
++	public synchronized int dequeueInputBuffer(long timeoutUs) {
+ 		tryProcessInputBuffer();
+ 		Integer index = freeInputBuffers.poll();
+ 		if (index == null) {
+@@ -180,7 +218,7 @@ public class MediaCodec {
+ 		}
+ 	}
+ 
+-	public void queueInputBuffer(int index, int offset, int size, long presentationTimeUs, int flags) {
++	public synchronized void queueInputBuffer(int index, int offset, int size, long presentationTimeUs, int flags) {
+ 		if ((flags & BUFFER_FLAG_END_OF_STREAM) != 0) {
+ 			queuedInputBuffers.add(-1);
+ 			tryProcessInputBuffer();
+@@ -197,16 +235,22 @@ public class MediaCodec {
+ 		inputBufferTimestamps[index] = presentationTimeUs;
+ 		queuedInputBuffers.add(index);
+ 		tryProcessInputBuffer();
++		notifyAll();
+ 	}
+ 
+ 	public void setVideoScalingMode(int mode) {
+ 		System.out.println("MediaCodec.setVideoScalingMode(" + mode + "): codecName=" + codecName);
+ 	}
+ 
+-	public void stop() {}
++	public synchronized void stop() {
++		waitGeneration++;
++		notifyAll();
++	}
+ 
+-	public void release() {
++	public synchronized void release() {
+ 		System.out.println("MediaCodec.release(): codecName=" + codecName);
++		waitGeneration++;
++		notifyAll();
+ 		if (native_codec != 0) {
+ 			if (outputBuffers != null) {
+ 				for (int i = 0; i < outputBuffers.length; i++) {
+@@ -219,7 +263,7 @@ public class MediaCodec {
+ 		native_codec = 0;
+ 	}
+ 
+-	public void setOutputSurface(Surface surface) {
++	public synchronized void setOutputSurface(Surface surface) {
+ 		if (native_codec != 0)
+ 			native_set_output_surface(native_codec, surface);
+ 	}
+diff --git a/src/api-impl/android/media/MediaFormat.java b/src/api-impl/android/media/MediaFormat.java
+index ee88f3d9..dfb04cbf 100644
+--- a/src/api-impl/android/media/MediaFormat.java
++++ b/src/api-impl/android/media/MediaFormat.java
+@@ -3,11 +3,59 @@ package android.media;
+ import java.nio.ByteBuffer;
+ import java.util.HashMap;
+ import java.util.Map;
++import java.util.Set;
+ 
+ public class MediaFormat {
+ 
++	public static final String KEY_MIME = "mime";
++	public static final String KEY_WIDTH = "width";
++	public static final String KEY_HEIGHT = "height";
++	public static final String KEY_FRAME_RATE = "frame-rate";
++	public static final String KEY_MAX_INPUT_SIZE = "max-input-size";
++	public static final String KEY_SAMPLE_RATE = "sample-rate";
++	public static final String KEY_CHANNEL_COUNT = "channel-count";
++	public static final String KEY_LANGUAGE = "language";
++	public static final String KEY_DURATION = "durationUs";
++	public static final String KEY_COLOR_FORMAT = "color-format";
++	public static final String KEY_COLOR_STANDARD = "color-standard";
++	public static final String KEY_COLOR_TRANSFER = "color-transfer";
++	public static final String KEY_COLOR_RANGE = "color-range";
++	public static final String KEY_ROTATION = "rotation-degrees";
++
+ 	private Map<String, Object> map = new HashMap<>();
+ 
++	public MediaFormat() {}
++
++	public MediaFormat(MediaFormat other) {
++		if (other != null)
++			map.putAll(other.map);
++	}
++
++	/* tv32: the factories were missing, so an app's createVideoFormat got an empty format from the stub layer: the
++	 * decoder never learned the mime, width or height (VLC: the TV's player was asked for an unknown-size stream) */
++	public static MediaFormat createVideoFormat(String mime, int width, int height) {
++		MediaFormat f = new MediaFormat();
++		f.setString(KEY_MIME, mime);
++		f.setInteger(KEY_WIDTH, width);
++		f.setInteger(KEY_HEIGHT, height);
++		return f;
++	}
++
++	public static MediaFormat createAudioFormat(String mime, int sampleRate, int channelCount) {
++		MediaFormat f = new MediaFormat();
++		f.setString(KEY_MIME, mime);
++		f.setInteger(KEY_SAMPLE_RATE, sampleRate);
++		f.setInteger(KEY_CHANNEL_COUNT, channelCount);
++		return f;
++	}
++
++	public static MediaFormat createSubtitleFormat(String mime, String language) {
++		MediaFormat f = new MediaFormat();
++		f.setString(KEY_MIME, mime);
++		f.setString(KEY_LANGUAGE, language);
++		return f;
++	}
++
+ 	public void setString(String key, String value) {
+ 		map.put(key, value);
+ 	}
+@@ -16,6 +64,10 @@ public class MediaFormat {
+ 		map.put(key, value);
+ 	}
+ 
++	public void setLong(String key, long value) {
++		map.put(key, value);
++	}
++
+ 	public void setByteBuffer(String key, ByteBuffer value) {
+ 		map.put(key, value);
+ 	}
+@@ -24,31 +76,64 @@ public class MediaFormat {
+ 		map.put(key, value);
+ 	}
+ 
++	public void removeKey(String name) {
++		map.remove(name);
++	}
++
++	public Set<String> getKeys() {
++		return map.keySet();
++	}
++
+ 	public ByteBuffer getByteBuffer(String name) {
+ 		return (ByteBuffer)map.get(name);
+ 	}
+ 
++	public ByteBuffer getByteBuffer(String name, ByteBuffer defaultValue) {
++		Object v = map.get(name);
++		return v instanceof ByteBuffer ? (ByteBuffer)v : defaultValue;
++	}
++
+ 	public float getFloat(String name) {
+ 		return ((Number)map.get(name)).floatValue();
+ 	}
+ 
++	public float getFloat(String name, float defaultValue) {
++		Object v = map.get(name);
++		return v instanceof Number ? ((Number)v).floatValue() : defaultValue;
++	}
++
+ 	public int getInteger(String name) {
+-		return (int)map.get(name);
++		return ((Number)map.get(name)).intValue();
+ 	}
+ 
+-	public boolean containsKey(String name) {
+-		return map.containsKey(name);
++	public int getInteger(String name, int defaultValue) {
++		Object v = map.get(name);
++		return v instanceof Number ? ((Number)v).intValue() : defaultValue;
+ 	}
+ 
+-	public String toString() {
+-		return map.toString();
++	public long getLong(String name) {
++		return ((Number)map.get(name)).longValue();
++	}
++
++	public long getLong(String name, long defaultValue) {
++		Object v = map.get(name);
++		return v instanceof Number ? ((Number)v).longValue() : defaultValue;
+ 	}
+ 
+ 	public String getString(String name) {
+ 		return (String)map.get(name);
+ 	}
+ 
+-	public long getLong(String name) {
+-		return (long)map.get(name);
++	public String getString(String name, String defaultValue) {
++		Object v = map.get(name);
++		return v instanceof String ? (String)v : defaultValue;
++	}
++
++	public boolean containsKey(String name) {
++		return map.containsKey(name);
++	}
++
++	public String toString() {
++		return map.toString();
+ 	}
+ }
+-- 
+2.43.0
+

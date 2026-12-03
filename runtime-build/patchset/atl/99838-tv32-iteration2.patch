@@ -1,0 +1,276 @@
+From 47be7dcca831ab4822131632f444c2631a384f06 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 20:52:33 +0530
+Subject: [PATCH] iteration 2 - unguard AConfiguration getters, Animatable2 extends Animatable, Resources.getImpl, MediaController.TransportControls, AudioTrack null-safe
+
+---
+ .../audio/android_media_AudioTrack.c          |  6 ++
+ .../android/content/res/Resources.java        | 12 +++
+ .../graphics/drawable/Animatable2.java        |  6 +-
+ .../drawable/AnimatedVectorDrawable.java      |  6 ++
+ .../media/session/MediaController.java        | 35 +++++++
+ src/libandroid/configuration.c                | 95 ++++++++-----------
+ 6 files changed, 105 insertions(+), 55 deletions(-)
+
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+index cd348f73..9918e6ac 100644
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -418,6 +418,12 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1release(JNIEnv *env
+ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1getPlaybackHeadPosition(JNIEnv *env, jobject this)
+ {
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	/* 99937's AudioTrack.getTimestamp now
++	 * calls this on the Cobalt audio thread; a track whose pcm_handle is
++	 * not yet created (or already released) is NULL, and snd_pcm_delay on a
++	 * NULL handle SIGSEGVs the audio thread. Return 0 instead. */
++	if (pcm_handle == NULL)
++		return 0;
+ 	snd_pcm_sframes_t delay = null_clock_delay(pcm_handle);
+ 	if (delay < 0)
+ 		snd_pcm_delay(pcm_handle, &delay);
+diff --git a/src/api-impl/android/content/res/Resources.java b/src/api-impl/android/content/res/Resources.java
+index 65288ef8..c7096da6 100644
+--- a/src/api-impl/android/content/res/Resources.java
++++ b/src/api-impl/android/content/res/Resources.java
+@@ -132,6 +132,18 @@ public class Resources {
+ 	 *. ATL has no ResourcesImpl implementation, so it stays null; readers
+ 	 * null-check it. */
+ 	private ResourcesImpl mResourcesImpl;
++	/**
++	 * @hide
++	 * AOSP Resources.getImpl() returns the
++	 * ResourcesImpl. ATL had the mResourcesImpl field but no accessor, so
++	 * apps reflecting getImpl() died with NoSuchMethodException. Lazily
++	 * creates a (still empty) ResourcesImpl so callers get a non-null value.
++	 */
++	public ResourcesImpl getImpl() {
++		if (mResourcesImpl == null) mResourcesImpl = new ResourcesImpl();
++		return mResourcesImpl;
++	}
++
+ 	/*package*/ final AssetManager mAssets;
+ 	private final Configuration mConfiguration = new Configuration();
+ 	/*package*/ final DisplayMetrics mMetrics = new DisplayMetrics();
+diff --git a/src/api-impl/android/graphics/drawable/Animatable2.java b/src/api-impl/android/graphics/drawable/Animatable2.java
+index 94b9c8bb..5589bb6f 100644
+--- a/src/api-impl/android/graphics/drawable/Animatable2.java
++++ b/src/api-impl/android/graphics/drawable/Animatable2.java
+@@ -1,6 +1,10 @@
+ package android.graphics.drawable;
+ 
+-public interface Animatable2 {
++// AOSP Animatable2 extends Animatable. ATL's
++// version did not, so AnimatedVectorDrawable (which implements only
++// Animatable2) could not be cast to Animatable and Grayjay died with
++// ClassCastException at FeedView.setLoading.
++public interface Animatable2 extends Animatable {
+ 
+ 	abstract static class AnimationCallback {}
+ }
+diff --git a/src/api-impl/android/graphics/drawable/AnimatedVectorDrawable.java b/src/api-impl/android/graphics/drawable/AnimatedVectorDrawable.java
+index 99322a7d..b9d5538e 100644
+--- a/src/api-impl/android/graphics/drawable/AnimatedVectorDrawable.java
++++ b/src/api-impl/android/graphics/drawable/AnimatedVectorDrawable.java
+@@ -11,4 +11,10 @@ public class AnimatedVectorDrawable extends Drawable implements Animatable2 {
+ 	public void start() {}
+ 
+ 	public void stop() {}
++
++	// Animatable.isRunning, required now that
++	// Animatable2 extends Animatable.
++	public boolean isRunning() {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/android/media/session/MediaController.java b/src/api-impl/android/media/session/MediaController.java
+index 457462d6..36c07e01 100644
+--- a/src/api-impl/android/media/session/MediaController.java
++++ b/src/api-impl/android/media/session/MediaController.java
+@@ -2,6 +2,8 @@ package android.media.session;
+ 
+ import android.content.Context;
+ import android.media.MediaMetadata;
++import android.net.Uri;
++import android.os.Bundle;
+ 
+ public class MediaController {
+ 
+@@ -14,4 +16,37 @@ public class MediaController {
+ 	public CharSequence getQueueTitle() {
+ 		return null;
+ 	}
++
++	/**
++	 * a no-op TransportControls. ATL's
++	 * MediaController had no getTransportControls() at all, so the support
++	 * library's MediaControllerCompat.getTransportControls() returned null
++	 * and the app NPEd on sendCustomAction. A real session is Wave-6; a
++	 * non-null no-op object at least lets the app proceed past the call.
++	 */
++	public static class TransportControls {
++		public void play() {}
++		public void pause() {}
++		public void stop() {}
++		public void seekTo(long pos) {}
++		public void skipToNext() {}
++		public void skipToPrevious() {}
++		public void skipToQueueItem(long id) {}
++		public void playFromMediaId(String mediaId, Bundle extras) {}
++		public void playFromSearch(String query, Bundle extras) {}
++		public void playFromUri(Uri uri, Bundle extras) {}
++		public void sendCustomAction(String action, Bundle extras) {}
++		public void setPlaybackSpeed(float speed) {}
++		public void setRepeatMode(int repeatMode) {}
++		public void setShuffleMode(int shuffleMode) {}
++		public void setCaptioningEnabled(boolean enabled) {}
++		public void prepare() {}
++		public void prepareFromMediaId(String mediaId, Bundle extras) {}
++		public void prepareFromSearch(String query, Bundle extras) {}
++		public void prepareFromUri(Uri uri, Bundle extras) {}
++	}
++
++	public TransportControls getTransportControls() {
++		return new TransportControls();
++	}
+ }
+diff --git a/src/libandroid/configuration.c b/src/libandroid/configuration.c
+index e3385259..ae9c449d 100644
+--- a/src/libandroid/configuration.c
++++ b/src/libandroid/configuration.c
+@@ -145,10 +145,43 @@ void AConfiguration_setTouchscreen(AConfiguration *config, int32_t touchscreen)
+ 
+ /**
+  * Return the current ACONFIGURATION_DENSITY_* set in the configuration.
++ * ATL reports a fixed 960x540 display at
++ * 160 dpi; the old -1 stub is useless to apps that size themselves by it.
+  */
+ int32_t AConfiguration_getDensity(AConfiguration *config)
+ {
+-	return -1;
++	return 160;
++}
++
++/**
++ * Return the current configuration screen width in dp units.
++ * moved OUT of the `#if __ANDROID_API__ >= 13`
++ * block — __ANDROID_API__ is never defined in the ATL build, so that guard
++ * is always false and this symbol never made it into libandroid.so.0,
++ * which made libroblox.so fail to link ("cannot locate symbol").
++ * ATL reports a fixed 960x540 display at 160 dpi.
++ */
++int32_t AConfiguration_getScreenWidthDp(AConfiguration *config)
++{
++	return 960;
++}
++
++/**
++ * Return the current configuration screen height in dp units.
++ * (Same un-guarding as getScreenWidthDp above.)
++ */
++int32_t AConfiguration_getScreenHeightDp(AConfiguration *config)
++{
++	return 540;
++}
++
++/**
++ * Return the configuration's smallest screen width in dp units.
++ * (Same un-guarding; the smaller dimension of 960x540.)
++ */
++int32_t AConfiguration_getSmallestScreenWidthDp(AConfiguration *config)
++{
++	return 540;
+ }
+ 
+ /**
+@@ -320,15 +353,10 @@ void AConfiguration_setUiModeNight(AConfiguration *config, int32_t uiModeNight)
+ }
+ 
+ #if __ANDROID_API__ >= 13
+-/**
+- * Return the current configuration screen width in dp units, or
+- * ACONFIGURATION_SCREEN_WIDTH_DP_ANY if not set.
+- */
+-int32_t AConfiguration_getScreenWidthDp(AConfiguration *config)
+-{
+-	return -1;
+-}
+-
++/* the getScreenWidthDp/getScreenHeightDp/
++ * getSmallestScreenWidthDp getters used to live here, but __ANDROID_API__ is
++ * never defined in the ATL build so this block never compiles. The getters
++ * are now unguarded above; only the no-op setters remain here. */
+ /**
+  * Set the configuration's current screen width in dp units.
+  */
+@@ -337,15 +365,6 @@ void AConfiguration_setScreenWidthDp(AConfiguration *config, int32_t value)
+ 	return;
+ }
+ 
+-/**
+- * Return the current configuration screen height in dp units, or
+- * ACONFIGURATION_SCREEN_HEIGHT_DP_ANY if not set.
+- */
+-int32_t AConfiguration_getScreenHeightDp(AConfiguration *config)
+-{
+-	return -1;
+-}
+-
+ /**
+  * Set the configuration's current screen width in dp units.
+  */
+@@ -354,15 +373,6 @@ void AConfiguration_setScreenHeightDp(AConfiguration *config, int32_t value)
+ 	return;
+ }
+ 
+-/**
+- * Return the configuration's smallest screen width in dp units, or
+- * ACONFIGURATION_SMALLEST_SCREEN_WIDTH_DP_ANY if not set.
+- */
+-int32_t AConfiguration_getSmallestScreenWidthDp(AConfiguration *config)
+-{
+-	return -1;
+-}
+-
+ /**
+  * Set the configuration's smallest screen width in dp units.
+  */
+@@ -390,32 +400,9 @@ void AConfiguration_setLayoutDirection(AConfiguration *config, int32_t value)
+ 	return;
+ }
+ 
+-/**
+- * Return the width of the screen in dp.  ATL reports a fixed 960x540
+- * display at 160 dpi (see Display.window_width/window_height).
+- * the symbol was missing entirely, so
+- * libroblox.so failed to link (cannot locate symbol).
+- */
+-int32_t AConfiguration_getScreenWidthDp(AConfiguration *config)
+-{
+-	return 960;
+-}
+-
+-/**
+- * Return the height of the screen in dp.
+- */
+-int32_t AConfiguration_getScreenHeightDp(AConfiguration *config)
+-{
+-	return 540;
+-}
+-
+-/**
+- * Return the screen density in dpi.
+- */
+-int32_t AConfiguration_getDensity(AConfiguration *config)
+-{
+-	return 160;
+-}
++/* getScreenWidthDp/getScreenHeightDp/getDensity used to be
++ * duplicated here, but this block never compiles (__ANDROID_API__
++ * undefined) and the getters are now unguarded above. */
+ #endif /* __ANDROID_API__ >= 17 */
+ 
+ /**
+-- 
+2.43.0
+

@@ -1,0 +1,416 @@
+From e44bd10c1dbeebd7a85955b3eeaff71b8a30b3bc Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 14:27:28 +0000
+Subject: [PATCH] popups and WindowManager views are shown inside the main window on a TV (a GtkPopover blocked the main thread waiting for an xdg_popup configure)
+
+---
+ src/api-impl-jni/app/android_app_Activity.c   |   5 +-
+ .../views/android_view_WindowManagerImpl.c    |  36 ++++
+ .../widgets/android_widget_PopupWindow.c      | 184 +++++++++++++++++-
+ src/api-impl/android/atl/DpadFocus.java       |   2 +
+ src/api-impl/android/widget/PopupWindow.java  |  26 ++-
+ 5 files changed, 250 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index eb1bc5b..a598250 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -438,6 +438,7 @@ JNIEXPORT jboolean JNICALL Java_android_app_Activity_isTaskRoot(JNIEnv *env, job
+ /* ---- keys no widget consumed go to the current Activity (Android: PhoneWindow -> Activity.dispatchKeyEvent) ---- */
+ int atl_map_key_code(guint keyval, guint keycode);
+ jobject atl_inline_dialog_top(void);
++jobject atl_inline_popup_top(void); /* a focusable popup shown inside the window (android_widget_PopupWindow.c) */
+ int atl_map_meta_state(GdkModifierType state);
+ void atl_key_event_set_hw(JNIEnv *env, jobject key_event, guint keycode);
+ 
+@@ -562,7 +563,9 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, down_time, now, action, code, 0, atl_map_meta_state(state));
+ 	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
+ 	atl_key_event_set_hw(env, key_event, keycode);
+-	jobject target = atl_inline_dialog_top(); /* a dialog shown inside the window gets keys first (BACK cancels it) */
++	jobject target = atl_inline_popup_top(); /* a popup (menu, spinner list) over everything gets keys first */
++	if (!target)
++		target = atl_inline_dialog_top(); /* a dialog shown inside the window gets keys first (BACK cancels it) */
+ 	if (!target)
+ 		target = activity_current;
+ 	jmethodID dispatch = _METHOD(_CLASS(target), "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
+diff --git a/src/api-impl-jni/views/android_view_WindowManagerImpl.c b/src/api-impl-jni/views/android_view_WindowManagerImpl.c
+index 6d202df..9cc35a4 100644
+--- a/src/api-impl-jni/views/android_view_WindowManagerImpl.c
++++ b/src/api-impl-jni/views/android_view_WindowManagerImpl.c
+@@ -10,6 +10,18 @@
+ #define LAST_SUB_WINDOW  1999
+ 
+ extern GtkWindow *window;
++gboolean atl_popup_inline_enabled(void); /* android_widget_PopupWindow.c */
++
++/* a GtkPopover never gets configured by the TV compositor and gtk_popover_present() then blocks the main thread
++ * (see android_widget_PopupWindow.c); the added view is an overlay of the main window instead */
++static void wm_inline_place(GtkWidget *w, int x, int y, int width, int height)
++{
++	gtk_widget_set_halign(w, width == -1 ? GTK_ALIGN_FILL : GTK_ALIGN_START);
++	gtk_widget_set_valign(w, height == -1 ? GTK_ALIGN_FILL : GTK_ALIGN_START);
++	gtk_widget_set_margin_start(w, width == -1 ? 0 : MAX(x, 0));
++	gtk_widget_set_margin_top(w, height == -1 ? 0 : MAX(y, 0));
++	gtk_widget_set_size_request(w, width > 0 ? width : -1, height > 0 ? height : -1);
++}
+ 
+ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1addView(JNIEnv *env, jclass clazz, jlong widget_ptr, jint type, jint x, jint y, jint width, jint height)
+ {
+@@ -18,6 +30,17 @@ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1addView(JNIEn
+ 		// TODO: handle toplevel windows properly
+ 		printf("WARNING: non subwindow types not implemented properly in WindowManagerImpl\n");
+ 	}
++	if (atl_popup_inline_enabled()) {
++		GtkWidget *wrapper = gtk_widget_get_parent(widget);
++		GtkWidget *overlay = g_object_get_data(G_OBJECT(window), "atl-overlay");
++		if (overlay && !gtk_widget_get_parent(wrapper)) {
++			printf("::: inline x=%d, y=%d, width=%d, height=%d\n", x, y, width, height);
++			wm_inline_place(wrapper, x, y, width, height);
++			gtk_overlay_add_overlay(GTK_OVERLAY(overlay), wrapper);
++			g_object_set_data(G_OBJECT(wrapper), "atl-wm-inline", GINT_TO_POINTER(1));
++			return;
++		}
++	}
+ 	GtkPopover *popover = GTK_POPOVER(g_object_ref(gtk_popover_new()));
+ 	gtk_popover_set_child(popover, gtk_widget_get_parent(widget));
+ 	printf("::: x=%d, y=%d, width=%d, height=%d\n", x, y, width, height);
+@@ -33,6 +56,11 @@ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1addView(JNIEn
+ 
+ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1updateViewLayout(JNIEnv *env, jclass clazz, jlong widget_ptr, jint x, jint y, jint width, jint height)
+ {
++	GtkWidget *wrapper = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	if (g_object_get_data(G_OBJECT(wrapper), "atl-wm-inline")) {
++		wm_inline_place(wrapper, x, y, width, height);
++		return;
++	}
+ 	GtkPopover *popover = GTK_POPOVER(gtk_widget_get_parent(gtk_widget_get_parent(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))))));
+ 	printf("updateViewLayout::: x=%d, y=%d, width=%d, height=%d\n", x, y, width, height);
+ 	gtk_popover_set_pointing_to(popover, &(GdkRectangle){.x = x, .y = y});
+@@ -40,6 +68,14 @@ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1updateViewLay
+ 
+ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1removeView(JNIEnv *env, jclass clazz, jlong widget_ptr)
+ {
++	GtkWidget *wrapper = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	if (g_object_get_data(G_OBJECT(wrapper), "atl-wm-inline")) {
++		g_object_set_data(G_OBJECT(wrapper), "atl-wm-inline", NULL);
++		GtkWidget *overlay = gtk_widget_get_parent(wrapper);
++		if (GTK_IS_OVERLAY(overlay))
++			gtk_overlay_remove_overlay(GTK_OVERLAY(overlay), wrapper);
++		return;
++	}
+ 	GtkPopover *popover = GTK_POPOVER(gtk_widget_get_parent(gtk_widget_get_parent(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))))));
+ 	gtk_popover_popdown(popover);
+ 	gtk_widget_unparent(GTK_WIDGET(popover));
+diff --git a/src/api-impl-jni/widgets/android_widget_PopupWindow.c b/src/api-impl-jni/widgets/android_widget_PopupWindow.c
+index b76e0ea..8d1660d 100644
+--- a/src/api-impl-jni/widgets/android_widget_PopupWindow.c
++++ b/src/api-impl-jni/widgets/android_widget_PopupWindow.c
+@@ -7,6 +7,171 @@
+ 
+ #include "../generated_headers/android_widget_PopupWindow.h"
+ 
++#include <stdlib.h>
++#include <string.h>
++
++/* ---- tv: popups inside the main window ----
++ * A GtkPopover is its own xdg_popup surface: gtk_popover_present() then waits in wl_display_dispatch_queue for the
++ * compositor to configure it. The TV/twin compositor never does, so the main thread blocked for good on the first
++ * menu or spinner (poll(fd, 1, -1) right after onMenuOpened / ListPopupWindow.show). On a TV (ATL_IS_TELEVISION, or
++ * ATL_POPUP_INLINE=1) the popover only holds its child; the child is shown as an overlay of the main window, as the
++ * inline dialogs are, and a focusable PopupWindow gets the keys first (atl_inline_popup_top). */
++extern GtkWindow *window;
++static GList *inline_popups; /* GtkPopover*, topmost first */
++
++gboolean atl_popup_inline_enabled(void)
++{
++	static int on = -1;
++	if (on < 0) {
++		const char *e = getenv("ATL_POPUP_INLINE");
++		on = e ? strcmp(e, "0") != 0 : getenv("ATL_IS_TELEVISION") != NULL;
++		if (on) {
++			GtkCssProvider *css = gtk_css_provider_new();
++			gtk_css_provider_load_from_string(css, ".atl-popup { background-color: #fafafa; box-shadow: 0 2px 8px rgba(0,0,0,0.5); }");
++			gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++		}
++	}
++	return on;
++}
++
++jobject atl_inline_popup_top(void)
++{
++	for (GList *l = inline_popups; l; l = l->next) {
++		jobject jobj = g_object_get_data(G_OBJECT(l->data), "atl-popup-jobj");
++		if (jobj)
++			return jobj;
++	}
++	return NULL;
++}
++
++gboolean atl_popup_inline_is_shown(GtkPopover *popover)
++{
++	return g_object_get_data(G_OBJECT(popover), "atl-inline-holder") != NULL;
++}
++
++/* gravity: android.view.Gravity bits; at_location: showAtLocation (x/y in the window), else below the anchor */
++void atl_popup_inline_show(GtkPopover *popover, GtkWidget *anchor, int x, int y, int gravity, gboolean at_location, jobject key_target)
++{
++	GtkWidget *overlay = g_object_get_data(G_OBJECT(window), "atl-overlay");
++	if (!overlay)
++		return;
++	GtkWidget *holder = g_object_get_data(G_OBJECT(popover), "atl-inline-holder");
++	if (!holder) {
++		holder = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
++		gtk_widget_add_css_class(holder, "atl-popup");
++		GtkWidget *child = gtk_popover_get_child(popover);
++		if (child) {
++			g_object_ref(child);
++			gtk_popover_set_child(popover, NULL);
++			gtk_box_append(GTK_BOX(holder), child);
++			g_object_unref(child);
++		}
++		gtk_overlay_add_overlay(GTK_OVERLAY(overlay), holder);
++		g_object_set_data(G_OBJECT(popover), "atl-inline-holder", holder);
++		inline_popups = g_list_prepend(inline_popups, popover);
++		if (key_target) {
++			JNIEnv *env = get_jni_env();
++			g_object_set_data(G_OBJECT(popover), "atl-popup-jobj", _REF(key_target));
++		}
++	}
++	int w = -1, h = -1;
++	gtk_widget_get_size_request(GTK_WIDGET(popover), &w, &h);
++	gtk_widget_set_size_request(holder, w, h);
++	int ow = gtk_widget_get_width(overlay), oh = gtk_widget_get_height(overlay);
++	graphene_rect_t b = GRAPHENE_RECT_INIT(0, 0, 0, 0);
++	if (anchor && !at_location && !gtk_widget_compute_bounds(anchor, overlay, &b))
++		b = GRAPHENE_RECT_INIT(0, 0, 0, 0);
++	gtk_widget_set_margin_start(holder, 0);
++	gtk_widget_set_margin_end(holder, 0);
++	gtk_widget_set_margin_top(holder, 0);
++	gtk_widget_set_margin_bottom(holder, 0);
++	int hg = gravity & 0x07, vg = gravity & 0x70; /* Gravity.HORIZONTAL_GRAVITY_MASK / VERTICAL_GRAVITY_MASK */
++	if (at_location) {
++		if (hg == 0x01) { /* CENTER_HORIZONTAL */
++			gtk_widget_set_halign(holder, GTK_ALIGN_CENTER);
++		} else if (hg == 0x05) { /* RIGHT */
++			gtk_widget_set_halign(holder, GTK_ALIGN_END);
++			gtk_widget_set_margin_end(holder, MAX(x, 0));
++		} else {
++			gtk_widget_set_halign(holder, GTK_ALIGN_START);
++			gtk_widget_set_margin_start(holder, MAX(x, 0));
++		}
++		if (vg == 0x10) { /* CENTER_VERTICAL */
++			gtk_widget_set_valign(holder, GTK_ALIGN_CENTER);
++		} else if (vg == 0x50) { /* BOTTOM */
++			gtk_widget_set_valign(holder, GTK_ALIGN_END);
++			gtk_widget_set_margin_bottom(holder, MAX(y, 0));
++		} else {
++			gtk_widget_set_valign(holder, GTK_ALIGN_START);
++			gtk_widget_set_margin_top(holder, MAX(y, 0));
++		}
++	} else {
++		/* drop-down: below the anchor; an anchor in the right half keeps the popup's right edge at its right edge
++		 * (overflow menus at the top right would run off the screen) */
++		int left = (int)b.origin.x + x, right = (int)(b.origin.x + b.size.width) + x;
++		if (ow > 0 && b.origin.x + b.size.width / 2 > ow / 2) {
++			gtk_widget_set_halign(holder, GTK_ALIGN_END);
++			gtk_widget_set_margin_end(holder, CLAMP(ow - right, 0, ow));
++		} else {
++			gtk_widget_set_halign(holder, GTK_ALIGN_START);
++			gtk_widget_set_margin_start(holder, CLAMP(left, 0, ow > 0 ? ow : left));
++		}
++		int top = (int)(b.origin.y + b.size.height) + y;
++		gtk_widget_set_valign(holder, GTK_ALIGN_START);
++		gtk_widget_set_margin_top(holder, CLAMP(top, 0, oh > 0 ? oh : top));
++	}
++	gtk_widget_set_visible(holder, TRUE);
++	if (key_target) /* GTK focus off the widgets behind the popup: the D-pad path gets the keys */
++		gtk_root_set_focus(GTK_ROOT(window), NULL);
++}
++
++gboolean atl_popup_inline_hide(GtkPopover *popover)
++{
++	GtkWidget *holder = g_object_get_data(G_OBJECT(popover), "atl-inline-holder");
++	if (!holder)
++		return FALSE;
++	GtkWidget *child = gtk_widget_get_first_child(holder);
++	if (child) {
++		g_object_ref(child);
++		gtk_box_remove(GTK_BOX(holder), child);
++		gtk_popover_set_child(popover, child);
++		g_object_unref(child);
++	}
++	gtk_overlay_remove_overlay(GTK_OVERLAY(g_object_get_data(G_OBJECT(window), "atl-overlay")), holder);
++	g_object_set_data(G_OBJECT(popover), "atl-inline-holder", NULL);
++	inline_popups = g_list_remove(inline_popups, popover);
++	jobject jobj = g_object_get_data(G_OBJECT(popover), "atl-popup-jobj");
++	if (jobj) {
++		JNIEnv *env = get_jni_env();
++		g_object_set_data(G_OBJECT(popover), "atl-popup-jobj", NULL);
++		_UNREF(jobj);
++	}
++	g_signal_emit_by_name(popover, "closed"); /* the OnDismissListener, as after gtk_popover_popdown */
++	return TRUE;
++}
++
++/* the child of a popover, also while it is shown inline */
++void atl_popup_inline_set_child(GtkPopover *popover, GtkWidget *child)
++{
++	GtkWidget *holder = g_object_get_data(G_OBJECT(popover), "atl-inline-holder");
++	if (!holder) {
++		gtk_popover_set_child(popover, child);
++		return;
++	}
++	GtkWidget *old = gtk_widget_get_first_child(holder);
++	if (old == child)
++		return;
++	if (old)
++		gtk_box_remove(GTK_BOX(holder), old);
++	if (child)
++		gtk_box_append(GTK_BOX(holder), child);
++}
++
++static gboolean popup_key_target(JNIEnv *env, jobject this)
++{
++	return _GET_BOOL_FIELD(this, "atlFocusable");
++}
++
+ JNIEXPORT jlong JNICALL Java_android_widget_PopupWindow_native_1constructor(JNIEnv *env, jobject this)
+ {
+ 	GtkWidget *popover = gtk_popover_new();
+@@ -18,8 +183,12 @@ JNIEXPORT jlong JNICALL Java_android_widget_PopupWindow_native_1constructor(JNIE
+ 
+ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1setContentView(JNIEnv *env, jobject this, jlong popover_ptr, jlong content_ptr)
+ {
++	if (!content_ptr) { /* setContentView(null) */
++		atl_popup_inline_set_child(GTK_POPOVER(_PTR(popover_ptr)), NULL);
++		return;
++	}
+ 	WrapperWidget *content = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(content_ptr))));
+-	gtk_popover_set_child(GTK_POPOVER(_PTR(popover_ptr)), GTK_WIDGET(content));
++	atl_popup_inline_set_child(GTK_POPOVER(_PTR(popover_ptr)), GTK_WIDGET(content));
+ }
+ 
+ static inline void set_offset(GtkPopover *popover, GtkWidget *anchor, int x, int y)
+@@ -34,6 +203,10 @@ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1showAsDropDown(JN
+ 	GtkPopover *popover = GTK_POPOVER(_PTR(popover_ptr));
+ 	WrapperWidget *anchor = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(anchor_ptr))));
+ 
++	if (atl_popup_inline_enabled()) {
++		atl_popup_inline_show(popover, GTK_WIDGET(anchor), x, y, gravity, _GET_BOOL_FIELD(this, "atlAtLocation"), popup_key_target(env, this) ? this : NULL);
++		return;
++	}
+ 	gtk_widget_insert_before(GTK_WIDGET(popover), GTK_WIDGET(anchor), NULL);
+ 	set_offset(popover, GTK_WIDGET(anchor), x, y);
+ 	gtk_popover_present(GTK_POPOVER(popover));
+@@ -109,11 +282,15 @@ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_setOnDismissListener(JNIE
+ 
+ JNIEXPORT jboolean JNICALL Java_android_widget_PopupWindow_native_1isShowing(JNIEnv *env, jobject this, jlong popover_ptr)
+ {
++	if (atl_popup_inline_enabled())
++		return atl_popup_inline_is_shown(GTK_POPOVER(_PTR(popover_ptr)));
+ 	return gtk_widget_get_visible(GTK_WIDGET(_PTR(popover_ptr)));
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1dismiss(JNIEnv *env, jobject this, jlong popover_ptr)
+ {
++	if (atl_popup_inline_hide(GTK_POPOVER(_PTR(popover_ptr))))
++		return;
+ 	gtk_popover_popdown(GTK_POPOVER(_PTR(popover_ptr)));
+ }
+ 
+@@ -122,6 +299,11 @@ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1update(JNIEnv *en
+ 	GtkPopover *popover = GTK_POPOVER(_PTR(popover_ptr));
+ 	WrapperWidget *anchor = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(anchor_ptr))));
+ 	gtk_widget_set_size_request(GTK_WIDGET(popover), width, height);
++	if (atl_popup_inline_enabled()) {
++		if (atl_popup_inline_is_shown(popover)) /* update() only moves/resizes a shown popup */
++			atl_popup_inline_show(popover, GTK_WIDGET(anchor), x, y, 0, FALSE, NULL);
++		return;
++	}
+ 	set_offset(popover, GTK_WIDGET(anchor), x, y);
+ 	gtk_widget_insert_before(GTK_WIDGET(popover), GTK_WIDGET(anchor), NULL);
+ 	gtk_popover_present(GTK_POPOVER(popover));
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index ed1c61c..350a001 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -158,6 +158,8 @@ public final class DpadFocus {
+ 			return ((Dialog)target).getWindow().getDecorView();
+ 		if (target instanceof Activity && ((Activity)target).getWindow() != null)
+ 			return ((Activity)target).getWindow().getDecorView();
++		if (target instanceof android.widget.PopupWindow) /* inline popup (android_widget_PopupWindow.c) */
++			return ((android.widget.PopupWindow)target).getContentView();
+ 		return null;
+ 	}
+ 
+diff --git a/src/api-impl/android/widget/PopupWindow.java b/src/api-impl/android/widget/PopupWindow.java
+index bcf1ad1..101025a 100644
+--- a/src/api-impl/android/widget/PopupWindow.java
++++ b/src/api-impl/android/widget/PopupWindow.java
+@@ -6,11 +6,14 @@ import android.graphics.drawable.Drawable;
+ import android.util.AttributeSet;
+ import android.util.Log;
+ import android.view.Gravity;
++import android.view.KeyEvent;
+ import android.view.View;
+ 
+ public class PopupWindow {
+ 
+ 	int input_method_mode = 0;
++	boolean atlFocusable; /* read by native showAsDropDown (inline popups get the keys when focusable) */
++	boolean atlAtLocation; /* showAtLocation, read by native showAsDropDown */
+ 
+ 	public PopupWindow(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
+ 		popover = native_constructor();
+@@ -64,7 +67,25 @@ public class PopupWindow {
+ 		return native_isShowing(popover);
+ 	}
+ 
+-	public void setFocusable(boolean focusable) {}
++	public void setFocusable(boolean focusable) {
++		atlFocusable = focusable;
++	}
++
++	public boolean isFocusable() {
++		return atlFocusable;
++	}
++
++	/* a focusable popup gets the keys first, as its own window
++	 * would on Android; BACK dismisses it; keys nobody takes go to the D-pad focus inside the content view */
++	public boolean dispatchKeyEvent(KeyEvent event) {
++		int code = event.getKeyCode();
++		if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) {
++			if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled())
++				dismiss();
++			return true;
++		}
++		return contentView != null && android.atl.DpadFocus.dispatchToFocused(event, contentView);
++	}
+ 
+ 	public Drawable getBackground() {
+ 		return background;
+@@ -92,6 +113,7 @@ public class PopupWindow {
+ 	public void setTouchInterceptor(View.OnTouchListener listener) {}
+ 
+ 	public void showAsDropDown(View anchor, int xoff, int yoff, int gravity) {
++		atlAtLocation = false;
+ 		native_showAsDropDown(popover, anchor.widget, xoff, yoff, gravity);
+ 	}
+ 
+@@ -108,10 +130,12 @@ public class PopupWindow {
+ 			Log.e("PopupWindow", "anchor is not attached to window");
+ 			return;
+ 		}
++		atlAtLocation = false;
+ 		native_showAsDropDown(popover, anchor.widget, xoff, yoff, Gravity.NO_GRAVITY);
+ 	}
+ 
+ 	public void showAtLocation(View parent, int gravity, int x, int y) {
++		atlAtLocation = true;
+ 		native_showAsDropDown(popover, parent.widget, x, y, gravity);
+ 	}
+ 
+-- 
+2.50.1
+

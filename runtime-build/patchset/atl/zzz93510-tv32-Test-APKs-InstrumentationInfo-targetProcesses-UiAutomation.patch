@@ -1,0 +1,267 @@
+From 2eb8e6611e7b29247feefcb2b3335ce58f5a78f7 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 05:31:31 +0530
+Subject: [PATCH 1/4] Test APKs: InstrumentationInfo.targetProcesses, Instrumentation.getUiAutomation()
+
+Android's own test suites (CTS, androidx.test AndroidJUnitRunner) stopped before the first test on ATL:
+
+- androidx.test MonitoringInstrumentation reads InstrumentationInfo.targetProcesses to tell its primary process.
+  The field was missing: NoSuchFieldError while a JNI call was pending, and the runtime aborted
+  ("thread.cc: No pending exception expected"). The field is parsed from the manifest's <instrumentation
+  android:targetProcesses> (null when absent, as on Android); the split and ABI fields of API 26+ are there too.
+- Instrumentation.getUiAutomation() was a generated stub returning null; CTS runners call
+  adoptShellPermissionIdentity() and uiautomator's UiDevice reads getServiceInfo().flags on it (NullPointerException
+  in the runner's onCreate). A UiAutomation now exists: there is no shell and no permission model to adopt, so the
+  identity calls do nothing, executeShellCommand() returns an empty, closed pipe, injectInputEvent() refuses and
+  getServiceInfo() returns an AccessibilityServiceInfo (with the public fields uiautomator reads and writes).
+
+With these and zz93502, CtsUiRenderingTestCases runs its tests under ATL (419 tests are enumerated).
+---
+ .../AccessibilityServiceInfo.java             | 34 ++++++++
+ src/api-impl/android/app/Instrumentation.java | 15 ++++
+ src/api-impl/android/app/UiAutomation.java    | 87 +++++++++++++++++++
+ .../content/pm/InstrumentationInfo.java       | 27 ++++++
+ .../android/content/pm/PackageParser.java     |  4 +
+ src/api-impl/meson.build                      |  2 +
+ 6 files changed, 169 insertions(+)
+ create mode 100644 src/api-impl/android/accessibilityservice/AccessibilityServiceInfo.java
+ create mode 100644 src/api-impl/android/app/UiAutomation.java
+
+diff --git a/src/api-impl/android/accessibilityservice/AccessibilityServiceInfo.java b/src/api-impl/android/accessibilityservice/AccessibilityServiceInfo.java
+new file mode 100644
+index 00000000..fd861b13
+--- /dev/null
++++ b/src/api-impl/android/accessibilityservice/AccessibilityServiceInfo.java
+@@ -0,0 +1,34 @@
++package android.accessibilityservice;
++
++/* The fields UiAutomation.getServiceInfo() callers (androidx.test uiautomator UiDevice) read and write. There are
++ * no accessibility services; the rest of the class comes from the generated stubs. */
++public class AccessibilityServiceInfo {
++	public static final int FEEDBACK_SPOKEN = 1;
++	public static final int FEEDBACK_HAPTIC = 2;
++	public static final int FEEDBACK_AUDIBLE = 4;
++	public static final int FEEDBACK_VISUAL = 8;
++	public static final int FEEDBACK_GENERIC = 16;
++	public static final int FEEDBACK_BRAILLE = 32;
++	public static final int FEEDBACK_ALL_MASK = -1;
++	public static final int DEFAULT = 1;
++	public static final int FLAG_INCLUDE_NOT_IMPORTANT_VIEWS = 2;
++	public static final int FLAG_REQUEST_TOUCH_EXPLORATION_MODE = 4;
++	public static final int FLAG_REQUEST_ENHANCED_WEB_ACCESSIBILITY = 8;
++	public static final int FLAG_REPORT_VIEW_IDS = 16;
++	public static final int FLAG_REQUEST_FILTER_KEY_EVENTS = 32;
++	public static final int FLAG_RETRIEVE_INTERACTIVE_WINDOWS = 64;
++	public static final int FLAG_ENABLE_ACCESSIBILITY_VOLUME = 128;
++	public static final int FLAG_REQUEST_ACCESSIBILITY_BUTTON = 256;
++	public static final int FLAG_REQUEST_FINGERPRINT_GESTURES = 512;
++	public static final int FLAG_REQUEST_SHORTCUT_WARNING_DIALOG_SPOKEN_FEEDBACK = 1024;
++	public static final int FLAG_SERVICE_HANDLES_DOUBLE_TAP = 2048;
++	public static final int FLAG_REQUEST_MULTI_FINGER_GESTURES = 4096;
++
++	public int eventTypes;
++	public String[] packageNames;
++	public int feedbackType;
++	public long notificationTimeout;
++	public int flags;
++
++	public AccessibilityServiceInfo() {}
++}
+diff --git a/src/api-impl/android/app/Instrumentation.java b/src/api-impl/android/app/Instrumentation.java
+index b1b97834..8d4193dd 100644
+--- a/src/api-impl/android/app/Instrumentation.java
++++ b/src/api-impl/android/app/Instrumentation.java
+@@ -397,4 +397,19 @@ public class Instrumentation {
+ 		// replace
+ 		setFieldObject(pathList.getClass(), pathList, "dexElements", DexElements_new);
+ 	}
++
++	private static UiAutomation ui_automation;
++
++	/* test APKs (androidx.test, CTS) adopt shell permissions and run shell commands through it */
++	public UiAutomation getUiAutomation() {
++		return getUiAutomation(0);
++	}
++
++	public UiAutomation getUiAutomation(int flags) {
++		synchronized (Instrumentation.class) {
++			if (ui_automation == null)
++				ui_automation = new UiAutomation();
++			return ui_automation;
++		}
++	}
+ }
+diff --git a/src/api-impl/android/app/UiAutomation.java b/src/api-impl/android/app/UiAutomation.java
+new file mode 100644
+index 00000000..f225fa21
+--- /dev/null
++++ b/src/api-impl/android/app/UiAutomation.java
+@@ -0,0 +1,87 @@
++package android.app;
++
++import android.graphics.Bitmap;
++import android.os.ParcelFileDescriptor;
++import android.view.InputEvent;
++import java.io.IOException;
++import java.util.Collections;
++import java.util.Set;
++
++/**
++ * Instrumentation.getUiAutomation() for test APKs (androidx.test, CTS). There is no system shell and no permission
++ * model to adopt: the permission identity calls succeed and do nothing, shell commands produce no output, input
++ * injection is refused.
++ */
++public final class UiAutomation {
++	public static final int FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES = 1;
++	public static final int FLAG_DONT_USE_ACCESSIBILITY = 2;
++	public static final int ROTATION_UNFREEZE = -2;
++	public static final int ROTATION_FREEZE_CURRENT = -1;
++	public static final int ROTATION_FREEZE_0 = 0;
++	public static final int ROTATION_FREEZE_90 = 1;
++	public static final int ROTATION_FREEZE_180 = 2;
++	public static final int ROTATION_FREEZE_270 = 3;
++
++	UiAutomation() {}
++
++	public void adoptShellPermissionIdentity() {}
++
++	public void adoptShellPermissionIdentity(String... permissions) {}
++
++	public void dropShellPermissionIdentity() {}
++
++	public Set<String> getAdoptedShellPermissions() {
++		return Collections.emptySet();
++	}
++
++	public void grantRuntimePermission(String packageName, String permission) {}
++
++	public void revokeRuntimePermission(String packageName, String permission) {}
++
++	/* the read end of a pipe whose write end is closed at once: the command "ran" and printed nothing */
++	public ParcelFileDescriptor executeShellCommand(String command) {
++		try {
++			ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
++			pipe[1].close();
++			return pipe[0];
++		} catch (IOException e) {
++			return null;
++		}
++	}
++
++	public boolean injectInputEvent(InputEvent event, boolean sync) {
++		return false;
++	}
++
++	public void waitForIdle(long idleTimeoutMillis, long globalTimeoutMillis) {}
++
++	public boolean setRotation(int rotation) {
++		return true;
++	}
++
++	public Bitmap takeScreenshot() {
++		return null;
++	}
++
++	public void setRunAsMonkey(boolean enable) {}
++
++	public void destroy() {}
++
++	private android.accessibilityservice.AccessibilityServiceInfo service_info = new android.accessibilityservice.AccessibilityServiceInfo();
++
++	/* uiautomator's UiDevice ORs FLAG_RETRIEVE_INTERACTIVE_WINDOWS into it and sets it back */
++	public android.accessibilityservice.AccessibilityServiceInfo getServiceInfo() {
++		return service_info;
++	}
++
++	public void setServiceInfo(android.accessibilityservice.AccessibilityServiceInfo info) {
++		if (info != null)
++			service_info = info;
++	}
++
++	public void setOnAccessibilityEventListener(OnAccessibilityEventListener listener) {}
++
++	public interface OnAccessibilityEventListener {
++		void onAccessibilityEvent(android.view.accessibility.AccessibilityEvent event);
++	}
++}
+diff --git a/src/api-impl/android/content/pm/InstrumentationInfo.java b/src/api-impl/android/content/pm/InstrumentationInfo.java
+index 353fef82..95fd6b5c 100644
+--- a/src/api-impl/android/content/pm/InstrumentationInfo.java
++++ b/src/api-impl/android/content/pm/InstrumentationInfo.java
+@@ -28,6 +28,23 @@ public class InstrumentationInfo extends PackageItemInfo {
+ 	 */
+ 	public String targetPackage;
+ 
++	/**
++	 * Names of the target application's processes that the instrumentation runs in (comma separated, "*" for
++	 * all), from the "targetProcesses" attribute; null when absent. androidx.test MonitoringInstrumentation reads
++	 * it to tell its primary process (NoSuchFieldError and a runtime abort without it).
++	 */
++	public String targetProcesses;
++
++	public String[] splitNames;
++	public String[] splitSourceDirs;
++	public String[] splitPublicSourceDirs;
++	public android.util.SparseArray<int[]> splitDependencies;
++	public String credentialProtectedDataDir;
++	public String deviceProtectedDataDir;
++	public String primaryCpuAbi;
++	public String secondaryCpuAbi;
++	public String secondaryNativeLibraryDir;
++
+ 	/**
+ 	 * Full path to the location of this package.
+ 	 */
+@@ -67,6 +84,16 @@ public class InstrumentationInfo extends PackageItemInfo {
+ 	public InstrumentationInfo(InstrumentationInfo orig) {
+ 		super(orig);
+ 		targetPackage = orig.targetPackage;
++		targetProcesses = orig.targetProcesses;
++		splitNames = orig.splitNames;
++		splitSourceDirs = orig.splitSourceDirs;
++		splitPublicSourceDirs = orig.splitPublicSourceDirs;
++		splitDependencies = orig.splitDependencies;
++		credentialProtectedDataDir = orig.credentialProtectedDataDir;
++		deviceProtectedDataDir = orig.deviceProtectedDataDir;
++		primaryCpuAbi = orig.primaryCpuAbi;
++		secondaryCpuAbi = orig.secondaryCpuAbi;
++		secondaryNativeLibraryDir = orig.secondaryNativeLibraryDir;
+ 		sourceDir = orig.sourceDir;
+ 		publicSourceDir = orig.publicSourceDir;
+ 		dataDir = orig.dataDir;
+diff --git a/src/api-impl/android/content/pm/PackageParser.java b/src/api-impl/android/content/pm/PackageParser.java
+index 17a5e02e..4721d9e0 100644
+--- a/src/api-impl/android/content/pm/PackageParser.java
++++ b/src/api-impl/android/content/pm/PackageParser.java
+@@ -1822,6 +1822,10 @@ public class PackageParser {
+ 		    com.android.internal.R.styleable.AndroidManifestInstrumentation_targetPackage);
+ 		a.info.targetPackage = str != null ? str.intern() : null;
+ 
++		str = sa.getNonResourceString(
++		    com.android.internal.R.styleable.AndroidManifestInstrumentation_targetProcesses);
++		a.info.targetProcesses = str != null ? str.intern() : null;
++
+ 		a.info.handleProfiling = sa.getBoolean(
+ 		    com.android.internal.R.styleable.AndroidManifestInstrumentation_handleProfiling,
+ 		    false);
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index c8b258b6..69f2c7a6 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -1,4 +1,5 @@
+ srcs = [
++	'android/accessibilityservice/AccessibilityServiceInfo.java',
+ 	'android/Manifest.java',
+ 	'android/R.java',
+ 	'android/accounts/Account.java',
+@@ -81,6 +82,7 @@ srcs = [
+ 	'android/app/TabActivity.java',
+ 	'android/app/TaskStackBuilder.java',
+ 	'android/app/TimePickerDialog.java',
++	'android/app/UiAutomation.java',
+ 	'android/app/UiModeManager.java',
+ 	'android/app/WallpaperManager.java',
+ 	'android/app/admin/DevicePolicyManager.java',
+-- 
+2.43.0
+

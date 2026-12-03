@@ -1,0 +1,66 @@
+From b2100ee0cf060429bf29388b8ea17b9448b98c1f Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 30 Oct 2026 11:32:26 +0530
+Subject: [PATCH 101/102] GTK < 4.20 (Debian trixie 4.18) has no gsk_transform_matrix_2d - build the same 2D-category transform from translate/rotate/skew/scale (patch 0025 Canvas.concat)
+
+---
+ .../graphics/android_atl_GskCanvas.c          | 31 +++++++++++++++++--
+ 1 file changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index cece4b6..b2a2d46 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -1,4 +1,5 @@
+ #include <graphene.h>
++#include <math.h>
+ #include <gtk/gtk.h>
+ #include <pango/pango.h>
+ 
+@@ -186,6 +187,28 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1scale(JNIEnv *env, jcl
+ 	gtk_snapshot_scale(snapshot, x, y);
+ }
+ 
++#if !GTK_CHECK_VERSION(4, 20, 0)
++/* GTK < 4.20 (Debian trixie's 4.18, used by the 32-bit runtime) has no gsk_transform_matrix_2d(). Build the same
++ * 2D-category transform from translate * rotate * skew-x * scale: the affine part [xx xy; yx yy] (cairo convention,
++ * x' = xx*x + xy*y + dx, y' = yx*x + yy*y + dy) is R(a) * [1 k; 0 1] * diag(sx, sy). NULL when it is degenerate. */
++static GskTransform *atl_transform_matrix_2d(double xx, double yx, double xy, double yy, double dx, double dy)
++{
++	double sx = hypot(xx, yx);
++	if (sx < 1e-12)
++		return NULL;
++	double c = xx / sx, s = yx / sx;
++	double sy = -s * xy + c * yy;
++	if (fabs(sy) < 1e-12)
++		return NULL;
++	double k = (c * xy + s * yy) / sy;
++	GskTransform *t = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(dx, dy));
++	t = gsk_transform_rotate(t, atan2(s, c) * 180.0 / G_PI);
++	t = gsk_transform_skew(t, atan(k) * 180.0 / G_PI, 0);
++	return gsk_transform_scale(t, sx, sy);
++}
++#define gsk_transform_matrix_2d(next, xx, yx, xy, yy, dx, dy) atl_transform_matrix_2d(xx, yx, xy, yy, dx, dy)
++#endif
++
+ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1concat(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong matrix_ptr)
+ {
+ 	GdkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
+@@ -194,8 +217,12 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1concat(JNIEnv *env, jc
+ 	if (graphene_matrix_is_2d(matrix) && graphene_matrix_to_2d(matrix, &xx, &yx, &xy, &yy, &dx, &dy)) {
+ 		// 2D category: the cairo renderer (used for Bitmaps rendered off the main thread) draws UNKNOWN-category transforms pink
+ 		GskTransform *transform = gsk_transform_matrix_2d(NULL, xx, yx, xy, yy, dx, dy);
+-		gtk_snapshot_transform(snapshot, transform);
+-		gsk_transform_unref(transform);
++		if (transform) {
++			gtk_snapshot_transform(snapshot, transform);
++			gsk_transform_unref(transform);
++		} else {
++			gtk_snapshot_transform_matrix(snapshot, matrix);
++		}
+ 	} else {
+ 		gtk_snapshot_transform_matrix(snapshot, matrix);
+ 	}
+-- 
+2.43.0
+

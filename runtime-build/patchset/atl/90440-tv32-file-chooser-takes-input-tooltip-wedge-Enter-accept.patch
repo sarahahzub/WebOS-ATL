@@ -1,0 +1,228 @@
+From 81f2c0939ef88d8879e29d869fcea05affb7c44d Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 03:00:48 +0530
+Subject: [PATCH] 90440 file chooser takes input (tooltip wedge + Enter accept + plain dialog)
+
+---
+ src/api-impl-jni/app/android_app_Activity.c | 132 ++++++++++++++++----
+ src/main-executable/main.c                  |   8 ++
+ 2 files changed, 114 insertions(+), 26 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 1f1d431..aa817d5 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -392,70 +392,131 @@ struct filechooser_callback_data {
+ 	jobject activity;
+ 	jint request_code;
+ 	jint action;
++	GtkWidget *chooser; /* GtkFileChooserWidget embedded in the dialog */
+ };
+ 
+ #define RESULT_OK       -1
+ #define RESULT_CANCELED 0
+ 
+-static void file_dialog_callback(GObject *source_object, GAsyncResult *res, gpointer data)
++static GtkWidget *atl_filechooser_dialog = NULL; /* the open picker, if any (its keys arrive at the main window) */
++
++static void file_dialog_response(GtkDialog *dialog, gint response_id, gpointer data)
+ {
+ 	struct filechooser_callback_data *d = data;
+-	GtkFileDialog *dialog = GTK_FILE_DIALOG(source_object);
+-	GFile *(*const finish_functions[])(GtkFileDialog *, GAsyncResult *, GError **) = {
+-		gtk_file_dialog_open_finish,
+-		gtk_file_dialog_save_finish,
+-		gtk_file_dialog_select_folder_finish,
+-	};
+-
+-	GFile *file = finish_functions[d->action](dialog, res, NULL);
+ 	JNIEnv *env = get_jni_env();
+ 	jmethodID fileChooserResultCallback = _METHOD(handle_cache.activity.class, "fileChooserResultCallback", "(IIILjava/lang/String;)V");
+ 
+-	if (file) {
+-		char *uri = g_file_get_uri(file);
++	if (response_id == GTK_RESPONSE_ACCEPT) {
++		GFile *file = gtk_file_chooser_get_file(GTK_FILE_CHOOSER(d->chooser));
++		/* a folder picker returns a folder, not a file:
++		 * if a file is selected, fall back to the current folder (the user
++		 * picked the folder by being in it). */
++		if (file && d->action == 2 /* SELECT_FOLDER */) {
++			GFileType type = g_file_query_file_type(file, G_FILE_QUERY_INFO_NONE, NULL);
++			if (type != G_FILE_TYPE_DIRECTORY) {
++				g_object_unref(file);
++				file = gtk_file_chooser_get_current_folder(GTK_FILE_CHOOSER(d->chooser));
++			}
++		}
++		if (file) {
++			char *uri = g_file_get_uri(file);
+ 
+-		(*env)->CallVoidMethod(env, d->activity, fileChooserResultCallback, d->request_code, RESULT_OK, d->action, _JSTRING(uri));
+-		if ((*env)->ExceptionCheck(env))
+-			atl_describe_exception(env, __func__);
++			(*env)->CallVoidMethod(env, d->activity, fileChooserResultCallback, d->request_code, RESULT_OK, d->action, _JSTRING(uri));
++			if ((*env)->ExceptionCheck(env))
++				atl_describe_exception(env, __func__);
+ 
+-		g_free(uri);
+-		g_object_unref(file);
++			g_free(uri);
++			g_object_unref(file);
++		} else {
++			(*env)->CallVoidMethod(env, d->activity, fileChooserResultCallback, d->request_code, RESULT_CANCELED, d->action, NULL);
++		}
+ 	} else {
+ 		(*env)->CallVoidMethod(env, d->activity, fileChooserResultCallback, d->request_code, RESULT_CANCELED, d->action, NULL);
+ 	}
++	atl_filechooser_dialog = NULL;
++	gtk_window_destroy(GTK_WINDOW(dialog));
+ 	free(d);
+ }
+ 
++/* Enter/KP_Enter on the dialog accepts the focused item,
++ * as the stock chooser does. GTK 4 removed the GtkFileChooserWidget
++ * "file-activated" signal, so double-click/Enter on a file otherwise has no
++ * handler at all. A focused folder is left to the widget itself (it
++ * navigates into it on Enter); a file -- or, for a folder picker, no
++ * selection at all (accept the current folder) -- accepts. */
++static gboolean filechooser_dialog_key_pressed(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer data)
++{
++	struct filechooser_callback_data *d = data;
++	if (keyval != GDK_KEY_Return && keyval != GDK_KEY_KP_Enter && keyval != GDK_KEY_ISO_Enter)
++		return FALSE;
++	GListModel *sel = gtk_file_chooser_get_files(GTK_FILE_CHOOSER(d->chooser));
++	GFile *file = g_list_model_get_n_items(sel) ? G_FILE(g_list_model_get_item(sel, 0)) : NULL;
++	g_object_unref(sel);
++	if (file) {
++		GFileType type = g_file_query_file_type(file, G_FILE_QUERY_INFO_NONE, NULL);
++		g_object_unref(file);
++		if (type == G_FILE_TYPE_DIRECTORY)
++			return FALSE; /* the widget navigates into the folder itself */
++	} else if (d->action != 2 /* SELECT_FOLDER */) {
++		return FALSE; /* nothing to accept */
++	}
++	gtk_dialog_response(GTK_DIALOG(atl_filechooser_dialog), GTK_RESPONSE_ACCEPT);
++	return TRUE;
++}
++
+ JNIEXPORT void JNICALL Java_android_app_Activity_nativeFileChooser(JNIEnv *env, jobject this, jint action, jstring type_jstring, jstring filename_jstring, jint request_code)
+ {
+ 	const char *chooser_title = ((char *[]){"Open File", "Save File", "Select Folder"})[action];
+-	GtkFileDialog *dialog = gtk_file_dialog_new();
+-	gtk_file_dialog_set_title(GTK_FILE_DIALOG(dialog), chooser_title);
++	const char *accept_label = ((char *[]){"_Open", "_Save", "_Select"})[action];
++	const GtkFileChooserAction chooser_action = ((GtkFileChooserAction[]){GTK_FILE_CHOOSER_ACTION_OPEN, GTK_FILE_CHOOSER_ACTION_SAVE, GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER})[action];
++	/* GtkFileDialog puts its buttons in the header bar, which webOS never
++	 * draws (server-side decorations and then none), so the stock picker has
++	 * no way to confirm or dismiss it. Build the picker by hand: a plain
++	 * GtkDialog whose buttons (gtk_dialog_add_button) land in the action
++	 * area -- ordinary dialog content, which renders -- with a
++	 * GtkFileChooserWidget embedded in the content area. Also open on $HOME
++	 * so the list starts on a populated folder instead of Recent. */
++	GtkWidget *dialog = gtk_dialog_new();
++	gtk_window_set_title(GTK_WINDOW(dialog), chooser_title);
++	if (window && GTK_IS_WINDOW(window))
++		gtk_window_set_transient_for(GTK_WINDOW(dialog), window);
++	gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
++	GtkWidget *chooser = gtk_file_chooser_widget_new(chooser_action);
++	gtk_widget_set_size_request(chooser, 1100, 650);
++	gtk_box_append(GTK_BOX(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), chooser);
++	gtk_dialog_add_button(GTK_DIALOG(dialog), "_Cancel", GTK_RESPONSE_CANCEL);
++	gtk_dialog_add_button(GTK_DIALOG(dialog), accept_label, GTK_RESPONSE_ACCEPT);
+ 
+ 	const char *type = type_jstring ? (*env)->GetStringUTFChars(env, type_jstring, NULL) : NULL;
+ 	if (type && !strchr(type, '*')) {
+ 		GtkFileFilter *filter = gtk_file_filter_new();
+ 		gtk_file_filter_add_mime_type(filter, type);
+ 		gtk_file_filter_set_name(filter, type);
+-		gtk_file_dialog_set_default_filter(GTK_FILE_DIALOG(dialog), filter);
++		gtk_file_chooser_set_filter(GTK_FILE_CHOOSER(chooser), filter);
+ 		(*env)->ReleaseStringUTFChars(env, type_jstring, type);
+ 	}
+ 	const char *filename = filename_jstring ? (*env)->GetStringUTFChars(env, filename_jstring, NULL) : NULL;
+ 	if (filename) {
+-		gtk_file_dialog_set_initial_name(GTK_FILE_DIALOG(dialog), filename);
++		gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(chooser), filename);
+ 		(*env)->ReleaseStringUTFChars(env, filename_jstring, filename);
+ 	}
++	{
++		GFile *home = g_file_new_for_path(g_get_home_dir());
++		gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(chooser), home, NULL);
++		g_object_unref(home);
++	}
+ 
+ 	struct filechooser_callback_data *callback_data = malloc(sizeof(struct filechooser_callback_data));
+ 	callback_data->activity = _REF(this);
+ 	callback_data->request_code = request_code;
+ 	callback_data->action = action;
+-	void (*const file_dialog_functions[])(GtkFileDialog *, GtkWindow *, GCancellable *, GAsyncReadyCallback, gpointer) = {
+-		gtk_file_dialog_open,
+-		gtk_file_dialog_save,
+-		gtk_file_dialog_select_folder,
+-	};
+-	file_dialog_functions[action](dialog, window, NULL, file_dialog_callback, callback_data);
++	callback_data->chooser = chooser;
++	g_signal_connect(dialog, "response", G_CALLBACK(file_dialog_response), callback_data);
++	GtkEventController *key = gtk_event_controller_key_new();
++	g_signal_connect(key, "key-pressed", G_CALLBACK(filechooser_dialog_key_pressed), callback_data);
++	gtk_widget_add_controller(dialog, key);
++	gtk_window_present(GTK_WINDOW(dialog));
++	atl_filechooser_dialog = dialog;
+ }
+ 
+ JNIEXPORT jboolean JNICALL Java_android_app_Activity_isInMultiWindowMode(JNIEnv *env, jobject this)
+@@ -719,14 +780,33 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 	return ret;
+ }
+ 
++/* while a file chooser dialog is open, the D-pad
++ * keys land on the main window, not the dialog (see above). Forward them to
++ * the dialog so the picker can be driven from the remote; BACK cancels it
++ * (the twin sends BACK as a private keyval GTK would not treat as Escape). */
++static gboolean filechooser_key(GtkEventControllerKey *c, guint keyval, guint keycode, int action)
++{
++	if (atl_map_key_code(keyval, keycode) == 4 /* KEYCODE_BACK */) {
++		if (action == 0)
++			gtk_dialog_response(GTK_DIALOG(atl_filechooser_dialog), GTK_RESPONSE_CANCEL);
++		return TRUE;
++	}
++	gtk_event_controller_key_forward(c, atl_filechooser_dialog);
++	return TRUE;
++}
++
+ static gboolean on_window_key_pressed(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
+ {
++	if (atl_filechooser_dialog)
++		return filechooser_key(c, keyval, keycode, 0 /* ACTION_DOWN */);
+ 	atl_key_window = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
+ 	return activity_key(keyval, keycode, state, 0 /* ACTION_DOWN */);
+ }
+ 
+ static gboolean on_window_key_released(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
+ {
++	if (atl_filechooser_dialog)
++		return filechooser_key(c, keyval, keycode, 1 /* ACTION_UP */);
+ 	atl_key_window = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
+ 	return activity_key(keyval, keycode, state, 1 /* ACTION_UP */);
+ }
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 0fa6df0..b661dc9 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -594,6 +594,14 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	g_object_set_data(G_OBJECT(window), "atl-overlay", atl_overlay);
+ 	activity_install_key_controller(GTK_WINDOW(window));
+ 
++	/* GTK tooltips wedge the main loop on this
++	 * compositor. Hovering a widget for ~500 ms makes GTK create an
++	 * xdg_popup tooltip; the Wayland proxy hides popups and never sends
++	 * them a configure, and GTK then blocks waiting for it, freezing all
++	 * input (pointer and keyboard) until the app is killed. Tooltips are
++	 * useless on a TV remote UI anyway, so turn them off process-wide. */
++	g_object_set(gtk_settings_get_default(), "gtk-enable-tooltips", FALSE, NULL);
++
+ 	const char *disable_decoration_env = getenv("ATL_DISABLE_WINDOW_DECORATIONS");
+ 	gboolean decorated;
+ 	if (disable_decoration_env)
+-- 
+2.43.0
+

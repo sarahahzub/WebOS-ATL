@@ -1,0 +1,89 @@
+From e1b2b017dec3e89023cf5a4f3483ee15d1221ba1 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 11:34:29 +0000
+Subject: [PATCH] SWAPDIAG content hash per swap and decor key trace
+
+---
+ src/api-impl/android/view/Window.java |  2 ++
+ src/libandroid/egl.c                  | 38 +++++++++++++++++++++++++++
+ 2 files changed, 40 insertions(+)
+
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 9e7b6ba..8d4c1fa 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -56,6 +56,8 @@ public class Window {
+ 		if (atl_forwarding_key)
+ 			return false;
+ 		atl_forwarding_key = true;
++		/* a key at the decor view is a key the app re-sent unhandled (Flutter KeyboardManager redispatch) */
++		android.atl.DpadFocus.traceKey("decor", callback, event, false, null);
+ 		try {
+ 			if (callback instanceof android.app.Activity)
+ 				return ((android.app.Activity)callback).dispatchKeyEvent(event);
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index f45d93c..5675523 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -488,6 +488,7 @@ static void frame_callback(SurfaceViewWidget *surface_view_widget)
+ }
+ 
+ static gint atl_swap_count; /* round 6: swaps so far, for the queue_texture lines */
++static gint atl_queued_count; /* frames handed to GTK, for the SWAPDIAG lines */
+ 
+ static gboolean queue_texture(gpointer data)
+ {
+@@ -548,6 +549,7 @@ static gboolean queue_texture(gpointer data)
+ 		        queue_logged == 2 ? "" : " (read on #2 only)");
+ 		g_string_free(chain, TRUE);
+ 	}
++	g_atomic_int_inc(&atl_queued_count);
+ 	surface_view_widget_set_texture(atl_surface->surface_view_widget, texture, TRUE);
+ 	// atl_surface reference will be dropped in destroy_texture
+ 	return G_SOURCE_REMOVE;
+@@ -597,6 +599,42 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ 		fprintf(stderr, "bionic_eglSwapBuffers: %d frames posted in %.1f s\n", swap_logged,
+ 		        (g_get_monotonic_time() - first_swap_us) / 1e6);
+ 	}
++	/* a hash of 18 full
++	 * rows of the back buffer, logged when it differs from the last swap (at most 150 lines, swaps 4..5000) */
++	static guint32 last_hash;
++	static int hash_lines;
++	if (swap_logged > 3 && swap_logged <= 5000 && hash_lines < 150 && atl_surface->back_buffer) {
++		GLint prev_fb = 0, pack_buffer = 0;
++		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
++		glGetIntegerv(0x88ED /* GL_PIXEL_PACK_BUFFER_BINDING */, &pack_buffer);
++		while (glGetError() != GL_NO_ERROR)
++			;
++		int w = atl_surface->width, h = atl_surface->height;
++		if (!pack_buffer && w > 0 && h > 0 && w <= 8192) {
++			static unsigned char *row;
++			static int row_w;
++			if (row_w < w) {
++				g_free(row);
++				row = g_malloc((gsize)w * 4);
++				row_w = w;
++			}
++			guint32 hsh = 2166136261u;
++			glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer->gl_framebuffer);
++			for (int k = 1; k <= 18; k++) {
++				glReadPixels(0, (h * k) / 19, w, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
++				for (int i = 0; i < w * 4; i++)
++					hsh = (hsh ^ row[i]) * 16777619u;
++			}
++			GLenum err = glGetError();
++			glBindFramebuffer(GL_FRAMEBUFFER, prev_fb);
++			if (hsh != last_hash) {
++				hash_lines++;
++				fprintf(stderr, "SWAPDIAG #%d t=%.1f s content %08x (was %08x, GL error 0x%x), %d frames shown\n", swap_logged,
++				        (g_get_monotonic_time() - first_swap_us) / 1e6, hsh, last_hash, err, g_atomic_int_get(&atl_queued_count));
++				last_hash = hsh;
++			}
++		}
++	}
+ 
+ 	glFlush();
+ 	if (atl_surface->back_buffer) {
+-- 
+2.50.1
+

@@ -1,0 +1,130 @@
+name: Build ATL WebOS
+run-name: ATL WebOS v${{ inputs.version }}
+# Builds the manager IPK from the main branch: the 32-bit runtime (atl-build32.yml, or an image already in release
+# builds-2), then manager/build/build.sh in the same Debian armel build environment. The IPK and its Homebrew
+# Channel manifest go to the pre-release v<version>. A pre-release is never offered to TVs: after testing it, run
+# "Publish update" (publish.yml). Started by hand only.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "IPK version (x.y.z), new for every build"
+        required: true
+      runtime:
+        description: "Optional: a runtime image already in release builds-2 (atl32-<name>-<run>.sqfs). Empty = build it from this commit"
+        default: ""
+        required: false
+permissions:
+  contents: read
+concurrency: { group: build, cancel-in-progress: false }
+jobs:
+  resolve:
+    name: Source commit
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.r.outputs.sha }}
+    steps:
+      - name: Main branch, a new version, a valid runtime name
+        env: { GH_TOKEN: "${{ github.token }}", VER: "${{ inputs.version }}", RT: "${{ inputs.runtime }}" }
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Start the build from the main branch (got $GITHUB_REF)"; exit 1; }
+          echo "$VER" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::version must be x.y.z (got $VER)"; exit 1; }
+          [ -z "$RT" ] || echo "$RT" | grep -qE '^atl32-[A-Za-z0-9._-]+\.sqfs$' || { echo "::error::runtime must be atl32-<name>-<run>.sqfs"; exit 1; }
+          pre=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VER" --jq '.prerelease' 2>/dev/null || echo none)
+          [ "$pre" != false ] || { echo "::error::v$VER is already a published release: use a new version"; exit 1; }
+      - uses: actions/checkout@v4
+      - id: r
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Building **ATL WebOS ${{ inputs.version }}** from [${{ github.repository }}@${sha:0:7}](https://github.com/${{ github.repository }}/tree/$sha)" >> "$GITHUB_STEP_SUMMARY"
+
+  runtime:
+    name: Runtime
+    needs: resolve
+    if: inputs.runtime == ''
+    permissions: { contents: write }
+    uses: ./.github/workflows/atl-build32.yml
+    with:
+      name: v${{ inputs.version }}
+
+  ipk:
+    name: Manager IPK
+    needs: [resolve, runtime]
+    if: always() && needs.resolve.result == 'success' && (needs.runtime.result == 'success' || needs.runtime.result == 'skipped')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    outputs:
+      runtime: ${{ steps.rt.outputs.asset }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VER: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ needs.resolve.outputs.sha }}" }
+      - name: Run 32-bit ARM natively (no QEMU handlers)
+        run: |
+          for f in /proc/sys/fs/binfmt_misc/qemu-*; do [ -e "$f" ] && { echo "disable $f"; echo -1 | sudo tee "$f" >/dev/null; }; done; true
+      - name: Host tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq squashfs-tools zstd binutils-arm-linux-gnueabi > /dev/null
+      - name: Plan (build environment key)
+        id: plan
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh plan "$GITHUB_WORKSPACE/runtime-build"
+      - name: "cache: build environment image"
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/env.tar.zst
+          key: ${{ steps.plan.outputs.env_key }}
+      - name: Build environment (Debian trixie armel)
+        id: env
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh env
+      - name: "save: build environment image"
+        if: steps.env.outputs.built == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/env.tar.zst
+          key: ${{ steps.plan.outputs.env_key }}
+      - name: Build container
+        run: docker run -d --name atl32-build --platform linux/arm/v5 atl32-env setarch linux32 sleep infinity
+      - name: Runtime image
+        id: rt
+        env: { IN: "${{ inputs.runtime }}", BUILT: "${{ needs.runtime.outputs.asset }}" }
+        run: |
+          A=${IN:-$BUILT}
+          [ -n "$A" ] || { echo "::error::no runtime image"; exit 1; }
+          mkdir -p rt && gh release download builds-2 -R "$GITHUB_REPOSITORY" -p "$A" -p "$A.sha256" -D rt
+          (cd rt && sha256sum -c "$A.sha256")
+          echo "asset=$A" >> "$GITHUB_OUTPUT"
+          echo "Runtime: \`$A\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Tests (problem reports)
+        run: python3 manager/build/tests/test_report.py
+      - name: Build (manager/build/build.sh)
+        run: bash manager/build/build.sh "rt/${{ steps.rt.outputs.asset }}" "$VER" out
+      - name: IPK
+        run: |
+          f=out/io.github.sarahahzub.webosatl_${VER}_arm.ipk
+          ls -la "$f"
+          echo "| IPK | Size | SHA-256 |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| \`$(basename "$f")\` | $(stat -c %s "$f") B | \`$(sha256sum "$f" | cut -d' ' -f1)\` |" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atl-webos-${{ inputs.version }}
+          path: out/io.github.sarahahzub.webosatl_${{ inputs.version }}_arm.ipk
+          retention-days: 30
+          compression-level: 0
+
+  # The IPK and its manifest on the pre-release v<version>, notes from CHANGES.md's "## <version>" section. Not
+  # "latest", so no TV is offered it until Actions > Publish update.
+  release:
+    name: Pre-release
+    needs: [resolve, ipk]
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ needs.resolve.outputs.sha }}" }
+      - uses: actions/download-artifact@v4
+        with: { name: "atl-webos-${{ inputs.version }}", path: ipk }
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: bash .github/scripts/release.sh "${{ inputs.version }}" "${{ needs.resolve.outputs.sha }}" ipk . "${{ needs.ipk.outputs.runtime }}"

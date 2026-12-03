@@ -1,0 +1,44 @@
+#!/bin/sh
+# bin/run.sh of io.github.sarahahzub.webosatl: ATL WebOS without root - the manager. The bin/run ELF launcher execs this
+# script (SAM starts bin/run, jailed as this app's user).
+#   rt/      the shared, unpacked slim ATL runtime (prefix /tmp/atlnr/atl, linked by rt/AppRun); every Android app
+#            installed by the manager (io.github.sarahahzub.webosatl.app.*) runs on it
+#   bin/     nrmgr.py (web page on port 8792: add / remove apps), nrui (this TV window), xdgshim, atlfix32.so,
+#            apkinfo.py + atlicon.py + atlimg (app name and icon from the APK), report.py + qrcodegen.py (problem
+#            reports, the QR code of the page: run/qr.png)
+#   run/     writable (0777): logs, PIN, status, work/ (downloads, IPKs being built)
+D=$(cd "$(dirname "$0")/.." && pwd)
+ID=$(basename "$D")
+R=$D/run
+mkdir -p "$R/work" 2>/dev/null
+# shellcheck disable=SC3045  # BusyBox ash and dash have ulimit -c
+ulimit -c 0  # no core files: the TV writes them into this folder (core_pattern "core"), 100-400 MB each
+L=$R/manager.log
+o() { echo "$(cut -d' ' -f1 /proc/uptime) $*" >> "$L"; }
+: > "$L"
+o "start $ID uid $(id -u) $(awk '/MemAvailable/{printf "avail=%dMB", $2/1024}' /proc/meminfo)"
+# bundled python3 first: the TV's may be missing or too old on webOS 4-6
+PY=$D/bin/py3/bin/python3
+[ -x "$PY" ] || PY=$(command -v python3 || echo /usr/bin/python3)
+o "python: $PY $($PY --version 2>&1)"
+# the web page (stops with this app)
+$PY "$D/bin/nrmgr.py" >> "$R/nrmgr.out" 2>&1 &
+WEB=$!
+mkdir -p /tmp/xdg 2>/dev/null
+S=/tmp/xdg/wayland-$(echo "$ID" | tr . -)
+mv -f "$R/shim.log" "$R/shim.log.prev" 2>/dev/null
+env XDG_RUNTIME_DIR=/tmp/xdg XDGSHIM_APPID=$ID XDGSHIM_DPAD=keys "$D/bin/xdgshim" -1 "$S" 2> "$R/shim.log" &
+SHIM=$!
+i=0; while [ ! -S "$S" ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done
+o "wayland socket $( [ -S "$S" ] && echo ok || echo missing) after $i polls"
+env XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$R" GSK_RENDERER=cairo ATL_EXEC="$D/bin/nrui" \
+	sh "$D/rt/AppRun" "$D" > "$R/nrui.log" 2>&1 &
+UI=$!
+o "web pid $WEB, window pid $UI"
+stop() { o "$1"; kill $UI $WEB 2>/dev/null; sleep 1; kill -9 $UI $WEB 2>/dev/null; kill $SHIM 2>/dev/null; exit 0; }
+trap 'stop TERM' TERM
+trap 'stop INT' INT
+trap 'stop HUP' HUP
+wait $SHIM
+o "shim exited rc=$?"
+kill $UI $WEB 2>/dev/null

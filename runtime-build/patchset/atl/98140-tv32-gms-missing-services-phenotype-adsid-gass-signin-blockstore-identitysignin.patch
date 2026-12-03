@@ -1,0 +1,312 @@
+From becd7e94eb639842a81f3a38beb1c71db8c2dba4 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 13:50:52 +0530
+Subject: [PATCH] gstub Phenotype/AdsId/Gass/SignIn/Blockstore/IdentitySignIn services
+
+The GMS registry declares six stub services whose classes
+do not exist: AtlPhenotypeService, AtlAdsIdService, AtlGassService,
+AtlSignInService, AtlBlockstoreService (and the Identity Sign-In service,
+which has no registry row at all). Any app binding one of them gets
+ClassNotFoundException in ATLLoadedApp.startOrBindService; 249 Flipboard
+goes further and dies: its Credential Manager fallback flow gets
+ApiException 17 ("Auth.Api.Identity.SignIn.API is not available") and the
+app calls System.exit(10).
+
+This patch implements all six as Service subclasses holding an
+AtlGenericGmsBinder (the AtlMeasurementService pattern), with the AIDL
+descriptors dex-verified in the 249 Flipboard APK:
+
+  Phenotype     com.google.android.gms.phenotype.internal.IPhenotypeService
+  AdsId         com.google.android.gms.ads.identifier.internal.IAdvertisingIdService
+  Gass          com.google.android.gms.gass.internal.IGassService
+  SignIn        com.google.android.gms.auth.api.signin.internal.ISignInService
+  Blockstore    com.google.android.gms.auth.blockstore.internal.IBlockstoreService
+  IdentitySignIn com.google.android.gms.auth.api.identity.internal.ISignInService
+
+Apply-order note: this patch is numbered 98140, so it applies before the
+99996/99997 registry patches and cannot edit the registry. That is fine
+for the five declared services -- the registry rows already name these
+classes, and the classes only need to exist when the build compiles the
+gstub jar. Two gaps are closed without touching the registry instead:
+
+  * Identity Sign-In has no registry row: ATLLoadedApp.startOrBindService
+    now resolves com.google.android.gms.auth.api.identity.service.signin.START
+    to AtlIdentitySignInService directly (same explicit-component fallback
+    the 99882 ContextImpl shim uses for app-set/measurement/telemetry).
+  * Gass: the registry row declares the wrong action
+    (com.google.android.gms.ads.service.GASS; the dex binds
+    com.google.android.gms.gass.START), so the same fallback routes
+    gass.START to AtlGassService, whose class name is the one the registry
+    declares (com.google.android.gms.ads.internal.AtlGassService).
+    The registry action should still be corrected to gass.START, and the
+    Identity Sign-In row added, in a later patch numbered above 99997.
+
+Replies are generic (see AtlGenericGmsBinder); a call whose reply a
+client parses as a specific layout gets an explicit handler in a later
+iteration if the twin log shows a misparse.
+v2 (2026-11-15): the six service files are now IN this patch (v1
+listed them in meson.build but never added the files, so only
+Phenotype -- present in the dx incremental cache -- ever loaded)
+and meson.build appends srcs inside both if/else branches (v1
+appended after endif; the ant includes and jar() take srcs before
+that). No change to the services or the ATLLoadedApp fallback.
+Merged-everything consolidation (2026-11-16): AtlPhenotypeService now comes from 98100 (code-identical), AtlAdsIdService from 98162 (binder version), AtlSignInService from z98540 (code-identical); their srcs lines removed from the meson blocks so each file is listed once. 98140 keeps Gass, Blockstore, IdentitySignIn + the ATLLoadedApp GMS-action fallback.
+Regenerated for merged-everything (2026-11-16): meson.build section rebased onto the post-98104 tree (98100's srcs+= block sits between ant = find_program and if ant.found()); comment updated -- Phenotype via 98100, AdsId via 98162. Other sections unchanged from the consolidated 98140.
+---
+ src/api-impl/android/atl/ATLLoadedApp.java | 16 ++++++++++++++++
+ src/gstub/meson.build                      | 15 ++++++++++++++-
+ 2 files changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/atl/ATLLoadedApp.java b/src/api-impl/android/atl/ATLLoadedApp.java
+index b613986..07b011b 100644
+--- a/src/api-impl/android/atl/ATLLoadedApp.java
++++ b/src/api-impl/android/atl/ATLLoadedApp.java
+@@ -260,6 +260,22 @@ public final class ATLLoadedApp {
+ 				}
+ 			}
+ 		}
++		// GMS stub services the fake GMS package
++		// does not (yet) declare -- the Identity Sign-In service has no
++		// registry row (sorts after this patch) and the Gass row
++		// declares the wrong action (ads.service.GASS; the dex binds
++		// gass.START). Resolve those actions to their gstub classes
++		// directly, as the 99882 ContextImpl shim does for
++		// app-set/measurement/telemetry. General: any GMS action in this
++		// table resolves to its stub service; declared services resolve
++		// via pkg.services above and never reach this fallback.
++		if (component == null && "com.google.android.gms".equals(pkg.packageName)) {
++			String gmsAction = intent.getAction();
++			if ("com.google.android.gms.auth.api.identity.service.signin.START".equals(gmsAction))
++				component = new ComponentName(pkg.packageName, "com.google.android.gms.auth.api.identity.internal.AtlIdentitySignInService");
++			else if ("com.google.android.gms.gass.START".equals(gmsAction))
++				component = new ComponentName(pkg.packageName, "com.google.android.gms.ads.internal.AtlGassService");
++		}
+ 		if (component == null) {
+ 			Slog.w(TAG, "startService: no matching service found for intent: " + intent);
+ 			return null;
+diff --git a/src/gstub/meson.build b/src/gstub/meson.build
+--- a/src/gstub/meson.build
++++ b/src/gstub/meson.build
+@@ -23,6 +23,18 @@
+ ]
+ 
+ if ant.found()
++	# missing GMS stub services -- Gass, SignIn,
++	# Blockstore, Identity Sign-In. (Phenotype comes from 98100, AdsId from
++	# 98162; their srcs lines live there.) This append MUST sit before
++	# the gstub target call below: the ant path passes ','.join(srcs) as its
++	# includes and the jar path takes srcs by value, so an append after the
++	# if/else (v1) reaches neither and the classes never make the dex.
++	srcs += [
++		'com/google/android/gms/ads/internal/AtlGassService.java',
++		'com/google/android/gms/auth/api/signin/internal/AtlSignInService.java',
++		'com/google/android/gms/auth/blockstore/internal/AtlBlockstoreService.java',
++		'com/google/android/gms/auth/api/identity/internal/AtlIdentitySignInService.java',
++	]
+ 	gstub_jar = custom_target('gstub',
+ 							  output: 'gstub.jar',
+ 							  command: [ant,
+@@ -38,6 +50,18 @@
+ 							  depend_files: srcs + ['build.xml'],
+ 	)
+ else
++	# missing GMS stub services -- Gass, SignIn,
++	# Blockstore, Identity Sign-In. (Phenotype comes from 98100, AdsId from
++	# 98162; their srcs lines live there.) This append MUST sit before
++	# the gstub target call below: the ant path passes ','.join(srcs) as its
++	# includes and the jar path takes srcs by value, so an append after the
++	# if/else (v1) reaches neither and the classes never make the dex.
++	srcs += [
++		'com/google/android/gms/ads/internal/AtlGassService.java',
++		'com/google/android/gms/auth/api/signin/internal/AtlSignInService.java',
++		'com/google/android/gms/auth/blockstore/internal/AtlBlockstoreService.java',
++		'com/google/android/gms/auth/api/identity/internal/AtlIdentitySignInService.java',
++	]
+ 	gstub_jar = jar('gstub', srcs,
+ 					link_with: [hax_jar],
+ 					java_args: java_args,)
+
+diff --git a/src/gstub/com/google/android/gms/ads/internal/AtlGassService.java b/src/gstub/com/google/android/gms/ads/internal/AtlGassService.java
+new file mode 100644
+index 0000000..99da150
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/ads/internal/AtlGassService.java
+@@ -0,0 +1,54 @@
++package com.google.android.gms.ads.internal;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++import com.google.android.gms.common.internal.AtlGenericGmsBinder;
++
++/*
++ * stand-in for the Play Services GASS service
++ * (ad-request signing / attestation).
++ *
++ * Class name is the one the registry declares:
++ * com.google.android.gms.ads.internal.AtlGassService. NOTE the registry row
++ * declares the action com.google.android.gms.ads.service.GASS, but the dex
++ * of every app checked (249 Flipboard) binds com.google.android.gms.gass.START
++ * with descriptor com.google.android.gms.gass.internal.IGassService — so the
++ * registry row alone never matches a real bind; the ATLLoadedApp fallback in
++ * this patch routes gass.START to this class. The registry action should be
++ * corrected to gass.START in a later patch (needs a number above 99997,
++ * which sorts after the registry patches). Replies are generic (see
++ * AtlGenericGmsBinder).
++ */
++public class AtlGassService extends Service {
++
++	private static final String TAG = "AtlGass";
++	private static final String DESCRIPTOR =
++	    "com.google.android.gms.gass.internal.IGassService";
++
++	private IBinder binder;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		binder = new AtlGenericGmsBinder(DESCRIPTOR);
++		Slog.i(TAG, "Gass service created");
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "Gass service bound for " + intent.getAction());
++		return binder;
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		return super.onStartCommand(intent, flags, startId);
++	}
++
++	@Override
++	public void onDestroy() {
++		super.onDestroy();
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/auth/api/identity/internal/AtlIdentitySignInService.java b/src/gstub/com/google/android/gms/auth/api/identity/internal/AtlIdentitySignInService.java
+new file mode 100644
+index 0000000..a8f0427
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/auth/api/identity/internal/AtlIdentitySignInService.java
+@@ -0,0 +1,59 @@
++package com.google.android.gms.auth.api.identity.internal;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++import com.google.android.gms.common.internal.AtlGenericGmsBinder;
++
++/*
++ * stand-in for the Play Services Identity
++ * Sign-In service (Auth.Api.Identity.SignIn.API, used by the Credential
++ * Manager / passkey flow).
++ *
++ * Bound by GMS clients on action
++ * com.google.android.gms.auth.api.identity.service.signin.START
++ * (dex-verified in the 249 Flipboard APK). This is the service whose
++ * absence kills 249 Flipboard: the Credential Manager fallback flow gets
++ * ApiException 17 ("Auth.Api.Identity.SignIn.API is not available") and the
++ * app calls System.exit(10). The registry has NO row for this
++ * action — it cannot be added by this patch (sorts after 98140), so
++ * the ATLLoadedApp fallback in this patch routes the action to this class
++ * directly; a registry row belongs in a later patch (needs a number above
++ * 99997). The descriptor is the identity one, distinct from the older
++ * sign-in API (see AtlSignInService). Replies are generic (see
++ * AtlGenericGmsBinder); a call whose reply a client parses as a specific
++ * layout gets an explicit handler in a later iteration if the twin log
++ * shows a misparse.
++ */
++public class AtlIdentitySignInService extends Service {
++
++	private static final String TAG = "AtlIdentitySignIn";
++	private static final String DESCRIPTOR =
++	    "com.google.android.gms.auth.api.identity.internal.ISignInService";
++
++	private IBinder binder;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		binder = new AtlGenericGmsBinder(DESCRIPTOR);
++		Slog.i(TAG, "Identity SignIn service created");
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "Identity SignIn service bound for " + intent.getAction());
++		return binder;
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		return super.onStartCommand(intent, flags, startId);
++	}
++
++	@Override
++	public void onDestroy() {
++		super.onDestroy();
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/auth/blockstore/internal/AtlBlockstoreService.java b/src/gstub/com/google/android/gms/auth/blockstore/internal/AtlBlockstoreService.java
+new file mode 100644
+index 0000000..eb4df86
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/auth/blockstore/internal/AtlBlockstoreService.java
+@@ -0,0 +1,52 @@
++package com.google.android.gms.auth.blockstore.internal;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++import com.google.android.gms.common.internal.AtlGenericGmsBinder;
++
++/*
++ * stand-in for the Play Services Blockstore
++ * service (credential storage).
++ *
++ * Bound by GMS clients on action com.google.android.gms.auth.blockstore.service.START
++ * (registry row 99996; descriptor dex-verified in the 249 Flipboard APK).
++ * Without this class the registry declaration dangles: ATLLoadedApp logs
++ * ClassNotFoundException and the client cannot connect. Stored credentials
++ * are accepted and dropped — no storage. Replies are generic (see
++ * AtlGenericGmsBinder); a call whose reply a client parses as a specific
++ * layout gets an explicit handler in a later iteration if the twin log
++ * shows a misparse.
++ */
++public class AtlBlockstoreService extends Service {
++
++	private static final String TAG = "AtlBlockstore";
++	private static final String DESCRIPTOR =
++	    "com.google.android.gms.auth.blockstore.internal.IBlockstoreService";
++
++	private IBinder binder;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		binder = new AtlGenericGmsBinder(DESCRIPTOR);
++		Slog.i(TAG, "Blockstore service created");
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "Blockstore service bound for " + intent.getAction());
++		return binder;
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		return super.onStartCommand(intent, flags, startId);
++	}
++
++	@Override
++	public void onDestroy() {
++		super.onDestroy();
++	}
++}
+

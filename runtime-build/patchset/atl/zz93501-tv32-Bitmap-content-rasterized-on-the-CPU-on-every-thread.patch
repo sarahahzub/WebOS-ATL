@@ -1,0 +1,55 @@
+From 81cb94d8f52fb7c9e32ccbf70cdaf54542021bda Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:55:39 +0530
+Subject: [PATCH 2/2] Bitmap content is rasterized on the CPU on every thread
+
+Bitmap.getTexture() turns a Bitmap drawn with a Canvas (or filled with setPixels) into a texture. Off the main
+thread this used the cairo renderer; on the main thread a GPU renderer realized on a second display connection,
+one renderer and GL context per bitmap.
+
+On the TV (PowerVR, 1.2 GB RAM) that GL context sometimes could not be made current
+("gdk_gl_context_make_current() failed" in app.log) and those bitmaps came back as garbage: BitChord's cover
+backdrop became coloured stripes and its bottom bar icons turned to dots after scrolling. The same app with
+GSK_RENDERER=cairo, which takes the CPU path for these bitmaps, draws them correctly.
+
+Android rasterizes a Bitmap Canvas in software, so the CPU path is also what apps expect. Cairo returns a memory
+texture and needs no GL context or second display connection. The window itself still renders on the GPU.
+ATL_BITMAP_GPU=1 brings back the old main-thread path for comparison.
+---
+ src/api-impl-jni/graphics/android_graphics_Bitmap.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_Bitmap.c b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+index 15ec5415..f4b14edb 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Bitmap.c
++++ b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+@@ -1,5 +1,6 @@
+ #include <gtk/gtk.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ #include "../defines.h"
+ #include "../util.h"
+@@ -49,8 +50,18 @@ JNIEXPORT jlong JNICALL Java_android_graphics_Bitmap_native_1create_1texture(JNI
+ 	GdkTexture *texture = NULL;
+ 	if (node) {
+ 		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, width, height);
++		/* A Bitmap's pixels are rasterized on the CPU (cairo) on every thread, as Android rasterizes a Bitmap
++		 * Canvas in software. The main thread used a GPU renderer realized on a second display connection: one
++		 * renderer and GL context per bitmap. On the TV (PowerVR) its GL context sometimes could not be made
++		 * current ("gdk_gl_context_make_current() failed"), and those bitmaps came back as garbage: BitChord's
++		 * cover backdrop turned into coloured stripes and its navigation icons into dots. With GSK_RENDERER=cairo
++		 * (this same CPU path) they draw correctly. Cairo returns a memory texture and needs no GL context.
++		 * ATL_BITMAP_GPU=1 brings back the GPU path for comparison. */
+ 		GskRenderer *renderer;
+-		if (g_thread_self() == main_thread_id) {
++		static int use_gpu = -1;
++		if (use_gpu < 0)
++			use_gpu = getenv("ATL_BITMAP_GPU") && !strcmp(getenv("ATL_BITMAP_GPU"), "1");
++		if (use_gpu && g_thread_self() == main_thread_id) {
+ 			GObject *default_display = G_OBJECT(gdk_display_get_default());
+ 			while (default_display->ref_count < 100)
+ 				g_object_ref(default_display); // workaround for https://gitlab.gnome.org/GNOME/gtk/-/issues/7848
+-- 
+2.43.0
+

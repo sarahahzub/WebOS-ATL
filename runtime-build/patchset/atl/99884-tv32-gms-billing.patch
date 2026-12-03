@@ -1,0 +1,538 @@
+diff --git a/src/api-impl/android/content/pm/PackageParser.java b/src/api-impl/android/content/pm/PackageParser.java
+index 931d3484..939eeefc 100644
+--- a/src/api-impl/android/content/pm/PackageParser.java
++++ b/src/api-impl/android/content/pm/PackageParser.java
+@@ -3149,6 +3149,97 @@ public class PackageParser {
+ 		return s;
+ 	}
+ 
++
++	/**
++	 * Build a {@link Service} entry without a manifest, for the fake Play
++	 * packages (ATLGStub). Resources.obtainAttributes only works for compiled
++	 * XML (it casts the AttributeSet to XmlBlock.Parser), so a synthetic text
++	 * manifest cannot go through parseService; instead this feeds the Service
++	 * constructor a TypedArray that answers the manifest attributes directly.
++	 * The result is what the parser would produce for
++	 * {@code <service android:name=className><intent-filter>
++	 * <action android:name=action/>} (exported, enabled, default process).
++	 * The service is added to {@code owner.services}. Returns null (and logs)
++	 * if construction fails.
++	 */
++	public static Service newFakeService(Package owner, String className, String action) {
++		String[] outError = new String[1];
++		ParseComponentArgs args = new ParseComponentArgs(owner, outError,
++		                                           com.android.internal.R.styleable.AndroidManifestService_name,
++		                                           com.android.internal.R.styleable.AndroidManifestService_label,
++		                                           com.android.internal.R.styleable.AndroidManifestService_icon,
++		                                           com.android.internal.R.styleable.AndroidManifestService_logo,
++		                                           null /* sepProcesses */,
++		                                           com.android.internal.R.styleable.AndroidManifestService_process,
++		                                           com.android.internal.R.styleable.AndroidManifestService_description,
++		                                           com.android.internal.R.styleable.AndroidManifestService_enabled);
++		args.tag = "<service>";
++		args.sa = new FakeServiceTypedArray(Resources.getSystem(), args, className);
++		Service s = new Service(args, new ServiceInfo());
++		if (outError[0] != null) {
++			Slog.w(TAG, "newFakeService: " + outError[0]);
++			return null;
++		}
++		ServiceIntentInfo intent = new ServiceIntentInfo(s);
++		intent.addAction(action);
++		s.intents.add(intent);
++		/* parseService: exported = intents.size() > 0 when unset. */
++		s.info.exported = true;
++		owner.services.add(s);
++		return s;
++	}
++
++	/** TypedArray answering the {@code <service>} attributes for newFakeService. */
++	private static class FakeServiceTypedArray extends TypedArray {
++		private final ParseComponentArgs mArgs;
++		private final String mClassName;
++
++		FakeServiceTypedArray(Resources res, ParseComponentArgs args, String className) {
++			super(res);
++			mArgs = args;
++			mClassName = className;
++		}
++
++		@Override
++		public String getNonConfigurationString(int index, int allowedChangingConfigs) {
++			if (index == mArgs.nameRes)
++				return mClassName;
++			return null;
++		}
++
++		@Override
++		public String getNonResourceString(int index) {
++			/* Component ctor calls this for android:process when the fake
++			 * package targetSdkVersion < FROYO. The base impl reads the null
++			 * mData array (NPE) — mirror getNonConfigurationString. */
++			if (index == mArgs.nameRes)
++				return mClassName;
++			return null;
++		}
++
++		@Override
++		public int getResourceId(int index, int defValue) {
++			return 0;
++		}
++
++		@Override
++		public TypedValue peekValue(int index) {
++			return null;
++		}
++
++		@Override
++		public boolean getBoolean(int index, boolean defValue) {
++			if (index == mArgs.enabledRes)
++				return true;
++			return defValue;
++		}
++
++		@Override
++		public boolean hasValue(int index) {
++			return false;
++		}
++	}
++
+ 	private boolean parseAllMetaData(Resources res,
+ 	                                 XmlPullParser parser, AttributeSet attrs, String tag,
+ 	                                 Component outInfo, String[] outError)
+diff --git a/src/gstub/com/android/vending/billing/AtlBillingBinder.java b/src/gstub/com/android/vending/billing/AtlBillingBinder.java
+new file mode 100644
+index 00000000..266c0713
+--- /dev/null
++++ b/src/gstub/com/android/vending/billing/AtlBillingBinder.java
+@@ -0,0 +1,366 @@
++package com.android.vending.billing;
++
++import android.os.Binder;
++import android.os.Bundle;
++import android.os.IBinder;
++import android.os.Parcel;
++import android.os.RemoteException;
++import android.util.Slog;
++import java.util.ArrayList;
++import java.util.HashSet;
++
++/**
++ * In-process stub for the Play Billing AIDL service
++ * ({@code com.android.vending.billing.IInAppBillingService}), Wave-6 GMS
++ * piece 2 (patch 99686; DESIGN.md §3 piece 2).
++ *
++ * <p>Honest semantics, all synchronous, no network:
++ * {@code isBillingSupported} returns OK — nothing was ever bought through
++ * ATL, so "no purchases exist" is a true statement; SKU-details and
++ * purchase / purchase-history queries return OK with EMPTY lists; purchase
++ * attempts fail fast with BILLING_UNAVAILABLE and no BUY_INTENT — the stub
++ * never pretends to charge anything; consume returns ITEM_NOT_OWNED;
++ * acknowledge is a no-op OK. Real purchases are impossible (no Play Store,
++ * no payment method, no order pipeline).
++ *
++ * <p>Transaction codes were recovered from the Play Billing client library
++ * itself, not guessed: the billing 5.1.0 AAR
++ * ({@code com.google.android.gms.internal.play_billing.zzc}, the AIDL
++ * Proxy — the code is the first int pushed in each Proxy method, kept on
++ * the stack via {@code dup_x1} until the transact helper) — and the billing
++ * 4.0.0 Proxy agrees on every code it uses. The 5.1.0 client never sends
++ * codes 6 or 7: 6 is getBuyIntentToReplaceSkus (documented AIDL-v5 method,
++ * handled defensively with the documented signature); 7 is unused by
++ * billing 4.x/5.x clients and gets the generic reply + a log line.
++ *
++ * <p>Code table (Proxy, confirmed by the call sites in BillingClientImpl:
++ * codes 1+10 from startConnection; 4+11 from the queryPurchases helper,
++ * which tries the extra-params call first; 5+12 from the consume helper;
++ * 902 from the acknowledge task; 2+901 from the querySkuDetails helper;
++ * 8 from launchBillingFlow; 9 from queryPurchaseHistory). The parcel
++ * layouts are exact (read from the Proxy write sequences); the names for
++ * 11/12/902 are inferred from those call sites.
++ * <pre>
++ *   1 isBillingSupported(int, String, String) -> int
++ *   2 getSkuDetails(int, String, String, Bundle) -> Bundle
++ *   3 getBuyIntent(int, String, String, String, String) -> Bundle
++ *   4 getPurchases(int, String, String, String) -> Bundle
++ *   5 consumePurchase(int, String, String) -> int
++ *   6 getBuyIntentToReplaceSkus(int, String, List&lt;String&gt;, String, String, String) -> Bundle
++ *   8 getBuyIntentExtraParams(int, String, String, String, String, Bundle) -> Bundle
++ *   9 getPurchaseHistory(int, String, String, String, Bundle) -> Bundle
++ *  10 isBillingSupportedExtraParams(int, String, String, Bundle) -> int
++ *  11 getPurchasesExtraParams(int, String, String, String, Bundle) -> Bundle
++ *  12 consumePurchaseExtraParams(int, String, String, Bundle) -> Bundle
++ * 801 getBuyIntentExtraParams-shaped call (apiVersion 8) -> Bundle
++ * 901 getSkuDetailsExtraParams(int, String, String, Bundle, Bundle) -> Bundle
++ * 902 acknowledgePurchase(int, String, String, Bundle) -> Bundle
++ * 1201 oneway async registration (int, String, Bundle, IBinder) -> void
++ * </pre>
++ */
++public class AtlBillingBinder extends Binder {
++
++	static final String DESCRIPTOR = "com.android.vending.billing.IInAppBillingService";
++	private static final String TAG = "AtlBilling";
++
++	/* AIDL transaction codes (see class doc for provenance). */
++	static final int TRANSACTION_isBillingSupported = 1;
++	static final int TRANSACTION_getSkuDetails = 2;
++	static final int TRANSACTION_getBuyIntent = 3;
++	static final int TRANSACTION_getPurchases = 4;
++	static final int TRANSACTION_consumePurchase = 5;
++	static final int TRANSACTION_getBuyIntentToReplaceSkus = 6;
++	/* 7: no billing 4.x/5.x client sends it; generic reply below. */
++	static final int TRANSACTION_getBuyIntentExtraParams = 8;
++	static final int TRANSACTION_getPurchaseHistory = 9;
++	static final int TRANSACTION_isBillingSupportedExtraParams = 10;
++	static final int TRANSACTION_getPurchasesExtraParams = 11;
++	static final int TRANSACTION_consumePurchaseExtraParams = 12;
++	static final int TRANSACTION_getBuyIntentAltBilling = 801;
++	static final int TRANSACTION_getSkuDetailsExtraParams = 901;
++	static final int TRANSACTION_acknowledgePurchase = 902;
++	static final int TRANSACTION_registerListener = 1201;
++
++	/* Billing response codes (BILLING_RESPONSE_RESULT_*). */
++	static final int BILLING_RESPONSE_RESULT_OK = 0;
++	static final int BILLING_RESPONSE_RESULT_BILLING_UNAVAILABLE = 3;
++	static final int BILLING_RESPONSE_RESULT_ITEM_NOT_OWNED = 8;
++
++	/* First-call logging only (getPurchases is polled). */
++	private static final HashSet<Integer> sLoggedCodes = new HashSet<Integer>();
++
++	public AtlBillingBinder() {
++		super(DESCRIPTOR);
++	}
++
++	/**
++	 * Reads an AIDL Parcelable arg: int(1) + Parcelable, int(0) if null
++	 * (the {@code zzj.zzc} encoding the client uses for every Bundle arg).
++	 */
++	private static Bundle readNullableBundle(Parcel data) throws RemoteException {
++		if (data.readInt() == 0)
++			return null;
++		try {
++			return data.readBundle();
++		} catch (ReflectiveOperationException e) {
++			throw new RemoteException("AtlBilling: readBundle failed: " + e);
++		}
++	}
++
++	private static Bundle emptyPurchases(int responseCode) {
++		Bundle b = new Bundle();
++		b.putInt("RESPONSE_CODE", responseCode);
++		b.putStringArrayList("INAPP_PURCHASE_ITEM_LIST", new ArrayList<String>());
++		b.putStringArrayList("INAPP_PURCHASE_DATA_LIST", new ArrayList<String>());
++		b.putStringArrayList("INAPP_DATA_SIGNATURE_LIST", new ArrayList<String>());
++		/* No INAPP_CONTINUATION_TOKEN key: getString() returns null, i.e. no more pages. */
++		return b;
++	}
++
++	private static Bundle emptySkuDetails(int responseCode) {
++		Bundle b = new Bundle();
++		b.putInt("RESPONSE_CODE", responseCode);
++		b.putStringArrayList("DETAILS_LIST", new ArrayList<String>());
++		return b;
++	}
++
++	private static Bundle billingUnavailable() {
++		Bundle b = new Bundle();
++		b.putInt("RESPONSE_CODE", BILLING_RESPONSE_RESULT_BILLING_UNAVAILABLE);
++		/* No BUY_INTENT: a purchase attempt fails fast, never pretends to charge. */
++		return b;
++	}
++
++	private static void writeBundleReply(Parcel reply, Bundle b) {
++		reply.writeNoException();
++		if (b == null) {
++			reply.writeInt(0);
++			return;
++		}
++		reply.writeInt(1);
++		b.writeToParcel(reply, 0);
++	}
++
++	private void logFirstCall(int code, String packageName) {
++		synchronized (sLoggedCodes) {
++			if (sLoggedCodes.add(code))
++				Slog.i(TAG, "billing transact " + code + " from " + packageName);
++		}
++	}
++
++	@Override
++	protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
++			throws RemoteException {
++		if (code == INTERFACE_TRANSACTION || code == PING_TRANSACTION
++				|| code == DUMP_TRANSACTION) {
++			return super.onTransact(code, data, reply, flags);
++		}
++		try {
++			data.enforceInterface(DESCRIPTOR);
++			String packageName;
++			switch (code) {
++			case TRANSACTION_isBillingSupported: {
++				/* (int apiVersion, String packageName, String type) -> int */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				logFirstCall(code, packageName);
++				reply.writeNoException();
++				reply.writeInt(AtlBillingService.FAIL_SETUP
++					? BILLING_RESPONSE_RESULT_BILLING_UNAVAILABLE
++					: BILLING_RESPONSE_RESULT_OK);
++				return true;
++			}
++			case TRANSACTION_getSkuDetails: {
++				/* (int, String, String, Bundle skusBundle) -> Bundle */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, emptySkuDetails(BILLING_RESPONSE_RESULT_OK));
++				return true;
++			}
++			case TRANSACTION_getBuyIntent: {
++				/* (int, String, String sku, String type, String developerPayload) -> Bundle */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				data.readString();
++				data.readString();
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, billingUnavailable());
++				return true;
++			}
++			case TRANSACTION_getPurchases: {
++				/* (int, String, String type, String continuationToken) -> Bundle */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				data.readString();
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, emptyPurchases(BILLING_RESPONSE_RESULT_OK));
++				return true;
++			}
++			case TRANSACTION_consumePurchase: {
++				/* (int, String, String purchaseToken) -> int */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				logFirstCall(code, packageName);
++				reply.writeNoException();
++				reply.writeInt(BILLING_RESPONSE_RESULT_ITEM_NOT_OWNED);
++				return true;
++			}
++			case TRANSACTION_getBuyIntentToReplaceSkus: {
++				/* (int, String, List<String> oldSkus, String newSku, String type,
++				 *  String developerPayload) -> Bundle. Not sent by billing 4.x/5.x
++				 *  clients; handled defensively with the documented signature. */
++				data.readInt();
++				packageName = data.readString();
++				data.createStringArrayList();
++				data.readString();
++				data.readString();
++				data.readString();
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, billingUnavailable());
++				return true;
++			}
++			case TRANSACTION_getBuyIntentExtraParams: {
++				/* (int, String, String, String, String, Bundle extraParams) -> Bundle */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, billingUnavailable());
++				return true;
++			}
++			case TRANSACTION_getPurchaseHistory: {
++				/* (int, String, String type, String continuationToken,
++				 *  Bundle extraParams) -> Bundle */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, emptyPurchases(BILLING_RESPONSE_RESULT_OK));
++				return true;
++			}
++			case TRANSACTION_isBillingSupportedExtraParams: {
++				/* (int, String, String type, Bundle extraParams) -> int */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				reply.writeNoException();
++				reply.writeInt(AtlBillingService.FAIL_SETUP
++					? BILLING_RESPONSE_RESULT_BILLING_UNAVAILABLE
++					: BILLING_RESPONSE_RESULT_OK);
++				return true;
++			}
++			case TRANSACTION_getPurchasesExtraParams: {
++				/* (int, String, String type, String continuationToken,
++				 *  Bundle extraParams) -> Bundle. queryPurchasesAsync tries
++				 *  this first (apiVersion 9) and falls back to getPurchases. */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, emptyPurchases(BILLING_RESPONSE_RESULT_OK));
++				return true;
++			}
++			case TRANSACTION_consumePurchaseExtraParams: {
++				/* (int, String, String purchaseToken, Bundle extraParams) -> Bundle.
++				 * consumeAsync tries this first (apiVersion 9); the client reads
++				 * RESPONSE_CODE out of the Bundle. */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				Bundle b = new Bundle();
++				b.putInt("RESPONSE_CODE", BILLING_RESPONSE_RESULT_ITEM_NOT_OWNED);
++				writeBundleReply(reply, b);
++				return true;
++			}
++			case TRANSACTION_getBuyIntentAltBilling: {
++				/* (int, String, String, String, Bundle) -> Bundle. Same shape
++				 * as getBuyIntentExtraParams (apiVersion 8 path). */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, billingUnavailable());
++				return true;
++			}
++			case TRANSACTION_getSkuDetailsExtraParams: {
++				/* (int, String, String type, Bundle skusBundle,
++				 *  Bundle extraParams) -> Bundle */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				readNullableBundle(data);
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, emptySkuDetails(BILLING_RESPONSE_RESULT_OK));
++				return true;
++			}
++			case TRANSACTION_acknowledgePurchase: {
++				/* (int, String, String purchaseToken, Bundle extraParams) -> Bundle.
++				 * No-op OK: nothing was ever bought here. */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				Bundle b = new Bundle();
++				b.putInt("RESPONSE_CODE", BILLING_RESPONSE_RESULT_OK);
++				writeBundleReply(reply, b);
++				return true;
++			}
++			case TRANSACTION_registerListener: {
++				/* (int, String, Bundle, IBinder callback) -> void, oneway.
++				 * No server-side listener exists (push/registration is out of
++				 * scope); the call is accepted and the callback never fires. */
++				data.readInt();
++				packageName = data.readString();
++				readNullableBundle(data);
++				IBinder callback = data.readStrongBinder();
++				logFirstCall(code, packageName);
++				if (callback != null)
++					Slog.i(TAG, "billing listener registered (never fires) for " + packageName);
++				reply.writeNoException();
++				return true;
++			}
++			default: {
++				/* Unknown code (incl. 7, sent by no billing 4.x/5.x client):
++				 * generic reply so the client fails cleanly instead of hanging. */
++				Slog.w(TAG, "billing: unknown transaction code " + code);
++				reply.writeNoException();
++				reply.writeInt(0);
++				return true;
++			}
++			}
++		} catch (Exception e) {
++			/* A stub that throws is worse than no stub: the client's call
++			 * would surface as a RemoteException and wedge setup. Log and
++			 * answer with the generic reply instead. */
++			Slog.w(TAG, "billing transact " + code + " failed: " + e);
++			try {
++				reply.writeNoException();
++				reply.writeInt(0);
++			} catch (Exception ignored) {
++			}
++			return true;
++		}
++	}
++}
+diff --git a/src/gstub/com/android/vending/billing/AtlBillingService.java b/src/gstub/com/android/vending/billing/AtlBillingService.java
+new file mode 100644
+index 00000000..d9eb1614
+--- /dev/null
++++ b/src/gstub/com/android/vending/billing/AtlBillingService.java
+@@ -0,0 +1,45 @@
++package com.android.vending.billing;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++
++/**
++ * In-process Play Billing service in the fake {@code com.android.vending}
++ * package (Wave-6 GMS piece 2, patch 99686; DESIGN.md §3 piece 2).
++ *
++ * <p>Bound by the Play Billing client library
++ * ({@code com.android.vending.billing.InAppBillingService.BIND}) via the
++ * fake vending package declared in ATLGStub; {@link #onBind} returns the
++ * {@link AtlBillingBinder}, which answers the AIDL calls with honest
++ * empty/OK semantics (see that class). All synchronous, no network.
++ */
++public class AtlBillingService extends Service {
++
++	private static final String TAG = "AtlBilling";
++
++	/**
++	 * Kill-switch for the 080 A/B experiment (DESIGN.md §3 piece 2): when
++	 * true, BillingClient setup fails fast with SERVICE_UNAVAILABLE
++	 * ({@code isBillingSupported} returns 3) instead of OK+empty, so an app
++	 * can skip its purchase-history sync entirely. One-line flip; no AIDL
++	 * change, no new transaction codes. Default false (OK + empty).
++	 */
++	static boolean FAIL_SETUP = false;
++
++	private final AtlBillingBinder mBinder = new AtlBillingBinder();
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		Slog.i(TAG, "AtlBillingService created (fake com.android.vending billing stub)");
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "AtlBillingService bound for "
++			+ (intent != null ? intent.getPackage() : "?"));
++		return mBinder;
++	}
++}
+diff --git a/src/gstub/meson.build b/src/gstub/meson.build
+index 756472f7..fd38c432 100644
+--- a/src/gstub/meson.build
++++ b/src/gstub/meson.build
+@@ -5,6 +5,8 @@ srcs = [
+ 	'com/google/android/gms/common/internal/AtlGenericGmsBinder.java',
+ 	'com/google/android/gms/measurement/internal/AtlMeasurementService.java',
+ 	'com/google/android/gms/telemetry/internal/AtlTelemetryService.java',
++	'com/android/vending/billing/AtlBillingBinder.java',
++	'com/android/vending/billing/AtlBillingService.java',
+ 	'com/google/android/gms/maps/internal/CreatorImpl.java',
+ 	'com/google/android/gms/providerinstaller/ProviderInstallerImpl.java',
+ 	'com/google/android/gms/common/security/ProviderInstallerImpl.java',

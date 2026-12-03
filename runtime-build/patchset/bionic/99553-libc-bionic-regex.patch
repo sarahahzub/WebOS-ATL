@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 14:30:00 +0530
+Subject: [PATCH] Bionic-compatible regcomp/regexec/regfree/regerror (unnumbered)
+
+Bionic has no regcomp/regexec/regfree/regerror, so APK libs resolve them
+to glibc's. glibc's regex_t is 64 bytes but Bionic's (which NDK apps are
+built against) is 16 bytes. glibc regcomp writes 64 bytes into the app's
+16-byte stack slot, clobbering the stack canary and saved registers ->
+__stack_chk_fail in libfirebrick xh_core_register (134 YouKu, verified in
+the live log: "stack corruption detected (__stack_chk_fail)" at
+libfirebrick.so+0xb997, xh_core_register+0x7a, then SIGABRT).
+
+These bionic_* wrappers are picked up by the loader's "bionic_"+name
+lookup. They keep the real glibc regex_t on the heap and store its
+pointer in the Bionic slot's re_g, with a magic in re_magic so
+regexec/regfree/regerror can tell a compiled regex from garbage.
+regmatch_t is layout-identical in both libcs, so pmatch passes through.
+REG_PEND (re_endp) is not supported: glibc has no equivalent.
+---
+ libc/libc.c | 78 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 78 insertions(+), 0 deletions(-)
+
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -7,6 +7,7 @@
+ #include <limits.h>
+ #include <math.h>
+ #include <netdb.h> // h_errno
++#include <regex.h>
+ #include <setjmp.h>
+ #include <signal.h>
+ #include <stdarg.h>
+@@ -1099,3 +1100,80 @@
+ 	return pthread_setspecific(key, value);
+ }
+ #endif
++
++/* Bionic-compatible regex (unnumbered; 134 YouKu).
++ * Bionic has no regcomp/regexec/regfree/regerror, so APK libs resolve
++ * them to glibc's. glibc's regex_t is 64 bytes but Bionic's (which NDK
++ * apps are built against) is 16 bytes: {int re_magic; size_t re_nsub;
++ * const char *re_endp; struct re_guts *re_g}. glibc regcomp writes 64
++ * bytes into the app's 16-byte stack slot, clobbering the stack canary
++ * and saved registers -> __stack_chk_fail (libfirebrick xh_core_register).
++ * These bionic_* wrappers are picked up by the loader's "bionic_"+name
++ * lookup. They keep the real glibc regex_t on the heap and store its
++ * pointer in the Bionic slot's re_g, with a magic in re_magic so
++ * regexec/regfree/regerror can tell a compiled regex from garbage.
++ * regmatch_t is layout-identical in both libcs ({regoff_t rm_so, rm_eo}),
++ * so pmatch passes through untouched. REG_PEND (re_endp) is not
++ * supported: glibc has no equivalent. */
++#define BIONIC_REGEX_MAGIC 0xB10C0E6E
++
++typedef struct {
++	int re_magic;
++	size_t re_nsub;
++	const char *re_endp;
++	void *re_g;
++} bionic_regex_t;
++
++int bionic_regcomp(bionic_regex_t *preg, const char *pattern, int cflags)
++{
++	regex_t *g;
++	int ret;
++	if (preg == NULL || pattern == NULL)
++		return REG_BADPAT;
++	g = (regex_t *)malloc(sizeof(regex_t));
++	if (g == NULL)
++		return REG_ESPACE;
++	ret = regcomp(g, pattern, cflags);
++	if (ret != 0) {
++		free(g);
++		return ret;
++	}
++	preg->re_magic = BIONIC_REGEX_MAGIC;
++	preg->re_nsub = g->re_nsub;
++	preg->re_endp = NULL;
++	preg->re_g = g;
++	return 0;
++}
++
++int bionic_regexec(const bionic_regex_t *preg, const char *string, size_t nmatch, regmatch_t pmatch[], int eflags)
++{
++	regex_t *g;
++	if (preg == NULL || preg->re_magic != BIONIC_REGEX_MAGIC || preg->re_g == NULL)
++		return REG_BADPAT;
++	if (string == NULL)
++		return REG_BADPAT;
++	g = (regex_t *)preg->re_g;
++	return regexec(g, string, nmatch, pmatch, eflags);
++}
++
++void bionic_regfree(bionic_regex_t *preg)
++{
++	regex_t *g;
++	if (preg == NULL || preg->re_magic != BIONIC_REGEX_MAGIC || preg->re_g == NULL)
++		return;
++	g = (regex_t *)preg->re_g;
++	regfree(g);
++	free(g);
++	preg->re_magic = 0;
++	preg->re_nsub = 0;
++	preg->re_endp = NULL;
++	preg->re_g = NULL;
++}
++
++size_t bionic_regerror(int errcode, const bionic_regex_t *preg, char *errbuf, size_t errbuf_size)
++{
++	regex_t *g = NULL;
++	if (preg != NULL && preg->re_magic == BIONIC_REGEX_MAGIC)
++		g = (regex_t *)preg->re_g;
++	return regerror(errcode, g, errbuf, errbuf_size);
++}
+-- 
+2.43.0

@@ -1,0 +1,86 @@
+From f0064e2517a130adee8e3e0f258b93e4b22ea899 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 05:48:14 +0000
+Subject: [PATCH 8342/8342] a key the decor view leaves alone goes to its Activity or Dialog (Flutter BACK) (no-input)
+
+On Android the decor view hands every key to Window.Callback.dispatchKeyEvent
+(the Activity or Dialog). Flutter's KeyboardManager redispatches each key its
+framework did not handle with getRootView().dispatchKeyEvent(), so BACK reaches
+Activity.onKeyUp -> onBackPressed and FlutterActivity pops the route. In ATL the
+decor view is a plain FrameLayout, the key stopped there, and BACK never closed a
+Flutter dialog or page (KeyboardManager: 'A redispatched key event was consumed
+before reaching KeyboardManager' for every key; wave-2 no-input Flutter apps
+216 Hacki, 412 OpenPhotoFrame, 434 Piwigo NG, 456 AnimeOne, 478 Mangayomi, and
+the same log in 204 297 303 451 479 545 574 660).
+
+View.dispatchKeyEvent on a Window's decor view: when its own handling returns
+false, the key goes to the Window's callback (Activity or Dialog
+dispatchKeyEvent), with a re-entry guard per window. Apps that call
+getDecorView().dispatchKeyEvent() themselves now also reach the Activity, as on
+Android.
+---
+ src/api-impl/android/view/View.java   | 11 ++++++++---
+ src/api-impl/android/view/Window.java | 21 +++++++++++++++++++++
+ 2 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 6a81752..135c3d2 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -2576,13 +2576,18 @@ public class View implements Drawable.Callback {
+ 	public boolean dispatchKeyEvent(KeyEvent event) {
+ 		if (on_key_listener != null && atl_enabled && on_key_listener.onKey(this, event.getKeyCode(), event))
+ 			return true;
++		boolean r;
+ 		if (event.getAction() == KeyEvent.ACTION_DOWN)
+-			return onKeyDown(event.getKeyCode(), event);
++			r = onKeyDown(event.getKeyCode(), event);
+ 		else if (event.getAction() == KeyEvent.ACTION_UP)
+-			return onKeyUp(event.getKeyCode(), event);
++			r = onKeyUp(event.getKeyCode(), event);
+ 		else
+-			return false;
++			r = false;
++		if (!r && atl_decor_window != null) /* the decor view passes the key on to its Activity or Dialog */
++			r = atl_decor_window.atlForwardKey(event);
++		return r;
+ 	}
++	Window atl_decor_window; /* set on a Window's decor view */
+ 
+ 	/* android.atl.DpadFocus */
+ 	public boolean atlTakesFocus() {
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index d90d602..9e7b6ba 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -44,6 +44,27 @@ public class Window {
+ 		this.context = context;
+ 		decorView = new FrameLayout(context);
+ 		decorView.setId(android.R.id.content);
++		decorView.atl_decor_window = this;
++	}
++
++	/* View.dispatchKeyEvent on the decor view (Android: DecorView -> Window.Callback.dispatchKeyEvent). Flutter
++	 * redispatches every key its framework left alone with getRootView().dispatchKeyEvent(); BACK then reaches
++	 * Activity.onKeyUp -> onBackPressed (FlutterActivity: popRoute). Before, the key ended at the decor FrameLayout,
++	 * so BACK never closed a Flutter dialog or page. */
++	private boolean atl_forwarding_key;
++	boolean atlForwardKey(KeyEvent event) {
++		if (atl_forwarding_key)
++			return false;
++		atl_forwarding_key = true;
++		try {
++			if (callback instanceof android.app.Activity)
++				return ((android.app.Activity)callback).dispatchKeyEvent(event);
++			if (callback instanceof android.app.Dialog)
++				return ((android.app.Dialog)callback).dispatchKeyEvent(event);
++			return false;
++		} finally {
++			atl_forwarding_key = false;
++		}
+ 	}
+ 
+ 	public void set_native_window(long native_window) {
+-- 
+2.50.1
+

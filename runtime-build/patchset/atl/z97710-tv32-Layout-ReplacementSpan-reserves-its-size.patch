@@ -1,0 +1,130 @@
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index 6d6c8509..a7d9047a 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -54,6 +54,41 @@ JNIEXPORT jlong JNICALL Java_android_text_Layout_native_1constructor(JNIEnv *env
+ 	return _INTPTR(layout);
+ }
+ 
++/* ReplacementSpans: {start, end, width, ascent, descent} per span, UTF-16 offsets; each range
++ * becomes an empty Pango shape of that size (nothing is drawn for it, the text around it makes room) */
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1replacements(JNIEnv *env, jclass class, jlong layout, jintArray ranges)
++{
++	PangoLayout *pango_layout = PANGO_LAYOUT(_PTR(layout));
++	jsize n = (*env)->GetArrayLength(env, ranges);
++	jint *r = (*env)->GetIntArrayElements(env, ranges, NULL);
++	PangoAttrList *old = pango_layout_get_attributes(pango_layout);
++	PangoAttrList *attrs = old ? pango_attr_list_copy(old) : pango_attr_list_new();
++	for (int i = 0; i + 4 < n; i += 5) {
++		int start = atl_offset_to_index(pango_layout, r[i]);
++		int end = atl_offset_to_index(pango_layout, r[i + 1]);
++		if (end <= start)
++			continue;
++		int ascent = r[i + 3] < 0 ? -r[i + 3] : r[i + 3];
++		int descent = r[i + 4] > 0 ? r[i + 4] : 0;
++		PangoRectangle rect = {0, -ascent * PANGO_SCALE, (r[i + 2] > 0 ? r[i + 2] : 0) * PANGO_SCALE, (ascent + descent) * PANGO_SCALE};
++		PangoAttribute *a = pango_attr_shape_new(&rect, &rect);
++		a->start_index = start;
++		a->end_index = end;
++		pango_attr_list_insert(attrs, a);
++	}
++	pango_layout_set_attributes(pango_layout, attrs);
++	pango_attr_list_unref(attrs);
++	(*env)->ReleaseIntArrayElements(env, ranges, r, JNI_ABORT);
++}
++
++static gboolean atl_run_is_shape(PangoLayoutRun *run)
++{
++	for (GSList *l = run->item->analysis.extra_attrs; l; l = l->next)
++		if (((PangoAttribute *)l->data)->klass->type == PANGO_ATTR_SHAPE)
++			return TRUE;
++	return FALSE;
++}
++
+ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1width(JNIEnv *env, jobject object, jlong layout, jint width)
+ {
+ 	PangoLayout *pango_layout = _PTR(layout);
+@@ -249,7 +284,32 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw_1custom_1canvas(JNI
+ 		PangoRectangle line_rect;
+ 		pango_layout_iter_get_line_extents(pango_iter, NULL, &line_rect);
+ 		jfloat x = (float)line_rect.x / PANGO_SCALE;
+-		(*env)->CallVoidMethod(env, canvas, handle_cache.canvas.drawText, text_jstr, (jint)0, end, x, y, paint);
++		gboolean shaped = FALSE;
++		for (GSList *l = pango_line->runs; l; l = l->next)
++			if (atl_run_is_shape(l->data))
++				shaped = TRUE;
++		if (!shaped) {
++			(*env)->CallVoidMethod(env, canvas, handle_cache.canvas.drawText, text_jstr, (jint)0, end, x, y, paint);
++		} else {
++			/* a line with a ReplacementSpan box is drawn run by run, without the replaced text */
++			PangoLayoutIter *run_iter = pango_layout_get_iter(pango_layout);
++			while (pango_layout_iter_get_line_readonly(run_iter) != pango_line && pango_layout_iter_next_line(run_iter))
++				;
++			do {
++				PangoLayoutRun *run = pango_layout_iter_get_run_readonly(run_iter);
++				if (!run || atl_run_is_shape(run))
++					continue;
++				PangoRectangle run_rect;
++				pango_layout_iter_get_run_extents(run_iter, NULL, &run_rect);
++				char *run_text = g_strndup(text + run->item->offset, run->item->length);
++				jstring run_jstr = atl_jstring_from_utf8(env, run_text);
++				g_free(run_text);
++				jint run_len = (*env)->GetStringLength(env, run_jstr);
++				(*env)->CallVoidMethod(env, canvas, handle_cache.canvas.drawText, run_jstr, (jint)0, run_len, (float)run_rect.x / PANGO_SCALE, y, paint);
++				(*env)->DeleteLocalRef(env, run_jstr);
++			} while (pango_layout_iter_next_run(run_iter) && pango_layout_iter_get_line_readonly(run_iter) == pango_line);
++			pango_layout_iter_free(run_iter);
++		}
+ 		(*env)->DeleteLocalRef(env, text_jstr);
+ 	} while (pango_layout_iter_next_line(pango_iter));
+ 
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index 83dce0c3..ad70349e 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -26,11 +26,26 @@ public class Layout {
+ 	private Alignment align;
+ 
+ 	protected Layout(CharSequence text, TextPaint paint, int width, Layout.Alignment align, float spacingMult, float spacingAdd) {
++		int[] repl = null;
+ 		if (text instanceof Spanned) {
+ 			Spanned spanned = (Spanned)text;
+ 			// call every ReplacementSpan.getSize method to prevent "PlaceholderSpan is not laid out yet." errors in ComposeUI
+-			for (ReplacementSpan span : spanned.getSpans(0, spanned.length(), ReplacementSpan.class))
+-				span.getSize(paint, text, spanned.getSpanStart(span), spanned.getSpanEnd(span), paint.getFontMetricsInt());
++			ReplacementSpan[] spans = spanned.getSpans(0, spanned.length(), ReplacementSpan.class);
++			/* as in AOSP the span's text is replaced by a box of the span's size (getSize width,
++			 * the font metrics it returns), so the text after it moves over and the replaced characters are not
++			 * drawn; Compose places inline content (InlineTextContent / PlaceholderSpan) in that box */
++			repl = new int[spans.length * 5];
++			int n = 0;
++			for (ReplacementSpan span : spans) {
++				Paint.FontMetricsInt fm = paint.getFontMetricsInt();
++				int start = spanned.getSpanStart(span), end = spanned.getSpanEnd(span);
++				int w = span.getSize(paint, text, start, end, fm);
++				if (start < 0 || end <= start)
++					continue;
++				repl[n++] = start; repl[n++] = end; repl[n++] = w; repl[n++] = fm.ascent; repl[n++] = fm.descent;
++			}
++			if (n < repl.length)
++				repl = java.util.Arrays.copyOf(repl, n);
+ 		}
+ 		String str = text != null ? text.toString() : "";
+ 		// Keep the original CharSequence so getText() can return a Spanned when
+@@ -43,6 +58,8 @@ public class Layout {
+ 		this.spacing_add = spacingAdd;
+ 		this.align = align;
+ 		layout = native_constructor(str, paint.paint, width);
++		if (repl != null && repl.length > 0)
++			native_set_replacements(layout, repl);
+ 		/* Pango aligns inside the layout width like Android (normal = start, opposite = end) */
+ 		if (align != null && width > 0)
+ 			native_set_alignment(layout, align == Alignment.ALIGN_CENTER ? 1 : (align == Alignment.ALIGN_OPPOSITE || align == Alignment.ALIGN_RIGHT) ? 2 : 0);
+@@ -290,6 +307,7 @@ public class Layout {
+ 	}
+ 
+ 	protected static native long native_constructor(String text, long paint, int width);
++	protected static native void native_set_replacements(long layout, int[] ranges);
+ 	protected native void native_set_width(long layout, int width);
+ 	protected native void native_set_alignment(long layout, int alignment);
+ 	protected native void native_set_max_lines(long layout, int maxLines, boolean ellipsized);

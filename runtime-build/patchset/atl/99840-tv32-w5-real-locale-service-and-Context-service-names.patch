@@ -1,0 +1,246 @@
+From 63d0feb152b765c9eb139364dd75b097aeaf135f Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 01:34:12 +0530
+Subject: [PATCH 1/5] getSystemService returns real services for locale/media_metrics/print/media_session/servicediscovery; real LocaleManager
+
+The five names were MISSING in the api census (641/564/285/265/132 apps) and fell through
+to the ATLServices fallback, whose StubGen classes return null from their methods, so apps
+NPEd on the result. ContextImpl now has explicit cases returning one cached instance per
+Context (these services keep listener/job/locale state), and Context gains the five
+*_SERVICE constants.
+
+LocaleManager is new here: getSystemLocales() returns the device locales, getApplicationLocales()
+the per-app override (or the system locales), setApplicationLocales() stores the override and
+applies it process-wide via LocaleList.setDefault() (ATL runs one app per process), and
+get/setOverrideLocaleConfig() round-trips a LocaleConfig (new, minimal: from a Context it reports
+the system locales with STATUS_NOT_SPECIFIED, from a LocaleList those locales with STATUS_SUCCESS).
+
+The media_metrics/print/media_session/servicediscovery implementations arrive in the next
+four patches; their ContextImpl cases land here so the registration is one place.
+---
+ src/api-impl/android/app/ContextImpl.java   | 26 +++++++++
+ src/api-impl/android/app/LocaleConfig.java  | 60 +++++++++++++++++++++
+ src/api-impl/android/app/LocaleManager.java | 55 +++++++++++++++++++
+ src/api-impl/android/content/Context.java   |  5 ++
+ src/api-impl/meson.build                    |  2 +
+ 5 files changed, 148 insertions(+)
+ create mode 100644 src/api-impl/android/app/LocaleConfig.java
+ create mode 100644 src/api-impl/android/app/LocaleManager.java
+
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index 075158d6..aa888492 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -21,11 +21,15 @@ import android.hardware.usb.UsbManager;
+ import android.location.LocationManager;
+ import android.media.AudioManager;
+ import android.media.MediaRouter;
++import android.media.metrics.MediaMetricsManager;
++import android.media.session.MediaSessionManager;
+ import android.net.ConnectivityManager;
+ import android.net.Uri;
++import android.net.nsd.NsdManager;
+ import android.net.wifi.WifiManager;
+ import android.os.*;
+ import android.os.storage.StorageManager;
++import android.print.PrintManager;
+ import android.telephony.TelephonyManager;
+ import android.util.Log;
+ import android.util.Slog;
+@@ -60,6 +64,14 @@ public final class ContextImpl extends Context {
+ 
+ 	private final LayoutInflater layout_inflater = new LayoutInflater(this);
+ 	private final JobScheduler job_scheduler = new JobScheduler(this);
++	/* Wave 5 (w5-services): the five services below keep listener/job/locale state, so one
++	 * instance per Context, like layout_inflater/job_scheduler above (a fresh instance per
++	 * getSystemService call would lose registrations between calls). */
++	private final LocaleManager locale_manager = new LocaleManager();
++	private final MediaMetricsManager media_metrics_manager = new MediaMetricsManager();
++	private final PrintManager print_manager = new PrintManager();
++	private final MediaSessionManager media_session_manager = new MediaSessionManager();
++	private final NsdManager nsd_manager = new NsdManager();
+ 
+ 	private final int atl_flags;
+ 
+@@ -209,6 +221,20 @@ public final class ContextImpl extends Context {
+ 				return new BatteryManager();
+ 			case "download":
+ 				return new DownloadManager();
++			/* Wave 5 (w5-services): these five names were MISSING in the api census (641/564/285/265/132
++			 * apps reference them) and fell through to the ATLServices fallback, whose StubGen classes
++			 * return null from their methods (getApplicationLocales, createPlaybackSession, print, ...),
++			 * so apps NPE'd on the result. Each now has a real minimal implementation. */
++			case "locale":
++				return locale_manager;
++			case "media_metrics":
++				return media_metrics_manager;
++			case "print":
++				return print_manager;
++			case "media_session":
++				return media_session_manager;
++			case "servicediscovery":
++				return nsd_manager;
+ 			default:
+ 				Object stub = android.atl.ATLServices.forName(name);
+ 				if (stub == null)
+diff --git a/src/api-impl/android/app/LocaleConfig.java b/src/api-impl/android/app/LocaleConfig.java
+new file mode 100644
+index 00000000..f96a4faf
+--- /dev/null
++++ b/src/api-impl/android/app/LocaleConfig.java
+@@ -0,0 +1,60 @@
++package android.app;
++
++import android.content.Context;
++import android.os.LocaleList;
++import android.os.Parcel;
++import android.os.Parcelable;
++import java.util.Locale;
++
++/* Wave 5 (w5-services): minimal real LocaleConfig for LocaleManager.get/setOverrideLocaleConfig().
++ * ATL has no locale-config XML to parse, so a config built from a Context reports the system
++ * locales with STATUS_NOT_SPECIFIED, and one built from a LocaleList reports those locales with
++ * STATUS_SUCCESS. Never null from getOverrideLocaleConfig(), so callers can read
++ * getSupportedLocales() without a null check. */
++public class LocaleConfig implements Parcelable {
++
++	public static final int STATUS_SUCCESS = 0;
++	public static final int STATUS_NOT_SPECIFIED = 1;
++	public static final int STATUS_PARSING_FAILED = 2;
++	public static final String TAG_LOCALE = "locale";
++	public static final String TAG_LOCALE_CONFIG = "locale-config";
++
++	private final LocaleList mLocales;
++	private final int mStatus;
++
++	public LocaleConfig(Context context) {
++		mLocales = LocaleList.getDefault();
++		mStatus = STATUS_NOT_SPECIFIED;
++	}
++
++	public LocaleConfig(LocaleList locales) {
++		mLocales = locales != null ? locales : LocaleList.getEmptyLocaleList();
++		mStatus = STATUS_SUCCESS;
++	}
++
++	public static LocaleConfig fromContextIgnoringOverride(Context context) {
++		return new LocaleConfig(context);
++	}
++
++	public LocaleList getSupportedLocales() {
++		return mLocales;
++	}
++
++	public Locale getDefaultLocale() {
++		if (mLocales == null || mLocales.isEmpty())
++			return Locale.getDefault();
++		Locale locale = mLocales.get(0);
++		return locale != null ? locale : Locale.getDefault();
++	}
++
++	public int getStatus() {
++		return mStatus;
++	}
++
++	public int describeContents() {
++		return 0;
++	}
++
++	public void writeToParcel(Parcel dest, int flags) {
++	}
++}
+diff --git a/src/api-impl/android/app/LocaleManager.java b/src/api-impl/android/app/LocaleManager.java
+new file mode 100644
+index 00000000..11e678b5
+--- /dev/null
++++ b/src/api-impl/android/app/LocaleManager.java
+@@ -0,0 +1,55 @@
++package android.app;
++
++import android.os.LocaleList;
++
++/* Wave 5 (w5-services): real LocaleManager. The "locale" system service was MISSING in the api
++ * census (641 apps reference it) and fell through to a StubGen class whose getApplicationLocales()
++ * and getSystemLocales() returned null, so apps that read the locale (AppCompat, media3, ExoPlayer
++ * locale handling) NPE'd. ATL runs one app per process, so the app's locales are the process
++ * default locale list: setApplicationLocales() stores the override and applies it with
++ * LocaleList.setDefault(), getApplicationLocales() returns the override (or the system locales
++ * when none is set), getSystemLocales() returns the device locales captured at class load. */
++public class LocaleManager {
++
++	/* Captured before any app code can change the default: the TV's own locales. */
++	private static final LocaleList sSystemLocales = LocaleList.getDefault();
++
++	private LocaleList mAppLocales;
++	private LocaleConfig mOverrideConfig;
++
++	public LocaleManager() {
++	}
++
++	public LocaleList getSystemLocales() {
++		return sSystemLocales;
++	}
++
++	public LocaleList getApplicationLocales() {
++		if (mAppLocales != null && !mAppLocales.isEmpty())
++			return mAppLocales;
++		return getSystemLocales();
++	}
++
++	public LocaleList getApplicationLocales(String packageName) {
++		// ATL hosts a single app; per-package locales are the app's locales.
++		return getApplicationLocales();
++	}
++
++	public void setApplicationLocales(LocaleList locales) {
++		mAppLocales = locales;
++		if (locales != null && !locales.isEmpty())
++			LocaleList.setDefault(locales);
++		else
++			LocaleList.setDefault(getSystemLocales());
++	}
++
++	public void setOverrideLocaleConfig(LocaleConfig config) {
++		mOverrideConfig = config;
++	}
++
++	public LocaleConfig getOverrideLocaleConfig() {
++		if (mOverrideConfig != null)
++			return mOverrideConfig;
++		return new LocaleConfig(getSystemLocales());
++	}
++}
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 3217b706..d0917727 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -85,8 +85,13 @@ public abstract class Context {
+ 	public static final String DISPLAY_SERVICE = "display";
+ 	public static final String INPUT_METHOD_SERVICE = "input";
+ 	public static final String LOCATION_SERVICE = "location";
++	public static final String LOCALE_SERVICE = "locale";
++	public static final String MEDIA_METRICS_SERVICE = "media_metrics";
+ 	public static final String MEDIA_ROUTER_SERVICE = "media_router";
++	public static final String MEDIA_SESSION_SERVICE = "media_session";
++	public static final String NSD_SERVICE = "servicediscovery";
+ 	public static final String POWER_SERVICE = "power";
++	public static final String PRINT_SERVICE = "print";
+ 	public static final String VIBRATOR_SERVICE = "vibrator";
+ 	public static final String WINDOW_SERVICE = "window";
+ 
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index b44dc600..fad66c36 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -58,6 +58,8 @@ srcs = [
+ 	'android/app/ListActivity.java',
+ 	'android/app/ListFragment.java',
+ 	'android/app/LoaderManager.java',
++	'android/app/LocaleConfig.java',
++	'android/app/LocaleManager.java',
+ 	'android/app/NativeActivity.java',
+ 	'android/app/Notification.java',
+ 	'android/app/NotificationChannel.java',
+-- 
+2.43.0
+

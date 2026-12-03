@@ -1,0 +1,1348 @@
+From 346cb8b6a22ba1564d776358a746eb6048f84980 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:55:21 +0000
+Subject: [PATCH 16/57] pending JNI exceptions logged with their root cause; activity_start returns on an onCreate exception; Activity/Application lifecycle callbacks (API 14 + API 29 pre/post); FragmentManager.findFragmentByTag; Activity.moveTaskToBack/setFinishOnTouchOutside public; setContentView <merge> root
+
+Port of 64-bit fix group g5 (webosATL/fixes-64bit, ATL 0049) to the 32-bit runtime.
+
+- util.c atl_describe_exception(): "ATL: Java exception pending in <fn>", printStackTrace, one
+  "ATL: root cause (in <fn>): <class>: <msg>" line (getCause chain); used for every ExceptionDescribe in
+  src/api-impl-jni (except net/ and audio/, other owners) and main-executable/actions.c. CheckJNI's abort dump
+  hid the Java cause (cause 17: p032 p059 p049 p045 xg08 xg19 xg13 xg28 g112 p084 p018 g063 g064 xg16 xg20 xg21).
+- android_app_Activity.c: an onCreate/onPostCreate exception returns at once with it pending (FilmRise player
+  activity, a076 Steam Link); activity_key describes a stale pending exception before NewObject (p049 Amazon Music).
+- Application.registerActivityLifecycleCallbacks keeps and dispatches the callbacks; Activity has its own and the
+  14 API 29 pre/post events (Activity.atlDispatchLifecycle from the C code); onStart/onResume dispatch before the
+  fragments (xg18 Sakura Anime). p049 Amazon Music NPE in Intent.<init>; androidx Lifecycle stuck in INITIALIZED
+  at SDK >= 29 (p059 Just Player).
+- FragmentManager.findFragmentByTag finds fragments added with a tag (androidx ReportFragment).
+- Activity.moveTaskToBack / setFinishOnTouchOutside public (g102 Syncler IllegalAccessError);
+  setContentView(int) with a <merge> root inflates into a FrameLayout (p067 SmartTV Client for Twitch).
+
+untested (compile proven by the twinci atl-build32 run named in .agents/tasks/atl32-fixes/f4.md)
+---
+ src/api-impl-jni/android_os_MessageQueue.c    |   4 +-
+ src/api-impl-jni/app/android_app_Activity.c   |  84 ++++++++---
+ .../app/android_app_AlertDialog.c             |   2 +-
+ src/api-impl-jni/app/android_app_Dialog.c     |   4 +-
+ .../content/android_content_Context.c         |   4 +-
+ .../generated_headers/android_app_Activity.h  |  14 ++
+ .../android_app_NativeActivity.h              |  14 ++
+ .../graphics/android_graphics_Bitmap.c        |  26 +++-
+ .../android_graphics_drawable_Drawable.c      |   2 +-
+ src/api-impl-jni/handle_cache.c               |  13 +-
+ src/api-impl-jni/handle_cache.h               |   1 +
+ src/api-impl-jni/util.c                       |  51 ++++++-
+ src/api-impl-jni/util.h                       |   3 +
+ src/api-impl-jni/views/AndroidLayout.c        |   4 +-
+ src/api-impl-jni/views/android_view_View.c    |  16 +--
+ .../views/android_view_ViewTreeObserver.c     |   4 +-
+ ...roid_view_inputmethod_InputMethodManager.c |   8 +-
+ src/api-impl-jni/widgets/WrapperWidget.c      |  20 +--
+ .../widgets/android_widget_Button.c           |   2 +-
+ .../widgets/android_widget_DatePicker.c       |   2 +-
+ .../widgets/android_widget_EditText.c         |   6 +-
+ .../widgets/android_widget_ImageButton.c      |   2 +-
+ .../widgets/android_widget_PopupMenu.c        |   2 +-
+ .../widgets/android_widget_TimePicker.c       |   2 +-
+ src/api-impl/android/app/Activity.java        | 136 +++++++++++++++++-
+ src/api-impl/android/app/Application.java     |  59 ++++++++
+ src/api-impl/android/app/Fragment.java        |   9 ++
+ src/api-impl/android/app/FragmentManager.java |   6 +
+ .../android/app/FragmentTransaction.java      |   4 +-
+ src/main-executable/actions.c                 |   6 +-
+ 30 files changed, 427 insertions(+), 83 deletions(-)
+
+diff --git a/src/api-impl-jni/android_os_MessageQueue.c b/src/api-impl-jni/android_os_MessageQueue.c
+index ca71b50..22551e0 100644
+--- a/src/api-impl-jni/android_os_MessageQueue.c
++++ b/src/api-impl-jni/android_os_MessageQueue.c
+@@ -112,7 +112,7 @@ static gboolean dispatch_func(GSource *source, GSourceFunc callback, gpointer us
+ 	(*env)->CallStaticVoidMethod(env, handle_cache.looper.class, handle_cache.looper.loop);
+ 	__atomic_store_n(&wd_java_enter_us, 0, __ATOMIC_RELAXED);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	return G_SOURCE_CONTINUE;
+ }
+@@ -127,7 +127,7 @@ void prepare_main_looper(JNIEnv *env)
+ 
+ 	(*env)->CallStaticVoidMethod(env, handle_cache.looper.class, handle_cache.looper.prepareMainLooper);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	source = g_source_new(&source_funcs, sizeof(GSource));
+ 	JavaVM *jvm;
+ 	(*env)->GetJavaVM(env, &jvm);
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 5030bc4..92bae59 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -28,12 +28,23 @@ static GtkWidget *get_decor_view(JNIEnv *env, jobject activity)
+ 	return gtk_widget_get_parent(decor_view);
+ }
+ 
++/* API 29 pre/post lifecycle callbacks (Activity.atlDispatchLifecycle); event numbers as Activity.LC_* */
++enum { LC_CREATE = 0, LC_START = 1, LC_RESUME = 2, LC_PAUSE = 3, LC_STOP = 4, LC_DESTROY = 6 };
++static void lifecycle_pre_post(JNIEnv *env, jobject activity, int event, jboolean post)
++{
++	if ((*env)->ExceptionCheck(env))
++		return;
++	(*env)->CallVoidMethod(env, activity, handle_cache.activity.atlDispatchLifecycle, event, post);
++	if ((*env)->ExceptionCheck(env))
++		atl_describe_exception(env, post ? "lifecycle post-callback" : "lifecycle pre-callback");
++}
++
+ static void activity_close(JNIEnv *env, jobject activity)
+ {
+ 	// in case some exception was left unhandled in native code, print it here so we don't confuse it with an exception thrown by onDestroy
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		fprintf(stderr, "activity.onDestroy: seems there was a pending exception... :");
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	}
+ 
+ 	GtkWidget *decor_view = get_decor_view(env, activity);
+@@ -41,26 +52,32 @@ static void activity_close(JNIEnv *env, jobject activity)
+ 	gtk_stack_remove(stack, decor_view);
+ 
+ 	/* -- run the activity's onDestroy -- */
++	lifecycle_pre_post(env, activity, LC_DESTROY, JNI_FALSE);
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onDestroy);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
++	lifecycle_pre_post(env, activity, LC_DESTROY, JNI_TRUE);
+ }
+ 
+ static void activity_unfocus(JNIEnv *env, jobject activity)
+ {
+ 	if (!_GET_BOOL_FIELD(activity, "paused")) {
++		lifecycle_pre_post(env, activity, LC_PAUSE, JNI_FALSE);
+ 		(*env)->CallVoidMethod(env, activity, handle_cache.activity.onPause);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
++		lifecycle_pre_post(env, activity, LC_PAUSE, JNI_TRUE);
+ 	}
+ 
++	lifecycle_pre_post(env, activity, LC_STOP, JNI_FALSE);
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onStop);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
++	lifecycle_pre_post(env, activity, LC_STOP, JNI_TRUE);
+ 
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onWindowFocusChanged, false);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ static void activity_focus(JNIEnv *env, jobject activity)
+@@ -68,9 +85,11 @@ static void activity_focus(JNIEnv *env, jobject activity)
+ 	if (_GET_BOOL_FIELD(activity, "finishing"))
+ 		return;
+ 
++	lifecycle_pre_post(env, activity, LC_START, JNI_FALSE);
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onStart);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
++	lifecycle_pre_post(env, activity, LC_START, JNI_TRUE);
+ 	if (_GET_BOOL_FIELD(activity, "finishing"))
+ 		return;
+ 
+@@ -78,21 +97,23 @@ static void activity_focus(JNIEnv *env, jobject activity)
+ 	GtkStack *stack = atl_main_stack();
+ 	gtk_stack_set_visible_child(stack, decor_view);
+ 
++	lifecycle_pre_post(env, activity, LC_RESUME, JNI_FALSE);
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onResume);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
++	lifecycle_pre_post(env, activity, LC_RESUME, JNI_TRUE);
+ 	if (_GET_BOOL_FIELD(activity, "finishing"))
+ 		return;
+ 
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onPostResume);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	if (_GET_BOOL_FIELD(activity, "finishing"))
+ 		return;
+ 
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onWindowFocusChanged, true);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ static void activity_update_current(JNIEnv *env)
+@@ -116,7 +137,7 @@ static void activity_update_current(JNIEnv *env)
+ 		jclass current_activity_class = (*env)->GetObjectClass(env, activity_current);
+ 		jmethodID current_activity_on_back_pressed_method_id = (*env)->GetMethodID(env, current_activity_class, "onBackPressed", "()V");
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 
+ 		if (g_list_length(activity_backlog) > 1 || handle_cache.activity.onBackPressed != current_activity_on_back_pressed_method_id) {
+ 			back_button_set_sensitive(true);
+@@ -133,7 +154,7 @@ void activity_window_ready(void)
+ 	for (GList *l = activity_backlog; l != NULL; l = l->next) {
+ 		(*env)->CallVoidMethod(env, l->data, handle_cache.activity.onWindowFocusChanged, true);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 	}
+ }
+ 
+@@ -144,13 +165,13 @@ void current_activity_back_pressed(void)
+ 	jclass current_activity_class = (*env)->GetObjectClass(env, activity_current);
+ 	jmethodID current_activity_on_back_pressed_method_id = (*env)->GetMethodID(env, current_activity_class, "onBackPressed", "()V");
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	// Either a new activity was added to the backlog or the current activity's onBackPressed method was changed
+ 	if (g_list_length(activity_backlog) > 1 || handle_cache.activity.onBackPressed != current_activity_on_back_pressed_method_id) {
+ 		(*env)->CallVoidMethod(env, activity_current, handle_cache.activity.onBackPressed);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 	} else {
+ 		back_button_set_sensitive(false);
+ 	}
+@@ -186,17 +207,29 @@ void activity_start(JNIEnv *env, jobject activity_object)
+ 		activity_unfocus(env, activity_current);
+ 	activity_current = NULL;
+ 	/* -- run the activity's onCreate -- */
++	lifecycle_pre_post(env, activity_object, LC_CREATE, JNI_FALSE);
++	if ((*env)->ExceptionCheck(env))
++		return;
+ 	(*env)->CallVoidMethod(env, activity_object, handle_cache.activity.onCreate, NULL);
++	if ((*env)->ExceptionCheck(env)) {
++		/* the next JNI call would abort (CheckJNI) and lose the cause: return with it pending, so that a Java
++		 * caller (startActivity -> nativeStartActivity) gets it as Java exception */
++		atl_describe_exception(env, "activity_start: onCreate");
++		return;
++	}
++	lifecycle_pre_post(env, activity_object, LC_CREATE, JNI_TRUE);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		return;
+ 
+ 	if (_GET_BOOL_FIELD(activity_object, "finishing")) { // finish() was called before the activity was created
+ 		return;
+ 	}
+ 
+ 	(*env)->CallVoidMethod(env, activity_object, handle_cache.activity.onPostCreate, NULL);
+-	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++	if ((*env)->ExceptionCheck(env)) {
++		atl_describe_exception(env, "activity_start: onPostCreate");
++		return;
++	}
+ 
+ 	activity_backlog = g_list_prepend(activity_backlog, _REF(activity_object));
+ 
+@@ -249,7 +282,7 @@ JNIEXPORT jboolean JNICALL Java_android_app_Activity_nativeResumeActivity(JNIEnv
+ 			/* -- run the activity's onNewIntent -- */
+ 			(*env)->CallVoidMethod(env, l->data, handle_cache.activity.onNewIntent, intent);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 			found = JNI_TRUE;
+ 			break;
+ 		}
+@@ -269,7 +302,14 @@ JNIEXPORT void JNICALL Java_android_app_Activity_nativeOpenURI(JNIEnv *env, jcla
+ {
+ 	static XdpPortal *portal = NULL;
+ 	if (!portal) {
+-		portal = xdp_portal_new();
++		/* xdp_portal_new() aborts when there is no session bus (TV: no machine-id) */
++		GError *error = NULL;
++		portal = xdp_portal_initable_new(&error);
++		if (!portal) {
++			fprintf(stderr, "ATL: nativeOpenURI: no XDG portal (%s), URI not opened\n", error ? error->message : "unknown error");
++			g_clear_error(&error);
++			return;
++		}
+ 	}
+ 
+ 	const char *uri = (*env)->GetStringUTFChars(env, uriString, NULL);
+@@ -307,7 +347,7 @@ static void file_dialog_callback(GObject *source_object, GAsyncResult *res, gpoi
+ 
+ 		(*env)->CallVoidMethod(env, d->activity, fileChooserResultCallback, d->request_code, RESULT_OK, d->action, _JSTRING(uri));
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 
+ 		g_free(uri);
+ 		g_object_unref(file);
+@@ -390,7 +430,7 @@ static gboolean atl_dpad_unhandled(JNIEnv *env, jobject target, jobject key_even
+ 	}
+ 	gboolean r = (*env)->CallStaticBooleanMethod(env, cls, m, target, key_event);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 		(*env)->ExceptionClear(env);
+ 		r = FALSE;
+ 	}
+@@ -409,6 +449,8 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 	int code = atl_map_key_code(keyval, keycode);
+ 	if (!code)
+ 		return FALSE;
++	if ((*env)->ExceptionCheck(env)) /* left pending by an earlier call: CheckJNI aborts at NewObject below */
++		atl_describe_exception(env, "activity_key: pending from an earlier call");
+ 	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, down_time, now, action, code, 0, atl_map_meta_state(state));
+ 	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
+ 	jobject target = atl_inline_dialog_top(); /* a dialog shown inside the window gets keys first (BACK cancels it) */
+@@ -417,7 +459,7 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 	jmethodID dispatch = _METHOD(_CLASS(target), "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
+ 	gboolean ret = (*env)->CallBooleanMethod(env, target, dispatch, key_event);
+ 	if ((*env)->ExceptionCheck(env)) { /* ART keeps it pending after Describe: the next JNI call would abort */
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 		(*env)->ExceptionClear(env);
+ 		ret = FALSE; /* not consumed: the key bubbles on (window -> Activity: BACK -> onBackPressed) */
+ 	}
+diff --git a/src/api-impl-jni/app/android_app_AlertDialog.c b/src/api-impl-jni/app/android_app_AlertDialog.c
+index 596c027..8220be1 100644
+--- a/src/api-impl-jni/app/android_app_AlertDialog.c
++++ b/src/api-impl-jni/app/android_app_AlertDialog.c
+@@ -84,7 +84,7 @@ static void activate_cb(GtkListView *list, guint position, gpointer user_data)
+ 	jmethodID on_click_method = _METHOD(_CLASS(on_click), "onClick", "(Landroid/content/DialogInterface;I)V");
+ 	(*env)->CallVoidMethod(env, on_click, on_click_method, this, position);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_app_AlertDialog_nativeConstruct(JNIEnv *env, jobject this, jlong ptr, jlong button_positive_ptr, jlong button_negative_ptr, jlong button_neutral_ptr)
+diff --git a/src/api-impl-jni/app/android_app_Dialog.c b/src/api-impl-jni/app/android_app_Dialog.c
+index 30e80b5..08f9bea 100644
+--- a/src/api-impl-jni/app/android_app_Dialog.c
++++ b/src/api-impl-jni/app/android_app_Dialog.c
+@@ -46,7 +46,7 @@ static void on_scrim_pressed(GtkGestureClick *g, int n, double x, double y, GtkW
+ 	JNIEnv *env = get_jni_env();
+ 	(*env)->CallVoidMethod(env, jobj, _METHOD(_CLASS(jobj), "cancel", "()V"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ static void inline_show(GtkWindow *dialog)
+@@ -130,7 +130,7 @@ static gboolean on_touch_outside(GtkEventControllerLegacy *controller, GdkEvent
+ 		jmethodID dismiss = _METHOD(_CLASS(outside->jobj), "dismiss", "()V");
+ 		(*env)->CallVoidMethod(env, outside->jobj, dismiss);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 		return TRUE;
+ 	} else {
+ 		return FALSE;
+diff --git a/src/api-impl-jni/content/android_content_Context.c b/src/api-impl-jni/content/android_content_Context.c
+index fea21fa..77e6c7f 100644
+--- a/src/api-impl-jni/content/android_content_Context.c
++++ b/src/api-impl-jni/content/android_content_Context.c
+@@ -226,7 +226,7 @@ static gboolean on_new_endpoint(Connector1 *connector, GDBusMethodInvocation *in
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallVoidMethod(env, context, handle_cache.context.sendBroadcast, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	}
+ 	return TRUE;
+ }
+@@ -251,7 +251,7 @@ static gboolean on_message(Connector1 *connector, GDBusMethodInvocation *invocat
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallVoidMethod(env, context, handle_cache.context.sendBroadcast, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	}
+ 	return TRUE;
+ }
+diff --git a/src/api-impl-jni/generated_headers/android_app_Activity.h b/src/api-impl-jni/generated_headers/android_app_Activity.h
+index 6c87454..2527d5b 100644
+--- a/src/api-impl-jni/generated_headers/android_app_Activity.h
++++ b/src/api-impl-jni/generated_headers/android_app_Activity.h
+@@ -23,6 +23,20 @@ extern "C" {
+ #define android_app_Activity_RESULT_CANCELED 0L
+ #undef android_app_Activity_RESULT_OK
+ #define android_app_Activity_RESULT_OK -1L
++#undef android_app_Activity_LC_CREATE
++#define android_app_Activity_LC_CREATE 0L
++#undef android_app_Activity_LC_START
++#define android_app_Activity_LC_START 1L
++#undef android_app_Activity_LC_RESUME
++#define android_app_Activity_LC_RESUME 2L
++#undef android_app_Activity_LC_PAUSE
++#define android_app_Activity_LC_PAUSE 3L
++#undef android_app_Activity_LC_STOP
++#define android_app_Activity_LC_STOP 4L
++#undef android_app_Activity_LC_SAVE
++#define android_app_Activity_LC_SAVE 5L
++#undef android_app_Activity_LC_DESTROY
++#define android_app_Activity_LC_DESTROY 6L
+ /*
+  * Class:     android_app_Activity
+  * Method:    isTaskRoot
+diff --git a/src/api-impl-jni/generated_headers/android_app_NativeActivity.h b/src/api-impl-jni/generated_headers/android_app_NativeActivity.h
+index 9844e48..46d4ac9 100644
+--- a/src/api-impl-jni/generated_headers/android_app_NativeActivity.h
++++ b/src/api-impl-jni/generated_headers/android_app_NativeActivity.h
+@@ -23,6 +23,20 @@ extern "C" {
+ #define android_app_NativeActivity_RESULT_CANCELED 0L
+ #undef android_app_NativeActivity_RESULT_OK
+ #define android_app_NativeActivity_RESULT_OK -1L
++#undef android_app_NativeActivity_LC_CREATE
++#define android_app_NativeActivity_LC_CREATE 0L
++#undef android_app_NativeActivity_LC_START
++#define android_app_NativeActivity_LC_START 1L
++#undef android_app_NativeActivity_LC_RESUME
++#define android_app_NativeActivity_LC_RESUME 2L
++#undef android_app_NativeActivity_LC_PAUSE
++#define android_app_NativeActivity_LC_PAUSE 3L
++#undef android_app_NativeActivity_LC_STOP
++#define android_app_NativeActivity_LC_STOP 4L
++#undef android_app_NativeActivity_LC_SAVE
++#define android_app_NativeActivity_LC_SAVE 5L
++#undef android_app_NativeActivity_LC_DESTROY
++#define android_app_NativeActivity_LC_DESTROY 6L
+ /*
+  * Class:     android_app_NativeActivity
+  * Method:    loadNativeCode
+diff --git a/src/api-impl-jni/graphics/android_graphics_Bitmap.c b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+index ccfbf23..52e70d7 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Bitmap.c
++++ b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+@@ -1,4 +1,5 @@
+ #include <gtk/gtk.h>
++#include <stdlib.h>
+ 
+ #include "../defines.h"
+ #include "../util.h"
+@@ -107,9 +108,28 @@ JNIEXPORT jlong JNICALL Java_android_graphics_Bitmap_native_1ref_1texture(JNIEnv
+ JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1get_1pixels(JNIEnv *env, jclass class, jlong texture_ptr, jintArray pixels, jint offset, jint stride, jint x, jint y, jint width, jint height)
+ {
+ 	GdkTexture *texture = GDK_TEXTURE(_PTR(texture_ptr));
+-	if (x != 0 || y != 0 || width != gdk_texture_get_width(texture) || height != gdk_texture_get_height(texture)) {
+-		printf("Bitmap.readPixels: partial read not supported\n");
+-		exit(1);
++	int tex_width = gdk_texture_get_width(texture);
++	int tex_height = gdk_texture_get_height(texture);
++	if (x != 0 || y != 0 || width != tex_width || height != tex_height) {
++		/* partial read (getPixel, Palette, ...): download the whole texture and copy the rectangle (this used to exit(1)) */
++		if (x < 0 || y < 0 || width < 0 || height < 0 || x + width > tex_width || y + height > tex_height) {
++			(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/IllegalArgumentException"), "x + width and y + height must be <= bitmap size");
++			return;
++		}
++		if (width == 0 || height == 0)
++			return;
++		jsize len = (*env)->GetArrayLength(env, pixels);
++		jlong first = (jlong)offset, last = (jlong)offset + (jlong)(height - 1) * stride;
++		if (abs(stride) < width || first < 0 || last < 0 || first + width > len || last + width > len) {
++			(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/ArrayIndexOutOfBoundsException"), "pixels array too small");
++			return;
++		}
++		guint32 *full = g_malloc((gsize)tex_width * tex_height * 4);
++		gdk_texture_download(texture, (guchar *)full, (gsize)tex_width * 4);
++		for (int row = 0; row < height; row++)
++			(*env)->SetIntArrayRegion(env, pixels, offset + row * stride, width, (const jint *)(full + (gsize)(y + row) * tex_width + x));
++		g_free(full);
++		return;
+ 	}
+ 	jint *array = (*env)->GetIntArrayElements(env, pixels, NULL);
+ 	gdk_texture_download(texture, (guchar *)(array + offset), stride * 4);
+diff --git a/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c b/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
+index ea6bf74..a0f97f6 100644
+--- a/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
++++ b/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
+@@ -28,7 +28,7 @@ static void java_paintable_snapshot(GdkPaintable *gdk_paintable, GdkSnapshot *sn
+ 	(*env)->CallVoidMethod(env, paintable->drawable, handle_cache.drawable.setBounds, 0, 0, (int)width, (int)height);
+ 	(*env)->CallVoidMethod(env, paintable->drawable, handle_cache.drawable.draw, canvas);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	(*env)->DeleteLocalRef(env, canvas);
+ 	(*env)->DeleteLocalRef(env, canvas_class);
+ }
+diff --git a/src/api-impl-jni/handle_cache.c b/src/api-impl-jni/handle_cache.c
+index fa40309..75ec4b0 100644
+--- a/src/api-impl-jni/handle_cache.c
++++ b/src/api-impl-jni/handle_cache.c
+@@ -6,7 +6,7 @@ void set_up_handle_cache(JNIEnv *env)
+ {
+ 	handle_cache.activity.class = _REF((*env)->FindClass(env, "android/app/Activity"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	handle_cache.activity.onCreate = _METHOD(handle_cache.activity.class, "onCreate", "(Landroid/os/Bundle;)V");
+ 	handle_cache.activity.onPostCreate = _METHOD(handle_cache.activity.class, "onPostCreate", "(Landroid/os/Bundle;)V");
+ 	handle_cache.activity.onStart = _METHOD(handle_cache.activity.class, "onStart", "()V");
+@@ -18,10 +18,11 @@ void set_up_handle_cache(JNIEnv *env)
+ 	handle_cache.activity.onPause = _METHOD(handle_cache.activity.class, "onPause", "()V");
+ 	handle_cache.activity.onBackPressed = _METHOD(handle_cache.activity.class, "onBackPressed", "()V");
+ 	handle_cache.activity.onNewIntent = _METHOD(handle_cache.activity.class, "onNewIntent", "(Landroid/content/Intent;)V");
++	handle_cache.activity.atlDispatchLifecycle = _METHOD(handle_cache.activity.class, "atlDispatchLifecycle", "(IZ)V");
+ 
+ 	handle_cache.attribute_set.class = _REF((*env)->FindClass(env, "android/util/AttributeSet"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	handle_cache.attribute_set.getAttributeValue_string = _METHOD(handle_cache.attribute_set.class, "getAttributeValue", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+ 	handle_cache.attribute_set.getAttributeValue_int = _METHOD(handle_cache.attribute_set.class, "getAttributeIntValue", "(Ljava/lang/String;Ljava/lang/String;I)I");
+ 
+@@ -55,10 +56,10 @@ void set_up_handle_cache(JNIEnv *env)
+ 
+ 	handle_cache.view.class = _REF((*env)->FindClass(env, "android/view/View"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	handle_cache.view.setLayoutParams = _METHOD(handle_cache.view.class, "setLayoutParams", "(Landroid/view/ViewGroup$LayoutParams;)V");
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	handle_cache.view.onDraw = _METHOD(handle_cache.view.class, "onDraw", "(Landroid/graphics/Canvas;)V");
+ 	handle_cache.view.dispatchDraw = _METHOD(handle_cache.view.class, "dispatchDraw", "(Landroid/graphics/Canvas;)V");
+ 	handle_cache.view.draw = _METHOD(handle_cache.view.class, "draw", "(Landroid/graphics/Canvas;)V");
+@@ -100,10 +101,10 @@ void set_up_handle_cache(JNIEnv *env)
+ 
+ 	handle_cache.context.class = _REF((*env)->FindClass(env, "android/content/Context"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	handle_cache.context.get_package_name = _METHOD(handle_cache.context.class, "getPackageName", "()Ljava/lang/String;");
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	handle_cache.context.sendBroadcast = _METHOD(handle_cache.context.class, "sendBroadcast", "(Landroid/content/Intent;)V");
+ 	handle_cache.context.startActivity = _METHOD(handle_cache.context.class, "startActivity", "(Landroid/content/Intent;)V");
+ 	handle_cache.context.resolveActivityInternal = _STATIC_METHOD(handle_cache.context.class, "resolveActivityInternal", "(Landroid/content/Intent;)Landroid/app/Activity;");
+diff --git a/src/api-impl-jni/handle_cache.h b/src/api-impl-jni/handle_cache.h
+index 87694a6..cdf05e8 100644
+--- a/src/api-impl-jni/handle_cache.h
++++ b/src/api-impl-jni/handle_cache.h
+@@ -14,6 +14,7 @@ struct handle_cache {
+ 		jmethodID onPause;
+ 		jmethodID onBackPressed;
+ 		jmethodID onNewIntent;
++		jmethodID atlDispatchLifecycle;
+ 	} activity;
+ 	struct {
+ 		jclass class;
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index 7c6585d..6433d65 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -48,14 +48,14 @@ JNIEnv *_gdb_get_jni_env(void)
+ void _gdb_get_java_stack_trace(void)
+ {
+ 	JNIEnv *env = get_jni_env();
+-	(*env)->ExceptionDescribe(env);
++	atl_describe_exception(env, __func__);
+ }
+ 
+ void _gdb_force_java_stack_trace(void)
+ {
+ 	JNIEnv *env = get_jni_env();
+ 	(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/Exception"), "forced stack trace");
+-	(*env)->ExceptionDescribe(env);
++	atl_describe_exception(env, __func__);
+ 	(*env)->ExceptionClear(env);
+ }
+ 
+@@ -342,7 +342,7 @@ jobject intent_deserialize(JNIEnv *env, GVariant *variant)
+ 			jobject class_loader = (*env)->CallObjectMethod(env, _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;"), getClassLoader);
+ 			jobject parcelable = (*env)->CallObjectMethod(env, parcel, handle_cache.parcel.readParcelable, class_loader);
+ 			if ((*env)->ExceptionCheck(env)) {
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 				(*env)->ExceptionClear(env);
+ 			}
+ 			(*env)->CallObjectMethod(env, intent, handle_cache.intent.putExtraParcelable, _JSTRING(key), parcelable);
+@@ -367,3 +367,48 @@ const char *intent_actionname_from_type(int type)
+ 			return NULL;
+ 	}
+ }
++
++/* Prints the pending Java exception with its Java stack and all causes (Throwable.printStackTrace through
++ * ExceptionDescribe) and one "ATL: root cause" line, then flushes. The exception stays pending, as before.
++ * Without this, CheckJNI aborts at the next JNI call and its dump has neither the Java stack ("Throwable with no
++ * stack trace") nor the target of an InvocationTargetException (getCause(), not the cause field), and its native
++ * backtrace pushes the Java output out of a log tail. */
++void atl_describe_exception(JNIEnv *env, const char *where)
++{
++	jthrowable t = (*env)->ExceptionOccurred(env);
++	if (!t)
++		return;
++	fprintf(stderr, "ATL: Java exception pending in %s:\n", where);
++	fflush(stderr);
++	(*env)->ExceptionDescribe(env);
++	(*env)->ExceptionClear(env);
++	jclass throwable = (*env)->FindClass(env, "java/lang/Throwable");
++	jmethodID get_cause = throwable ? (*env)->GetMethodID(env, throwable, "getCause", "()Ljava/lang/Throwable;") : NULL;
++	jmethodID to_string = throwable ? (*env)->GetMethodID(env, throwable, "toString", "()Ljava/lang/String;") : NULL;
++	if ((*env)->ExceptionCheck(env) || !get_cause || !to_string) {
++		(*env)->ExceptionClear(env);
++	} else {
++		jthrowable root = t;
++		for (int i = 0; i < 32; i++) {
++			jthrowable c = (*env)->CallObjectMethod(env, root, get_cause);
++			if ((*env)->ExceptionCheck(env)) {
++				(*env)->ExceptionClear(env);
++				break;
++			}
++			if (!c || (*env)->IsSameObject(env, c, root))
++				break;
++			root = c;
++		}
++		jstring s = (*env)->CallObjectMethod(env, root, to_string);
++		if ((*env)->ExceptionCheck(env) || !s) {
++			(*env)->ExceptionClear(env);
++		} else {
++			const char *str = (*env)->GetStringUTFChars(env, s, NULL);
++			fprintf(stderr, "ATL: root cause (in %s): %s\n", where, str ? str : "?");
++			if (str)
++				(*env)->ReleaseStringUTFChars(env, s, str);
++		}
++	}
++	fflush(stderr);
++	(*env)->Throw(env, t);
++}
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index 2a2b64c..1ab84b8 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -47,6 +47,9 @@ int __android_log_buf_write(int bufID, int prio, const char *tag, const char *te
+ /* defined in util.c */
+ int android_log_printf(android_LogPriority prio, const char *tag, const char *fmt, ...);
+ 
++/* print the pending Java exception (stack and causes) and its root cause; it stays pending */
++void atl_describe_exception(JNIEnv *env, const char *where);
++
+ void *get_nio_buffer(JNIEnv *env, jobject buffer, jarray *array_ref, jbyte **array);
+ void release_nio_buffer(JNIEnv *env, jarray array_ref, jbyte *array);
+ int get_nio_buffer_size(JNIEnv *env, jobject buffer);
+diff --git a/src/api-impl-jni/views/AndroidLayout.c b/src/api-impl-jni/views/AndroidLayout.c
+index 86e7ae6..3a73abe 100644
+--- a/src/api-impl-jni/views/AndroidLayout.c
++++ b/src/api-impl-jni/views/AndroidLayout.c
+@@ -44,7 +44,7 @@ static void android_layout_measure(GtkLayoutManager *layout_manager, GtkWidget *
+ 		if (widthMeasureSpec != -1 && heightMeasureSpec != -1) {
+ 			(*env)->CallVoidMethod(env, layout->view, handle_cache.view.measure, widthMeasureSpec, heightMeasureSpec);
+ 			if ((*env)->ExceptionCheck(env)) {
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 				(*env)->ExceptionClear(env);
+ 			}
+ 		}
+@@ -81,7 +81,7 @@ static void android_layout_allocate(GtkLayoutManager *layout_manager, GtkWidget
+ 
+ 	(*env)->CallVoidMethod(env, layout->view, handle_cache.view.layoutInternal, width, height);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ static GtkSizeRequestMode android_layout_get_request_mode(GtkLayoutManager *layout_manager, GtkWidget *widget)
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 8fc7cd2..42a5115 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -73,7 +73,7 @@ bool view_dispatch_motionevent(JNIEnv *env, WrapperWidget *wrapper, GtkPropagati
+ 			synthetic_propagation_failed = NULL;
+ 			ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchTouchEvent, motion_event);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 		}
+ 		if (synthetic_propagation_failed) {
+ 			// The app tried to synthetically propagate the event to a GTK widget, but that is not possible in GTK4,
+@@ -102,7 +102,7 @@ bool view_dispatch_motionevent(JNIEnv *env, WrapperWidget *wrapper, GtkPropagati
+ 	}
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	if (action == ACTION_UP || action == ACTION_CANCEL)
+ 		wrapper->intercepting_touch = false;
+@@ -143,7 +143,7 @@ static gboolean call_hover_callback(jobject this, int action, float x, float y,
+ 	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single, SOURCE_CLASS_POINTER, action, (jlong)0, x, y, x, y);
+ 	jboolean ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchHoverEvent, motion_event);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	(*env)->DeleteLocalRef(env, motion_event);
+ 	return ret;
+ }
+@@ -322,7 +322,7 @@ static void redir_deliver(GtkWidget *from, double fx, double fy, int action, gui
+ 		} else if (o) {
+ 			r = (*env)->CallBooleanMethod(env, o->jobj, handle_cache.view.performClick);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 		}
+ 		if (getenv("ATL_TOUCH_DEBUG"))
+ 			fprintf(stderr, "ATLTOUCH redirect UP -> %s %s\n", btn ? "GtkButton clicked" : "performClick", r ? "handled" : "not handled");
+@@ -536,7 +536,7 @@ static void on_click(GtkGestureClick *gesture, int n_press, double x, double y,
+ 		fprintf(stderr, "ATLTOUCH click gesture on %s -> performClick %d\n", jcls(wrapper->jobj), handled);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	if (handled) {
+ 		gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+@@ -595,7 +595,7 @@ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdou
+ 
+ 	gboolean ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchGenericMotionEvent, motion_event);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	if (!ret && wrapper->custom_dispatch_touch) {
+ 		GtkWidget *hit = atl_touch_declined(wrapper, x, y);
+ 		for (WrapperWidget *o = owner_wrapper(hit); o && o != wrapper && !ret; o = owner_wrapper(gtk_widget_get_parent(GTK_WIDGET(o)))) {
+@@ -608,7 +608,7 @@ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdou
+ 			                                SOURCE_CLASS_POINTER, ACTION_SCROLL, (jlong)gdk_event_get_time(event), p.x, p.y, raw_x, raw_y, dx, -dy);
+ 			ret = (*env)->CallBooleanMethod(env, o->jobj, handle_cache.view.dispatchGenericMotionEvent, ev2);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 			(*env)->DeleteLocalRef(env, ev2);
+ 			if (getenv("ATL_TOUCH_DEBUG"))
+ 				fprintf(stderr, "ATLTOUCH scroll %.2f redirected -> %s %d\n", dy, jcls(o->jobj), ret);
+@@ -1109,7 +1109,7 @@ static void on_long_click(GtkGestureLongPress *gesture, double x, double y, gpoi
+ 	bool ret = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.performLongClick, x, y);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	if (ret)
+ 		gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+diff --git a/src/api-impl-jni/views/android_view_ViewTreeObserver.c b/src/api-impl-jni/views/android_view_ViewTreeObserver.c
+index e2162e0..1005d54 100644
+--- a/src/api-impl-jni/views/android_view_ViewTreeObserver.c
++++ b/src/api-impl-jni/views/android_view_ViewTreeObserver.c
+@@ -9,7 +9,7 @@ static void on_global_layout_callback(GdkFrameClock *clock, jobject view_tree_ob
+ 	JNIEnv *env = get_jni_env();
+ 	(*env)->CallVoidMethod(env, view_tree_observer, handle_cache.view_tree_observer.dispatchOnGlobalLayout);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 		(*env)->ExceptionClear(env);
+ 	}
+ }
+@@ -19,7 +19,7 @@ static void on_pre_draw_callback(GdkFrameClock *clock, jobject view_tree_observe
+ 	JNIEnv *env = get_jni_env();
+ 	(*env)->CallBooleanMethod(env, view_tree_observer, handle_cache.view_tree_observer.dispatchOnPreDraw);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 		(*env)->ExceptionClear(env);
+ 	}
+ }
+diff --git a/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c b/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
+index 7478b74..1a8aba6 100644
+--- a/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
++++ b/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
+@@ -19,7 +19,7 @@ static void commit_cb(GtkIMContext *context, gchar *str, gpointer user_data)
+ 	JNIEnv *env = get_jni_env();
+ 	(*env)->CallBooleanMethod(env, connection, commitText, _JSTRING(str), 1);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ static void retrieve_surrounding_cb(GtkIMContext *context, gpointer user_data)
+@@ -27,10 +27,10 @@ static void retrieve_surrounding_cb(GtkIMContext *context, gpointer user_data)
+ 	JNIEnv *env = get_jni_env();
+ 	jobject before = (*env)->CallObjectMethod(env, connection, getTextBeforeCursor, 100, 0);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	jobject after = (*env)->CallObjectMethod(env, connection, getTextAfterCursor, 100, 0);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	jstring before_str = before ? (*env)->CallObjectMethod(env, before, toString) : NULL;
+ 	jstring after_str = after ? (*env)->CallObjectMethod(env, after, toString) : NULL;
+ 	const char *before_cstr = before_str ? (*env)->GetStringUTFChars(env, before_str, NULL) : "";
+@@ -50,7 +50,7 @@ static void delete_surrounding_cb(GtkIMContext *context, gint offset, gint n_cha
+ 	JNIEnv *env = get_jni_env();
+ 	(*env)->CallBooleanMethod(env, connection, deleteSurroundingText, -offset, offset + n_chars);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT jlong JNICALL Java_android_view_inputmethod_InputMethodManager_nativeInit(JNIEnv *env, jclass class)
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index fe789dc..5e1bc31 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -41,7 +41,7 @@ static void wrapper_widget_get_property(GObject *object, guint property_id, GVal
+ 		case ATL_ID: {
+ 			jint id_jint = (*env)->CallIntMethod(env, jobj, handle_cache.view.getId);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 
+ 			const char *id = g_markup_printf_escaped("0x%08x", id_jint);
+ 			g_value_set_string(value, id);
+@@ -51,7 +51,7 @@ static void wrapper_widget_get_property(GObject *object, guint property_id, GVal
+ 		case ATL_ID_NAME: {
+ 			jstring id_name_jstring = (*env)->CallObjectMethod(env, jobj, handle_cache.view.getIdName);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 
+ 			const char *id_name = (*env)->GetStringUTFChars(env, id_name_jstring, NULL);
+ 			g_value_set_string(value, id_name);
+@@ -63,7 +63,7 @@ static void wrapper_widget_get_property(GObject *object, guint property_id, GVal
+ 		case ATL_CLASS_NAME: {
+ 			jstring class_name_jstring = (*env)->CallObjectMethod(env, class, _METHOD(_CLASS(class), "getName", "()Ljava/lang/String;"));
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 
+ 			const char *class_name = (*env)->GetStringUTFChars(env, class_name_jstring, NULL);
+ 			g_value_set_string(value, class_name);
+@@ -75,7 +75,7 @@ static void wrapper_widget_get_property(GObject *object, guint property_id, GVal
+ 		case ATL_SUPER_CLASS_NAMES: {
+ 			jstring super_classes_names_obj = (*env)->CallObjectMethod(env, jobj, handle_cache.view.getAllSuperClasses);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 
+ 			const char *super_classes_names = (*env)->GetStringUTFChars(env, super_classes_names_obj, NULL);
+ 			g_value_set_string(value, super_classes_names);
+@@ -155,7 +155,7 @@ void wrapper_widget_allocate(GtkWidget *widget, int width, int height, int basel
+ 		(*wrapper->jvm)->GetEnv(wrapper->jvm, (void **)&env, JNI_VERSION_1_6);
+ 		(*env)->CallVoidMethod(env, wrapper->jobj, wrapper->computeScroll_method);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 		allocation.x = -(*env)->CallIntMethod(env, wrapper->jobj, handle_cache.view.getScrollX);
+ 		allocation.y = -(*env)->CallIntMethod(env, wrapper->jobj, handle_cache.view.getScrollY);
+ 	}
+@@ -194,7 +194,7 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 		_SET_LONG_FIELD(wrapper->canvas, "snapshot", _INTPTR(snapshot));
+ 		(*env)->CallVoidMethod(env, wrapper->jobj, wrapper->draw_method, wrapper->canvas);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 	} else {
+ 		GtkWidget *widget = &wrapper->parent_instance;
+ 		GtkWidget *child = gtk_widget_get_first_child(widget);
+@@ -318,7 +318,7 @@ static bool on_click(GtkGestureClick *gesture, int n_press, double x, double y,
+ 
+ 	bool ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.performClick);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	return ret;
+ }
+@@ -543,7 +543,7 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval,
+ 	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
+ 	gboolean ret = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.dispatchKeyEvent, key_event);
+ 	if ((*env)->ExceptionCheck(env)) { /* ART keeps it pending after Describe: the next JNI call would abort */
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 		(*env)->ExceptionClear(env);
+ 		ret = FALSE; /* not consumed: the key bubbles on (window -> Activity: BACK -> onBackPressed) */
+ 	}
+@@ -558,7 +558,7 @@ static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval,
+ 	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
+ 	gboolean ret = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.dispatchKeyEvent, key_event);
+ 	if ((*env)->ExceptionCheck(env)) { /* ART keeps it pending after Describe: the next JNI call would abort */
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 		(*env)->ExceptionClear(env);
+ 		ret = FALSE; /* not consumed: the key bubbles on (window -> Activity: BACK -> onBackPressed) */
+ 	}
+@@ -575,7 +575,7 @@ static void root_changed_cb(WrapperWidget *wrapper, GParamSpec *pspec, gpointer
+ 		currently_unmapping = wrapper->child;
+ 	(*env)->CallVoidMethod(env, wrapper->jobj, root ? handle_cache.view.onAttachedToWindow : handle_cache.view.onDetachedFromWindow);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	if (!root)
+ 		currently_unmapping = NULL;
+ }
+diff --git a/src/api-impl-jni/widgets/android_widget_Button.c b/src/api-impl-jni/widgets/android_widget_Button.c
+index 4edf242..dd5eda5 100644
+--- a/src/api-impl-jni/widgets/android_widget_Button.c
++++ b/src/api-impl-jni/widgets/android_widget_Button.c
+@@ -47,7 +47,7 @@ static void clicked_cb(GtkWidget *button, gpointer user_data)
+ 	(*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.performClick);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_Button_nativeSetOnClickListener(JNIEnv *env, jobject this, jlong widget_ptr)
+diff --git a/src/api-impl-jni/widgets/android_widget_DatePicker.c b/src/api-impl-jni/widgets/android_widget_DatePicker.c
+index 2544aff..f78f34d 100644
+--- a/src/api-impl-jni/widgets/android_widget_DatePicker.c
++++ b/src/api-impl-jni/widgets/android_widget_DatePicker.c
+@@ -26,7 +26,7 @@ static void day_selected_cb(GtkWidget *calendar, gpointer user_data)
+ 	(*env)->CallVoidMethod(env, wrapper->jobj, handle_cache.date_picker.onDateChange);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_DatePicker_nativeSetOnDateChangedListener(JNIEnv *env, jobject this, jlong widget_ptr)
+diff --git a/src/api-impl-jni/widgets/android_widget_EditText.c b/src/api-impl-jni/widgets/android_widget_EditText.c
+index 5c29ffa..f023d7c 100644
+--- a/src/api-impl-jni/widgets/android_widget_EditText.c
++++ b/src/api-impl-jni/widgets/android_widget_EditText.c
+@@ -42,11 +42,11 @@ static void changed_cb(GtkEditable *self, jobject listener)
+ 	jmethodID onTextChanged = _METHOD(_CLASS(listener), "onTextChanged", "(Ljava/lang/CharSequence;III)V");
+ 	(*env)->CallVoidMethod(env, listener, onTextChanged, text_obj, 0, 0, strlen(text));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	jmethodID listener_method = _METHOD(_CLASS(listener), "afterTextChanged", "(Landroid/text/Editable;)V");
+ 	(*env)->CallVoidMethod(env, listener, listener_method, text_obj);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1addTextChangedListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
+@@ -87,7 +87,7 @@ static void on_activate(GtkText *gtk_text, struct changed_callback_data *d)
+ 	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0, IME_ACTION_SEARCH, KEYCODE_ENTER, 0, 0);
+ 	(*env)->CallBooleanMethod(env, d->listener, d->listener_method, d->this, 0, key_event);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setOnEditorActionListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
+diff --git a/src/api-impl-jni/widgets/android_widget_ImageButton.c b/src/api-impl-jni/widgets/android_widget_ImageButton.c
+index a9b108b..752deb3 100644
+--- a/src/api-impl-jni/widgets/android_widget_ImageButton.c
++++ b/src/api-impl-jni/widgets/android_widget_ImageButton.c
+@@ -28,7 +28,7 @@ static void clicked_cb(GtkWidget *button, gpointer user_data)
+ 	(*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.performClick);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_ImageButton_nativeSetOnClickListener(JNIEnv *env, jobject this, jlong widget_ptr)
+diff --git a/src/api-impl-jni/widgets/android_widget_PopupMenu.c b/src/api-impl-jni/widgets/android_widget_PopupMenu.c
+index 26f0e3b..34b53d9 100644
+--- a/src/api-impl-jni/widgets/android_widget_PopupMenu.c
++++ b/src/api-impl-jni/widgets/android_widget_PopupMenu.c
+@@ -44,7 +44,7 @@ static void popupmenu_activated(GSimpleAction *action, GVariant *parameter, gpoi
+ 	jmethodID onMenuItemClick = _METHOD(_CLASS(this), "menuItemClickCallback", "(I)V");
+ 	(*env)->CallVoidMethod(env, this, onMenuItemClick, id);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ static const GActionEntry action_entry = {"clicked", popupmenu_activated, "i", NULL, NULL};
+diff --git a/src/api-impl-jni/widgets/android_widget_TimePicker.c b/src/api-impl-jni/widgets/android_widget_TimePicker.c
+index a968482..10f229f 100644
+--- a/src/api-impl-jni/widgets/android_widget_TimePicker.c
++++ b/src/api-impl-jni/widgets/android_widget_TimePicker.c
+@@ -89,7 +89,7 @@ static void clicked_cb(GtkWidget *button, gpointer user_data)
+ 	(*env)->CallVoidMethod(env, wrapper->jobj, handle_cache.time_picker.onTimeChange);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_TimePicker_nativeSetOnTimeChangedListener(JNIEnv *env, jobject this, jlong widget_ptr)
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 679d698..3718c01 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -170,6 +170,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 			fragment.onCreate(savedInstanceState);
+ 		}
+ 
++		Application app = lifecycleApplication();
++		if (app != null)
++			app.dispatchActivityCreated(this, savedInstanceState);
++		dispatchOwnLifecycle(LC_CREATE, savedInstanceState);
++
+ 		return;
+ 	}
+ 
+@@ -182,6 +187,14 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		Slog.i(TAG, "- onStart - yay!");
+ 		window.setTitle(title);
+ 
++		/* AOSP order: Activity.onStart() dispatches onActivityStarted, the fragments start later (performStart ->
++		 * mFragments.dispatchStart()). androidx ReportFragment moves the lifecycle to STARTED in its onStart, and
++		 * callbacks that register activity-result launchers in onActivityStarted need it still CREATED */
++		Application app = lifecycleApplication();
++		if (app != null)
++			app.dispatchActivityStarted(this);
++		dispatchOwnLifecycle(LC_START, null);
++
+ 		for (Fragment fragment : fragments) {
+ 			fragment.onStart();
+ 		}
+@@ -198,11 +211,16 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	protected void onResume() {
+ 		Slog.i(TAG, "- onResume - yay!");
+ 
++		paused = false;
++		/* AOSP order, as in onStart: onActivityResumed first, then the fragments (performResume) */
++		Application app = lifecycleApplication();
++		if (app != null)
++			app.dispatchActivityResumed(this);
++		dispatchOwnLifecycle(LC_RESUME, null);
++
+ 		for (Fragment fragment : fragments) {
+ 			fragment.onResume();
+ 		}
+-
+-		paused = false;
+ 		return;
+ 	}
+ 
+@@ -219,6 +237,10 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		}
+ 
+ 		paused = true;
++		Application app = lifecycleApplication();
++		if (app != null)
++			app.dispatchActivityPaused(this);
++		dispatchOwnLifecycle(LC_PAUSE, null);
+ 		return;
+ 	}
+ 
+@@ -229,6 +251,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 			fragment.onStop();
+ 		}
+ 
++		Application app = lifecycleApplication();
++		if (app != null)
++			app.dispatchActivityStopped(this);
++		dispatchOwnLifecycle(LC_STOP, null);
++
+ 		return;
+ 	}
+ 
+@@ -240,6 +267,10 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		}
+ 
+ 		destroyed = true;
++		Application app = lifecycleApplication();
++		if (app != null)
++			app.dispatchActivityDestroyed(this);
++		dispatchOwnLifecycle(LC_DESTROY, null);
+ 		return;
+ 	}
+ 
+@@ -250,6 +281,15 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	}
+ 
+ 	protected void onSaveInstanceState(Bundle outState) {
++		Application app = lifecycleApplication();
++		if (app != null)
++			app.dispatchActivitySaveInstanceState(this, outState);
++		dispatchOwnLifecycle(LC_SAVE, outState);
++	}
++
++	private Application lifecycleApplication() {
++		Context ctx = getApplicationContext();
++		return (ctx instanceof Application) ? (Application)ctx : null;
+ 	}
+ 
+ 	public void onConfigurationChanged(Configuration newConfig) {
+@@ -263,12 +303,35 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	public void setContentView(int layoutResID) throws Exception {
+ 		Slog.i(TAG, "- setContentView - yay!");
+ 
+-		root_view = getLayoutInflater().inflate(layoutResID, null, false);
++		if (layoutIsMerge(layoutResID)) {
++			// Android inflates into the content FrameLayout with attachToRoot=true, which <merge> needs
++			android.widget.FrameLayout content = new android.widget.FrameLayout(this);
++			getLayoutInflater().inflate(layoutResID, content, true);
++			root_view = content;
++		} else {
++			root_view = getLayoutInflater().inflate(layoutResID, null, false);
++		}
+ 
+ 		window.setContentView(root_view);
+ 		onContentChanged();
+ 	}
+ 
++	private boolean layoutIsMerge(int layoutResID) {
++		android.content.res.XmlResourceParser parser = null;
++		try {
++			parser = getResources().getLayout(layoutResID);
++			int type;
++			while ((type = parser.next()) != org.xmlpull.v1.XmlPullParser.START_TAG && type != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
++			}
++			return type == org.xmlpull.v1.XmlPullParser.START_TAG && "merge".equals(parser.getName());
++		} catch (Exception e) {
++			return false;
++		} finally {
++			if (parser != null)
++				parser.close();
++		}
++	}
++
+ 	public void setContentView(View view, ViewGroup.LayoutParams layoutParams) {
+ 		setContentView(view);
+ 	}
+@@ -606,7 +669,72 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	// we never put an activity into picture-in-picture, so this is always false
+ 	public boolean isInPictureInPictureMode() { return false; }
+ 
+-	public void registerActivityLifecycleCallbacks(Application.ActivityLifecycleCallbacks callback) {}
++	/* API 29 activity-level lifecycle callbacks. androidx lifecycle registers here from SDK 29 on (ReportFragment's
++	 * LifecycleCallbacks, ProcessLifecycleOwner): without them an activity's Lifecycle never left INITIALIZED */
++	private final ArrayList<Application.ActivityLifecycleCallbacks> ownLifecycleCallbacks = new ArrayList<>();
++	static final int LC_CREATE = 0, LC_START = 1, LC_RESUME = 2, LC_PAUSE = 3, LC_STOP = 4, LC_SAVE = 5, LC_DESTROY = 6;
++
++	public void registerActivityLifecycleCallbacks(Application.ActivityLifecycleCallbacks callback) {
++		synchronized (ownLifecycleCallbacks) {
++			ownLifecycleCallbacks.add(callback);
++		}
++	}
++
++	public void unregisterActivityLifecycleCallbacks(Application.ActivityLifecycleCallbacks callback) {
++		synchronized (ownLifecycleCallbacks) {
++			ownLifecycleCallbacks.remove(callback);
++		}
++	}
++
++	private Application.ActivityLifecycleCallbacks[] collectOwnLifecycleCallbacks() {
++		synchronized (ownLifecycleCallbacks) {
++			return ownLifecycleCallbacks.toArray(new Application.ActivityLifecycleCallbacks[0]);
++		}
++	}
++
++	/* the onActivity<Event> calls of the activity's own callbacks, after the application's (as AOSP) */
++	private void dispatchOwnLifecycle(int event, Bundle bundle) {
++		for (Application.ActivityLifecycleCallbacks c : collectOwnLifecycleCallbacks()) {
++			switch (event) {
++				case LC_CREATE: c.onActivityCreated(this, bundle); break;
++				case LC_START: c.onActivityStarted(this); break;
++				case LC_RESUME: c.onActivityResumed(this); break;
++				case LC_PAUSE: c.onActivityPaused(this); break;
++				case LC_STOP: c.onActivityStopped(this); break;
++				case LC_SAVE: c.onActivitySaveInstanceState(this, bundle); break;
++				case LC_DESTROY: c.onActivityDestroyed(this); break;
++			}
++		}
++	}
++
++	private void dispatchPrePost(Application.ActivityLifecycleCallbacks[] callbacks, int event, boolean post) {
++		for (Application.ActivityLifecycleCallbacks c : callbacks) {
++			switch (event) {
++				case LC_CREATE: if (post) c.onActivityPostCreated(this, null); else c.onActivityPreCreated(this, null); break;
++				case LC_START: if (post) c.onActivityPostStarted(this); else c.onActivityPreStarted(this); break;
++				case LC_RESUME: if (post) c.onActivityPostResumed(this); else c.onActivityPreResumed(this); break;
++				case LC_PAUSE: if (post) c.onActivityPostPaused(this); else c.onActivityPrePaused(this); break;
++				case LC_STOP: if (post) c.onActivityPostStopped(this); else c.onActivityPreStopped(this); break;
++				case LC_DESTROY: if (post) c.onActivityPostDestroyed(this); else c.onActivityPreDestroyed(this); break;
++			}
++		}
++	}
++
++	/* called from C (android_app_Activity.c) before and after onCreate/onStart/onResume/onPause/onStop/onDestroy, as
++	 * AOSP's performCreate/performStart/...: pre events go to the application's callbacks first, post events to the
++	 * activity's own first */
++	final void atlDispatchLifecycle(int event, boolean post) {
++		Application app = lifecycleApplication();
++		Application.ActivityLifecycleCallbacks[] appCallbacks = app != null ? app.collectActivityLifecycleCallbacks() : new Application.ActivityLifecycleCallbacks[0];
++		Application.ActivityLifecycleCallbacks[] own = collectOwnLifecycleCallbacks();
++		if (post) {
++			dispatchPrePost(own, event, true);
++			dispatchPrePost(appCallbacks, event, true);
++		} else {
++			dispatchPrePost(appCallbacks, event, false);
++			dispatchPrePost(own, event, false);
++		}
++	}
+ 
+ 	public void setDisablePreviewScreenshots(boolean disable) {}
+ 	public final View requireViewById(int id) {
+diff --git a/src/api-impl/android/app/Application.java b/src/api-impl/android/app/Application.java
+index c88eb7d..e87380e 100644
+--- a/src/api-impl/android/app/Application.java
++++ b/src/api-impl/android/app/Application.java
+@@ -59,6 +59,21 @@ public class Application extends ContextWrapper {
+ 		void onActivityStopped(Activity activity);
+ 		void onActivitySaveInstanceState(Activity activity, Bundle outState);
+ 		void onActivityDestroyed(Activity activity);
++		/* API 29 pre/post events (androidx lifecycle uses them from SDK 29 on), called by Activity.atlDispatchLifecycle */
++		default void onActivityPreCreated(Activity activity, Bundle savedInstanceState) {}
++		default void onActivityPostCreated(Activity activity, Bundle savedInstanceState) {}
++		default void onActivityPreStarted(Activity activity) {}
++		default void onActivityPostStarted(Activity activity) {}
++		default void onActivityPreResumed(Activity activity) {}
++		default void onActivityPostResumed(Activity activity) {}
++		default void onActivityPrePaused(Activity activity) {}
++		default void onActivityPostPaused(Activity activity) {}
++		default void onActivityPreStopped(Activity activity) {}
++		default void onActivityPostStopped(Activity activity) {}
++		default void onActivityPreSaveInstanceState(Activity activity, Bundle outState) {}
++		default void onActivityPostSaveInstanceState(Activity activity, Bundle outState) {}
++		default void onActivityPreDestroyed(Activity activity) {}
++		default void onActivityPostDestroyed(Activity activity) {}
+ 	}
+ 	/**
+ 	 * Callback interface for use with {@link Application#registerOnProvideAssistDataListener}
+@@ -107,9 +122,53 @@ public class Application extends ContextWrapper {
+ 	}
+ 	public void unregisterComponentCallbacks(ComponentCallbacks callback) {
+ 	}*/
++	private final java.util.ArrayList<ActivityLifecycleCallbacks> activityLifecycleCallbacks = new java.util.ArrayList<ActivityLifecycleCallbacks>();
++
+ 	public void registerActivityLifecycleCallbacks(ActivityLifecycleCallbacks callback) {
++		synchronized (activityLifecycleCallbacks) {
++			activityLifecycleCallbacks.add(callback);
++		}
+ 	}
+ 	public void unregisterActivityLifecycleCallbacks(ActivityLifecycleCallbacks callback) {
++		synchronized (activityLifecycleCallbacks) {
++			activityLifecycleCallbacks.remove(callback);
++		}
++	}
++
++	ActivityLifecycleCallbacks[] collectActivityLifecycleCallbacks() {
++		synchronized (activityLifecycleCallbacks) {
++			return activityLifecycleCallbacks.toArray(new ActivityLifecycleCallbacks[0]);
++		}
++	}
++
++	/* called by Activity's lifecycle methods, as in AOSP */
++	void dispatchActivityCreated(Activity activity, Bundle savedInstanceState) {
++		for (ActivityLifecycleCallbacks c : collectActivityLifecycleCallbacks())
++			c.onActivityCreated(activity, savedInstanceState);
++	}
++	void dispatchActivityStarted(Activity activity) {
++		for (ActivityLifecycleCallbacks c : collectActivityLifecycleCallbacks())
++			c.onActivityStarted(activity);
++	}
++	void dispatchActivityResumed(Activity activity) {
++		for (ActivityLifecycleCallbacks c : collectActivityLifecycleCallbacks())
++			c.onActivityResumed(activity);
++	}
++	void dispatchActivityPaused(Activity activity) {
++		for (ActivityLifecycleCallbacks c : collectActivityLifecycleCallbacks())
++			c.onActivityPaused(activity);
++	}
++	void dispatchActivityStopped(Activity activity) {
++		for (ActivityLifecycleCallbacks c : collectActivityLifecycleCallbacks())
++			c.onActivityStopped(activity);
++	}
++	void dispatchActivitySaveInstanceState(Activity activity, Bundle outState) {
++		for (ActivityLifecycleCallbacks c : collectActivityLifecycleCallbacks())
++			c.onActivitySaveInstanceState(activity, outState);
++	}
++	void dispatchActivityDestroyed(Activity activity) {
++		for (ActivityLifecycleCallbacks c : collectActivityLifecycleCallbacks())
++			c.onActivityDestroyed(activity);
+ 	}
+ 	public void registerOnProvideAssistDataListener(OnProvideAssistDataListener callback) {
+ 	}
+diff --git a/src/api-impl/android/app/Fragment.java b/src/api-impl/android/app/Fragment.java
+index 2922c10..ee074bd 100644
+--- a/src/api-impl/android/app/Fragment.java
++++ b/src/api-impl/android/app/Fragment.java
+@@ -5,6 +5,15 @@ import android.os.Bundle;
+ public class Fragment {
+ 
+ 	Activity activity;
++	String tag;
++
++	public final String getTag() {
++		return tag;
++	}
++
++	public final boolean isAdded() {
++		return activity != null;
++	}
+ 
+ 	public void onCreate(Bundle savedInstanceState) {
+ 	}
+diff --git a/src/api-impl/android/app/FragmentManager.java b/src/api-impl/android/app/FragmentManager.java
+index 0a14d3c..b03e4a8 100644
+--- a/src/api-impl/android/app/FragmentManager.java
++++ b/src/api-impl/android/app/FragmentManager.java
+@@ -9,6 +9,12 @@ public class FragmentManager {
+ 	}
+ 
+ 	public Fragment findFragmentByTag(String tag) {
++		if (tag == null)
++			return null;
++		for (Fragment fragment : activity.fragments) {
++			if (tag.equals(fragment.tag))
++				return fragment;
++		}
+ 		return null;
+ 	}
+ 
+diff --git a/src/api-impl/android/app/FragmentTransaction.java b/src/api-impl/android/app/FragmentTransaction.java
+index 91d2a62..06a660b 100644
+--- a/src/api-impl/android/app/FragmentTransaction.java
++++ b/src/api-impl/android/app/FragmentTransaction.java
+@@ -10,7 +10,9 @@ public class FragmentTransaction {
+ 
+ 	public FragmentTransaction add(Fragment fragment, String string) {
+ 		fragment.activity = activity;
+-		activity.fragments.add(fragment);
++		fragment.tag = string;
++		if (!activity.fragments.contains(fragment))
++			activity.fragments.add(fragment);
+ 		return this;
+ 	}
+ 
+diff --git a/src/main-executable/actions.c b/src/main-executable/actions.c
+index 0d2be48..218ece2 100644
+--- a/src/main-executable/actions.c
++++ b/src/main-executable/actions.c
+@@ -12,7 +12,7 @@ static void action_start_activity(GSimpleAction *action, GVariant *parameter, gp
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallVoidMethod(env, context, handle_cache.context.startActivity, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	}
+ }
+ 
+@@ -24,7 +24,7 @@ static void action_start_service(GSimpleAction *action, GVariant *parameter, gpo
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallObjectMethod(env, context, handle_cache.context.startService, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	}
+ }
+ 
+@@ -36,7 +36,7 @@ static void action_send_broadcast(GSimpleAction *action, GVariant *parameter, gp
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallVoidMethod(env, context, handle_cache.context.sendBroadcast, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	}
+ }
+ 
+-- 
+2.50.1
+

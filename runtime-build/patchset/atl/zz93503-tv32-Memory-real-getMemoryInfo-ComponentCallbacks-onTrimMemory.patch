@@ -1,0 +1,307 @@
+From 5300cdbb21067c1864f0942f716c39a01d078b7d Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:57:07 +0530
+Subject: [PATCH 2/2] Memory: real getMemoryInfo, kept ComponentCallbacks, onTrimMemory/onLowMemory under pressure
+
+- ActivityManager.getMemoryInfo() assigned a new object to its parameter, so callers kept availMem and totalMem
+  of 10000 bytes and lowMemory false. It now fills totalMem, availMem (MemAvailable), threshold (1/12 of RAM,
+  48-160 MB) and lowMemory from /proc/meminfo.
+- Context.registerComponentCallbacks() was a no-op. The callbacks are kept now.
+- New android.atl.ATLMemory polls /proc/meminfo every 3 s and delivers onTrimMemory to the Application, every live
+  Activity and every registered callback: RUNNING_MODERATE below 2x the threshold, RUNNING_LOW below 1.5x,
+  RUNNING_CRITICAL (plus onLowMemory) below 1x. A level is sent when it rises and again every 60 s while it
+  lasts. TRIM_MEMORY_UI_HIDDEN goes out when the app's last activity stops.
+- ComponentCallbacks2 has the TRIM_MEMORY_* constants.
+
+Image loaders (Glide, Coil, Fresco, Compose), WebView and media libraries drop their caches on these calls. On a
+1.2 GB TV free memory often sits at 60-200 MB with an ATL app open; until now nothing ever asked an app to give
+memory back, and the TV swapped instead (BitChord: 149 of its 183 MB in swap, the cursor stalling).
+ATL_NO_TRIM_MEMORY=1 turns the monitor off.
+---
+ src/api-impl/android/app/ActivityManager.java |   4 +-
+ src/api-impl/android/atl/ATLMemory.java       | 196 ++++++++++++++++++
+ .../android/content/ComponentCallbacks2.java  |  10 +-
+ src/api-impl/android/content/Context.java     |  10 +-
+ src/api-impl/meson.build                      |   1 +
+ 5 files changed, 217 insertions(+), 4 deletions(-)
+ create mode 100644 src/api-impl/android/atl/ATLMemory.java
+
+diff --git a/src/api-impl/android/app/ActivityManager.java b/src/api-impl/android/app/ActivityManager.java
+index c3ba8178..9e8771ed 100644
+--- a/src/api-impl/android/app/ActivityManager.java
++++ b/src/api-impl/android/app/ActivityManager.java
+@@ -121,8 +121,10 @@ public class ActivityManager {
+ 		};
+ 	}
+ 
++	/* real numbers from /proc/meminfo (this assigned a new object to the parameter, so callers kept availMem
++	 * and totalMem = 10000 bytes) */
+ 	public void getMemoryInfo(MemoryInfo outInfo) {
+-		outInfo = new MemoryInfo();
++		android.atl.ATLMemory.fill(outInfo);
+ 	}
+ 
+ 	/* was a StubGen null; New Relic's Sampler.sampleMemory reads [0].getTotalPss() and its caller NPEs on null */
+diff --git a/src/api-impl/android/atl/ATLMemory.java b/src/api-impl/android/atl/ATLMemory.java
+new file mode 100644
+index 00000000..9434b462
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLMemory.java
+@@ -0,0 +1,196 @@
++package android.atl;
++
++import android.app.Activity;
++import android.app.ActivityManager;
++import android.app.Application;
++import android.content.ComponentCallbacks;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.Looper;
++import java.io.BufferedReader;
++import java.io.FileReader;
++import java.lang.reflect.Method;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.IdentityHashMap;
++import java.util.Set;
++
++/* System memory for apps, as Android reports it.
++ *
++ * - ActivityManager.getMemoryInfo() fills real numbers from /proc/meminfo. It used to leave the caller's object
++ *   untouched: availMem and totalMem read as 10000 bytes and lowMemory as false.
++ * - Context.registerComponentCallbacks() keeps the callbacks (it was a no-op), and onTrimMemory/onLowMemory are
++ *   delivered to them, to the Application and to every live Activity when free memory runs low, and
++ *   TRIM_MEMORY_UI_HIDDEN when the app's last activity stops. Image loaders (Glide, Coil, Fresco, Compose), WebView
++ *   and media libraries free their caches on these calls; without them a TV with 1.2 GB keeps swapping.
++ *
++ * Levels follow MemAvailable against a threshold of 1/12 of RAM (48-160 MB; ~100 MB on a 1.2 GB TV):
++ * below 2x RUNNING_MODERATE, below 1.5x RUNNING_LOW, below 1x RUNNING_CRITICAL (+ onLowMemory). A level is sent when
++ * it rises, and again every 60 s while it lasts; the state resets once free memory is back above 2.5x. */
++public final class ATLMemory {
++	public static final int TRIM_MEMORY_RUNNING_MODERATE = 5;
++	public static final int TRIM_MEMORY_RUNNING_LOW = 10;
++	public static final int TRIM_MEMORY_RUNNING_CRITICAL = 15;
++	public static final int TRIM_MEMORY_UI_HIDDEN = 20;
++
++	private static final ArrayList<ComponentCallbacks> callbacks = new ArrayList<ComponentCallbacks>();
++	private static final Set<Activity> activities = Collections.newSetFromMap(new IdentityHashMap<Activity, Boolean>());
++	private static int started;
++	private static boolean running;
++	private static int lastLevel;
++	private static long lastSent;
++
++	private ATLMemory() {}
++
++	/* bytes from /proc/meminfo: {MemTotal, MemAvailable}; MemAvailable falls back to MemFree + Cached */
++	static long[] read() {
++		long total = -1, avail = -1, free = -1, cached = -1;
++		try (BufferedReader r = new BufferedReader(new FileReader("/proc/meminfo"))) {
++			String line;
++			while ((line = r.readLine()) != null) {
++				int colon = line.indexOf(':');
++				if (colon < 0)
++					continue;
++				String key = line.substring(0, colon);
++				String[] v = line.substring(colon + 1).trim().split("\\s+");
++				long kb;
++				try {
++					kb = Long.parseLong(v[0]);
++				} catch (NumberFormatException e) {
++					continue;
++				}
++				if (key.equals("MemTotal")) total = kb * 1024;
++				else if (key.equals("MemAvailable")) avail = kb * 1024;
++				else if (key.equals("MemFree")) free = kb * 1024;
++				else if (key.equals("Cached")) cached = kb * 1024;
++			}
++		} catch (Exception e) {
++			return null;
++		}
++		if (total <= 0)
++			return null;
++		if (avail < 0)
++			avail = Math.max(0, free) + Math.max(0, cached);
++		return new long[] {total, avail};
++	}
++
++	static long threshold(long total) {
++		return Math.max(48L << 20, Math.min(160L << 20, total / 12));
++	}
++
++	public static void fill(ActivityManager.MemoryInfo out) {
++		if (out == null)
++			return;
++		long[] m = read();
++		if (m == null)
++			return;
++		out.totalMem = m[0];
++		out.availMem = m[1];
++		out.threshold = threshold(m[0]);
++		out.lowMemory = m[1] <= out.threshold;
++	}
++
++	public static void register(ComponentCallbacks cb) {
++		if (cb == null)
++			return;
++		synchronized (callbacks) {
++			if (!callbacks.contains(cb))
++				callbacks.add(cb);
++		}
++	}
++
++	public static void unregister(ComponentCallbacks cb) {
++		synchronized (callbacks) {
++			callbacks.remove(cb);
++		}
++	}
++
++	private static void call(Object target, String name, int level, boolean withLevel) {
++		try {
++			Method m = withLevel ? target.getClass().getMethod(name, int.class) : target.getClass().getMethod(name);
++			if (withLevel)
++				m.invoke(target, level);
++			else
++				m.invoke(target);
++		} catch (NoSuchMethodException e) {
++		} catch (Throwable t) {
++			System.err.println("ATLMemory: " + target.getClass().getName() + "." + name + " threw " + t.getCause());
++		}
++	}
++
++	/* main thread: everything Android would call */
++	static void dispatch(int level, boolean low) {
++		ArrayList<Object> targets = new ArrayList<Object>();
++		Application app = ATLLoadedApp.getPrimaryApplication().getApplication();
++		if (app != null)
++			targets.add(app);
++		synchronized (activities) {
++			targets.addAll(activities);
++		}
++		synchronized (callbacks) {
++			for (ComponentCallbacks cb : callbacks)
++				if (!targets.contains(cb))
++					targets.add(cb);
++		}
++		System.err.println("ATLMemory: onTrimMemory(" + level + ")" + (low ? " + onLowMemory" : "") + " to " + targets.size() + " components");
++		for (Object t : targets) {
++			call(t, "onTrimMemory", level, true);
++			if (low)
++				call(t, "onLowMemory", 0, false);
++		}
++	}
++
++	/* called once the Application exists (Context.createApplication) */
++	public static synchronized void start(Application app) {
++		if (running || app == null || "1".equals(System.getenv("ATL_NO_TRIM_MEMORY")))
++			return;
++		running = true;
++		app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
++			public void onActivityCreated(Activity a, Bundle b) { synchronized (activities) { activities.add(a); } }
++			public void onActivityStarted(Activity a) { started++; }
++			public void onActivityResumed(Activity a) {}
++			public void onActivityPaused(Activity a) {}
++			public void onActivityStopped(Activity a) {
++				if (started > 0 && --started == 0)
++					dispatch(TRIM_MEMORY_UI_HIDDEN, false);
++			}
++			public void onActivitySaveInstanceState(Activity a, Bundle b) {}
++			public void onActivityDestroyed(Activity a) { synchronized (activities) { activities.remove(a); } }
++		});
++		final Handler main = new Handler(Looper.getMainLooper());
++		Thread t = new Thread(new Runnable() {
++			public void run() {
++				while (true) {
++					try {
++						Thread.sleep(3000);
++					} catch (InterruptedException e) {
++						return;
++					}
++					long[] m = read();
++					if (m == null)
++						return;
++					long th = threshold(m[0]);
++					int level = m[1] < th ? TRIM_MEMORY_RUNNING_CRITICAL
++					          : m[1] < th * 3 / 2 ? TRIM_MEMORY_RUNNING_LOW
++					          : m[1] < th * 2 ? TRIM_MEMORY_RUNNING_MODERATE : 0;
++					long now = System.currentTimeMillis();
++					if (m[1] > th * 5 / 2)
++						lastLevel = 0;
++					if (level == 0 || (level <= lastLevel && now - lastSent < 60000))
++						continue;
++					final boolean low = level == TRIM_MEMORY_RUNNING_CRITICAL && lastLevel < TRIM_MEMORY_RUNNING_CRITICAL;
++					final int send = level;
++					lastLevel = level;
++					lastSent = now;
++					main.post(new Runnable() {
++						public void run() {
++							dispatch(send, low);
++						}
++					});
++				}
++			}
++		}, "ATLMemory");
++		t.setDaemon(true);
++		t.start();
++	}
++}
+diff --git a/src/api-impl/android/content/ComponentCallbacks2.java b/src/api-impl/android/content/ComponentCallbacks2.java
+index 3e03f283..88db06e2 100644
+--- a/src/api-impl/android/content/ComponentCallbacks2.java
++++ b/src/api-impl/android/content/ComponentCallbacks2.java
+@@ -1,3 +1,11 @@
+ package android.content;
+ 
+-public interface ComponentCallbacks2 extends ComponentCallbacks {}
++public interface ComponentCallbacks2 extends ComponentCallbacks {
++	static final int TRIM_MEMORY_COMPLETE = 80;
++	static final int TRIM_MEMORY_MODERATE = 60;
++	static final int TRIM_MEMORY_BACKGROUND = 40;
++	static final int TRIM_MEMORY_UI_HIDDEN = 20;
++	static final int TRIM_MEMORY_RUNNING_CRITICAL = 15;
++	static final int TRIM_MEMORY_RUNNING_LOW = 10;
++	static final int TRIM_MEMORY_RUNNING_MODERATE = 5;
++}
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 2e75f9ee..f3336f43 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -169,6 +169,7 @@ public abstract class Context {
+ 		Application application = ATLLoadedApp.getPrimaryApplication().getApplication();
+ 		application.native_window = native_window;
+ 		this_application = application;
++		android.atl.ATLMemory.start(application);
+ 		return application;
+ 	}
+ 
+@@ -546,9 +547,14 @@ public abstract class Context {
+ 		return checkCallingOrSelfPermission(permission);
+ 	}
+ 
+-	public void registerComponentCallbacks(ComponentCallbacks callbacks) {}
++	/* kept: onTrimMemory/onLowMemory are delivered to them under memory pressure (android.atl.ATLMemory) */
++	public void registerComponentCallbacks(ComponentCallbacks callbacks) {
++		android.atl.ATLMemory.register(callbacks);
++	}
+ 
+-	public void unregisterComponentCallbacks(ComponentCallbacks callbacks) {}
++	public void unregisterComponentCallbacks(ComponentCallbacks callbacks) {
++		android.atl.ATLMemory.unregister(callbacks);
++	}
+ 
+ 	public abstract boolean bindService(final Intent intent, final ServiceConnection serviceConnection, int flags);
+ 
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 9c49b636..0540c7e6 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -106,6 +106,7 @@ srcs = [
+ 	'android/atl/ATLLoadedAppManager.java',
+ 	'android/atl/ATLMediaContentProvider.java',
+ 	'android/atl/ATLPathClassLoader.java',
++	'android/atl/ATLMemory.java',
+ 	'android/atl/ATLPaths.java',
+ 	'android/atl/ATLProvider.java',
+ 	'android/atl/ATLServices.java',
+-- 
+2.43.0
+

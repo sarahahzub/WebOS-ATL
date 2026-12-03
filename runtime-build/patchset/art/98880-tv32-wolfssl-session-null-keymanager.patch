@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 11:20:00 +0000
+Subject: [PATCH] WolfSSLImplementSSLSession must not NPE when no client certificate is used (Feedora)
+
+OkHttp calls SSLSession.getLocalCertificates() on every TLS handshake
+(Handshake$Companion.get). The WolfSSL implementation dereferenced the
+X509KeyManager unconditionally; with no client key manager configured
+(the normal server-auth case) that is null, so every HTTPS request made
+through OkHttp threw NullPointerException at
+WolfSSLImplementSSLSession.java:391 and Feedora crashed on its first
+feed fetch (queryRssXml[Feedora Releases]). The javax.net.ssl.SSLSession
+contract requires null when no local certificate was used, so return
+null when there is no key manager or no cert alias. Same latent NPE
+guarded in getLocalPrincipal().
+
+---
+--- a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLImplementSSLSession.java
++++ b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLImplementSSLSession.java
+@@ -380,8 +380,18 @@
+ 
+     @Override
+     public Certificate[] getLocalCertificates() {
++        /* no client key manager (or no cert alias chosen)
++         * means no local certificate was used for this session. The
++         * javax.net.ssl.SSLSession contract requires null in that case;
++         * dereferencing the null manager threw NPE on every plain
++         * server-auth TLS handshake (OkHttp calls this on every
++         * Handshake.get), killing e.g. Feedora's first feed fetch. */
+         X509KeyManager km = authStore.getX509KeyManager();
+-        return km.getCertificateChain(authStore.getCertAlias());
++        String alias = authStore.getCertAlias();
++        if (km == null || alias == null) {
++            return null;
++        }
++        return km.getCertificateChain(alias);
+     }
+ 
+     @Override
+@@ -438,9 +448,16 @@
+     @Override
+     public Principal getLocalPrincipal() {
+ 
++        /* same null-manager guard as getLocalCertificates
++         * above — without it this throws NPE on every session that did
++         * not use a client certificate. */
+         X509KeyManager km = authStore.getX509KeyManager();
++        String alias = authStore.getCertAlias();
++        if (km == null || alias == null) {
++            return null;
++        }
+         java.security.cert.X509Certificate[] certs =
+-                km.getCertificateChain(authStore.getCertAlias());
++                km.getCertificateChain(alias);
+         Principal localPrincipal = null;
+ 
+         if (certs == null) {
+-- 
+2.43.0

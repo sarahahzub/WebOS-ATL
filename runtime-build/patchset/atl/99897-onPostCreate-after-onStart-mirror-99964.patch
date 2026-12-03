@@ -1,0 +1,88 @@
+From 4f86adf0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 23:35:00 +0530
+Subject: [PATCH] run onPostCreate after onStart, not in activity_start (mirrors 99964)
+
+fixer52 note: this is fixer23 patch 99964 (ps/fixer23-missing) copied
+verbatim into the fixer52 block as 99897, because is a fixer52 app
+and its wave-5 crash is this ordering bug. DEDUPE AT MERGE: drop 99897
+if 99964 is merged, or drop 99964 if 99897 is merged - same change.
+
+---
+ src/api-impl-jni/app/android_app_Activity.c | 32 ++++++++++++++++++++++-------
+ src/api-impl/android/app/Activity.java      | 5 +++++
+ 2 files changed, 30 insertions(+), 7 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index f892573f..25b2603a 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -108,6 +108,25 @@ static void activity_focus(JNIEnv *env, jobject activity)
+ 			return;
+ 	}
+ 
++	/* 99964 - onPostCreate runs here, after onStart and before onResume
++	 * (AOSP order). Only once per activity creation: the flag is consumed below, and the
++	 * saved state is cleared here so a later restart does not re-deliver it. */
++	if (_GET_BOOL_FIELD(activity, "atl_on_post_create_pending")) {
++		_SET_BOOL_FIELD(activity, "atl_on_post_create_pending", JNI_FALSE);
++		jobject saved_state = _GET_OBJ_FIELD(activity, "atl_saved_instance_state", "Landroid/os/Bundle;");
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionClear(env);
++			saved_state = NULL;
++		}
++		if (saved_state)
++			_SET_OBJ_FIELD(activity, "atl_saved_instance_state", "Landroid/os/Bundle;", NULL);
++		(*env)->CallVoidMethod(env, activity, handle_cache.activity.onPostCreate, saved_state);
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_exception(env, "activity_focus: onPostCreate");
++		if (_GET_BOOL_FIELD(activity, "finishing"))
++			return;
++	}
++
+ 	GtkWidget *decor_view = get_decor_view(env, activity);
+ 	GtkStack *stack = atl_main_stack();
+ 	gtk_stack_set_visible_child(stack, decor_view);
+@@ -238,8 +257,8 @@ void activity_start(JNIEnv *env, jobject activity_object)
+ 		(*env)->ExceptionClear(env);
+ 		saved_state = NULL;
+ 	}
+-	if (saved_state)
+-		_SET_OBJ_FIELD(activity_object, "atl_saved_instance_state", "Landroid/os/Bundle;", NULL);
++	/* 99964 - atl_saved_instance_state is deliberately NOT cleared
++	 * here anymore: activity_focus needs it for the deferred onPostCreate below. */
+ 	(*env)->CallVoidMethod(env, activity_object, handle_cache.activity.onCreate, saved_state);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		/* the next JNI call would abort (CheckJNI) and lose the cause: return with it pending, so that a Java
+@@ -255,11 +274,10 @@ void activity_start(JNIEnv *env, jobject activity_object)
+ 		return;
+ 	}
+ 
+-	(*env)->CallVoidMethod(env, activity_object, handle_cache.activity.onPostCreate, saved_state);
+-	if ((*env)->ExceptionCheck(env)) {
+-		atl_describe_exception(env, "activity_start: onPostCreate");
+-		return;
+-	}
++	/* 99964 - do NOT call onPostCreate here: AOSP order is onCreate ->
++	 * onStart -> onPostCreate -> onResume, and ATL runs onStart later in activity_focus.
++	 * Defer it via the pending flag; activity_focus runs it after onStart. */
++	_SET_BOOL_FIELD(activity_object, "atl_on_post_create_pending", JNI_TRUE);
+ 
+ 	activity_backlog = g_list_prepend(activity_backlog, _REF(activity_object));
+ 
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index ecafa78c..8a7238ed 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -57,6 +57,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	/* <fragment> tags inflated during onCreate get onActivityCreated after onCreate returns (AOSP performCreate ->
+ 	 * mFragments.dispatchActivityCreated()), see FragmentManager.onCreateView */
+ 	boolean atlCreateDone;
++	/* 99964 - onPostCreate must run after onStart (AOSP order), but ATL
++	 * called it in activity_start before onStart; activities that init in onStart and use it
++	 * in onPostCreate (STB Emu drawerToggle) crash. Set by activity_start after onCreate,
++	 * consumed by activity_focus after onStart. */
++	boolean atl_on_post_create_pending = false;
+ 	final List<Fragment> atlPendingActivityCreated = new ArrayList<>();
+ 
+ 	final void atlDispatchFragmentsActivityCreated() {

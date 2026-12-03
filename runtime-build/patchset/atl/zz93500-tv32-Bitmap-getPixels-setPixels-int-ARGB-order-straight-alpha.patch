@@ -1,0 +1,116 @@
+From d63eaf5d58d2e0222a84edc51485acaf9ae999c0 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:55:39 +0530
+Subject: [PATCH 1/2] Bitmap getPixels/setPixels: 0xAARRGGBB order and straight alpha, like Android
+
+Android exchanges int colors as 0xAARRGGBB with straight (not premultiplied) alpha. In memory one jint per pixel
+is B,G,R,A on little endian.
+
+- setPixels and createBitmap(int[] ...) built their texture as GDK_MEMORY_R8G8B8A8, so red and blue came out
+  swapped: every color an app computes itself and hands back (blurred covers, palettes, QR codes) was wrong.
+- getPixels/getPixel downloaded in GDK's default format, which is premultiplied: every pixel that is not opaque
+  read back darker.
+- setPixels copied height * stride ints in one memcpy; the last row only ends at
+  offset + (height - 1) * stride + width, so a stride wider than the row read past the end of the array.
+  Rows are copied one by one now, and both calls check the array bounds as Android does.
+
+Found with a test APK doing BitChord's sequence (getPixels, box blur, createBitmap, getPixels) on the TV: 9 of 12
+checks failed, among them every int round trip (ff4d0a0a came back as ff0a0a4d).
+---
+ .../graphics/android_graphics_Bitmap.c        | 61 ++++++++++++++++---
+ 1 file changed, 51 insertions(+), 10 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_Bitmap.c b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+index 52e70d7b..15ec5415 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Bitmap.c
++++ b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+@@ -8,6 +8,25 @@
+ 
+ #include "../generated_headers/android_graphics_Bitmap.h"
+ 
++/* Bitmap.getPixels/setPixels exchange 0xAARRGGBB ints with straight (not premultiplied) alpha, like Android. One
++ * jint per pixel in native byte order: B,G,R,A bytes on little endian. setPixels used GDK_MEMORY_R8G8B8A8, which
++ * swapped red and blue (BitChord's blurred cover drew blue as red), and getPixels returned premultiplied values
++ * (gdk_texture_download's default format), wrong for every pixel that is not opaque. */
++#if G_BYTE_ORDER == G_LITTLE_ENDIAN
++#define ATL_INT_ARGB_FORMAT GDK_MEMORY_B8G8R8A8
++#else
++#define ATL_INT_ARGB_FORMAT GDK_MEMORY_A8R8G8B8
++#endif
++
++/* the whole texture as straight 0xAARRGGBB ints, rows of `stride` ints */
++static void download_int_argb(GdkTexture *texture, guint32 *dst, gsize stride)
++{
++	GdkTextureDownloader *downloader = gdk_texture_downloader_new(texture);
++	gdk_texture_downloader_set_format(downloader, ATL_INT_ARGB_FORMAT);
++	gdk_texture_downloader_download_into(downloader, (guchar *)dst, stride * 4);
++	gdk_texture_downloader_free(downloader);
++}
++
+ JNIEXPORT jlong JNICALL Java_android_graphics_Bitmap_native_1create_1snapshot(JNIEnv *env, jclass class, jlong texture_ptr)
+ {
+ 	GtkSnapshot *snapshot = gtk_snapshot_new();
+@@ -125,15 +144,29 @@ JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1get_1pixels(JNIEnv *
+ 			return;
+ 		}
+ 		guint32 *full = g_malloc((gsize)tex_width * tex_height * 4);
+-		gdk_texture_download(texture, (guchar *)full, (gsize)tex_width * 4);
++		download_int_argb(texture, full, tex_width);
+ 		for (int row = 0; row < height; row++)
+ 			(*env)->SetIntArrayRegion(env, pixels, offset + row * stride, width, (const jint *)(full + (gsize)(y + row) * tex_width + x));
+ 		g_free(full);
+ 		return;
+ 	}
+-	jint *array = (*env)->GetIntArrayElements(env, pixels, NULL);
+-	gdk_texture_download(texture, (guchar *)(array + offset), stride * 4);
+-	(*env)->ReleaseIntArrayElements(env, pixels, array, 0);
++	jsize len = (*env)->GetArrayLength(env, pixels);
++	if (offset < 0 || stride < width || (jlong)offset + (jlong)(height - 1) * stride + width > len) {
++		(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/ArrayIndexOutOfBoundsException"), "pixels array too small");
++		return;
++	}
++	if (stride == width) {
++		jint *array = (*env)->GetIntArrayElements(env, pixels, NULL);
++		download_int_argb(texture, (guint32 *)(array + offset), stride);
++		(*env)->ReleaseIntArrayElements(env, pixels, array, 0);
++		return;
++	}
++	/* a wider stride: the downloader writes every row out to `stride`, past the end of the last row */
++	guint32 *full = g_malloc((gsize)tex_width * tex_height * 4);
++	download_int_argb(texture, full, tex_width);
++	for (int row = 0; row < height; row++)
++		(*env)->SetIntArrayRegion(env, pixels, offset + row * stride, width, (const jint *)(full + (gsize)row * tex_width));
++	g_free(full);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1copy_1to_1buffer(JNIEnv *env, jclass class, jlong texture_ptr, jobject buffer, jint memory_format, jint stride)
+@@ -164,12 +197,20 @@ JNIEXPORT jbyteArray JNICALL Java_android_graphics_Bitmap_native_1save_1to_1png(
+ JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1set_1pixels(JNIEnv *env, jclass class, jlong snapshot_ptr, jintArray pixels, jint offset, jint stride, jint x, jint y, jint width, jint height)
+ {
+ 	GtkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
+-	gpointer data = g_malloc0(height * stride * 4);
+-	jint *array = (*env)->GetIntArrayElements(env, pixels, NULL);
+-	memcpy(data, array + offset, height * stride * 4);
+-	(*env)->ReleaseIntArrayElements(env, pixels, array, 0);
+-	GBytes *bytes = g_bytes_new_take(data, height * stride * 4);
+-	GdkTexture *texture = gdk_memory_texture_new(width, height, GDK_MEMORY_R8G8B8A8, bytes, stride * 4);
++	if (width <= 0 || height <= 0)
++		return;
++	jsize len = (*env)->GetArrayLength(env, pixels);
++	if (offset < 0 || stride < width || (jlong)offset + (jlong)(height - 1) * stride + width > len) {
++		(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/ArrayIndexOutOfBoundsException"), "pixels array too small");
++		return;
++	}
++	/* row by row: the last row ends at offset + (height - 1) * stride + width, not at height * stride (the old
++	 * single memcpy read past the end of the array when stride > width) */
++	guint32 *data = g_malloc((gsize)width * height * 4);
++	for (int row = 0; row < height; row++)
++		(*env)->GetIntArrayRegion(env, pixels, offset + row * stride, width, (jint *)(data + (gsize)row * width));
++	GBytes *bytes = g_bytes_new_take(data, (gsize)width * height * 4);
++	GdkTexture *texture = gdk_memory_texture_new(width, height, ATL_INT_ARGB_FORMAT, bytes, (gsize)width * 4);
+ 	g_bytes_unref(bytes);
+ 	gtk_snapshot_append_texture(snapshot, texture, &GRAPHENE_RECT_INIT(x, y, width, height));
+ 	g_object_unref(texture);
+-- 
+2.43.0
+

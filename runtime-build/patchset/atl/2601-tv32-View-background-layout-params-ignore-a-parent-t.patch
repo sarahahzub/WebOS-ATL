@@ -1,0 +1,89 @@
+From ab3f1b85e7768e1291d62d499ef39c4e5b988fb2 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 17:10:27 +0000
+Subject: [PATCH 1/4] View background/layout params ignore a parent that is not a WrapperWidget (SIGSEGV at fault addr 0x1)
+
+The GObject casts are unchecked in this build, so WRAPPER_WIDGET(gtk_widget_get_parent(widget)) of a view
+whose parent is not a WrapperWidget read another object's memory. In the 625-app run (029 080 211 296 299 304
+334 397 404 424) wrapper->background was (GtkWidget *)1: gtk_picture_set_paintable(1) (setBackgroundDrawable)
+or gtk_widget_unparent(1) (setBackgroundColor) faulted at 0x1, right after setLayoutParams logged
+gtk_widget_get_layout_manager: GTK_IS_WIDGET failed for the same object's child. wrapper_widget_set_background,
+wrapper_widget_set_layout_params and View.native_setLayoutParams now check WRAPPER_IS_WIDGET and log the parent's
+type (first 8 times) instead of writing into it.
+---
+ src/api-impl-jni/views/android_view_View.c |  3 +++
+ src/api-impl-jni/widgets/WrapperWidget.c   | 22 ++++++++++++++++++++++
+ src/api-impl-jni/widgets/WrapperWidget.h   |  2 ++
+ 3 files changed, 27 insertions(+)
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 42a5115..c70f9eb 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -756,6 +756,9 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setLayoutParams(JNIEnv *en
+                                                                       jint leftMargin, jint topMargin, jint rightMargin, jint bottomMargin)
+ {
+ 	GtkWidget *widget = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	/* WRAPPER_WIDGET(widget)->child below is unchecked; a non-wrapper parent led to SIGSEGV at 0x1 */
++	if (!atl_is_wrapper_widget(widget, __func__))
++		return;
+ 
+ 	GtkAlign halign = GTK_ALIGN_FILL;
+ 	GtkAlign valign = GTK_ALIGN_FILL;
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 5e1bc31..9aa6439 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -632,14 +632,36 @@ void wrapper_widget_set_jobject(WrapperWidget *wrapper, JNIEnv *env, jobject job
+ 	g_signal_connect(wrapper, "notify::root", G_CALLBACK(root_changed_cb), NULL);
+ }
+ 
++/* the GObject casts are unchecked in this build (G_DISABLE_CAST_CHECKS), so WRAPPER_WIDGET() of a
++ * View's parent that is not a WrapperWidget reads and writes another object's memory. The 625-app run had
++ * wrapper->background == (GtkWidget *)1 there: SIGSEGV at fault addr 0x1 in gtk_picture_set_paintable or
++ * gtk_widget_unparent, right after "gtk_widget_get_layout_manager: assertion 'GTK_IS_WIDGET (widget)' failed"
++ * from setLayoutParams reading the same object's "child". */
++gboolean atl_is_wrapper_widget(gpointer widget, const char *where)
++{
++	static int warned = 0;
++	if (widget && WRAPPER_IS_WIDGET(widget))
++		return TRUE;
++	if (warned < 8) {
++		warned++;
++		g_printerr("ATL: %s: parent %p is %s, not a WrapperWidget; ignored\n", where, widget,
++		        widget ? G_OBJECT_TYPE_NAME(widget) : "NULL");
++	}
++	return FALSE;
++}
++
+ void wrapper_widget_set_layout_params(WrapperWidget *wrapper, int width, int height)
+ {
++	if (!atl_is_wrapper_widget(wrapper, __func__))
++		return;
+ 	wrapper->layout_width = width;
+ 	wrapper->layout_height = height;
+ }
+ 
+ void wrapper_widget_set_background(WrapperWidget *wrapper, GdkPaintable *paintable)
+ {
++	if (!atl_is_wrapper_widget(wrapper, __func__))
++		return;
+ 	if (!paintable) {
+ 		if (wrapper->background) {
+ 			gtk_widget_unparent(wrapper->background);
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 8e9906a..0e11bf3 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -42,6 +42,8 @@ void wrapper_widget_set_jobject(WrapperWidget *wrapper, JNIEnv *env, jobject job
+ void wrapper_widget_queue_draw(WrapperWidget *wrapper);
+ void wrapper_widget_set_layout_params(WrapperWidget *wrapper, int width, int height);
+ void wrapper_widget_set_background(WrapperWidget *wrapper, GdkPaintable *paintable);
++/* TRUE if widget is a WrapperWidget; otherwise logs (first few times) what it is instead */
++gboolean atl_is_wrapper_widget(gpointer widget, const char *where);
+ void wrapper_widget_consume_touch_events(WrapperWidget *wrapper);
+ void wrapper_widget_register_invalidation_listener(WrapperWidget *wrapper);
+ 
+-- 
+2.50.1
+

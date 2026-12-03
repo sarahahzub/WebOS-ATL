@@ -1,0 +1,280 @@
+From 76d20c14e5ff2c580146707a6b80faa96e5e5cab Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:56:06 +0000
+Subject: [PATCH 207/207] abort(), __stack_chk_fail, signal() and raise() print where they came from
+
+Port of webosATL fix64 g3 rounds 2-3 (a079/p079 Parsec: silent SIGABRT, its own signal() handlers hide the
+first signal). bionic_abort and bionic___stack_chk_fail print "bionic_translation: ..., backtrace:";
+bionic_signal installs a reporting handler in front of the app's fatal-signal handlers (sigaction reports the
+app's handler); bionic_raise reports fatal raise() calls. 32-bit difference: no frame-record walk (ARM/Thumb
+code keeps no fixed fp chain), so 32-bit prints the app's call site, and pc/lr (arm_pc, arm_lr) of the
+interrupted context. File: libc/libc.c. Untested.
+---
+ libc/libc.c | 213 +++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 212 insertions(+), 1 deletion(-)
+
+diff --git a/libc/libc.c b/libc/libc.c
+index 0f57724..c5c203e 100644
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -1,6 +1,7 @@
+ #include "../wrapper/verbose.h"
+ #include <assert.h>
+ #include <dirent.h>
++#include <dlfcn.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <limits.h>
+@@ -8,11 +9,13 @@
+ #include <netdb.h> // h_errno
+ #include <setjmp.h>
+ #include <signal.h>
++#include <stdarg.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
++#include <ucontext.h>
+ #include <unistd.h>
+ 
+ #include <sys/stat.h>
+@@ -272,6 +275,9 @@ int bionic_sigismember(const bionic_sigset_t *set, int sig)
+ 	return (int)((local_set[bit / LONG_BIT] >> (bit % LONG_BIT)) & 1);
+ }
+ 
++static void diag_signal_handler(int sig, siginfo_t *si, void *ucontext);
++static void (*diag_app_handler[NSIG])(int);
++
+ int bionic_sigaction(int sig, const struct bionic_sigaction *restrict act, struct bionic_sigaction *restrict oact)
+ {
+ 	verbose("%d, %p, %p", sig, (void *)act, (void *)oact);
+@@ -305,6 +311,11 @@ int bionic_sigaction(int sig, const struct bionic_sigaction *restrict act, struc
+ 		oact->bsa_handler = goact.sa_handler;
+ 		oact->sa_flags = goact.sa_flags;
+ 		oact->sa_restorer = goact.sa_restorer;
++		/* a handler the app installed with signal() runs behind diag_signal_handler: report the app's one */
++		if (goact.sa_sigaction == diag_signal_handler && sig > 0 && sig < NSIG) {
++			oact->bsa_handler = diag_app_handler[sig];
++			oact->sa_flags &= ~SA_SIGINFO;
++		}
+ 
+ 		for (int signo = SIGRTMIN + 3; signo < SIGRTMAX; ++signo) {
+ 			if (sigismember(&goact.sa_mask, signo))
+@@ -334,12 +345,212 @@ void bionic___assert2(const char *file, int line, const char *function, const ch
+ /* in most if not all cases this is not what the app will use, see main-executable/bionic_compat.c */
+ uintptr_t bionic___stack_chk_guard = 4;
+ 
+-__attribute__((noreturn))
++/* print where an app's abort() came from: app code often aborts without a message, and glibc's abort() does not
++   print anything either. Frames are found by walking the frame records (x29), which Android's arm64 ABI keeps. */
++#if defined(__aarch64__)
++static uintptr_t strip_pac(uintptr_t addr)
++{
++	register uintptr_t x30 __asm__("x30") = addr;
++	__asm__("hint #7" : "+r"(x30)); /* xpaclri: a NOP on CPUs without pointer authentication */
++	return x30;
++}
++#else
++#define strip_pac(addr) (addr)
++#endif
++
++static void print_frame(int n, uintptr_t pc)
++{
++	static int (*bionic_dladdr_func)(const void *, Dl_info *);
++	Dl_info info = {0};
++
++	if (!bionic_dladdr_func)
++		bionic_dladdr_func = dlsym(RTLD_DEFAULT, "bionic_dladdr");
++	/* snprintf + write(2) instead of stdio: this also runs in signal handlers (see diag_signal_handler) */
++	char line[512];
++	int len;
++	if ((bionic_dladdr_func ? bionic_dladdr_func((void *)pc, &info) : dladdr((void *)pc, &info)) && info.dli_fname) {
++		const char *name = strrchr(info.dli_fname, '/');
++		len = snprintf(line, sizeof(line), "  #%02d pc %p  %s+0x%lx", n, (void *)pc, name ? name + 1 : info.dli_fname,
++			       (unsigned long)(pc - (uintptr_t)info.dli_fbase));
++		if (info.dli_sname && len > 0 && len < (int)sizeof(line))
++			len += snprintf(line + len, sizeof(line) - len, " (%s+0x%lx)", info.dli_sname,
++					(unsigned long)(pc - (uintptr_t)info.dli_saddr));
++	} else {
++		len = snprintf(line, sizeof(line), "  #%02d pc %p", n, (void *)pc);
++	}
++	if (len < 0)
++		return;
++	if (len > (int)sizeof(line) - 2)
++		len = sizeof(line) - 2;
++	line[len++] = '\n';
++	write(STDERR_FILENO, line, len);
++}
++
++/* walk the arm64 frame records from fp and print up to max frames, numbered from first. 32-bit ARM has no fixed
++   frame record layout (ARM and Thumb code keep fp in r11 or r7, laid out differently), so there the callers print only
++   pc and lr. */
++static void print_fp_chain(uintptr_t *fp, int first, int max)
++{
++#if defined(__aarch64__)
++	for (int i = 0; i < max && fp; i++) {
++		if ((uintptr_t)fp & 7)
++			break;
++		uintptr_t *next = (uintptr_t *)fp[0];
++		if (!fp[1])
++			break;
++		print_frame(first + i, strip_pac(fp[1]));
++		if (!next || next <= fp || (uintptr_t)next - (uintptr_t)fp > (8 << 20))
++			break;
++		fp = next;
++	}
++#endif
++}
++
++__attribute__((noinline, optimize("no-omit-frame-pointer")))
++static void print_abort_backtrace(const char *what, uintptr_t caller)
++{
++	uintptr_t *fp = __builtin_frame_address(0);
++
++	fprintf(stderr, "bionic_translation: %s, backtrace:\n", what);
++#if !defined(__aarch64__)
++	/* 32-bit: only the app's call site (see print_fp_chain) */
++	print_frame(0, caller);
++	fp = NULL;
++#endif
++	/* frame 0 is our caller (bionic_abort or bionic___stack_chk_fail), so start one frame up */
++	for (int i = 0; i < 17 && fp; i++) {
++		uintptr_t *next = (uintptr_t *)fp[0];
++		if (i > 0)
++			print_frame(i - 1, strip_pac(fp[1]));
++		if (!next || next <= fp || (uintptr_t)next - (uintptr_t)fp > (8 << 20) || ((uintptr_t)next & 7))
++			break;
++		fp = next;
++	}
++	fflush(stderr);
++}
++
++__attribute__((noinline, optimize("no-omit-frame-pointer")))
++void bionic_abort(void)
++{
++	print_abort_backtrace("abort() called by the app", (uintptr_t)__builtin_return_address(0));
++	abort();
++}
++
++__attribute__((noinline, optimize("no-omit-frame-pointer")))
+ void bionic___stack_chk_fail(void)
+ {
++	print_abort_backtrace("stack corruption detected (__stack_chk_fail)", (uintptr_t)__builtin_return_address(0));
+ 	abort();
+ }
+ 
++/* webosATL fix64 g3 round 3, a079 Parsec (SIGABRT, rc -6, no message, and the abort() backtrace above never printed):
++   Parsec's libmain.so installs SIGABRT/SIGSEGV/... handlers with signal() and re-raises with raise(). Its handler
++   replaces ART's fatal-signal handler, so nothing says where the first signal came from. signal() for the fatal
++   signals now installs diag_signal_handler, which prints the signal (si_code, sender pid) and the interrupted
++   context, then calls the app's handler as before. raise() of a fatal signal prints its caller's backtrace. */
++#define DIAG_MAX_REPORTS 3
++static int diag_reports[NSIG];
++
++static int diag_signal(int sig)
++{
++	return sig == SIGABRT || sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP;
++}
++
++static void diag_write(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++static void diag_write(const char *fmt, ...)
++{
++	char line[512];
++	va_list ap;
++	va_start(ap, fmt);
++	int len = vsnprintf(line, sizeof(line), fmt, ap);
++	va_end(ap);
++	if (len > (int)sizeof(line) - 1)
++		len = sizeof(line) - 1;
++	if (len > 0)
++		write(STDERR_FILENO, line, len);
++}
++
++static void diag_signal_handler(int sig, siginfo_t *si, void *ucontext)
++{
++	int saved_errno = errno;
++	void (*app_handler)(int) = diag_app_handler[sig];
++
++	if (__atomic_fetch_add(&diag_reports[sig], 1, __ATOMIC_RELAXED) < DIAG_MAX_REPORTS) {
++		diag_write("bionic_translation: fatal signal %d, si_code %d, sender pid %d (own pid %d), tid %d, fault addr %p; "
++			   "calling the app's handler %p. Interrupted context:\n",
++			   sig, si ? si->si_code : 0, si ? (int)si->si_pid : 0, (int)getpid(), (int)syscall(SYS_gettid),
++			   si ? si->si_addr : NULL, (void *)app_handler);
++#if defined(__aarch64__)
++		ucontext_t *uc = ucontext;
++		if (uc) {
++			print_frame(0, uc->uc_mcontext.pc);
++			diag_write("  (lr)\n");
++			print_frame(1, strip_pac(uc->uc_mcontext.regs[30]));
++			print_fp_chain((uintptr_t *)uc->uc_mcontext.regs[29], 2, 14);
++		}
++#elif defined(__arm__)
++		ucontext_t *uc = ucontext;
++		if (uc) {
++			print_frame(0, uc->uc_mcontext.arm_pc);
++			diag_write("  (lr)\n");
++			print_frame(1, uc->uc_mcontext.arm_lr);
++		}
++#endif
++	}
++	errno = saved_errno;
++
++	if (app_handler == SIG_IGN)
++		return;
++	if (app_handler == SIG_DFL || !app_handler) {
++		signal(sig, SIG_DFL);
++		raise(sig);
++		return;
++	}
++	app_handler(sig);
++}
++
++void (*bionic_signal(int sig, void (*handler)(int)))(int)
++{
++	if (sig <= 0 || sig >= NSIG || !diag_signal(sig) || handler == SIG_DFL || handler == SIG_IGN || handler == SIG_ERR) {
++		void (*old)(int) = signal(sig, handler);
++		if (sig > 0 && sig < NSIG && old == (void (*)(int))diag_signal_handler)
++			old = diag_app_handler[sig];
++		return old;
++	}
++
++	diag_write("bionic_translation: the app installs a handler for signal %d with signal():\n", sig);
++	print_frame(0, (uintptr_t)handler);
++
++	/* the same semantics as glibc's signal(): SA_RESTART, the signal is blocked while its handler runs */
++	struct sigaction act = {0}, oact = {0};
++	act.sa_sigaction = diag_signal_handler;
++	act.sa_flags = SA_SIGINFO | SA_RESTART;
++	sigemptyset(&act.sa_mask);
++	void (*prev_app)(int) = diag_app_handler[sig];
++	diag_app_handler[sig] = handler;
++	if (sigaction(sig, &act, &oact) < 0) {
++		diag_app_handler[sig] = prev_app;
++		return SIG_ERR;
++	}
++	if (oact.sa_sigaction == diag_signal_handler)
++		return prev_app;
++	return oact.sa_handler;
++}
++
++__attribute__((noinline, optimize("no-omit-frame-pointer")))
++int bionic_raise(int sig)
++{
++	if (diag_signal(sig)) {
++		diag_write("bionic_translation: raise(%d) called by the app, backtrace:\n", sig);
++#if defined(__aarch64__)
++		print_fp_chain(__builtin_frame_address(0), 0, 16);
++#else
++		print_frame(0, (uintptr_t)__builtin_return_address(0));
++#endif
++	}
++	return raise(sig);
++}
++
+ #include "libc-sysconf.h"
+ 
+ long bionic_sysconf(int name)
+-- 
+2.50.1
+

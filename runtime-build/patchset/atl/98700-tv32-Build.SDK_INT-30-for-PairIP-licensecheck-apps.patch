@@ -1,0 +1,119 @@
+From 292c7ec013d3713a2c72e85bd35d46dc2e030e8c Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 16:31:34 +0530
+Subject: [PATCH] SDK_INT 30 for PairIP licensecheck apps
+
+PairIP LicenseClient bypasses its local installer check when SDK_INT < 30
+and then sends the signed checkLicenseV2 (transact code 2), which the
+in-process licensing stub must decline (no signature is forged),
+so the client throws Licensing service could not process request and shows
+the Something went wrong dialog. Apps declaring the licensecheck error
+activity get SDK_INT 30, so the local check runs, sees the Play installer
+ and takes the auto-verified report path (code 3) the stub acks.
+Keyed on the library component, not on any app package.
+---
+ .../android/atl/EarlyPackageParser.java       | 59 +++++++++++++++++++
+ src/api-impl/android/os/Build.java            | 17 ++++++
+ 2 files changed, 76 insertions(+)
+
+diff --git a/src/api-impl/android/atl/EarlyPackageParser.java b/src/api-impl/android/atl/EarlyPackageParser.java
+index 7e461b70..e13f9120 100644
+--- a/src/api-impl/android/atl/EarlyPackageParser.java
++++ b/src/api-impl/android/atl/EarlyPackageParser.java
+@@ -20,6 +20,65 @@ public final class EarlyPackageParser {
+ 
+ 	private EarlyPackageParser() {}
+ 
++	/**
++	 * does the APK's manifest declare an <activity>
++	 * (or <activity-alias>) whose android:name resolves to the given fully
++	 * qualified class name? Relative names resolve against the manifest
++	 * package (a leading '.' is the package, a bare name is package + '.'
++	 * + name). Lets Build.VERSION version-gate an app on a library it
++	 * embeds, without naming the app itself.
++	 */
++	public static boolean declaresActivity(File apk, String activityClass) {
++		try (ZipFile zipFile = new ZipFile(apk)) {
++			ZipEntry zipEntry = zipFile.getEntry(ANDROID_MANIFEST_FILENAME);
++			byte[] bytes;
++			try (InputStream inputStream = zipFile.getInputStream(zipEntry)) {
++				bytes = streamToByteArray(inputStream);
++			}
++			try (XmlBlock xmlBlock = new XmlBlock(bytes);
++			     XmlResourceParser parser = xmlBlock.newParser()) {
++				if (parser == null) {
++					Slog.w(TAG, "Failed to pre-parse the package!");
++					return false;
++				}
++				String pkg = null;
++				int eventType = parser.getEventType();
++				while (eventType != XmlPullParser.END_DOCUMENT) {
++					if (eventType == XmlPullParser.START_TAG) {
++						if (parser.getName().equals("manifest")) {
++							for (int i = 0; i < parser.getAttributeCount(); i++) {
++								if (parser.getAttributeName(i).equals("package")) {
++									pkg = parser.getAttributeValue(i);
++								}
++							}
++						} else if (parser.getName().equals("activity")
++						        || parser.getName().equals("activity-alias")) {
++							for (int i = 0; i < parser.getAttributeCount(); i++) {
++								if (parser.getAttributeName(i).equals("name")) {
++									String name = parser.getAttributeValue(i);
++									if (name != null) {
++										if (name.startsWith(".")) {
++											name = (pkg == null ? "" : pkg) + name;
++										} else if (name.indexOf('.') == -1) {
++											name = (pkg == null ? "" : pkg + ".") + name;
++										}
++										if (name.equals(activityClass)) {
++											return true;
++										}
++									}
++								}
++							}
++						}
++					}
++				eventType = parser.next();
++				}
++			}
++		} catch (Exception e) {
++			Slog.w(TAG, "Failed to pre-parse the package!", e);
++		}
++		return false;
++	}
++
+ 	public static int parseMinSdkInt(File apk, int def) {
+ 		try (ZipFile zipFile = new ZipFile(apk)) {
+ 			ZipEntry zipEntry = zipFile.getEntry(ANDROID_MANIFEST_FILENAME);
+diff --git a/src/api-impl/android/os/Build.java b/src/api-impl/android/os/Build.java
+index ec1a6fb4..5bab97e4 100644
+--- a/src/api-impl/android/os/Build.java
++++ b/src/api-impl/android/os/Build.java
+@@ -139,6 +139,23 @@ public class Build {
+ 					// Always ensure the SDK int is at least KitKat for older applications
+ 					// (libGDX refuses < 14, bundled Conscrypt < 19 loads the removed Harmony OpenSSLSocketImpl).
+ 					SDK_INT_tmp = Math.max(SDK_INT_tmp, Build.VERSION_CODES.KITKAT);
++					// PairIP licensecheck (the 55-app
++					// family behind the "Something went wrong / Check that
++					// Google Play is enabled" dialog) bypasses its local
++					// installer check when SDK_INT < 30 and then sends the
++					// signed checkLicenseV2 (transact code 2), which the
++					// in-process licensing stub must decline (no
++					// signature is forged) -> "Licensing service could not
++					// process request" -> the error dialog -> exit. Apps
++					// declaring the licensecheck error activity get SDK_INT
++					// 30 (Android 11), so the local check runs, sees the
++					// Play installer and takes the auto-verified
++					// report path (transact code 3) the stub acks. Keyed on
++					// the library component, not on any app package.
++					if (EarlyPackageParser.declaresActivity(mainApk,
++					    "com.pairip.licensecheck.LicenseActivity")) {
++						SDK_INT_tmp = Math.max(SDK_INT_tmp, Build.VERSION_CODES.R);
++					}
+ 					String def = System.getenv("ATL_DEFAULT_SDK_INT"); // pretend at least this Android version
+ 					if (def != null) {
+ 						try {
+-- 
+2.43.0
+

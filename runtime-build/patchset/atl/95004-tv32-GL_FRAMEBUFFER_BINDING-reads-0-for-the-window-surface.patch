@@ -1,0 +1,66 @@
+From 00c84c73226dea68b390f5f31975fe2861871ecb Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 13:58:37 +0530
+Subject: [PATCH] GL_FRAMEBUFFER_BINDING reads 0 for the window surface
+
+glBindFramebuffer(0) is redirected to the ATLSurface current back-buffer
+FBO, but glGetIntegerv(GL_FRAMEBUFFER_BINDING) returned that FBO real
+name. Engines that cache the default framebuffer that way (793 PewPew Live,
+GameActivity) then always drew into one of the NUM_BUFFERS buffers: only
+every third swap showed the frame and the other two were black (SWAPDIAG:
+one new content hash per three swaps). Wrap glGetIntegerv (bionic_ linker
+import + eglGetProcAddress) so any of the current surface buffer FBOs reads
+back as 0, as the default framebuffer does on Android; other FBOs and all
+other queries are unchanged.
+---
+ src/libandroid/egl.c | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index b3624d1a..2c5afb9b 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -159,6 +159,10 @@ void (*bionic_eglGetProcAddress(char const *procname))(void)
+ 		}
+ 	}
+ 
++	if (!strcmp(procname, "glGetIntegerv")) { /* see bionic_glGetIntegerv */
++		extern void bionic_glGetIntegerv(GLenum pname, GLint *data);
++		return (void (*)(void))bionic_glGetIntegerv;
++	}
+ 	return eglGetProcAddress(procname);
+ }
+ 
+@@ -522,6 +526,29 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
+ 	return ret;
+ }
+ 
++/* the default framebuffer reads back as 0, as on Android. glBindFramebuffer(0) is redirected
++ * to the ATLSurface's current back-buffer FBO, but glGetIntegerv(GL_FRAMEBUFFER_BINDING) returned that FBO's real
++ * name. Engines that cache "the default framebuffer" that way (793 PewPew Live / GameActivity) then always drew into
++ * one of the NUM_BUFFERS buffers, so only every third swap showed the frame and the others were black. Report 0
++ * for any of the current surface's buffer FBOs; any other FBO is the app's own and is reported unchanged. */
++void bionic_glGetIntegerv(GLenum pname, GLint *data)
++{
++	glGetIntegerv(pname, data);
++	if (!data || getenv("ATL_DIRECT_EGL") || !draw_surface_hashtable)
++		return;
++	if (pname != GL_FRAMEBUFFER_BINDING && pname != 0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */)
++		return;
++	ATLSurface *atl_surface = g_hash_table_lookup(draw_surface_hashtable, eglGetCurrentContext());
++	if (!atl_surface || *data == 0)
++		return;
++	for (int i = 0; i < NUM_BUFFERS; i++) {
++		if (atl_surface->buffers[i].gl_framebuffer && (GLuint)*data == atl_surface->buffers[i].gl_framebuffer) {
++			*data = 0;
++			return;
++		}
++	}
++}
++
+ /* runs on main thread */
+ static void destroy_texture(void *data)
+ {
+-- 
+2.43.0
+

@@ -1,0 +1,90 @@
+From 938f3609e8fb2eab487888f81b627335107d5501 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 07:58:26 +0000
+Subject: [PATCH] FragmentTransaction commits waiting for a container run before fragments start
+
+---
+ src/api-impl/android/app/Activity.java        |  3 ++
+ .../android/app/FragmentTransaction.java      | 30 ++++++++++++++++++-
+ 2 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 78dcc96..22f3531 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -56,6 +56,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	/* how far the fragments were brought (FragmentTransaction brings a fragment added later up to this) */
+ 	static final int FRAGMENTS_CREATED = 1, FRAGMENTS_STARTED = 2, FRAGMENTS_RESUMED = 3;
+ 	int fragmentState = 0;
++	/* FragmentTransaction commits waiting for their container views ({transaction, ops}) */
++	final List<Object[]> pendingFragmentTransactions = new ArrayList<>();
+ 	private boolean finishing = false;
+ 
+ 	public static Activity internalCreateActivity(String className, long native_window, Intent intent) throws ReflectiveOperationException {
+@@ -202,6 +204,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 			app.dispatchActivityStarted(this);
+ 		dispatchOwnLifecycle(LC_START, null);
+ 
++		FragmentTransaction.runPendingTransactions(this);
+ 		for (Fragment fragment : new ArrayList<>(fragments)) {
+ 			fragment.onStart();
+ 		}
+diff --git a/src/api-impl/android/app/FragmentTransaction.java b/src/api-impl/android/app/FragmentTransaction.java
+index c45ee3d..1c88322 100644
+--- a/src/api-impl/android/app/FragmentTransaction.java
++++ b/src/api-impl/android/app/FragmentTransaction.java
+@@ -68,10 +68,16 @@ public class FragmentTransaction {
+ 		if (ready) {
+ 			execute(run);
+ 		} else {
++			/* AOSP runs pending transactions at the latest before a fragment starts (Fragment.performStart ->
++			 * mChildFragmentManager.execPendingActions): a child transaction committed in the parent's onCreate
++			 * (leanback BrowseFragment headers/main fragments) must have its views before the parent's onStart */
++			final Object[] pending = new Object[] {this, run};
++			activity.pendingFragmentTransactions.add(pending);
+ 			new Handler(Looper.getMainLooper()).post(new Runnable() {
+ 				@Override
+ 				public void run() {
+-					execute(run);
++					if (activity.pendingFragmentTransactions.remove(pending))
++						execute(run);
+ 				}
+ 			});
+ 		}
+@@ -139,6 +145,7 @@ public class FragmentTransaction {
+ 		}
+ 		fragment.onActivityCreated(null);
+ 		fragment.onViewStateRestored(null);
++		runPendingTransactions(activity);
+ 		if (activity.fragmentState >= Activity.FRAGMENTS_STARTED)
+ 			fragment.onStart();
+ 		if (activity.fragmentState >= Activity.FRAGMENTS_RESUMED)
+@@ -164,4 +171,25 @@ public class FragmentTransaction {
+ 		activity.fragments.remove(fragment);
+ 		fragment.activity = null;
+ 	}
++
++	/* run the pending transactions whose container views exist by now */
++	@SuppressWarnings("unchecked")
++	static void runPendingTransactions(Activity activity) {
++		boolean progress = true;
++		while (progress) {
++			progress = false;
++			for (Object[] pending : new java.util.ArrayList<>(activity.pendingFragmentTransactions)) {
++				FragmentTransaction tr = (FragmentTransaction)pending[0];
++				List<Object[]> run = (List<Object[]>)pending[1];
++				boolean ready = true;
++				for (Object[] op : run)
++					if (op[0] != OP_REMOVE && !(activity.findViewById((Integer)op[1]) instanceof ViewGroup))
++						ready = false;
++				if (ready && activity.pendingFragmentTransactions.remove(pending)) {
++					tr.execute(run);
++					progress = true;
++				}
++			}
++		}
++	}
+ }
+-- 
+2.50.1
+

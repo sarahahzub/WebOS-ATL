@@ -1,0 +1,511 @@
+From 512e5e507cc2c59774794da239501c8f91fa234d Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 17:39:17 +0000
+Subject: [PATCH] WebView/WebViewClient/WebChromeClient/WebSettings callbacks and getters
+
+WebView: getWebViewLooper (androidx WebViewCompat thread check), getWebViewClassLoader,
+getProgress, getCurrentWebViewPackage.applicationInfo (475 Komikku, 546 Anikku NPE+JNI abort),
+HitTestResult/VisualStateCallback/WebViewTransport nested classes, goBackOrForward, postUrl,
+native load-failed->onReceivedError (WebResourceError), progress->onProgressChanged,
+title->onReceivedTitle, doUpdateVisitedHistory on commit. WebViewClient ERROR_* constants and
+AOSP callback defaults. WebChromeClient onProgressChanged/onReceivedTitle. WebSettings real
+getters/backing fields and a proper Android user agent (was 'GDPR VIOLATION'). URLUtil is*Url
+checks. CookieSyncManager singleton + getInstance. New WebResourceError.java.
+---
+ .../android/webkit/CookieSyncManager.java     |  19 ++-
+ src/api-impl/android/webkit/URLUtil.java      |  27 +++-
+ .../android/webkit/WebChromeClient.java       |   5 +
+ .../android/webkit/WebResourceError.java      |  10 ++
+ src/api-impl/android/webkit/WebSettings.java  |  70 +++++++-
+ src/api-impl/android/webkit/WebView.java      | 151 ++++++++++++++++++
+ .../android/webkit/WebViewClient.java         |  47 ++++++
+ src/api-impl/meson.build                      |   1 +
+ 8 files changed, 319 insertions(+), 11 deletions(-)
+ create mode 100644 src/api-impl/android/webkit/WebResourceError.java
+
+diff --git a/src/api-impl/android/webkit/CookieSyncManager.java b/src/api-impl/android/webkit/CookieSyncManager.java
+index 6160d0c2..848a0708 100644
+--- a/src/api-impl/android/webkit/CookieSyncManager.java
++++ b/src/api-impl/android/webkit/CookieSyncManager.java
+@@ -4,9 +4,24 @@ import android.content.Context;
+ 
+ public class CookieSyncManager {
+ 
+-	public static CookieSyncManager createInstance(Context context) {
+-		return new CookieSyncManager();
++	private static CookieSyncManager instance;
++
++	/* one instance, also from getInstance() (a StubGen null) */
++	public static synchronized CookieSyncManager createInstance(Context context) {
++		if (instance == null)
++			instance = new CookieSyncManager();
++		return instance;
++	}
++
++	public static synchronized CookieSyncManager getInstance() {
++		return createInstance(null);
+ 	}
+ 
+ 	public void sync() {}
++
++	public void startSync() {}
++
++	public void stopSync() {}
++
++	public void resetSync() {}
+ }
+diff --git a/src/api-impl/android/webkit/URLUtil.java b/src/api-impl/android/webkit/URLUtil.java
+index 1ed158f9..e17fabbf 100644
+--- a/src/api-impl/android/webkit/URLUtil.java
++++ b/src/api-impl/android/webkit/URLUtil.java
+@@ -25,7 +25,32 @@ public class URLUtil {
+ 	}
+ 
+ 	public static boolean isContentUrl(String url) {
+-		return url.startsWith("content://");
++		return url != null && url.startsWith("content://");
++	}
++
++	/* the URLUtil checks that were StubGen stubs (false for every URL) */
++	public static boolean isNetworkUrl(String url) {
++		return url != null && url.length() > 0 && (isHttpUrl(url) || isHttpsUrl(url));
++	}
++
++	public static boolean isFileUrl(String url) {
++		return url != null && url.startsWith("file://") && !url.startsWith("file:///android_asset/");
++	}
++
++	public static boolean isAssetUrl(String url) {
++		return url != null && url.startsWith("file:///android_asset/");
++	}
++
++	public static boolean isDataUrl(String url) {
++		return url != null && url.startsWith("data:");
++	}
++
++	public static boolean isAboutUrl(String url) {
++		return url != null && url.startsWith("about:");
++	}
++
++	public static boolean isJavaScriptUrl(String url) {
++		return url != null && url.startsWith("javascript:");
+ 	}
+ 
+ 	public static boolean isValidUrl(String url) {
+diff --git a/src/api-impl/android/webkit/WebChromeClient.java b/src/api-impl/android/webkit/WebChromeClient.java
+index c050bfe0..e9a9d257 100644
+--- a/src/api-impl/android/webkit/WebChromeClient.java
++++ b/src/api-impl/android/webkit/WebChromeClient.java
+@@ -17,4 +17,9 @@ public class WebChromeClient {
+ 	public boolean onJsBeforeUnload(WebView view, String url, String message, JsResult result) {
+ 		return false;
+ 	}
++
++	/* called by the WebView for the estimated load progress and the page title */
++	public void onProgressChanged(WebView view, int newProgress) {}
++
++	public void onReceivedTitle(WebView view, String title) {}
+ }
+diff --git a/src/api-impl/android/webkit/WebResourceError.java b/src/api-impl/android/webkit/WebResourceError.java
+new file mode 100644
+index 00000000..a4992461
+--- /dev/null
++++ b/src/api-impl/android/webkit/WebResourceError.java
+@@ -0,0 +1,10 @@
++package android.webkit;
++
++/* what WebViewClient.onReceivedError(WebView, WebResourceRequest, WebResourceError) gets */
++public abstract class WebResourceError {
++	public WebResourceError() {}
++
++	public abstract int getErrorCode();
++
++	public abstract CharSequence getDescription();
++}
+diff --git a/src/api-impl/android/webkit/WebSettings.java b/src/api-impl/android/webkit/WebSettings.java
+index 9168fb54..b9271b41 100644
+--- a/src/api-impl/android/webkit/WebSettings.java
++++ b/src/api-impl/android/webkit/WebSettings.java
+@@ -13,30 +13,84 @@ public class WebSettings {
+ 		HIGH,
+ 	}
+ 
++	/* Android System WebView's user agent (apps send it in their own HTTP requests; servers rejected
++	 * the old placeholder string) */
+ 	public static String getDefaultUserAgent(android.content.Context context) {
+-		return "GDPR VIOLATION";
++		return WebView.androidUserAgent();
+ 	}
+ 
++	private String userAgent;
++
+ 	public String getUserAgentString() {
+ 		if (webview != 0)
+ 			return WebView.native_getUserAgent(webview);
+-		return "GDPR VIOLATION";
++		return userAgent != null ? userAgent : WebView.androidUserAgent();
+ 	}
+ 
+ 	public void setUserAgentString(String userAgentString) {
++		userAgent = (userAgentString == null || userAgentString.isEmpty()) ? null : userAgentString;
+ 		if (webview != 0)
+ 			WebView.native_setUserAgent(webview, userAgentString);
+ 	}
+ 
++	/* settings keep what the app set (the getters were StubGen stubs), with Android's defaults */
++	public static final int FORCE_DARK_OFF = 0;
++	public static final int FORCE_DARK_AUTO = 1;
++	public static final int FORCE_DARK_ON = 2;
++	public static final int MENU_ITEM_NONE = 0;
++	public static final int LOAD_DEFAULT = -1;
++	public static final int MIXED_CONTENT_ALWAYS_ALLOW = 0;
++	public static final int MIXED_CONTENT_NEVER_ALLOW = 1;
++	public static final int MIXED_CONTENT_COMPATIBILITY_MODE = 2;
++
++	private boolean javaScriptEnabled;
++	private boolean domStorageEnabled;
++	private boolean safeBrowsingEnabled = true;
++	private int forceDark = FORCE_DARK_AUTO;
++	private boolean offscreenPreRaster;
++	private int disabledActionModeMenuItems = MENU_ITEM_NONE;
++	private int cacheMode = LOAD_DEFAULT;
++	private int mixedContentMode = MIXED_CONTENT_NEVER_ALLOW;
++	private int textZoom = 100;
++	private boolean mediaPlaybackRequiresUserGesture = true;
++	private boolean algorithmicDarkeningAllowed;
++	private String defaultTextEncodingName = "UTF-8";
++	private int minimumFontSize = 8;
++	private int defaultFontSize = 16;
++
++	public boolean getJavaScriptEnabled() { return javaScriptEnabled; }
++	public boolean getDomStorageEnabled() { return domStorageEnabled; }
++	public void setSafeBrowsingEnabled(boolean enabled) { safeBrowsingEnabled = enabled; }
++	public boolean getSafeBrowsingEnabled() { return safeBrowsingEnabled; }
++	public void setForceDark(int mode) { forceDark = mode; }
++	public int getForceDark() { return forceDark; }
++	public void setOffscreenPreRaster(boolean enabled) { offscreenPreRaster = enabled; }
++	public boolean getOffscreenPreRaster() { return offscreenPreRaster; }
++	public void setDisabledActionModeMenuItems(int menuItems) { disabledActionModeMenuItems = menuItems; }
++	public int getDisabledActionModeMenuItems() { return disabledActionModeMenuItems; }
++	public int getCacheMode() { return cacheMode; }
++	public int getMixedContentMode() { return mixedContentMode; }
++	public int getTextZoom() { return textZoom; }
++	public boolean getMediaPlaybackRequiresUserGesture() { return mediaPlaybackRequiresUserGesture; }
++	public void setAlgorithmicDarkeningAllowed(boolean allow) { algorithmicDarkeningAllowed = allow; }
++	public boolean isAlgorithmicDarkeningAllowed() { return algorithmicDarkeningAllowed; }
++	public void setDefaultTextEncodingName(String encoding) { defaultTextEncodingName = encoding; }
++	public String getDefaultTextEncodingName() { return defaultTextEncodingName; }
++	public void setMinimumFontSize(int size) { minimumFontSize = size; }
++	public int getMinimumFontSize() { return minimumFontSize; }
++	public void setDefaultFontSize(int size) { defaultFontSize = size; }
++	public int getDefaultFontSize() { return defaultFontSize; }
++	public void setNeedInitialFocus(boolean flag) {}
++
+ 	public void setSupportMultipleWindows(boolean supportMultipleWindows) {}
+ 
+-	public void setJavaScriptEnabled(boolean javaScriptEnabled) {}
++	public void setJavaScriptEnabled(boolean javaScriptEnabled) { this.javaScriptEnabled = javaScriptEnabled; }
+ 
+ 	public void setSavePassword(boolean savePassword) {}
+ 
+ 	public void setGeolocationEnabled(boolean enabled) {}
+ 
+-	public void setCacheMode(int dummy) {}
++	public void setCacheMode(int mode) { cacheMode = mode; }
+ 
+ 	public void setLayoutAlgorithm(LayoutAlgorithm layoutAlgorithm) {}
+ 
+@@ -52,7 +106,7 @@ public class WebSettings {
+ 
+ 	public void setUseWideViewPort(boolean useWideViewPort) {}
+ 
+-	public void setTextZoom(int textZoom) {}
++	public void setTextZoom(int textZoom) { this.textZoom = textZoom; }
+ 
+ 	public void setAppCacheEnabled(boolean enabled) {}
+ 
+@@ -64,13 +118,13 @@ public class WebSettings {
+ 
+ 	public void setBlockNetworkLoads(boolean block) {}
+ 
+-	public void setMixedContentMode(int mode) {}
++	public void setMixedContentMode(int mode) { mixedContentMode = mode; }
+ 
+ 	public void setBlockNetworkImage(boolean block) {}
+ 
+-	public void setDomStorageEnabled(boolean flag) {}
++	public void setDomStorageEnabled(boolean flag) { domStorageEnabled = flag; }
+ 
+-	public void setMediaPlaybackRequiresUserGesture(boolean require) {}
++	public void setMediaPlaybackRequiresUserGesture(boolean require) { mediaPlaybackRequiresUserGesture = require; }
+ 
+ 	public void setJavaScriptCanOpenWindowsAutomatically(boolean flag) {}
+ 
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index bd707089..7655998c 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -4,6 +4,9 @@ import android.content.Context;
+ import android.content.pm.PackageInfo;
+ import android.content.res.AssetManager;
+ import android.net.Uri;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.Message;
+ import android.util.AttributeSet;
+ import android.util.Base64;
+ import android.view.ViewGroup;
+@@ -51,6 +54,113 @@ public class WebView extends ViewGroup {
+ 
+ 	public WebView(Context context, AttributeSet attrs, int defStyleAttr) {
+ 		super(context, attrs, defStyleAttr);
++		Looper l = Looper.myLooper();
++		looper = l != null ? l : Looper.getMainLooper();
++	}
++
++	/* the thread the WebView was created on. androidx WebViewCompat (API >= 28) compares it with
++	 * Looper.myLooper() and throws when it differs; the StubGen null always differed */
++	private final Looper looper;
++	private int progress;
++
++	public Looper getWebViewLooper() {
++		return looper;
++	}
++
++	public static ClassLoader getWebViewClassLoader() {
++		return WebView.class.getClassLoader();
++	}
++
++	public static String findAddress(String addr) {
++		return null;
++	}
++
++	public int getProgress() {
++		return progress;
++	}
++
++	public float getScale() {
++		return 1.0f;
++	}
++
++	public void postUrl(String url, byte[] postData) {
++		loadUrl(url);
++	}
++
++	public void goBackOrForward(int steps) {
++		for (; steps < 0; steps++)
++			goBack();
++		for (; steps > 0; steps--)
++			goForward();
++	}
++
++	public boolean canGoBackOrForward(int steps) {
++		return steps == 0 || (steps == -1 && canGoBack()) || (steps == 1 && canGoForward());
++	}
++
++	public void pauseTimers() {}
++
++	public void setNetworkAvailable(boolean networkUp) {}
++
++	public static void setDataDirectorySuffix(String suffix) {}
++
++	public static void disableWebView() {}
++
++	public HitTestResult getHitTestResult() {
++		return new HitTestResult();
++	}
++
++	/* like Android: the callback runs once the current content is drawn; here on the next main loop turn */
++	public void postVisualStateCallback(final long requestId, final VisualStateCallback callback) {
++		if (callback == null)
++			return;
++		new Handler(looper).post(new Runnable() {
++			public void run() { callback.onComplete(requestId); }
++		});
++	}
++
++	public static class HitTestResult {
++		public static final int UNKNOWN_TYPE = 0;
++		public static final int ANCHOR_TYPE = 1;
++		public static final int PHONE_TYPE = 2;
++		public static final int GEO_TYPE = 3;
++		public static final int EMAIL_TYPE = 4;
++		public static final int IMAGE_TYPE = 5;
++		public static final int IMAGE_ANCHOR_TYPE = 6;
++		public static final int SRC_ANCHOR_TYPE = 7;
++		public static final int SRC_IMAGE_ANCHOR_TYPE = 8;
++		public static final int EDIT_TEXT_TYPE = 9;
++
++		public HitTestResult() {}
++
++		public int getType() {
++			return UNKNOWN_TYPE;
++		}
++
++		public String getExtra() {
++			return null;
++		}
++	}
++
++	public static abstract class VisualStateCallback {
++		public VisualStateCallback() {}
++
++		public abstract void onComplete(long requestId);
++	}
++
++	/* WebChromeClient.onCreateWindow gets one in resultMsg.obj; the app sets its new WebView there */
++	public class WebViewTransport {
++		private WebView mWebview;
++
++		public WebViewTransport() {}
++
++		public synchronized void setWebView(WebView webview) {
++			mWebview = webview;
++		}
++
++		public synchronized WebView getWebView() {
++			return mWebview;
++		}
+ 	}
+ 
+ 	public WebSettings getSettings() {
+@@ -108,6 +218,11 @@ public class WebView extends ViewGroup {
+ 		info.packageName = "com.google.android.webview";
+ 		info.versionName = CHROME_VERSION;
+ 		info.versionCode = 609923000;
++		/* Tachiyomi forks log webView.applicationInfo!!.loadLabel(pm) in Application.onCreate
++		 * (475 Komikku, 546 Anikku: NullPointerException, then a JNI abort) */
++		info.applicationInfo = new android.content.pm.ApplicationInfo();
++		info.applicationInfo.packageName = info.packageName;
++		info.applicationInfo.nonLocalizedLabel = "Android System WebView";
+ 		return info;
+ 	}
+ 
+@@ -163,11 +278,47 @@ public class WebView extends ViewGroup {
+ 		 * init scripts) must reach the new document, which WEBKIT_LOAD_STARTED is too early for */
+ 		if (loadState == /*WEBKIT_LOAD_COMMITTED*/ 2 && webViewClient != null) {
+ 			webViewClient.onPageStarted(this, url, null);
++			webViewClient.doUpdateVisitedHistory(this, url, false);
+ 		} else if (loadState == /*WEBKIT_LOAD_FINISHED*/ 3 && webViewClient != null) {
+ 			webViewClient.onPageFinished(this, url);
+ 		}
+ 	}
+ 
++	/* to be used by native code: a main-frame load failed (not cancelled), with an Android ERROR_* code */
++	void internalLoadFailed(String engineUrl, int errorCode, String description) {
++		WebViewClient client = webViewClient;
++		if (client == null)
++			return;
++		String url = fromEngineUrl(engineUrl);
++		client.onReceivedError(this, new Request(url != null ? url : "", "GET", null, true), new LoadError(errorCode, description));
++	}
++
++	// to be used by native code
++	void internalProgressChanged(int newProgress) {
++		progress = newProgress;
++		if (webChromeClient != null)
++			webChromeClient.onProgressChanged(this, newProgress);
++	}
++
++	// to be used by native code
++	void internalTitleChanged(String title) {
++		if (webChromeClient != null && title != null)
++			webChromeClient.onReceivedTitle(this, title);
++	}
++
++	static final class LoadError extends WebResourceError {
++		private final int code;
++		private final CharSequence description;
++
++		LoadError(int code, CharSequence description) {
++			this.code = code;
++			this.description = description != null ? description : "";
++		}
++
++		public int getErrorCode() { return code; }
++		public CharSequence getDescription() { return description; }
++	}
++
+ 	boolean internalShouldOverrideUrlLoading(String engineUrl) {
+ 		if (engineUrl != null && appLoadUrl != null && (engineUrl.equals(appLoadUrl) || engineUrl.equals(appLoadUrl + "/"))) {
+ 			appLoadUrl = null;
+diff --git a/src/api-impl/android/webkit/WebViewClient.java b/src/api-impl/android/webkit/WebViewClient.java
+index b7330877..597ad55e 100644
+--- a/src/api-impl/android/webkit/WebViewClient.java
++++ b/src/api-impl/android/webkit/WebViewClient.java
+@@ -1,8 +1,27 @@
+ package android.webkit;
+ 
+ import android.graphics.Bitmap;
++import android.os.Message;
++import android.view.KeyEvent;
+ 
+ public class WebViewClient {
++	public static final int ERROR_UNKNOWN = -1;
++	public static final int ERROR_HOST_LOOKUP = -2;
++	public static final int ERROR_UNSUPPORTED_AUTH_SCHEME = -3;
++	public static final int ERROR_AUTHENTICATION = -4;
++	public static final int ERROR_PROXY_AUTHENTICATION = -5;
++	public static final int ERROR_CONNECT = -6;
++	public static final int ERROR_IO = -7;
++	public static final int ERROR_TIMEOUT = -8;
++	public static final int ERROR_REDIRECT_LOOP = -9;
++	public static final int ERROR_UNSUPPORTED_SCHEME = -10;
++	public static final int ERROR_FAILED_SSL_HANDSHAKE = -11;
++	public static final int ERROR_BAD_URL = -12;
++	public static final int ERROR_FILE = -13;
++	public static final int ERROR_FILE_NOT_FOUND = -14;
++	public static final int ERROR_TOO_MANY_REQUESTS = -15;
++	public static final int ERROR_UNSAFE_RESOURCE = -16;
++
+ 	public void onPageStarted(WebView view, String url) {}
+ 	public void onPageStarted(WebView view, String url, Bitmap favicon) {
+ 		onPageStarted(view, url);
+@@ -21,4 +40,32 @@ public class WebViewClient {
+ 	public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+ 		return shouldInterceptRequest(view, request.getUrl().toString());
+ 	}
++
++	/* AOSP defaults of the callbacks that were StubGen stubs; the WebView calls onReceivedError for a
++	 * failed main-frame load (the request variant forwards to the old one for the main frame, as in AOSP) */
++	@Deprecated
++	public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {}
++	public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
++		if (request.isForMainFrame())
++			onReceivedError(view, error.getErrorCode(), error.getDescription().toString(), request.getUrl().toString());
++	}
++	public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {}
++	public void onLoadResource(WebView view, String url) {}
++	public void onPageCommitVisible(WebView view, String url) {}
++	public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {}
++	public void onScaleChanged(WebView view, float oldScale, float newScale) {}
++	public boolean shouldOverrideKeyEvent(WebView view, KeyEvent event) {
++		return false;
++	}
++	public void onUnhandledKeyEvent(WebView view, KeyEvent event) {}
++	public void onFormResubmission(WebView view, Message dontResend, Message resend) {
++		if (dontResend != null)
++			dontResend.sendToTarget();
++	}
++	@Deprecated
++	public void onTooManyRedirects(WebView view, Message cancelMsg, Message continueMsg) {
++		if (cancelMsg != null)
++			cancelMsg.sendToTarget();
++	}
++	public void onReceivedLoginRequest(WebView view, String realm, String account, String args) {}
+ }
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index ac425d8a..7e417718 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -740,6 +740,7 @@ srcs = [
+ 	'android/webkit/ValueCallback.java',
+ 	'android/webkit/ViewAnimator.java',
+ 	'android/webkit/WebChromeClient.java',
++	'android/webkit/WebResourceError.java',
+ 	'android/webkit/WebResourceRequest.java',
+ 	'android/webkit/WebResourceResponse.java',
+ 	'android/webkit/WebSettings.java',
+-- 
+2.50.1
+

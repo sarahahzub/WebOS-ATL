@@ -1,0 +1,523 @@
+From 8cc90b122c251ea755dbd923c192d0f92b5eb9dc Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 16:42:32 +0000
+Subject: [PATCH] android.graphics.RenderNode and RecordingCanvas (API 29) on ATL's GskRenderNode display list
+
+Compose apps with minSdk 29 (SDK_INT 29 in ATL) draw through GraphicsLayerV29 /
+RenderNodeApi29, which use android.graphics.RenderNode. ATL had only the
+StubGen copy, whose beginRecording() returns null, so the first draw died with
+NPE Canvas.translate / Canvas.save on a null object (625-run 008 012 013 034
+128 189 191 210 292 301 337 410 422 616 677 678 782 792, 010 357, and the
+JNI DETECTED ERROR rows 142 147 154 173 329 767).
+
+- android.graphics.RenderNode wraps android.view.RenderNode; position and
+  translation are kept apart (view.RenderNode keeps the position in its
+  translation), pivot defaults to the centre, getMatrix excludes the position.
+  clipRect / clipToOutline (rect bounds) / clipToBounds are applied as a clip
+  rect inside the recording.
+- android.graphics.RecordingCanvas extends GskCanvas; android.view.RenderNode
+  .start() now returns one, so nested nodes stay patchable children.
+- Canvas.drawRenderNode(android.graphics.RenderNode); GskCanvas forwards it to
+  drawRenderNode(android.view.RenderNode).
+---
+ src/api-impl/android/atl/GskCanvas.java       |   6 +
+ src/api-impl/android/graphics/Canvas.java     |   9 +
+ .../android/graphics/RecordingCanvas.java     |  14 +
+ src/api-impl/android/graphics/RenderNode.java | 395 ++++++++++++++++++
+ src/api-impl/android/view/RenderNode.java     |   3 +-
+ src/api-impl/meson.build                      |   2 +
+ 6 files changed, 428 insertions(+), 1 deletion(-)
+ create mode 100644 src/api-impl/android/graphics/RecordingCanvas.java
+ create mode 100644 src/api-impl/android/graphics/RenderNode.java
+
+diff --git a/src/api-impl/android/atl/GskCanvas.java b/src/api-impl/android/atl/GskCanvas.java
+index e7dbee3..43935d3 100644
+--- a/src/api-impl/android/atl/GskCanvas.java
++++ b/src/api-impl/android/atl/GskCanvas.java
+@@ -167,6 +167,12 @@ public class GskCanvas extends DisplayListCanvas {
+ 		native_drawRenderNode(snapshot, node.getGskNode());
+ 	}
+ 
++	/* API 29 node (Compose GraphicsLayerV29); virtual, so a recording canvas keeps it as a patchable child */
++	@Override
++	public void drawRenderNode(android.graphics.RenderNode node) {
++		drawRenderNode(node.getViewRenderNode());
++	}
++
+ 	protected native void native_drawBitmap(long snapshot, long texture, int x, int y, int width, int height, long paint);
+ 	protected native void native_drawBitmap(long snapshot, long texture, int x, int y, int width, int height, int src_x, int src_y, int src_width, int src_height, long paint);
+ 	protected native void native_drawRect(long snapshot, float left, float top, float right, float bottom, long paint);
+diff --git a/src/api-impl/android/graphics/Canvas.java b/src/api-impl/android/graphics/Canvas.java
+index 52276ec..6e89150 100644
+--- a/src/api-impl/android/graphics/Canvas.java
++++ b/src/api-impl/android/graphics/Canvas.java
+@@ -626,6 +626,15 @@ public class Canvas {
+ 		return false;
+ 	}
+ 
++	public void drawRenderNode(RenderNode node) {
++		if (bitmap == null)
++			return;
++		synchronized (bitmap) {
++			gsk_canvas.snapshot = bitmap.getSnapshot();
++			gsk_canvas.drawRenderNode(node);
++		}
++	}
++
+ 	public boolean clipRect(RectF rect) {
+ 		return clipRect(rect.left, rect.top, rect.right, rect.bottom);
+ 	}
+diff --git a/src/api-impl/android/graphics/RecordingCanvas.java b/src/api-impl/android/graphics/RecordingCanvas.java
+new file mode 100644
+index 0000000..61b32ff
+--- /dev/null
++++ b/src/api-impl/android/graphics/RecordingCanvas.java
+@@ -0,0 +1,14 @@
++package android.graphics;
++
++import android.atl.GskCanvas;
++
++/**
++ * Canvas returned by android.graphics.RenderNode.beginRecording() (API 29).
++ * It records into a GtkSnapshot like the canvas of android.view.RenderNode.start().
++ */
++public class RecordingCanvas extends GskCanvas {
++
++	public RecordingCanvas(long snapshot) {
++		super(snapshot);
++	}
++}
+diff --git a/src/api-impl/android/graphics/RenderNode.java b/src/api-impl/android/graphics/RenderNode.java
+new file mode 100644
+index 0000000..8b54ce8
+--- /dev/null
++++ b/src/api-impl/android/graphics/RenderNode.java
+@@ -0,0 +1,395 @@
++package android.graphics;
++
++/**
++ * android.graphics.RenderNode (API 29), used by Jetpack Compose (GraphicsLayerV29, RenderNodeApi29) when SDK_INT >= 29.
++ * Backed by ATL's android.view.RenderNode (GskRenderNode display list); position and translation are kept apart here
++ * because android.view.RenderNode stores the position in its translation.
++ */
++public final class RenderNode {
++
++	private static long next_id = 1;
++
++	private final android.view.RenderNode node = new android.view.RenderNode();
++	private final long unique_id;
++	private RecordingCanvas recording_canvas = null;
++	private boolean has_display_list = false;
++
++	private int left = 0;
++	private int top = 0;
++	private int right = 0;
++	private int bottom = 0;
++	private float translationX = 0.0f;
++	private float translationY = 0.0f;
++	private float translationZ = 0.0f;
++	private boolean pivot_explicit = false;
++	private boolean clipToBounds = true;
++	private boolean clipToOutline = false;
++	private Rect clip_rect = null;
++	private Outline outline = null;
++	private boolean useCompositingLayer = false;
++	private boolean hasOverlappingRendering = true;
++	private boolean projectBackwards = false;
++	private boolean projectionReceiver = false;
++	private boolean forceDarkAllowed = true;
++	private int ambientShadowColor = 0xff000000;
++	private int spotShadowColor = 0xff000000;
++
++	public RenderNode(String name) {
++		synchronized (RenderNode.class) {
++			unique_id = next_id++;
++		}
++	}
++
++	/** ATL: the android.view.RenderNode drawn by GskCanvas.drawRenderNode(android.graphics.RenderNode) */
++	public android.view.RenderNode getViewRenderNode() {
++		return node;
++	}
++
++	public RecordingCanvas beginRecording(int width, int height) {
++		if (recording_canvas != null)
++			throw new IllegalStateException("Recording currently in progress - missing #endRecording() call?");
++		RecordingCanvas canvas = (RecordingCanvas)node.start(width, height);
++		recording_canvas = canvas;
++		Rect clip = null;
++		if (clip_rect != null) {
++			clip = new Rect(clip_rect);
++		} else if (clipToOutline && outline != null) {
++			clip = new Rect();
++			if (!outline.getRect(clip))
++				clip.set(0, 0, getWidth(), getHeight());
++		} else if (clipToBounds && getWidth() > 0 && getHeight() > 0) {
++			clip = new Rect(0, 0, getWidth(), getHeight());
++		}
++		canvas.save();
++		if (clip != null)
++			canvas.clipRect(clip.left, clip.top, clip.right, clip.bottom);
++		return canvas;
++	}
++
++	public RecordingCanvas beginRecording() {
++		return beginRecording(getWidth(), getHeight());
++	}
++
++	public void endRecording() {
++		if (recording_canvas == null)
++			throw new IllegalStateException("No recording in progress, forgot to call #beginRecording()?");
++		RecordingCanvas canvas = recording_canvas;
++		recording_canvas = null;
++		if (canvas.getSaveCount() > 1)
++			canvas.restoreToCount(1);
++		node.end(canvas);
++		has_display_list = true;
++	}
++
++	public void discardDisplayList() {
++		node.discardDisplayList();
++		has_display_list = false;
++	}
++
++	public boolean hasDisplayList() {
++		return has_display_list;
++	}
++
++	public boolean hasIdentityMatrix() {
++		return translationX == 0 && translationY == 0 && getScaleX() == 1 && getScaleY() == 1 && getRotationZ() == 0 && getRotationX() == 0 && getRotationY() == 0;
++	}
++
++	public void getMatrix(Matrix matrix) {
++		float pivotX = getPivotX();
++		float pivotY = getPivotY();
++		matrix.reset();
++		matrix.setTranslate(translationX, translationY);
++		matrix.preRotate(getRotationZ(), pivotX, pivotY);
++		matrix.preScale(getScaleX(), getScaleY(), pivotX, pivotY);
++	}
++
++	public void getInverseMatrix(Matrix matrix) {
++		Matrix m = new Matrix();
++		getMatrix(m);
++		if (!m.invert(matrix))
++			matrix.reset();
++	}
++
++	public boolean setUseCompositingLayer(boolean forceToLayer, Paint paint) {
++		boolean changed = useCompositingLayer != forceToLayer;
++		useCompositingLayer = forceToLayer;
++		return changed;
++	}
++
++	public boolean getUseCompositingLayer() {
++		return useCompositingLayer;
++	}
++
++	public boolean setClipRect(Rect rect) {
++		clip_rect = rect != null ? new Rect(rect) : null;
++		return true;
++	}
++
++	public boolean setClipToBounds(boolean clipToBounds) {
++		boolean changed = this.clipToBounds != clipToBounds;
++		this.clipToBounds = clipToBounds;
++		return changed;
++	}
++
++	public boolean getClipToBounds() {
++		return clipToBounds;
++	}
++
++	public boolean setProjectBackwards(boolean shouldProject) {
++		boolean changed = projectBackwards != shouldProject;
++		projectBackwards = shouldProject;
++		return changed;
++	}
++
++	public boolean setProjectionReceiver(boolean shouldReceive) {
++		boolean changed = projectionReceiver != shouldReceive;
++		projectionReceiver = shouldReceive;
++		return changed;
++	}
++
++	public boolean setOutline(Outline outline) {
++		this.outline = outline;
++		return true;
++	}
++
++	public boolean hasShadow() {
++		return false;
++	}
++
++	public boolean setSpotShadowColor(int color) {
++		boolean changed = spotShadowColor != color;
++		spotShadowColor = color;
++		return changed;
++	}
++
++	public int getSpotShadowColor() {
++		return spotShadowColor;
++	}
++
++	public boolean setAmbientShadowColor(int color) {
++		boolean changed = ambientShadowColor != color;
++		ambientShadowColor = color;
++		return changed;
++	}
++
++	public int getAmbientShadowColor() {
++		return ambientShadowColor;
++	}
++
++	public boolean setClipToOutline(boolean clipToOutline) {
++		boolean changed = this.clipToOutline != clipToOutline;
++		this.clipToOutline = clipToOutline;
++		return changed;
++	}
++
++	public boolean getClipToOutline() {
++		return clipToOutline;
++	}
++
++	public boolean setAlpha(float alpha) {
++		return node.setAlpha(alpha);
++	}
++
++	public float getAlpha() {
++		return node.getAlpha();
++	}
++
++	public boolean setHasOverlappingRendering(boolean hasOverlappingRendering) {
++		boolean changed = this.hasOverlappingRendering != hasOverlappingRendering;
++		this.hasOverlappingRendering = hasOverlappingRendering;
++		return changed;
++	}
++
++	public boolean hasOverlappingRendering() {
++		return hasOverlappingRendering;
++	}
++
++	public boolean setElevation(float lift) {
++		return node.setElevation(lift);
++	}
++
++	public float getElevation() {
++		return node.getElevation();
++	}
++
++	public boolean setTranslationX(float translationX) {
++		boolean changed = this.translationX != translationX;
++		this.translationX = translationX;
++		node.setTranslationX(left + translationX);
++		return changed;
++	}
++
++	public float getTranslationX() {
++		return translationX;
++	}
++
++	public boolean setTranslationY(float translationY) {
++		boolean changed = this.translationY != translationY;
++		this.translationY = translationY;
++		node.setTranslationY(top + translationY);
++		return changed;
++	}
++
++	public float getTranslationY() {
++		return translationY;
++	}
++
++	public boolean setTranslationZ(float translationZ) {
++		boolean changed = this.translationZ != translationZ;
++		this.translationZ = translationZ;
++		return changed;
++	}
++
++	public float getTranslationZ() {
++		return translationZ;
++	}
++
++	public boolean setRotationZ(float rotation) {
++		return node.setRotation(rotation);
++	}
++
++	public float getRotationZ() {
++		return node.getRotation();
++	}
++
++	public boolean setRotationX(float rotationX) {
++		return node.setRotationX(rotationX);
++	}
++
++	public float getRotationX() {
++		return node.getRotationX();
++	}
++
++	public boolean setRotationY(float rotationY) {
++		return node.setRotationY(rotationY);
++	}
++
++	public float getRotationY() {
++		return node.getRotationY();
++	}
++
++	public boolean setScaleX(float scaleX) {
++		return node.setScaleX(scaleX);
++	}
++
++	public float getScaleX() {
++		return node.getScaleX();
++	}
++
++	public boolean setScaleY(float scaleY) {
++		return node.setScaleY(scaleY);
++	}
++
++	public float getScaleY() {
++		return node.getScaleY();
++	}
++
++	public boolean setPivotX(float pivotX) {
++		pivot_explicit = true;
++		return node.setPivotX(pivotX);
++	}
++
++	public float getPivotX() {
++		return node.getPivotX();
++	}
++
++	public boolean setPivotY(float pivotY) {
++		pivot_explicit = true;
++		return node.setPivotY(pivotY);
++	}
++
++	public float getPivotY() {
++		return node.getPivotY();
++	}
++
++	public boolean isPivotExplicitlySet() {
++		return pivot_explicit;
++	}
++
++	public boolean resetPivot() {
++		pivot_explicit = false;
++		return updateDefaultPivot();
++	}
++
++	private boolean updateDefaultPivot() {
++		if (pivot_explicit)
++			return false;
++		boolean changed = node.setPivotX(getWidth() / 2.0f);
++		changed |= node.setPivotY(getHeight() / 2.0f);
++		return changed;
++	}
++
++	public boolean setCameraDistance(float distance) {
++		return node.setCameraDistance(distance);
++	}
++
++	public float getCameraDistance() {
++		return node.getCameraDistance();
++	}
++
++	public int getLeft() {
++		return left;
++	}
++
++	public int getTop() {
++		return top;
++	}
++
++	public int getRight() {
++		return right;
++	}
++
++	public int getBottom() {
++		return bottom;
++	}
++
++	public int getWidth() {
++		return right - left;
++	}
++
++	public int getHeight() {
++		return bottom - top;
++	}
++
++	public boolean setPosition(int left, int top, int right, int bottom) {
++		boolean changed = this.left != left || this.top != top || this.right != right || this.bottom != bottom;
++		this.left = left;
++		this.top = top;
++		this.right = right;
++		this.bottom = bottom;
++		node.setTranslationX(left + translationX);
++		node.setTranslationY(top + translationY);
++		updateDefaultPivot();
++		return changed;
++	}
++
++	public boolean setPosition(Rect position) {
++		return setPosition(position.left, position.top, position.right, position.bottom);
++	}
++
++	public boolean offsetLeftAndRight(int offset) {
++		return setPosition(left + offset, top, right + offset, bottom);
++	}
++
++	public boolean offsetTopAndBottom(int offset) {
++		return setPosition(left, top + offset, right, bottom + offset);
++	}
++
++	public long computeApproximateMemoryUsage() {
++		return 0;
++	}
++
++	public boolean setForceDarkAllowed(boolean allow) {
++		boolean changed = forceDarkAllowed != allow;
++		forceDarkAllowed = allow;
++		return changed;
++	}
++
++	public boolean isForceDarkAllowed() {
++		return forceDarkAllowed;
++	}
++
++	public long getUniqueId() {
++		return unique_id;
++	}
++}
+diff --git a/src/api-impl/android/view/RenderNode.java b/src/api-impl/android/view/RenderNode.java
+index 170d6a0..65b5631 100644
+--- a/src/api-impl/android/view/RenderNode.java
++++ b/src/api-impl/android/view/RenderNode.java
+@@ -302,7 +302,8 @@ public class RenderNode {
+ 		this.height = height;
+ 		children.clear();
+ 		children_nodes.clear();
+-		return new GskCanvas(nativeCreateSnapshot()) {
++		/* a RecordingCanvas (GskCanvas subclass), so android.graphics.RenderNode.beginRecording() can return it */
++		return new android.graphics.RecordingCanvas(nativeCreateSnapshot()) {
+ 			@Override
+ 			public void drawRenderNode(RenderNode node) {
+ 				/* gtk_snapshot_append_node() may unpack container nodes since GTK 4.22 https://gitlab.gnome.org/GNOME/gtk/-/merge_requests/9488
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index dda789c..8ac7564 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -277,9 +277,11 @@ srcs = [
+ 	'android/graphics/PorterDuffColorFilter.java',
+ 	'android/graphics/PorterDuffXfermode.java',
+ 	'android/graphics/RadialGradient.java',
++	'android/graphics/RecordingCanvas.java',
+ 	'android/graphics/Rect.java',
+ 	'android/graphics/RectF.java',
+ 	'android/graphics/Region.java',
++	'android/graphics/RenderNode.java',
+ 	'android/graphics/Shader.java',
+ 	'android/graphics/SurfaceTexture.java',
+ 	'android/graphics/SweepGradient.java',
+-- 
+2.50.1
+

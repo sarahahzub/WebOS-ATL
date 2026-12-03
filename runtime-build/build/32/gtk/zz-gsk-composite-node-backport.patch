@@ -1,0 +1,992 @@
+Description: Backport GskCompositeNode from GTK 4.22.0 to 4.18.6 (video-hole)
+ Backports the GskCompositeNode render node (gsk_composite_node_new() +
+ GSK_PORTER_DUFF_CLEAR) from GTK 4.22.0 into Debian's GTK 4.18.6+ds-2,
+ so ATL can punch a real transparent hole for hardware video (a
+ SurfaceView composited with CLEAR over a mask) instead of the magenta
+ colour key. The cairo draw body and the Porter/Duff logic are unchanged
+ from upstream; only the 4.18 integration differs (see the per-file
+ notes in gsk/gskcompositenode.c).
+ .
+ ABI: GSK_COMPOSITE_NODE is appended AFTER GSK_SUBSURFACE_NODE (the last
+ 4.18 value), so every existing GskRenderNodeType value keeps its number
+ (WebKitGTK and the other bundled libs were built against them), and
+ GSK_RENDER_NODE_TYPE_N_TYPES follows it. The GTK version macros are NOT
+ bumped: the library stays 4.18.6 to everything else, and the new public
+ functions use GDK_AVAILABLE_IN_ALL (the 4.22 availability macro does not
+ exist in 4.18).
+ .
+ Debian packaging: debian/libgtk-4-1.symbols.in gains the six new
+ public symbols (the five gsk_composite_node_* functions plus
+ gsk_porter_duff_get_type) at @Base 4.18.6+ds-2, exactly as
+ dpkg-gensymbols reports them, so the rebuilt libgtk-4-1 passes
+ dh_makeshlibs. The file patched is the .symbols.in source: the
+ debian/libgtk-4-1.symbols file dpkg-gensymbols checks is generated
+ from it by debian/rules at build time.
+ .
+ Other renderers: the GPU (NGL) node processor gets a GSK_COMPOSITE_NODE
+ entry that renders through the existing cairo fallback
+ (gsk_gpu_node_processor_add_cairo_node); broadway needs no change (its
+ default falls through to the generic cairo-texture path). The node
+ parser/serializer gain a "composite" node (child/mask/operator) instead
+ of hitting the default g_error()/g_assert_not_reached(); the offload
+ walker, the inspector and the rendernode tools gain matching cases so a
+ tree containing a composite node cannot abort them.
+ .
+ Known limitation (plan section 4): a SurfaceView inside an opacity
+ group clears only inside that group; GTK then composites the group OVER
+ the background. The 4.18 cairo opacity node always renders its child
+ offscreen, so this behaves as documented.
+Origin: upstream, https://github.com/GNOME/gtk (tag 4.22.0, gsk/gskcompositenode.c,
+ gsk/gskcompositenode.h, gsk/gskenums.h), adapted to 4.18.6
+---
+diff --git a/debian/libgtk-4-1.symbols.in b/debian/libgtk-4-1.symbols.in
+index 0a5ad59..5eb5911 100644
+--- a/debian/libgtk-4-1.symbols.in
++++ b/debian/libgtk-4-1.symbols.in
+@@ -800,6 +800,11 @@
+  gsk_color_node_get_color@Base 4.0.0
+  gsk_color_node_get_type@Base 4.0.0
+  gsk_color_node_new@Base 4.0.0
++ gsk_composite_node_get_child@Base 4.18.6+ds-2
++ gsk_composite_node_get_mask@Base 4.18.6+ds-2
++ gsk_composite_node_get_operator@Base 4.18.6+ds-2
++ gsk_composite_node_get_type@Base 4.18.6+ds-2
++ gsk_composite_node_new@Base 4.18.6+ds-2
+  gsk_conic_gradient_node_get_angle@Base 4.3.1
+  gsk_conic_gradient_node_get_center@Base 4.0.0
+  gsk_conic_gradient_node_get_color_stops@Base 4.0.0
+@@ -965,6 +970,7 @@
+  gsk_path_to_cairo@Base 4.13.5
+  gsk_path_to_string@Base 4.13.5
+  gsk_path_unref@Base 4.13.5
++ gsk_porter_duff_get_type@Base 4.18.6+ds-2
+  gsk_radial_gradient_node_get_center@Base 4.0.0
+  gsk_radial_gradient_node_get_color_stops@Base 4.0.0
+  gsk_radial_gradient_node_get_end@Base 4.0.0
+diff --git a/gsk/gpu/gskgpunodeprocessor.c b/gsk/gpu/gskgpunodeprocessor.c
+index a230b01..5b75481 100644
+--- a/gsk/gpu/gskgpunodeprocessor.c
++++ b/gsk/gpu/gskgpunodeprocessor.c
+@@ -38,6 +38,7 @@
+ #include "gskpath.h"
+ #include "gskrectprivate.h"
+ #include "gskrendernodeprivate.h"
++#include "gskcompositenodeprivate.h"
+ #include "gskroundedrectprivate.h"
+ #include "gskstrokeprivate.h"
+ #include "gsktransformprivate.h"
+@@ -3646,6 +3647,68 @@ gsk_gpu_node_processor_add_stroke_node (GskGpuNodeProcessor *self,
+   g_object_unref (source_image);
+ }
+ 
++static void
++gsk_gpu_node_processor_add_composite_node (GskGpuNodeProcessor *self,
++                                           GskRenderNode       *node)
++{
++  GskRenderNode *mask = gsk_composite_node_get_mask (node);
++
++  /* webOS-ATL: CLEAR through an opaque colour mask is a hole punch (a video
++   * SurfaceView over the TV's video plane). Do it the way this processor
++   * already punches a hole for a subsurface placed below its parent: a
++   * clear op on whole pixels, else a CLEAR-blended colour rect. A cairo
++   * fallback cannot clear the framebuffer (its result is blended OVER), so
++   * on the GPU renderers the video stayed under opaque black. Every other
++   * operator still goes through cairo, as before. */
++  if (gsk_composite_node_get_operator (node) == GSK_PORTER_DUFF_CLEAR &&
++      gsk_render_node_get_node_type (mask) == GSK_COLOR_NODE &&
++      gsk_color_node_get_color (mask)->alpha >= 1.0f)
++    {
++      cairo_rectangle_int_t int_clipped;
++      graphene_rect_t hole, rect, clipped;
++
++      if (!gsk_rect_intersection (&node->bounds, &mask->bounds, &hole))
++        return;
++      gsk_rect_init_offset (&rect, &hole, &self->offset);
++      if (!gsk_rect_intersection (&self->clip.rect.bounds, &rect, &clipped))
++        return;
++
++      if (gsk_gpu_frame_should_optimize (self->frame, GSK_GPU_OPTIMIZE_CLEAR) &&
++          (self->clip.type != GSK_GPU_CLIP_ROUNDED ||
++           gsk_gpu_clip_contains_rect (&self->clip, &GRAPHENE_POINT_INIT(0,0), &clipped)) &&
++          gsk_gpu_node_processor_rect_is_integer (self, &clipped, &int_clipped))
++        {
++          if (gdk_rectangle_intersect (&int_clipped, &self->scissor, &int_clipped))
++            {
++              float color[4] = { 0, 0, 0, 0 };
++              gsk_gpu_clear_op (self->frame, &int_clipped, color);
++            }
++        }
++      else
++        {
++          GdkColor white;
++
++          self->blend = GSK_GPU_BLEND_CLEAR;
++          self->pending_globals |= GSK_GPU_GLOBAL_BLEND;
++          gsk_gpu_node_processor_sync_globals (self, 0);
++          gdk_color_init (&white, self->ccs, ((float[]) { 1, 1, 1, 1 }));
++          gsk_gpu_color_op (self->frame,
++                            gsk_gpu_clip_get_shader_clip (&self->clip, &self->offset, &hole),
++                            self->ccs,
++                            1,
++                            &self->offset,
++                            &hole,
++                            &white);
++          gdk_color_finish (&white);
++          self->blend = GSK_GPU_BLEND_OVER;
++          self->pending_globals |= GSK_GPU_GLOBAL_BLEND;
++        }
++      return;
++    }
++
++  gsk_gpu_node_processor_add_cairo_node (self, node);
++}
++
+ static void
+ gsk_gpu_node_processor_add_subsurface_node (GskGpuNodeProcessor *self,
+                                             GskRenderNode       *node)
+@@ -4099,6 +4162,13 @@ static const struct
+     gsk_gpu_node_processor_add_first_subsurface_node,
+     gsk_gpu_get_subsurface_node_as_image,
+   },
++  [GSK_COMPOSITE_NODE] = {
++    0,
++    GSK_GPU_HANDLE_OPACITY,
++    gsk_gpu_node_processor_add_composite_node,
++    NULL,
++    NULL,
++  },
+ };
+ 
+ static void
+diff --git a/gsk/gsk.h b/gsk/gsk.h
+index c954591..fa33bbc 100644
+--- a/gsk/gsk.h
++++ b/gsk/gsk.h
+@@ -20,6 +20,7 @@
+ #define __GSK_H_INSIDE__
+ 
+ #include <gsk/gskenums.h>
++#include <gsk/gskcompositenode.h>
+ #include <gsk/gskpath.h>
+ #include <gsk/gskpathbuilder.h>
+ #include <gsk/gskpathmeasure.h>
+diff --git a/gsk/gskcompositenode.c b/gsk/gskcompositenode.c
+new file mode 100644
+index 0000000..2901164
+--- /dev/null
++++ b/gsk/gskcompositenode.c
+@@ -0,0 +1,342 @@
++/* GSK - The GTK Scene Kit
++ *
++ * Copyright 2025  Benjamin Otte
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/* Backported from GTK 4.22.0 (gsk/gskcompositenode.c) to 4.18.6.
++ * The Porter/Duff logic and the cairo draw body are unchanged from
++ * upstream; only the 4.18 integration differs:
++ *
++ * - draw(): 4.22 uses `draw (node, cr, GskCairoData *data)` and
++ *   gsk_render_node_draw_full(); 4.18 node classes use
++ *   `draw (node, cr, GdkColorState *ccs)` and
++ *   gsk_render_node_draw_ccs(). The body is otherwise identical.
++ * - gdk_cairo_rectangle_snap_to_grid() / gdk_cairo_is_all_clipped()
++ *   do not exist in 4.18: the prologue uses gdk_cairo_rect() (from
++ *   gdk/gdkcairoprivate.h, as in 4.18's mask node) plus a local
++ *   cairo_clip_extents() emptiness check (the same test as
++ *   has_empty_clip() in gskrendernodeimpl.c).
++ * - gsk_render_node_is_fully_opaque() does not exist in 4.18: the
++ *   ->fully_opaque field is read directly, as 4.18 code does.
++ * - get_children / replay / render_opacity are dropped: 4.18 has no
++ *   GskRenderNodeClass slots for them (no GskRenderReplay, no opacity
++ *   tracking). The 4.18 cairo opacity node always renders its child
++ *   offscreen, so a composite node inside an opacity group still
++ *   clears only inside that group (see plan section 4).
++ * - gsk_render_node_alloc() takes a GskRenderNodeType in 4.18, not a
++ *   GType. The 4.20+ node fields (clears_background, needs_blending,
++ *   contains_subsurface_node, contains_paste_node) do not exist in
++ *   4.18 and are dropped, together with the two helpers that only
++ *   computed them. offscreen_for_opacity is propagated from the
++ *   children, as the container/subsurface nodes do in 4.18.
++ * - GSK_DEFINE_RENDER_NODE_TYPE is not used here: in 4.18 all node
++ *   types are registered centrally in gskrendernodeimpl.c, so the
++ *   DEFINE and the init_types_once() entry live there and the struct
++ *   + class_init are shared via gskcompositenodeprivate.h.
++ */
++
++#include "config.h"
++
++#include "gskcompositenode.h"
++
++#include "gskcompositenodeprivate.h"
++#include "gskrectprivate.h"
++#include "gskrendernodeprivate.h"
++
++#include "gdk/gdkcairoprivate.h"
++
++static gboolean
++gsk_porter_duff_is_bound_by_source (GskPorterDuff porter_duff)
++{
++  switch (porter_duff)
++    {
++      case GSK_PORTER_DUFF_DEST: /* this is a no-op */
++      case GSK_PORTER_DUFF_SOURCE_OVER_DEST:
++      case GSK_PORTER_DUFF_DEST_OVER_SOURCE:
++      case GSK_PORTER_DUFF_DEST_OUT_SOURCE:
++      case GSK_PORTER_DUFF_SOURCE_ATOP_DEST:
++      case GSK_PORTER_DUFF_XOR:
++        return TRUE;
++
++      case GSK_PORTER_DUFF_SOURCE:
++      case GSK_PORTER_DUFF_SOURCE_IN_DEST:
++      case GSK_PORTER_DUFF_DEST_IN_SOURCE:
++      case GSK_PORTER_DUFF_SOURCE_OUT_DEST:
++      case GSK_PORTER_DUFF_DEST_ATOP_SOURCE:
++      case GSK_PORTER_DUFF_CLEAR:
++        return FALSE;
++
++      default:
++        g_return_val_if_reached (TRUE);
++    }
++}
++
++static cairo_operator_t
++gsk_porter_duff_to_cairo_operator (GskPorterDuff porter_duff)
++{
++  switch (porter_duff)
++    {
++      case GSK_PORTER_DUFF_SOURCE:
++        return CAIRO_OPERATOR_SOURCE;
++      case GSK_PORTER_DUFF_DEST:
++        return CAIRO_OPERATOR_DEST;
++      case GSK_PORTER_DUFF_SOURCE_OVER_DEST:
++        return CAIRO_OPERATOR_OVER;
++      case GSK_PORTER_DUFF_DEST_OVER_SOURCE:
++        return CAIRO_OPERATOR_DEST_OVER;
++      case GSK_PORTER_DUFF_SOURCE_IN_DEST:
++        return CAIRO_OPERATOR_IN;
++      case GSK_PORTER_DUFF_DEST_IN_SOURCE:
++        return CAIRO_OPERATOR_DEST_IN;
++      case GSK_PORTER_DUFF_SOURCE_OUT_DEST:
++        return CAIRO_OPERATOR_OUT;
++      case GSK_PORTER_DUFF_DEST_OUT_SOURCE:
++        return CAIRO_OPERATOR_DEST_OUT;
++      case GSK_PORTER_DUFF_SOURCE_ATOP_DEST:
++        return CAIRO_OPERATOR_ATOP;
++      case GSK_PORTER_DUFF_DEST_ATOP_SOURCE:
++        return CAIRO_OPERATOR_DEST_ATOP;
++      case GSK_PORTER_DUFF_XOR:
++        return CAIRO_OPERATOR_XOR;
++      case GSK_PORTER_DUFF_CLEAR:
++        return CAIRO_OPERATOR_CLEAR;
++      default:
++        g_return_val_if_reached (CAIRO_OPERATOR_OVER);
++    }
++}
++
++static void
++gsk_composite_node_finalize (GskRenderNode *node)
++{
++  GskCompositeNode *self = (GskCompositeNode *) node;
++  GskRenderNodeClass *parent_class = g_type_class_peek (g_type_parent (GSK_TYPE_COMPOSITE_NODE));
++
++  gsk_render_node_unref (self->child);
++  gsk_render_node_unref (self->mask);
++
++  parent_class->finalize (node);
++}
++
++static void
++gsk_composite_node_draw (GskRenderNode *node,
++                         cairo_t       *cr,
++                         GdkColorState *ccs)
++{
++  GskCompositeNode *self = (GskCompositeNode *) node;
++  double x1, y1, x2, y2;
++
++  /* clip so the push_group() creates a smaller surface */
++  gdk_cairo_rect (cr, &node->bounds);
++  cairo_clip (cr);
++  cairo_clip_extents (cr, &x1, &y1, &x2, &y2);
++  if (x1 >= x2 || y1 >= y2)
++    return;
++
++  if (self->mask->fully_opaque)
++    {
++      gdk_cairo_rect (cr, &self->mask->bounds);
++      cairo_clip (cr);
++      cairo_push_group (cr);
++      gsk_render_node_draw_ccs (self->child, cr, ccs);
++      cairo_pop_group_to_source (cr);
++      cairo_set_operator (cr, gsk_porter_duff_to_cairo_operator (self->op));
++      cairo_paint (cr);
++    }
++  else
++    {
++      cairo_surface_t *bg = cairo_get_group_target (cr);
++      cairo_pattern_t *mask_pattern;
++
++      /* First, copy the current target contents into a new offscreen */
++      cairo_push_group (cr);
++      cairo_save (cr);
++      cairo_identity_matrix (cr);
++      cairo_set_source_surface (cr, bg, 0, 0);
++      cairo_paint (cr);
++      cairo_restore (cr);
++
++      /* Then, draw the child into the offscreen as if no mask existed */
++      cairo_push_group (cr);
++      gsk_render_node_draw_ccs (self->child, cr, ccs);
++      cairo_pop_group_to_source (cr);
++      cairo_set_operator (cr, gsk_porter_duff_to_cairo_operator (self->op));
++      cairo_paint (cr);
++
++      /* Next, clear according to the mask */
++      cairo_pop_group_to_source (cr);
++      cairo_push_group (cr);
++      gsk_render_node_draw_ccs (self->mask, cr, ccs);
++      mask_pattern = cairo_pop_group (cr);
++      cairo_set_operator (cr, CAIRO_OPERATOR_CLEAR);
++      cairo_mask (cr, mask_pattern);
++
++      /* Finally, add the offscreen using the mask */
++      cairo_set_operator (cr, CAIRO_OPERATOR_ADD);
++      cairo_mask (cr, mask_pattern);
++    }
++}
++
++static void
++gsk_composite_node_diff (GskRenderNode *node1,
++                         GskRenderNode *node2,
++                         GskDiffData   *data)
++{
++  GskCompositeNode *self1 = (GskCompositeNode *) node1;
++  GskCompositeNode *self2 = (GskCompositeNode *) node2;
++
++  if (self1->op != self2->op)
++    {
++      gsk_render_node_diff_impossible (node1, node2, data);
++      return;
++    }
++
++  gsk_render_node_diff (self1->child, self2->child, data);
++  gsk_render_node_diff (self1->mask, self2->mask, data);
++}
++
++void
++gsk_composite_node_class_init (gpointer g_class,
++                               gpointer class_data)
++{
++  GskRenderNodeClass *node_class = g_class;
++
++  node_class->node_type = GSK_COMPOSITE_NODE;
++
++  node_class->finalize = gsk_composite_node_finalize;
++  node_class->draw = gsk_composite_node_draw;
++  node_class->diff = gsk_composite_node_diff;
++}
++
++/**
++ * gsk_composite_node_new:
++ * @child: The child to composite
++ * @mask: The mask where the compositing will apply
++ * @op: The compositing operator
++ *
++ * Creates a `GskRenderNode` that will composite the child onto the
++ * background with the given operator wherever the mask is set.
++ *
++ * Note that various operations can modify the background outside of
++ * the child's bounds, so the mask may cause visual changes outside
++ * of the child.
++ *
++ * Returns: (transfer full) (type GskCompositeNode): A new `GskRenderNode`
++ *
++ * Since: 4.18 (backported from 4.22)
++ */
++GskRenderNode *
++gsk_composite_node_new (GskRenderNode *child,
++                        GskRenderNode *mask,
++                        GskPorterDuff  op)
++{
++  GskCompositeNode *self;
++  GskRenderNode *node;
++
++  g_return_val_if_fail (GSK_IS_RENDER_NODE (child), NULL);
++  g_return_val_if_fail (GSK_IS_RENDER_NODE (mask), NULL);
++
++  self = gsk_render_node_alloc (GSK_COMPOSITE_NODE);
++  node = (GskRenderNode *) self;
++  self->child = gsk_render_node_ref (child);
++  self->mask = gsk_render_node_ref (mask);
++  self->op = op;
++
++  if (gsk_porter_duff_is_bound_by_source (op))
++    {
++      if (!gsk_rect_intersection (&child->bounds, &mask->bounds, &node->bounds))
++        node->bounds = *graphene_rect_zero ();
++    }
++  else
++    {
++      node->bounds = mask->bounds;
++    }
++
++  node->preferred_depth = gsk_render_node_get_preferred_depth (child);
++  node->is_hdr = gsk_render_node_is_hdr (child);
++  node->offscreen_for_opacity = child->offscreen_for_opacity || mask->offscreen_for_opacity;
++  /* Mirrors gsk_porter_duff_clears_foreground() from 4.22, inlined
++   * because 4.18 has no such helper: when the operator can clear the
++   * foreground (or the mask is not fully opaque), the node is not
++   * fully opaque. */
++  if (op == GSK_PORTER_DUFF_DEST ||
++      op == GSK_PORTER_DUFF_SOURCE_IN_DEST ||
++      op == GSK_PORTER_DUFF_SOURCE_OUT_DEST ||
++      op == GSK_PORTER_DUFF_DEST_OUT_SOURCE ||
++      op == GSK_PORTER_DUFF_SOURCE_ATOP_DEST ||
++      op == GSK_PORTER_DUFF_XOR ||
++      op == GSK_PORTER_DUFF_CLEAR ||
++      !mask->fully_opaque)
++    node->fully_opaque = FALSE;
++  else
++    node->fully_opaque = child->fully_opaque;
++
++  return node;
++}
++
++/**
++ * gsk_composite_node_get_child:
++ * @node: (type GskCompositeNode): a composite `GskRenderNode`
++ *
++ * Gets the child node that is getting composited by the given @node.
++ *
++ * Returns: (transfer none): the child `GskRenderNode`
++ *
++ * Since: 4.18 (backported from 4.22)
++ **/
++GskRenderNode *
++gsk_composite_node_get_child (const GskRenderNode *node)
++{
++  const GskCompositeNode *self = (const GskCompositeNode *) node;
++
++  return self->child;
++}
++
++/**
++ * gsk_composite_node_get_mask:
++ * @node: (type GskCompositeNode): a composite `GskRenderNode`
++ *
++ * Gets the mask node that describes the region where the compositing
++ * applies.
++ *
++ * Returns: (transfer none): the mask `GskRenderNode`
++ *
++ * Since: 4.18 (backported from 4.22)
++ **/
++GskRenderNode *
++gsk_composite_node_get_mask (const GskRenderNode *node)
++{
++  const GskCompositeNode *self = (const GskCompositeNode *) node;
++
++  return self->mask;
++}
++
++/**
++ * gsk_composite_node_get_operator:
++ * @node: (type GskCompositeNode): a composite `GskRenderNode`
++ *
++ * Gets the compositing operator used by this node.
++ *
++ * Returns: (transfer none): The compositing operator
++ *
++ * Since: 4.18 (backported from 4.22)
++ **/
++GskPorterDuff
++gsk_composite_node_get_operator (const GskRenderNode *node)
++{
++  const GskCompositeNode *self = (const GskCompositeNode *) node;
++
++  return self->op;
++}
+diff --git a/gsk/gskcompositenode.h b/gsk/gskcompositenode.h
+new file mode 100644
+index 0000000..9349181
+--- /dev/null
++++ b/gsk/gskcompositenode.h
+@@ -0,0 +1,53 @@
++/* GSK - The GTK Scene Kit
++ *
++ * Copyright 2025  Benjamin Otte
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/* Backported from GTK 4.22.0 (gsk/gskcompositenode.h) to 4.18.6.
++ * The only change is GDK_AVAILABLE_IN_4_22 -> GDK_AVAILABLE_IN_ALL:
++ * the 4.22 availability macro does not exist in 4.18, and the GTK
++ * version macros are deliberately not bumped (the library stays
++ * 4.18.6 to everything else).
++ */
++
++#pragma once
++
++#if !defined (__GSK_H_INSIDE__) && !defined (GTK_COMPILATION)
++#error "Only <gsk/gsk.h> can be included directly."
++#endif
++
++#include <gsk/gsktypes.h>
++
++G_BEGIN_DECLS
++
++typedef struct _GskCompositeNode                GskCompositeNode;
++
++#define GSK_TYPE_COMPOSITE_NODE (gsk_composite_node_get_type())
++
++GDK_AVAILABLE_IN_ALL
++GType                   gsk_composite_node_get_type             (void) G_GNUC_CONST;
++GDK_AVAILABLE_IN_ALL
++GskRenderNode *         gsk_composite_node_new                  (GskRenderNode            *child,
++                                                                 GskRenderNode            *mask,
++                                                                 GskPorterDuff             op);
++GDK_AVAILABLE_IN_ALL
++GskRenderNode *         gsk_composite_node_get_child            (const GskRenderNode      *node) G_GNUC_PURE;
++GDK_AVAILABLE_IN_ALL
++GskRenderNode *         gsk_composite_node_get_mask             (const GskRenderNode      *node) G_GNUC_PURE;
++GDK_AVAILABLE_IN_ALL
++GskPorterDuff           gsk_composite_node_get_operator         (const GskRenderNode      *node) G_GNUC_PURE;
++
++G_END_DECLS
+diff --git a/gsk/gskcompositenodeprivate.h b/gsk/gskcompositenodeprivate.h
+new file mode 100644
+index 0000000..461c66d
+--- /dev/null
++++ b/gsk/gskcompositenodeprivate.h
+@@ -0,0 +1,62 @@
++/* GSK - The GTK Scene Kit
++ *
++ * Copyright 2025  Benjamin Otte
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/* Private header for the GskCompositeNode backport (GTK 4.22.0 -> 4.18.6).
++ *
++ * In 4.22 the node type is registered from gskcompositenode.c itself
++ * (GSK_DEFINE_RENDER_NODE_TYPE lives in gskrendernodeprivate.h there).
++ * In 4.18 all node types are registered centrally from
++ * gsk_render_node_init_types_once() in gskrendernodeimpl.c, which needs
++ * sizeof (GskCompositeNode) and gsk_composite_node_class_init, so the
++ * struct and the class-init declaration live here, shared by both files.
++ */
++
++#pragma once
++
++#include "gskcompositenode.h"
++
++#include "gskrendernodeprivate.h"
++
++G_BEGIN_DECLS
++
++/**
++ * GskCompositeNode:
++ *
++ * A render node that uses Porter/Duff compositing operators to combine
++ * its child with the background.
++ *
++ * Since: 4.18 (backported from 4.22)
++ */
++struct _GskCompositeNode
++{
++  GskRenderNode render_node;
++
++  union {
++    GskRenderNode *children[2];
++    struct {
++      GskRenderNode *child;
++      GskRenderNode *mask;
++    };
++  };
++  GskPorterDuff op;
++};
++
++void gsk_composite_node_class_init (gpointer g_class,
++                                    gpointer class_data);
++
++G_END_DECLS
+diff --git a/gsk/gskenums.h b/gsk/gskenums.h
+index 3370eda..7978960 100644
+--- a/gsk/gskenums.h
++++ b/gsk/gskenums.h
+@@ -93,6 +93,15 @@
+  * Since: 4.14
+  */
+ 
++/**
++ * GSK_COMPOSITE_NODE:
++ *
++ * A node that combines a child with the background using Porter/Duff
++ * operations.
++ *
++ * Since: 4.18 (backported from 4.22)
++ */
++
+ typedef enum {
+   GSK_NOT_A_RENDER_NODE = 0,
+   GSK_CONTAINER_NODE,
+@@ -125,6 +134,7 @@ typedef enum {
+   GSK_FILL_NODE,
+   GSK_STROKE_NODE,
+   GSK_SUBSURFACE_NODE,
++  GSK_COMPOSITE_NODE,
+ } GskRenderNodeType;
+ 
+ /**
+@@ -196,6 +206,44 @@ typedef enum {
+   GSK_BLEND_MODE_LUMINOSITY
+ } GskBlendMode;
+ 
++/**
++ * GskPorterDuff:
++ * GSK_PORTER_DUFF_SOURCE:
++ * GSK_PORTER_DUFF_DEST:
++ * GSK_PORTER_DUFF_SOURCE_OVER_DEST:
++ * GSK_PORTER_DUFF_DEST_OVER_SOURCE:
++ * GSK_PORTER_DUFF_SOURCE_IN_DEST:
++ * GSK_PORTER_DUFF_DEST_IN_SOURCE:
++ * GSK_PORTER_DUFF_SOURCE_OUT_DEST:
++ * GSK_PORTER_DUFF_DEST_OUT_SOURCE:
++ * GSK_PORTER_DUFF_SOURCE_ATOP_DEST:
++ * GSK_PORTER_DUFF_DEST_ATOP_SOURCE:
++ * GSK_PORTER_DUFF_XOR:
++ * GSK_PORTER_DUFF_CLEAR:
++ *
++ * The 12 compositing modes defined by the seminal paper
++ * by Thomas Porter and Tom Duff.
++ *
++ * They are used in SVG, PDF and in Cairo with `cairo_operator_t`.
++ *
++ * Since: 4.18 (backported from 4.22)
++ */
++typedef enum
++{
++  GSK_PORTER_DUFF_SOURCE,
++  GSK_PORTER_DUFF_DEST,
++  GSK_PORTER_DUFF_SOURCE_OVER_DEST,
++  GSK_PORTER_DUFF_DEST_OVER_SOURCE,
++  GSK_PORTER_DUFF_SOURCE_IN_DEST,
++  GSK_PORTER_DUFF_DEST_IN_SOURCE,
++  GSK_PORTER_DUFF_SOURCE_OUT_DEST,
++  GSK_PORTER_DUFF_DEST_OUT_SOURCE,
++  GSK_PORTER_DUFF_SOURCE_ATOP_DEST,
++  GSK_PORTER_DUFF_DEST_ATOP_SOURCE,
++  GSK_PORTER_DUFF_XOR,
++  GSK_PORTER_DUFF_CLEAR
++} GskPorterDuff;
++
+ /**
+  * GskCorner:
+  * @GSK_CORNER_TOP_LEFT: The top left corner
+diff --git a/gsk/gskoffload.c b/gsk/gskoffload.c
+index 308274e..a49c403 100644
+--- a/gsk/gskoffload.c
++++ b/gsk/gskoffload.c
+@@ -22,6 +22,7 @@
+ 
+ #include "gskoffloadprivate.h"
+ 
++#include "gskcompositenode.h"
+ #include "gskrendernode.h"
+ #include "gskrectprivate.h"
+ #include "gskroundedrectprivate.h"
+@@ -646,6 +647,13 @@ complex_clip:
+       visit_node (self, gsk_debug_node_get_child (node));
+       break;
+ 
++    case GSK_COMPOSITE_NODE:
++      /* The mask is a leaf (usually a color node); visiting both
++       * children finds any subsurface below the composite. */
++      visit_node (self, gsk_composite_node_get_child (node));
++      visit_node (self, gsk_composite_node_get_mask (node));
++      break;
++
+     case GSK_SUBSURFACE_NODE:
+       {
+         GdkSubsurface *subsurface = gsk_subsurface_node_get_subsurface (node);
+diff --git a/gsk/gskrendernodeimpl.c b/gsk/gskrendernodeimpl.c
+index bfe39f8..ad702c2 100644
+--- a/gsk/gskrendernodeimpl.c
++++ b/gsk/gskrendernodeimpl.c
+@@ -22,6 +22,7 @@
+ 
+ #include "gskcairoblurprivate.h"
+ #include "gskcairorenderer.h"
++#include "gskcompositenodeprivate.h"
+ #include "gskdebugprivate.h"
+ #include "gskdiffprivate.h"
+ #include "gskpathprivate.h"
+@@ -8765,6 +8766,7 @@ GSK_DEFINE_RENDER_NODE_TYPE (gsk_mask_node, GSK_MASK_NODE)
+ GSK_DEFINE_RENDER_NODE_TYPE (gsk_gl_shader_node, GSK_GL_SHADER_NODE)
+ GSK_DEFINE_RENDER_NODE_TYPE (gsk_debug_node, GSK_DEBUG_NODE)
+ GSK_DEFINE_RENDER_NODE_TYPE (gsk_subsurface_node, GSK_SUBSURFACE_NODE)
++GSK_DEFINE_RENDER_NODE_TYPE (gsk_composite_node, GSK_COMPOSITE_NODE)
+ 
+ static void
+ gsk_render_node_init_types_once (void)
+@@ -8922,6 +8924,11 @@ G_GNUC_END_IGNORE_DEPRECATIONS
+                                                     sizeof (GskSubsurfaceNode),
+                                                     gsk_subsurface_node_class_init);
+   gsk_render_node_types[GSK_SUBSURFACE_NODE] = node_type;
++
++  node_type = gsk_render_node_type_register_static (I_("GskCompositeNode"),
++                                                    sizeof (GskCompositeNode),
++                                                    gsk_composite_node_class_init);
++  gsk_render_node_types[GSK_COMPOSITE_NODE] = node_type;
+ }
+ 
+ static void
+diff --git a/gsk/gskrendernodeparser.c b/gsk/gskrendernodeparser.c
+index cb3e5d2..660305e 100644
+--- a/gsk/gskrendernodeparser.c
++++ b/gsk/gskrendernodeparser.c
+@@ -23,6 +23,7 @@
+ 
+ #include "gskrendernodeparserprivate.h"
+ 
++#include "gskcompositenode.h"
+ #include "gskpath.h"
+ #include "gskpathbuilder.h"
+ #include "gskroundedrectprivate.h"
+@@ -3045,6 +3046,42 @@ parse_subsurface_node (GtkCssParser *parser,
+   return result;
+ }
+ 
++static gboolean
++parse_porter_duff (GtkCssParser *parser,
++                   Context      *context,
++                   gpointer      out_rule)
++{
++  return parse_enum (parser, GSK_TYPE_PORTER_DUFF, out_rule);
++}
++
++static GskRenderNode *
++parse_composite_node (GtkCssParser *parser,
++                      Context      *context)
++{
++  GskRenderNode *child = NULL;
++  GskRenderNode *mask = NULL;
++  GskPorterDuff porter_duff = GSK_PORTER_DUFF_SOURCE_OVER_DEST;
++  const Declaration declarations[] = {
++    { "child", parse_node, clear_node, &child },
++    { "mask", parse_node, clear_node, &mask },
++    { "operator", parse_porter_duff, NULL, &porter_duff },
++  };
++  GskRenderNode *result;
++
++  parse_declarations (parser, context, declarations, G_N_ELEMENTS (declarations));
++  if (child == NULL)
++    child = create_default_render_node ();
++  if (mask == NULL)
++    mask = gsk_color_node_new (&GDK_RGBA("FFFFFF"), &GRAPHENE_RECT_INIT (0, 0, 50, 50));
++
++  result = gsk_composite_node_new (child, mask, porter_duff);
++
++  gsk_render_node_unref (child);
++  gsk_render_node_unref (mask);
++
++  return result;
++}
++
+ static gboolean
+ parse_node (GtkCssParser *parser,
+             Context      *context,
+@@ -3084,6 +3121,7 @@ parse_node (GtkCssParser *parser,
+     { "glshader", parse_glshader_node },
+     { "mask", parse_mask_node },
+     { "subsurface", parse_subsurface_node },
++    { "composite", parse_composite_node },
+   };
+   GskRenderNode **node_p = out_node;
+   guint i;
+@@ -3518,6 +3556,11 @@ G_GNUC_END_IGNORE_DEPRECATIONS
+       printer_init_duplicates_for_node (printer, gsk_subsurface_node_get_child (node));
+       break;
+ 
++    case GSK_COMPOSITE_NODE:
++      printer_init_duplicates_for_node (printer, gsk_composite_node_get_child (node));
++      printer_init_duplicates_for_node (printer, gsk_composite_node_get_mask (node));
++      break;
++
+     default:
+     case GSK_NOT_A_RENDER_NODE:
+       g_assert_not_reached ();
+@@ -5056,6 +5099,18 @@ G_GNUC_END_IGNORE_DEPRECATIONS
+       }
+       break;
+ 
++    case GSK_COMPOSITE_NODE:
++      {
++        start_node (p, "composite", node_name);
++
++        append_node_param (p, "child", gsk_composite_node_get_child (node));
++        append_node_param (p, "mask", gsk_composite_node_get_mask (node));
++        append_enum_param (p, "operator", GSK_TYPE_PORTER_DUFF, gsk_composite_node_get_operator (node));
++
++        end_node (p);
++      }
++      break;
++
+     default:
+       g_error ("Unhandled node: %s", g_type_name_from_instance ((GTypeInstance *) node));
+       break;
+diff --git a/gsk/gskrendernodeprivate.h b/gsk/gskrendernodeprivate.h
+index 63bbe59..3ba272d 100644
+--- a/gsk/gskrendernodeprivate.h
++++ b/gsk/gskrendernodeprivate.h
+@@ -15,7 +15,7 @@ typedef struct _GskRenderNodeClass GskRenderNodeClass;
+  * We don't add an "n-types" value to avoid having to handle
+  * it in every single switch.
+  */
+-#define GSK_RENDER_NODE_TYPE_N_TYPES    (GSK_SUBSURFACE_NODE + 1)
++#define GSK_RENDER_NODE_TYPE_N_TYPES    (GSK_COMPOSITE_NODE + 1)
+ 
+ extern GType gsk_render_node_types[];
+ 
+diff --git a/gsk/meson.build b/gsk/meson.build
+index 51f027d..7de05c8 100644
+--- a/gsk/meson.build
++++ b/gsk/meson.build
+@@ -1,5 +1,6 @@
+ gsk_public_sources = files([
+   'gskcairorenderer.c',
++  'gskcompositenode.c',
+   'gskdiff.c',
+   'gskglshader.c',
+   'gskoffload.c',
+@@ -75,6 +76,7 @@ gsk_f16c_sources = files([
+ 
+ gsk_public_headers = files([
+   'gskcairorenderer.h',
++  'gskcompositenode.h',
+   'gskenums.h',
+   'gskglshader.h',
+   'gskpath.h',
+diff --git a/gtk/inspector/recorder.c b/gtk/inspector/recorder.c
+index f01bb5e..fcf4e8f 100644
+--- a/gtk/inspector/recorder.c
++++ b/gtk/inspector/recorder.c
+@@ -393,6 +393,10 @@ G_GNUC_END_IGNORE_DEPRECATIONS
+     case GSK_DEBUG_NODE:
+       return create_render_node_list_model (&(RenderNode) { gsk_debug_node_get_child (node), NULL }, 1);
+ 
++    case GSK_COMPOSITE_NODE:
++      return create_render_node_list_model ((RenderNode[2]) { { gsk_composite_node_get_child (node), "Child" },
++                                                              { gsk_composite_node_get_mask (node), "Mask" } }, 2);
++
+     case GSK_SUBSURFACE_NODE:
+       return create_render_node_list_model (&(RenderNode) { gsk_subsurface_node_get_child (node), NULL }, 1);
+     }
+@@ -483,6 +487,8 @@ node_type_name (GskRenderNodeType type)
+       return "GL Shader";
+     case GSK_SUBSURFACE_NODE:
+       return "Subsurface";
++    case GSK_COMPOSITE_NODE:
++      return "Composite";
+     }
+ }
+ 
+@@ -520,6 +526,7 @@ node_name (GskRenderNode *node)
+     case GSK_BLUR_NODE:
+     case GSK_GL_SHADER_NODE:
+     case GSK_SUBSURFACE_NODE:
++    case GSK_COMPOSITE_NODE:
+       return g_strdup (node_type_name (gsk_render_node_get_node_type (node)));
+ 
+     case GSK_DEBUG_NODE:
+@@ -1611,6 +1618,13 @@ G_GNUC_END_IGNORE_DEPRECATIONS
+       }
+       break;
+ 
++    case GSK_COMPOSITE_NODE:
++      {
++        GskPorterDuff op = gsk_composite_node_get_operator (node);
++        add_text_row (store, "Operator", "%s", enum_to_nick (GSK_TYPE_PORTER_DUFF, op));
++      }
++      break;
++
+     case GSK_NOT_A_RENDER_NODE:
+     default:
+       break;
+diff --git a/tools/gtk-rendernode-tool-extract.c b/tools/gtk-rendernode-tool-extract.c
+index 52ec90b..63f9a41 100644
+--- a/tools/gtk-rendernode-tool-extract.c
++++ b/tools/gtk-rendernode-tool-extract.c
+@@ -259,6 +259,11 @@ G_GNUC_END_IGNORE_DEPRECATIONS
+       extract_from_node (gsk_subsurface_node_get_child (node), basename);
+       break;
+ 
++    case GSK_COMPOSITE_NODE:
++      extract_from_node (gsk_composite_node_get_child (node), basename);
++      extract_from_node (gsk_composite_node_get_mask (node), basename);
++      break;
++
+     case GSK_NOT_A_RENDER_NODE:
+     default:
+       g_assert_not_reached ();
+diff --git a/tools/gtk-rendernode-tool-info.c b/tools/gtk-rendernode-tool-info.c
+index 24aca56..3456ee4 100644
+--- a/tools/gtk-rendernode-tool-info.c
++++ b/tools/gtk-rendernode-tool-info.c
+@@ -29,7 +29,7 @@
+ #include <gtk/gtk.h>
+ #include "gtk-rendernode-tool.h"
+ 
+-#define N_NODE_TYPES (GSK_SUBSURFACE_NODE + 1)
++#define N_NODE_TYPES (GSK_COMPOSITE_NODE + 1)
+ static void
+ count_nodes (GskRenderNode *node,
+              unsigned int  *counts,
+@@ -146,6 +146,12 @@ G_GNUC_END_IGNORE_DEPRECATIONS
+       count_nodes (gsk_subsurface_node_get_child (node), counts, &d);
+       break;
+ 
++    case GSK_COMPOSITE_NODE:
++      count_nodes (gsk_composite_node_get_child (node), counts, &d);
++      count_nodes (gsk_composite_node_get_mask (node), counts, &dd);
++      d = MAX (d, dd);
++      break;
++
+     case GSK_NOT_A_RENDER_NODE:
+     default:
+       g_assert_not_reached ();

@@ -1,0 +1,886 @@
+From 0ef1199752d69e73ecdcdcc554514b899e9d2b87 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 20:52:45 +0530
+Subject: [PATCH 44/44] D-pad focus like Android (android.atl.DpadFocus): the focused view gets keys first, unconsumed arrows move focus by FocusFinder rules, list rows of item-click lists, OK clicks (performItemClick for rows), lists scroll, full-screen layers do not block what is under them, frame around the focused view; ATL_DPAD_FOCUS=0 / ATL_DPAD_OUTLINE=0
+
+---
+ src/api-impl-jni/app/android_app_Activity.c |  37 ++
+ src/api-impl-jni/views/android_view_View.c  |  86 ++++
+ src/api-impl/android/app/Activity.java      |   2 +
+ src/api-impl/android/atl/DpadFocus.java     | 458 ++++++++++++++++++++
+ src/api-impl/android/view/View.java         | 100 ++++-
+ src/api-impl/android/view/Window.java       |   2 +-
+ src/api-impl/meson.build                    |   1 +
+ 7 files changed, 677 insertions(+), 9 deletions(-)
+ create mode 100644 src/api-impl/android/atl/DpadFocus.java
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 8fef1027..5030bc40 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -367,6 +367,36 @@ int atl_map_key_code(guint keyval, guint keycode);
+ jobject atl_inline_dialog_top(void);
+ int atl_map_meta_state(GdkModifierType state);
+ 
++
++static GtkWidget *atl_key_window; /* the window whose key controller is running */
++
++/* arrows / OK that no view and no Activity consumed -> android.atl.DpadFocus (Android: ViewRootImpl focus navigation) */
++static gboolean atl_dpad_unhandled(JNIEnv *env, jobject target, jobject key_event)
++{
++	static jclass cls;
++	static jmethodID m;
++	if (!m) {
++		jclass c = (*env)->FindClass(env, "android/atl/DpadFocus");
++		if (!c) {
++			(*env)->ExceptionClear(env);
++			return FALSE;
++		}
++		cls = _REF(c);
++		m = (*env)->GetStaticMethodID(env, cls, "unhandled", "(Ljava/lang/Object;Landroid/view/KeyEvent;)Z");
++		if (!m) {
++			(*env)->ExceptionClear(env);
++			return FALSE;
++		}
++	}
++	gboolean r = (*env)->CallStaticBooleanMethod(env, cls, m, target, key_event);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionDescribe(env);
++		(*env)->ExceptionClear(env);
++		r = FALSE;
++	}
++	return r;
++}
++
+ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state, int action)
+ {
+ 	if (!activity_current)
+@@ -391,17 +421,24 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 		(*env)->ExceptionClear(env);
+ 		ret = FALSE; /* not consumed: the key bubbles on (window -> Activity: BACK -> onBackPressed) */
+ 	}
++	/* a GTK widget with focus (a view that requested focus and has its own key handling): GTK's own arrow navigation
++	 * runs after this controller and must keep working (SmartTube's grid), so DpadFocus only acts without one */
++	GtkWidget *gf = atl_key_window ? gtk_root_get_focus(GTK_ROOT(atl_key_window)) : NULL;
++	if (!ret && !(gf && gf != atl_key_window && gtk_widget_get_focusable(gf)))
++		ret = atl_dpad_unhandled(env, target, key_event);
+ 	(*env)->DeleteLocalRef(env, key_event);
+ 	return ret;
+ }
+ 
+ static gboolean on_window_key_pressed(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
+ {
++	atl_key_window = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
+ 	return activity_key(keyval, keycode, state, 0 /* ACTION_DOWN */);
+ }
+ 
+ static gboolean on_window_key_released(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
+ {
++	atl_key_window = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
+ 	return activity_key(keyval, keycode, state, 1 /* ACTION_UP */);
+ }
+ 
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 72c9867e..a42a6308 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1353,3 +1353,89 @@ __attribute__((constructor)) static void atltree_init(void)
+ {
+ 	g_timeout_add_seconds(1, atltree_dump, NULL);
+ }
++
++
++/* frame around the D-pad focused view (android.atl.DpadFocus). One frame widget in the window's GtkOverlay,
++ * moved over the focused view's widget on every frame (a tick callback follows scrolling), so it works for any view
++ * however it is nested (ListView rows included); never a pointer target. */
++static GtkWidget *dpad_frame, *dpad_target;
++
++static void dpad_target_gone(gpointer data, GObject *where_the_object_was)
++{
++	dpad_target = NULL;
++	if (dpad_frame)
++		gtk_widget_set_opacity(dpad_frame, 0);
++}
++
++static gboolean dpad_tick(GtkWidget *frame, GdkFrameClock *clock, gpointer data)
++{
++	GtkWidget *ov = gtk_widget_get_parent(frame);
++	graphene_rect_t b;
++	if (!dpad_target || !ov || !gtk_widget_get_mapped(dpad_target) || !gtk_widget_compute_bounds(dpad_target, ov, &b)
++	    || b.size.width < 2 || b.size.height < 2) {
++		if (gtk_widget_get_opacity(frame) != 0)
++			gtk_widget_set_opacity(frame, 0);
++		return G_SOURCE_CONTINUE;
++	}
++	int x = b.origin.x, y = b.origin.y, w = b.size.width, h = b.size.height, cw, ch;
++	if (gtk_widget_get_margin_start(frame) != x)
++		gtk_widget_set_margin_start(frame, x);
++	if (gtk_widget_get_margin_top(frame) != y)
++		gtk_widget_set_margin_top(frame, y);
++	gtk_widget_get_size_request(frame, &cw, &ch);
++	if (cw != w || ch != h)
++		gtk_widget_set_size_request(frame, w, h);
++	if (gtk_widget_get_opacity(frame) != 1)
++		gtk_widget_set_opacity(frame, 1);
++	return G_SOURCE_CONTINUE;
++}
++
++JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env, jobject this, jlong widget_ptr, jboolean on)
++{
++	static gboolean css_done;
++	if (!css_done) {
++		css_done = TRUE;
++		GtkCssProvider *provider = gtk_css_provider_new();
++		gtk_css_provider_load_from_string(provider, ".atl-dpad-frame { border: 5px solid rgba(255, 255, 255, 0.92); border-radius: 6px; background: none; box-shadow: 0 0 6px 2px rgba(0, 0, 0, 0.6); }");
++		gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 10);
++	}
++	if (!widget_ptr)
++		return;
++	GtkWidget *w = GTK_WIDGET(_PTR(widget_ptr));
++	GtkWidget *parent = gtk_widget_get_parent(w);
++	if (parent && WRAPPER_IS_WIDGET(parent) && WRAPPER_WIDGET(parent)->child == w)
++		w = parent;
++	if (!on) {
++		if (dpad_target == w || dpad_target == GTK_WIDGET(_PTR(widget_ptr))) {
++			g_object_weak_unref(G_OBJECT(dpad_target), dpad_target_gone, NULL);
++			dpad_target = NULL;
++			if (dpad_frame)
++				gtk_widget_set_opacity(dpad_frame, 0);
++		}
++		return;
++	}
++	GtkWidget *ov = gtk_widget_get_ancestor(w, GTK_TYPE_OVERLAY);
++	if (!ov)
++		return;
++	if (!dpad_frame) {
++		dpad_frame = g_object_ref_sink(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0));
++		gtk_widget_add_css_class(dpad_frame, "atl-dpad-frame");
++		gtk_widget_set_can_target(dpad_frame, FALSE);
++		gtk_widget_set_can_focus(dpad_frame, FALSE);
++		gtk_widget_set_focusable(dpad_frame, FALSE);
++		gtk_widget_set_halign(dpad_frame, GTK_ALIGN_START);
++		gtk_widget_set_valign(dpad_frame, GTK_ALIGN_START);
++		gtk_widget_set_opacity(dpad_frame, 0);
++		gtk_widget_add_tick_callback(dpad_frame, dpad_tick, NULL, NULL);
++	}
++	GtkWidget *fp = gtk_widget_get_parent(dpad_frame);
++	if (fp != ov) {
++		if (fp && GTK_IS_OVERLAY(fp))
++			gtk_overlay_remove_overlay(GTK_OVERLAY(fp), dpad_frame);
++		gtk_overlay_add_overlay(GTK_OVERLAY(ov), dpad_frame);
++	}
++	if (dpad_target)
++		g_object_weak_unref(G_OBJECT(dpad_target), dpad_target_gone, NULL);
++	dpad_target = w;
++	g_object_weak_ref(G_OBJECT(w), dpad_target_gone, NULL);
++}
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 1fbe0a23..477f88fd 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -663,6 +663,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	 * through GTK (WrapperWidget controllers), so this only sees keys no view consumed. */
+ 	public boolean dispatchKeyEvent(KeyEvent event) {
+ 		onUserInteraction();
++		if (android.atl.DpadFocus.dispatchToFocused(event)) /* the D-pad focused view first, as Window.superDispatchKeyEvent */
++			return true;
+ 		return event.dispatch(this, null, this);
+ 	}
+ 
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+new file mode 100644
+index 00000000..fa61d6fa
+--- /dev/null
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -0,0 +1,458 @@
++package android.atl;
++
++import android.app.Activity;
++import android.app.Dialog;
++import android.graphics.Rect;
++import android.os.Handler;
++import android.os.Looper;
++import android.util.Log;
++import android.view.KeyEvent;
++import android.view.View;
++import android.view.ViewGroup;
++import android.view.ViewParent;
++import android.widget.AbsListView;
++import android.widget.AdapterView;
++import android.widget.CompoundButton;
++import android.widget.EditText;
++import java.util.ArrayList;
++
++/* D-pad focus for TV remotes in key mode (see runtime/tvpatches/dpad-focus.py). */
++public final class DpadFocus {
++	private static final String TAG = "DpadFocus";
++	static final boolean ENABLED = !"0".equals(System.getenv("ATL_DPAD_FOCUS"));
++	static final boolean DEBUG = "1".equals(System.getenv("ATL_DPAD_DEBUG"));
++	/* a frame around the focused view, for views without their own focus look (ATL_DPAD_OUTLINE=0: off) */
++	public static final boolean OUTLINE = ENABLED && !"0".equals(System.getenv("ATL_DPAD_OUTLINE"));
++	public static View current;
++	private static View requested;
++	private static KeyEvent lastDispatched;
++	private static final Handler handler = new Handler(Looper.getMainLooper());
++
++	private DpadFocus() {}
++
++	/* View.requestFocus(): the app's choice for the first focus */
++	public static void requested(View v) {
++		if (!ENABLED)
++			return;
++		requested = v;
++		if (current != null && current != v && valid(current) && candidate(v) && onScreen(v))
++			set(v, View.FOCUS_DOWN); /* an explicit request moves the focus, as on Android */
++	}
++
++	public static boolean hasFocus(View v) {
++		for (View c = current; c != null; c = (c.getParent() instanceof View) ? (View)c.getParent() : null)
++			if (c == v)
++				return true;
++		return false;
++	}
++
++	/* Activity.dispatchKeyEvent / Window.superDispatchKeyEvent: the focused view gets the key first */
++	public static boolean dispatchToFocused(KeyEvent e) {
++		if (!ENABLED || e == lastDispatched)
++			return false;
++		lastDispatched = e;
++		View v = current;
++		if (v == null || !valid(v) || v.atlGtkFocused())
++			return false; /* a GTK-focused view had the key already through its own controller */
++		try {
++			boolean h = v.dispatchKeyEvent(e); /* OnKeyListener, onKeyDown/onKeyUp (OK clicks) */
++			if (DEBUG)
++				Log.i(TAG, "key " + e.getKeyCode() + "/" + e.getAction() + " -> " + v.getClass().getName() + ": " + h);
++			if (h)
++				return true;
++			/* then parents with their own key handling (players, leanback rows), deepest first: ATL's ViewGroup does not
++			 * pass keys down to a focused child, so the Android order (outermost first) would never reach the child */
++			for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent())
++				if (!(p instanceof AbsListView) && ((View)p).atlCustomKeys() && ((View)p).dispatchKeyEvent(e))
++					return true;
++			return false;
++		} catch (RuntimeException ex) {
++			Log.w(TAG, "focused view threw on a key: " + ex);
++			return false;
++		}
++	}
++
++	private static int dir(int code) {
++		switch (code) {
++			case KeyEvent.KEYCODE_DPAD_UP: return View.FOCUS_UP;
++			case KeyEvent.KEYCODE_DPAD_DOWN: return View.FOCUS_DOWN;
++			case KeyEvent.KEYCODE_DPAD_LEFT: return View.FOCUS_LEFT;
++			case KeyEvent.KEYCODE_DPAD_RIGHT: return View.FOCUS_RIGHT;
++		}
++		return 0;
++	}
++
++	public static boolean isConfirm(int code) {
++		return code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER;
++	}
++
++	/* native: keys no view and no Activity/dialog consumed */
++	public static boolean unhandled(Object target, KeyEvent e) {
++		if (!ENABLED)
++			return false;
++		try {
++			return unhandled0(target, e);
++		} catch (RuntimeException ex) {
++			Log.w(TAG, "unhandled key " + e.getKeyCode() + ": " + ex);
++			return false;
++		}
++	}
++
++	private static View root(Object target) {
++		if (target instanceof Dialog && ((Dialog)target).getWindow() != null)
++			return ((Dialog)target).getWindow().getDecorView();
++		if (target instanceof Activity && ((Activity)target).getWindow() != null)
++			return ((Activity)target).getWindow().getDecorView();
++		return null;
++	}
++
++	private static boolean unhandled0(Object target, KeyEvent e) {
++		int code = e.getKeyCode(), d = dir(code);
++		boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
++		if (d == 0 && !isConfirm(code))
++			return false;
++		View root = root(target);
++		if (root == null)
++			return false;
++		if (current != null && (!valid(current) || !within(current, root)))
++			set(null, 0);
++		if (isConfirm(code)) {
++			if (current == null) {
++				if (down)
++					focusFirst(root);
++				return current != null;
++			}
++			if (down) {
++				current.setPressed(true);
++			} else {
++				current.setPressed(false);
++				click(current);
++			}
++			return true;
++		}
++		if (!down)
++			return current != null;
++		if (current == null)
++			return focusFirst(root);
++		View next = search(root, current, d);
++		if (next != null) {
++			set(next, d);
++			reveal(next);
++			return true;
++		}
++		ArrayList<View> inner = inside(root, current);
++		if (!inner.isEmpty()) { /* the focused view covers others (a full-screen Compose layer over a list): go in */
++			set(firstOf(inner), d);
++			reveal(current);
++			return true;
++		}
++		final View from = current;
++		final int fd = d;
++		final View fr = root;
++		final Rect old = rect(from);
++		if (scroll(from, d)) {
++			handler.postDelayed(new Runnable() {
++				public void run() {
++					View src = valid(from) ? from : null;
++					View n = src != null ? search(fr, src, fd) : searchFrom(fr, old, fd, null);
++					if (n != null) {
++						set(n, fd);
++						reveal(n);
++					}
++				}
++			}, 120);
++			return true;
++		}
++		/* nothing in that direction: a candidate that covers the focused view and has its own key handling
++		 * (Compose, leanback) gets focus and the key (CloudStream: a list under a Compose layer with the buttons) */
++		View prev = current;
++		ArrayList<View> all = new ArrayList<>();
++		collect(root, all);
++		Rect cr = rect(prev);
++		for (View c : all) {
++			if (c == prev || !c.atlCustomKeys() || !rect(c).contains(cr))
++				continue;
++			set(c, d);
++			boolean h;
++			try {
++				h = c.dispatchKeyEvent(e);
++			} catch (RuntimeException ex) {
++				h = false;
++			}
++			if (h)
++				return true;
++			set(prev, d);
++		}
++		return false;
++	}
++
++	private static ArrayList<View> inside(View root, View v) {
++		ArrayList<View> all = new ArrayList<>(), out = new ArrayList<>();
++		collect(root, all);
++		Rect r = rect(v);
++		for (View c : all)
++			if (c != v && r.contains(rect(c)) && !rect(c).equals(r))
++				out.add(c);
++		return out;
++	}
++
++	/* top-left, preferring views that do not cover other candidates */
++	private static View firstOf(ArrayList<View> all) {
++		ArrayList<View> leaves = new ArrayList<>();
++		for (View c : all) {
++			Rect r = rect(c);
++			boolean covers = false;
++			for (View o : all)
++				if (o != c && r.contains(rect(o)) && !rect(o).equals(r)) {
++					covers = true;
++					break;
++				}
++			if (!covers)
++				leaves.add(c);
++		}
++		if (leaves.isEmpty())
++			leaves = all;
++		View v = null;
++		Rect best = null;
++		for (View c : leaves) {
++			Rect r = rect(c);
++			if (best == null || r.top < best.top - 8 || (Math.abs(r.top - best.top) <= 8 && r.left < best.left)) {
++				best = r;
++				v = c;
++			}
++		}
++		return v;
++	}
++
++	private static boolean focusFirst(View root) {
++		View v = requested != null && valid(requested) && within(requested, root) && candidate(requested) && onScreen(requested) ? requested : null;
++		if (v == null || !inside(root, v).isEmpty()) {
++			ArrayList<View> all = new ArrayList<>();
++			collect(root, all);
++			if (!all.isEmpty())
++				v = firstOf(all);
++		}
++		if (v == null)
++			return false;
++		set(v, View.FOCUS_DOWN);
++		reveal(v);
++		return true;
++	}
++
++	static void set(View v, int d) {
++		View old = current;
++		if (old == v)
++			return;
++		current = v;
++		if (DEBUG)
++			Log.i(TAG, "focus " + old + " -> " + v);
++		if (old != null)
++			old.atlSetDpadFocused(false, d);
++		if (v != null)
++			v.atlSetDpadFocused(true, d);
++	}
++
++	/* ---- candidates ---- */
++	private static boolean valid(View v) {
++		if (!v.isAttachedToWindow())
++			return false;
++		for (View c = v; c != null; c = (c.getParent() instanceof View) ? (View)c.getParent() : null)
++			if (c.getVisibility() != View.VISIBLE || c.getAlpha() < 0.01f)
++				return false;
++		return v.getWidth() > 0 && v.getHeight() > 0;
++	}
++
++	private static boolean within(View v, View root) {
++		for (View c = v; c != null; c = (c.getParent() instanceof View) ? (View)c.getParent() : null)
++			if (c == root)
++				return true;
++		return false;
++	}
++
++	static boolean candidate(View v) {
++		if (!v.isEnabled() || !v.isFocusable())
++			return false;
++		return v.atlTakesFocus() || v instanceof EditText || v instanceof CompoundButton || listOf(v) != null;
++	}
++
++	/* a row of a list with an item-click handler (ListView rows have no click listener of their own) */
++	static AdapterView listOf(View v) {
++		ViewParent p = v.getParent();
++		if (p instanceof AdapterView) {
++			AdapterView a = (AdapterView)p;
++			if (a.isEnabled() && a.getOnItemClickListener() != null)
++				return a;
++		}
++		return null;
++	}
++
++	private static void click(View v) {
++		AdapterView a = v.atlTakesFocus() ? null : listOf(v);
++		if (a != null) {
++			int pos = a.getPositionForView(v);
++			if (DEBUG)
++				Log.i(TAG, "item click " + pos + " in " + a);
++			if (pos >= 0)
++				a.performItemClick(v, pos, a.getItemIdAtPosition(pos));
++			return;
++		}
++		if (DEBUG)
++			Log.i(TAG, "click " + v);
++		v.performClick();
++	}
++
++	private static boolean onScreen(View v) {
++		Rect r = rect(v);
++		View root = v.getRootView();
++		Rect w = rect(root);
++		return r.width() > 0 && r.height() > 0 && Rect.intersects(r, w);
++	}
++
++	private static void collect(View v, ArrayList<View> out) {
++		if (v.getVisibility() != View.VISIBLE || v.getAlpha() < 0.01f || !v.isAttachedToWindow())
++			return;
++		if (candidate(v) && v.getWidth() > 0 && v.getHeight() > 0 && onScreen(v))
++			out.add(v);
++		if (v instanceof ViewGroup) {
++			ViewGroup g = (ViewGroup)v;
++			for (int i = 0; i < g.getChildCount(); i++) {
++				View c = g.getChildAt(i);
++				if (c != null)
++					collect(c, out);
++			}
++		}
++	}
++
++	static Rect rect(View v) {
++		Rect r = new Rect();
++		if (!v.getGlobalVisibleRect(r))
++			r.set(0, 0, 0, 0);
++		return r;
++	}
++
++	/* ---- FocusFinder ---- */
++	private static View search(View root, View src, int d) {
++		return searchFrom(root, rect(src), d, src);
++	}
++
++	private static View searchFrom(View root, Rect s, int d, View src) {
++		ArrayList<View> all = new ArrayList<>();
++		collect(root, all);
++		View best = null;
++		long bestScore = Long.MAX_VALUE;
++		for (View c : all) {
++			if (c == src)
++				continue;
++			Rect r = rect(c);
++			if (r.contains(s) || s.contains(r))
++				continue; /* a clickable container and its child: never jump between them */
++			if (!isCandidate(s, r, d))
++				continue;
++			long major = Math.max(0, majorAxisDistance(s, r, d));
++			long minor = minorAxisDistance(s, r, d);
++			long score = 13 * major * major + minor * minor;
++			if (!beamsOverlap(s, r, d))
++				score += 1L << 40; /* in the beam first, as Android prefers */
++			if (score < bestScore) {
++				bestScore = score;
++				best = c;
++			}
++		}
++		return best;
++	}
++
++	private static boolean isCandidate(Rect s, Rect d, int dir) {
++		switch (dir) {
++			case View.FOCUS_LEFT: return (s.right > d.right || s.left >= d.right) && s.left > d.left;
++			case View.FOCUS_RIGHT: return (s.left < d.left || s.right <= d.left) && s.right < d.right;
++			case View.FOCUS_UP: return (s.bottom > d.bottom || s.top >= d.bottom) && s.top > d.top;
++			case View.FOCUS_DOWN: return (s.top < d.top || s.bottom <= d.top) && s.bottom < d.bottom;
++		}
++		return false;
++	}
++
++	private static boolean beamsOverlap(Rect s, Rect d, int dir) {
++		if (dir == View.FOCUS_LEFT || dir == View.FOCUS_RIGHT)
++			return d.bottom > s.top && d.top < s.bottom;
++		return d.right > s.left && d.left < s.right;
++	}
++
++	private static int majorAxisDistance(Rect s, Rect d, int dir) {
++		switch (dir) {
++			case View.FOCUS_LEFT: return s.left - d.right;
++			case View.FOCUS_RIGHT: return d.left - s.right;
++			case View.FOCUS_UP: return s.top - d.bottom;
++			default: return d.top - s.bottom;
++		}
++	}
++
++	private static int minorAxisDistance(Rect s, Rect d, int dir) {
++		if (dir == View.FOCUS_LEFT || dir == View.FOCUS_RIGHT)
++			return Math.abs(s.centerY() - d.centerY());
++		return Math.abs(s.centerX() - d.centerX());
++	}
++
++	/* ---- scrolling ---- */
++	private static boolean canV(View v, int sign) {
++		return v instanceof AbsListView ? ((AbsListView)v).canScrollList(sign) : v.canScrollVertically(sign);
++	}
++
++	private static void scrollV(View v, int dy) {
++		if (v instanceof AbsListView)
++			((AbsListView)v).scrollListBy(dy);
++		else
++			v.scrollBy(0, dy);
++	}
++
++	private static View scrollParent(View v, int d) {
++		boolean vert = d == View.FOCUS_UP || d == View.FOCUS_DOWN;
++		int sign = (d == View.FOCUS_DOWN || d == View.FOCUS_RIGHT) ? 1 : -1;
++		for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) {
++			View pv = (View)p;
++			if (vert ? canV(pv, sign) : pv.canScrollHorizontally(sign))
++				return pv;
++		}
++		return null;
++	}
++
++	private static boolean scroll(View v, int d) {
++		View p = scrollParent(v, d);
++		if (p == null)
++			return false;
++		int sign = (d == View.FOCUS_DOWN || d == View.FOCUS_RIGHT) ? 1 : -1;
++		if (d == View.FOCUS_UP || d == View.FOCUS_DOWN)
++			scrollV(p, sign * Math.max(1, p.getHeight() / 2));
++		else
++			p.scrollBy(sign * Math.max(1, p.getWidth() / 2), 0);
++		return true;
++	}
++
++	/* scroll the focused view into its scrollable parents */
++	private static void reveal(View v) {
++		for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) {
++			View pv = (View)p;
++			boolean cv = canV(pv, 1) || canV(pv, -1);
++			boolean ch = pv.canScrollHorizontally(1) || pv.canScrollHorizontally(-1);
++			if (!cv && !ch)
++				continue;
++			Rect r = rect(v), pr = rect(pv);
++			int m = 24, dy = 0, dx = 0;
++			if (cv) {
++				if (r.top < pr.top)
++					dy = r.top - pr.top - m;
++				else if (r.bottom > pr.bottom)
++					dy = r.bottom - pr.bottom + m;
++			}
++			if (ch) {
++				if (r.left < pr.left)
++					dx = r.left - pr.left - m;
++				else if (r.right > pr.right)
++					dx = r.right - pr.right + m;
++			}
++			if (dy != 0)
++				scrollV(pv, dy);
++			if (dx != 0)
++				pv.scrollBy(dx, 0);
++		}
++	}
++}
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index ce008ef9..6196fe9b 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -729,7 +729,7 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public interface OnFocusChangeListener {
+-		// TODO
++		void onFocusChange(View v, boolean hasFocus);
+ 	}
+ 
+ 	public interface OnCreateContextMenuListener {
+@@ -974,6 +974,10 @@ public class View implements Drawable.Callback {
+ 
+ 	private boolean atl_enabled = true;
+ 	private boolean atl_focusable = true;
++	private boolean atl_takes_focus = false; /* a D-pad focus candidate (android.atl.DpadFocus) */
++	private boolean atl_dpad_focused = false;
++	private OnFocusChangeListener on_focus_change_listener = null;
++	private OnKeyListener on_key_listener = null;
+ 
+ 	private Handler handler;
+ 
+@@ -1053,7 +1057,10 @@ public class View implements Drawable.Callback {
+ 		}
+ 		if (a.hasValue(com.android.internal.R.styleable.View_focusable)) {
+ 			atl_focusable = a.getBoolean(com.android.internal.R.styleable.View_focusable, true);
++			atl_takes_focus |= atl_focusable;
+ 		}
++		if (a.hasValue(com.android.internal.R.styleable.View_clickable) && a.getBoolean(com.android.internal.R.styleable.View_clickable, false))
++			atl_takes_focus = true;
+ 		if (a.hasValue(com.android.internal.R.styleable.View_alpha)) // XML android:alpha (CloudStream brightness overlay)
+ 			alpha = Math.max(0f, Math.min(1f, a.getFloat(com.android.internal.R.styleable.View_alpha, 1f)));
+ 		if (a.hasValue(com.android.internal.R.styleable.View_visibility))
+@@ -1287,12 +1294,22 @@ public class View implements Drawable.Callback {
+ 		this.id = id;
+ 	}
+ 
+-	public void setOnKeyListener(OnKeyListener l) {}
++	public void setOnKeyListener(OnKeyListener l) {
++		on_key_listener = l;
++	}
+ 
+ 	public void setFocusable(boolean focusable) {
+ 		atl_focusable = focusable;
++		if (focusable)
++			atl_takes_focus = true;
++	}
++	public void setFocusable(int focusable) {
++		if (focusable == 1 /* FOCUSABLE */) {
++			atl_focusable = true;
++			atl_takes_focus = true;
++		} else if (focusable == 0)
++			atl_focusable = false;
+ 	}
+-	public void setFocusable(int focusable) {}
+ 	public void setFocusableInTouchMode(boolean focusableInTouchMode) {}
+ 	public final boolean requestFocus() {
+ 		return requestFocus(View.FOCUS_DOWN);
+@@ -1302,6 +1319,7 @@ public class View implements Drawable.Callback {
+ 	}
+ 	public boolean requestFocus(int direction, Rect previouslyFocusedRect) {
+ 		if (atl_enabled && atl_focusable && visibility == VISIBLE) {
++			android.atl.DpadFocus.requested(this);
+ 			nativeRequestFocus(widget, direction);
+ 			return true;
+ 		}
+@@ -1546,7 +1564,10 @@ public class View implements Drawable.Callback {
+ 		return background;
+ 	}
+ 
+-	public void setClickable(boolean clickable) {}
++	public void setClickable(boolean clickable) {
++		if (clickable)
++			atl_takes_focus = true;
++	}
+ 
+ 	public void setEnabled(boolean enabled) {
+ 		atl_enabled = enabled;
+@@ -1866,11 +1887,14 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public final int[] getDrawableState() {
+-		int[] state = new int[2];
++		int[] state = new int[3];
+ 		state[0] = R.attr.state_enabled;
+ 		if (pressed) {
+ 			state[1] = R.attr.state_pressed;
+ 		}
++		if (atl_dpad_focused) {
++			state[2] = R.attr.state_focused;
++		}
+ 		return state;
+ 	}
+ 
+@@ -1879,12 +1903,15 @@ public class View implements Drawable.Callback {
+ 	public void bringToFront() {}
+ 
+ 	public boolean isEnabled() { return atl_enabled; }
+-	public boolean hasFocus() { return false; }
++	public boolean hasFocus() { return android.atl.DpadFocus.hasFocus(this); }
+ 	public boolean isLayoutRequested() { return layoutRequested; }
+ 	public int getBaseline() { return -1; }
+ 	public boolean hasFocusable() { return false; }
+ 	private static native boolean nativeIsFocused(long widget);
+ 	public boolean isFocused() {
++		return atl_dpad_focused || nativeIsFocused(widget);
++	}
++	public boolean atlGtkFocused() {
+ 		return nativeIsFocused(widget);
+ 	}
+ 
+@@ -2000,7 +2027,9 @@ public class View implements Drawable.Callback {
+ 
+ 	public void jumpDrawablesToCurrentState() {}
+ 
+-	public void setOnFocusChangeListener(View.OnFocusChangeListener l) {}
++	public void setOnFocusChangeListener(View.OnFocusChangeListener l) {
++		on_focus_change_listener = l;
++	}
+ 
+ 	public boolean hasWindowFocus() { return true; }
+ 
+@@ -2426,16 +2455,71 @@ public class View implements Drawable.Callback {
+ 	public boolean requestRectangleOnScreen(Rect rectangle) { return false; }
+ 
+ 	public boolean onKeyDown(int keyCode, KeyEvent event) {
++		if (android.atl.DpadFocus.isConfirm(keyCode) && atl_enabled && on_click_listener != null) {
++			setPressed(true);
++			return true;
++		}
++		return false;
++	}
++
++	public boolean onKeyUp(int keyCode, KeyEvent event) {
++		if (android.atl.DpadFocus.isConfirm(keyCode) && atl_enabled && on_click_listener != null) {
++			setPressed(false);
++			performClick();
++			return true;
++		}
+ 		return false;
+ 	}
+ 
+ 	public boolean dispatchKeyEvent(KeyEvent event) {
++		if (on_key_listener != null && atl_enabled && on_key_listener.onKey(this, event.getKeyCode(), event))
++			return true;
+ 		if (event.getAction() == KeyEvent.ACTION_DOWN)
+ 			return onKeyDown(event.getKeyCode(), event);
++		else if (event.getAction() == KeyEvent.ACTION_UP)
++			return onKeyUp(event.getKeyCode(), event);
+ 		else
+ 			return false;
+ 	}
+ 
++	/* android.atl.DpadFocus */
++	public boolean atlTakesFocus() {
++		return atl_takes_focus || on_click_listener != null;
++	}
++	private static java.util.HashMap<Class, Boolean> atl_custom_keys = new java.util.HashMap<>();
++	public boolean atlCustomKeys() { /* an app or library class (Compose, leanback, players) overrides dispatchKeyEvent or onKeyDown */
++		Class c = getClass();
++		Boolean b = atl_custom_keys.get(c);
++		if (b == null) {
++			b = false;
++			for (Class k = c; k != null && !k.getName().startsWith("android."); k = k.getSuperclass()) { /* app and library classes only: ATL's own widgets do not count */
++				try { k.getDeclaredMethod("dispatchKeyEvent", KeyEvent.class); b = true; break; } catch (NoSuchMethodException e) {}
++				try { k.getDeclaredMethod("onKeyDown", int.class, KeyEvent.class); b = true; break; } catch (NoSuchMethodException e) {}
++			}
++			atl_custom_keys.put(c, b);
++		}
++		return b;
++	}
++	protected void onFocusChanged(boolean gainFocus, int direction, android.graphics.Rect previouslyFocusedRect) {}
++	private native void nativeSetDpadOutline(long widget, boolean on);
++	public void atlSetDpadFocused(boolean focused, int direction) {
++		if (atl_dpad_focused == focused)
++			return;
++		atl_dpad_focused = focused;
++		if (background != null && background.isStateful())
++			background.setState(getDrawableState());
++		if (!focused || (android.atl.DpadFocus.OUTLINE && !atlCustomKeys()))
++			nativeSetDpadOutline(widget, focused);
++		invalidate();
++		try {
++			onFocusChanged(focused, direction, null);
++			if (on_focus_change_listener != null)
++				on_focus_change_listener.onFocusChange(this, focused);
++		} catch (RuntimeException e) {
++			android.util.Log.w("DpadFocus", "focus change of " + this + " threw " + e);
++		}
++	}
++
+ 	public WindowInsets getRootWindowInsets() { return new WindowInsets(); }
+ 
+ 	public PointerIcon getPointerIcon() { return null; }
+@@ -2653,7 +2737,7 @@ public class View implements Drawable.Callback {
+ 
+ 	public float getCameraDistance() { return 0; }
+ 
+-	public OnFocusChangeListener getOnFocusChangeListener() { return null; }
++	public OnFocusChangeListener getOnFocusChangeListener() { return on_focus_change_listener; }
+ 
+ 	public int getTextDirection() { return 0; /* TEXT_DIRECTION_INHERIT */ }
+ 
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 3e4ef7d0..aaa06496 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -150,7 +150,7 @@ public class Window {
+ 
+ 	/* androidx KeyEventDispatcher (SDK_INT < 28): the view hierarchy already had the key through GTK */
+ 	public boolean superDispatchKeyEvent(KeyEvent event) {
+-		return false;
++		return android.atl.DpadFocus.dispatchToFocused(event); /* the D-pad focused view */
+ 	}
+ 
+ 	public boolean hasFeature(int featureId) {
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 735f8c95..d43ac1de 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -99,6 +99,7 @@ srcs = [
+ 	'android/atl/ATLToggles.java',
+ 	'android/atl/ATLTv.java',
+ 	'android/atl/EarlyPackageParser.java',
++	'android/atl/DpadFocus.java',
+ 	'android/atl/GskCanvas.java',
+ 	'android/atl/GVariantBuilderParcel.java',
+ 	'android/atl/GVariantIterParcel.java',
+-- 
+2.43.0
+

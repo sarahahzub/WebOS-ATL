@@ -1,0 +1,138 @@
+From 4eae481588f34c9e2b0127668722f187630bf9db Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 09:42:47 +0000
+Subject: [PATCH 27/57] EditText.onCreateInputConnection returns a connection that edits the field
+
+Error: java.lang.NullPointerException at tv.airtel.xstream.util.EditTextExtensionKt.addCustomKeyboard (login screen,
+LoginNumberFragment.onViewCreated), then ART abort "JNI GetObjectClass called with pending exception".
+Cause: EditText inherited View.onCreateInputConnection(), which returns null; the app checks the connection
+non-null (Intrinsics.checkNotNull) to drive the field from its own on-screen keyboard.
+Fix: EditText returns an InputConnection (BaseInputConnection subclass) whose commitText/setComposingText append,
+deleteSurroundingText/KEYCODE_DEL delete before the cursor (at the end of the text), getTextBefore/AfterCursor read
+the GTK entry, sendKeyEvent types the key's character, performEditorAction calls the OnEditorActionListener;
+onCheckIsTextEditor() is true.
+Apps: p037 Xstream Play (tv.airtel.xstream.tvapp).
+Files: src/api-impl/android/widget/EditText.java. Untested.
+---
+ src/api-impl/android/widget/EditText.java | 93 +++++++++++++++++++++++
+ 1 file changed, 93 insertions(+)
+
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index af5fea1..88e8024 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -6,6 +6,10 @@ import android.text.Editable;
+ import android.text.SpannableStringBuilder;
+ import android.text.TextWatcher;
+ import android.util.AttributeSet;
++import android.view.KeyEvent;
++import android.view.inputmethod.BaseInputConnection;
++import android.view.inputmethod.EditorInfo;
++import android.view.inputmethod.InputConnection;
+ 
+ public class EditText extends TextView {
+ 	public EditText(Context context) {
+@@ -55,11 +59,100 @@ public class EditText extends TextView {
+ 		native_addTextChangedListener(widget, watcher);
+ 	}
+ 
++	private OnEditorActionListener editorActionListener;
++
+ 	@Override
+ 	public void setOnEditorActionListener(OnEditorActionListener l) {
++		editorActionListener = l;
+ 		native_setOnEditorActionListener(widget, l);
+ 	}
+ 
++	@Override
++	public boolean onCheckIsTextEditor() {
++		return true;
++	}
++
++	/* an InputConnection that edits this field (View's default returned null; apps with their own on-screen keyboard
++	 * take the connection and send commitText/deleteSurroundingText/sendKeyEvent: p037 Xstream Play
++	 * EditTextExtensionKt.addCustomKeyboard NPE). The cursor is at the end of the text. */
++	@Override
++	public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
++		if (outAttrs != null)
++			outAttrs.inputType = getInputType() != 0 ? getInputType() : 0x00000001; // InputType.TYPE_CLASS_TEXT
++		return new EditTextInputConnection(this);
++	}
++
++	private static class EditTextInputConnection extends BaseInputConnection {
++		private final EditText view;
++
++		EditTextInputConnection(EditText view) {
++			super(view, true);
++			this.view = view;
++		}
++
++		private String text() {
++			String t = view.native_getText(view.widget);
++			return t == null ? "" : t;
++		}
++
++		@Override
++		public boolean commitText(CharSequence text, int newCursorPosition) {
++			if (text != null && text.length() > 0)
++				view.setText(text() + text);
++			return true;
++		}
++
++		@Override
++		public boolean setComposingText(CharSequence text, int newCursorPosition) {
++			return commitText(text, newCursorPosition);
++		}
++
++		@Override
++		public boolean deleteSurroundingText(int beforeLength, int afterLength) {
++			String t = text();
++			if (beforeLength > 0 && t.length() > 0)
++				view.setText(t.substring(0, Math.max(0, t.length() - beforeLength)));
++			return true;
++		}
++
++		@Override
++		public CharSequence getTextBeforeCursor(int length, int flags) {
++			String t = text();
++			return t.substring(Math.max(0, t.length() - Math.max(0, length)));
++		}
++
++		@Override
++		public CharSequence getTextAfterCursor(int length, int flags) {
++			return "";
++		}
++
++		@Override
++		public CharSequence getSelectedText(int flags) {
++			return null;
++		}
++
++		@Override
++		public boolean sendKeyEvent(KeyEvent event) {
++			if (event.getAction() != KeyEvent.ACTION_DOWN)
++				return true;
++			if (event.getKeyCode() == KeyEvent.KEYCODE_DEL)
++				return deleteSurroundingText(1, 0);
++			if (event.getKeyCode() == KeyEvent.KEYCODE_ENTER)
++				return performEditorAction(6 /* EditorInfo.IME_ACTION_DONE */);
++			int c = event.getUnicodeChar();
++			if (c != 0)
++				return commitText(String.valueOf((char)c), 1);
++			return false;
++		}
++
++		@Override
++		public boolean performEditorAction(int actionCode) {
++			if (view.editorActionListener != null)
++				view.editorActionListener.onEditorAction(view, actionCode, null);
++			return true;
++		}
++	}
++
+ 	@Override
+ 	public void setCompoundDrawables(Drawable left, Drawable top, Drawable right, Drawable bottom) {}
+ 
+-- 
+2.50.1
+

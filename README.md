@@ -1,102 +1,231 @@
-# webOS ATL
+<p align="center">
+  <img src="manager/build/manager/art/icon512.png" width="128" height="128" alt="ATL WebOS icon">
+</p>
 
-Run Android apps on a rooted LG webOS TV. webOS ATL packages
-[Android Translation Layer](https://gitlab.com/android_translation_layer) (ATL) for webOS. ATL runs the app's
-Java code on ART and maps Android APIs onto GTK/Wayland, without an emulator or an Android VM. Each Android app gets
-its own icon in the TV's app list and opens like any other app.
+<h1 align="center">ATL WebOS</h1>
 
-> Experimental. Many apps work and many don't yet. Expect rough edges.
+<p align="center">
+  Android apps on LG webOS TVs. No root, no emulator, no Android VM.
+</p>
 
-## Requirements
+<p align="center">
+  <img src="https://img.shields.io/badge/version-0.2.125-2ea44f" alt="version 0.2.125">
+  <img src="https://img.shields.io/badge/status-beta-f0a020" alt="status beta">
+  <img src="https://img.shields.io/badge/root-not%20needed-3ddc84" alt="root not needed">
+  <img src="https://img.shields.io/badge/webOS-developer%20mode-a50034" alt="webOS developer mode">
+  <img src="https://img.shields.io/badge/licence-GPL--3.0-blue" alt="GPL-3.0">
+</p>
 
-- A **rooted** LG TV with [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel)
-  (root status "ok" in its settings).
-- A 64-bit CPU: `uname -m` must say `aarch64`.
-- **600 MB** free in `/media/developer` (the runtime takes about 200 MB, apps and their data take the rest), and
-  160 MB more for the optional Chromium add-on.
-- **1.2 GB RAM** or more. One big Android app needs 300–700 MB, so only one runs at a time by default.
-- Tested only on the **LG 43UR7500 (webOS 23)**. Reports from other models are welcome
-  ([compatibility list](docs/COMPAT.md)).
+ATL WebOS brings [Android Translation Layer](https://gitlab.com/android_translation_layer) (ATL) to LG TVs. ATL runs
+an app's Java code on ART and maps the Android APIs onto GTK and Wayland, so an Android app runs as a normal Linux
+program on the TV. The manager app installs in LG's Developer Mode. Every Android app you add becomes its own webOS
+app, with its real icon in the TV's app list.
 
-## Safety: read this first
+> [!NOTE]
+> ATL WebOS is stable enough for daily use, but not every app works and some still have glitches. See
+> [App compatibility](#app-compatibility) and [Known issues](#known-issues) before you start.
 
-- **Android apps run as root** on your TV, outside the webOS app sandbox. Only install APKs you trust, from their
-  official source.
-- The phone install page needs the **PIN** shown in the webOS ATL app. The manager's own service only answers the
-  manager app, so other devices on your network and web pages open in the TV's browser can't install or remove
-  apps.
-- webOS ATL does not modify any webOS system file. It only writes:
-  - `/media/developer/webosatl/` (programs, runtime, apps' data);
-  - one wrapper app per Android app (`org.webosatl.app.*`) in the developer apps folder;
-  - the boot hook `/var/lib/webosbrew/init.d/60-webosatl`;
-  - a luna-service2 role for its video helper, which is checked before it is installed.
-- **Turn it off without uninstalling:** `touch /media/developer/webosatl/disable` (SSH or Telnet from Homebrew
-  Channel), then reboot. If the TV ever crashes during start-up, Homebrew Channel's failsafe mode skips all boot
-  hooks.
-- Downloads always leave at least 150 MB free in `/media/developer`.
+## Contents
+
+- [Features](#features)
+- [What's new since the first public release](#whats-new-since-the-first-public-release)
+- [App compatibility](#app-compatibility)
+- [Install](#install)
+- [Using Android apps](#using-android-apps)
+- [Known issues](#known-issues)
+- [Building from source](#building-from-source)
+- [Project layout](#project-layout)
+- [Contributing](#contributing)
+- [Licences](#licences)
+
+## Features
+
+**No root needed**
+- Installs in LG's Developer Mode like any developer app. No Homebrew Channel, no rooting.
+- Android apps run inside webOS's own app jail as an ordinary app user, not as root.
+
+**Easy app install**
+- Add apps from your phone or PC: open the address shown on the TV, enter the PIN, then upload a file or paste a
+  download link.
+- The manager page only works while ATL WebOS is open on the TV. This is deliberate: nothing listens on your
+  network while you are not using it, and nothing runs in the background to slow the TV down.
+- Takes `.apk` files and the bundle formats `.apks` (SAI, bundletool), `.xapk` (APKPure) and `.apkm` (APKMirror);
+  bundles are merged into one APK for you.
+- Each app gets its own TV icon (with a small ATL WebOS badge) and a "Starting <app>" splash screen.
+- Apps are compiled at install time, so the first start is not slowed down by extra work.
+
+**Runs well on TV hardware**
+- GTK draws with the TV's GPU.
+- Video goes to LG's hardware video plane, the same path the TV's own apps use.
+- WebViews (in-app web pages, logins, help pages) open in the TV's built-in web engine (Chromium 120 on
+  webOS 10.3), in every app, with no per-app setup.
+- Light on memory: there is no Android system running in the background, only the app's own process.
+
+**Made for the remote**
+- D-pad focus like Android TV: the arrows move between buttons and OK presses them.
+- Pointer mode for phone-style apps: the Magic Remote points and clicks. The red key switches between the two.
+- The LG on-screen keyboard opens in text fields.
+
+**Storage and upkeep**
+- App data can move to a USB stick (FAT32, exFAT or NTFS) to save the TV's internal space.
+- Per-app settings: remote mode, soft cursor, hardware video decoding.
+- "Get report" packs an app's logs into one file (with a QR code) for bug reports.
+- Clean uninstall: when you remove the manager from the TV, all the Android apps it installed are removed with it
+  automatically, within seconds. webOS has no uninstall hook for developer apps, so a small hidden helper app does
+  this. Updating the manager never triggers it.
+
+## What's new since the first public release
+
+The first public release (ATL WebOS 0.1.x, October 2026) needed a rooted TV. The current manager was rebuilt for
+Developer Mode and is much lighter and faster:
+
+| | First public release (0.1.x) | Now (0.2.125) |
+|---|---|---|
+| Root | Required (Homebrew Channel) | Not needed (Developer Mode) |
+| App security | Android apps ran as root | Apps run in the webOS app jail |
+| Memory | 1.2 GB RAM recommended; 300–700 MB per big app | No WebKitGTK, GStreamer or Mesa loaded; no Android system in the background, only the app itself |
+| Drawing | Mesa | The TV's GPU |
+| WebView | WebKitGTK; some pages stayed blank | The TV's own web engine, in every app |
+| Remote | Pointer first, keys per app | D-pad focus (Android TV style) or pointer |
+| Video | Hardware decoding with some players | LG's hardware video plane |
+| App formats | `.apk` | `.apk`, `.apks`, `.xapk`, `.apkm` |
+| Storage | 600 MB free in internal storage | App data can move to USB |
+| Setup | Manager, then a 200 MB runtime download | One IPK, nothing downloaded later |
+| First start | No start screen | A splash screen; code compiled at install |
+| Bug reports | Logs over SSH | "Get report" with a QR code |
+| Uninstall | Press "Uninstall" in the manager first, then remove it | Remove the manager like any app; its Android apps go with it |
+| Runtime patches | 44 (42 ATL, 2 ART) | 846 (ATL, ART, bionic, OpenSLES, wolfSSL and build fixes) |
+
+## App compatibility
+
+**1043 sample apps were tested, and about 700 of them worked.** The sample covers streaming and video players,
+music and radio, news and RSS readers, tools, education, religion and Android TV launchers, from Google Play,
+F-Droid, IzzyOnDroid, APKPure and Aptoide.
+
+> [!IMPORTANT]
+> The app tests ran on TV twins: the TV's webOS system in containers on ARM servers, which is an emulated setup.
+> Results on a real TV may vary. Hardware video, memory pressure and remote input in particular can behave
+> differently on your TV.
+
+On a real TV (LG 43UR7500, webOS 10.3.2) these were checked by hand: installing and reinstalling apps, bundle
+upload, the start splash, WebViews, hardware video, and the clean uninstall (removing the manager removed its
+4 apps and the helper about 1 second later). Other TV models and webOS 4
+to 9 have not been tested on real hardware yet. Reports are welcome.
 
 ## Install
 
-1. In Homebrew Channel open **Settings**, and under extra repositories add:
-   ```
-   https://raw.githubusercontent.com/sarahahzub/WebOS-ATL/main/repo/apps.json
-   ```
-2. Go back to the app list and install **webOS ATL**.
-3. Open **webOS ATL** and press **Install**. The setup copies its programs to `/media/developer/webosatl`, adds a
-   start-up hook and starts the service. It then downloads the Android runtime (about 200 MB) in the background. The
-   Status page shows the progress.
-4. Install Android apps:
-   - from a phone or laptop on the same network: open `http://<tv-ip>:8790/` (the address is shown in the app),
-     then pick an `.apk` file or paste a download link;
-   - or type a direct `.apk` link on the **Android apps** page.
+**You need:** an LG webOS TV with Developer Mode on, about 400 MB of free internal storage for the install (the
+manager takes about 245 MB), and a phone or PC on the same network.
 
-   The app shows up in the TV's app list a few seconds later.
-5. Optional: install **webOS ATL Chromium** from the same repository to get a web browser. webOS ATL downloads its
-   image (about 160 MB) by itself.
+1. Turn on Developer Mode: install LG's **Developer Mode** app from the LG Content Store, sign in with an LG
+   developer account and switch Dev Mode on (the TV restarts).
+2. Install ATL WebOS, one of these ways:
+   - download `io.github.sarahahzub.webosatl_<version>_arm.ipk` from the
+     [latest release](https://github.com/sarahahzub/WebOS-ATL/releases/latest) and install it with
+     [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop) or `ares-install <file>`;
+   - or, with Homebrew Channel, add this repository (Settings, extra repositories) to install it and get updates:
+     ```
+     https://raw.githubusercontent.com/sarahahzub/WebOS-ATL/main/webosbrew/apps.json
+     ```
+3. Open **ATL WebOS** on the TV. It shows a web address and a PIN.
+4. On your phone or PC, open that address, enter the PIN and add an app (upload a file or paste a link). Keep
+   ATL WebOS open on the TV while it installs.
+5. The app appears in the TV's app list. Open it like any other app.
 
-Updates come through Homebrew Channel like any other homebrew app. The manager applies new programs and runtime
-images on its own (a new runtime waits until no Android app is running).
+> [!TIP]
+> LG's Developer Mode session runs out after a while, and LG then removes developer apps. Extend the session from
+> time to time in the Developer Mode app.
 
 ## Using Android apps
 
-- Remote arrows move a pointer and OK clicks. For Android TV apps, set **Remote arrows: Keys** in the app's settings
-  (webOS ATL → Android apps → the app). RED switches between pointer and keys while the app is open.
-- CH+/CH- scroll. BACK is Android's back button.
-- Text fields open the TV keyboard. You can also type from the phone page ("Type on TV").
-- Only one Android app runs at a time by default. Opening another one closes the first, and an app left in the
-  background is stopped after 10 minutes. Both can be changed in Settings.
-- Per-app settings: screen density, Android TV mode, hardware video decoding, remote arrows.
+- **Arrows and OK** move the focus and press buttons. For phone-style apps, switch the app to pointer mode on its
+  card in the manager (Movement), or press the **red key** while the app is open.
+- **BACK** is Android's back button. Pressing **Home** closes the app after 3 seconds.
+- **Text fields** open the LG on-screen keyboard.
+- **After a manager update**, press Reinstall on each app's card so it gets the new launcher.
+- **If an app misbehaves**, press "Get report" on its card and attach the file to your bug report.
 
-## What does not work (yet)
+## Known issues
 
-- Google Play services (Google sign-in, Play Store, push notifications, most DRM). Apps that need them won't run.
-- WebView is limited: some pages or captchas inside apps stay blank.
-- Hardware video decoding (per app, or for all apps in Settings) works with some players. Others fall back to
-  software decoding, which is slow at 1080p.
-- Chromium: the three-dot menu does not open, and full-screen video may close the browser.
-- Some dialogs don't show the check marks of their selected items.
+**Apps that don't work yet**
+- **Most games.** 3D games and games built on engines such as Unity often fail to start or show a blank screen;
+  the graphics support they need is not complete.
+- **Flutter apps.** Many show a blank window, or draw but the focus never moves.
+- **Apps that check their integrity or the device**, such as apps protected by PairIP or apps that need Google Play
+  Integrity. They close or refuse to run, because ATL WebOS is not a certified Android device and merged bundles
+  are not signed by the app's developer.
+- **Apps that need Google Play services** (Google sign-in, push notifications), and most streaming apps with
+  Widevine DRM.
+- **64-bit-only apps.** The runtime is 32-bit, so apps that ship native code only for `arm64-v8a` don't run.
 
-## Uninstall
+**Glitches in apps that work**
+- Apps start slowly: a big app can take 10 to 30 seconds before its first screen shows (the "Starting <app>"
+  splash stays up until then).
+- Minor UI glitches in some apps: drawing, layout or animation details that differ from Android.
+- The D-pad focus sometimes stops responding in an app: keys reach the app, but the focus does not move. Leaving and
+  reopening the screen, or switching to pointer mode with the red key, usually fixes it.
 
-In webOS ATL, press **Uninstall webOS ATL** on the Status page. This removes every Android app installed with it,
-their data, the runtime and the start-up hook. Then remove **webOS ATL** (and **webOS ATL Chromium**) in Homebrew
-Channel.
+**WebView limits**
+- WebViews smaller than about 60% of the screen are not shown.
+- One web-engine WebView per app.
+- No `shouldInterceptRequest` and no custom request headers.
 
-## How it works
+**Developer Mode limits**
+- Keep the manager open while it installs: webOS stops developer apps that are not in front.
+- No boot start and no closing of LG's preloaded apps to free memory (both need root).
+- An app that goes Home is closed after 3 seconds, because nothing tells it to pause.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). In short:
+## Building from source
 
-- `runtime.sqfs`: the ATL runtime (ART, ATL, GTK4, Mesa and friends) for aarch64. It is built from pinned upstream
-  commits plus the patches in `runtime/patches/` and loop-mounted read-only at `/media/developer/webosatl/runtime`.
-- `atld` (root service) starts and stops the Android apps for their webOS wrapper apps (`org.webosatl.app.*`) and
-  manages memory.
-- `xdgshim` connects the app's Wayland window to the webOS compositor and turns remote keys into pointer, key and
-  scroll events. `atlvdec` feeds video to the TV's hardware decoder.
-- `apkweb` serves the phone install page. `atlmgr` serves the manager app's API and applies updates.
+**With GitHub Actions** (fork this repository first):
 
-Building from source: [docs/BUILDING.md](docs/BUILDING.md).
+1. **Actions → Build ATL WebOS**, on `main`, with a new version (`x.y.z`). It builds the 32-bit runtime from
+   `runtime-build/` (a cold build takes a few hours; later builds reuse the caches), then the manager IPK, and puts
+   both on the pre-release `v<version>`. To skip the runtime, give the name of an image already in the release
+   `builds-2` (for example `atl32-compat29-47122343168.sqfs`).
+2. Install the pre-release on a TV and test it.
+3. **Actions → Publish update** with the same version: the release becomes the latest one and
+   `webosbrew/apps.json` points at it, so Homebrew Channel offers it as an update.
 
-## License
+Release notes come from the version's section in [CHANGES.md](CHANGES.md).
 
-GPL-3.0-or-later (see [LICENSE](LICENSE)), the same as Android Translation Layer. Android apps you install are
-subject to their own licenses. webOS ATL is not affiliated with LG, Google or the ATL project.
+**By hand**, on an aarch64 Linux host with docker, squashfs-tools and the `atl32-build` container (from
+`runtime-build/build/32/Dockerfile`):
+
+1. Build the runtime image with `.github/workflows/atl-build32.yml`, or take one from the release `builds-2`.
+2. Build the IPK:
+   ```
+   cd manager/build
+   ./build.sh <runtime .sqfs> <version> <out dir>
+   ```
+   `build.sh` checks that xdgshim builds to its pinned binary and that no shipped program misses a library.
+
+### Release 0.2.125
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `io.github.sarahahzub.webosatl_0.2.125_arm.ipk` | 113,559,696 B | `c7383d2ac441824c9a3d9a3eea0abf535d88209c0cc9b74adb14d8273741c107` |
+| `atl32-compat29-47122343168.sqfs` (runtime) | 276,164,608 B | in its `.sha256` asset |
+
+## Project layout
+
+| Folder | Contents | Details |
+|---|---|---|
+| `manager/build/` | The manager: build scripts and sources (`nrmgr.py` web page and installer, `nrui.c` TV window, bundle, icon and report helpers) and page tests | [manager/README.md](manager/README.md) |
+| `manager/xdgshim/` | Wayland proxy between ATL and LG's compositor: window, keys, pointer, video hole, keyboard, web engine window | [manager/xdgshim/README.md](manager/xdgshim/README.md) |
+| `native/` | TV helpers: `atlvdec` (launcher and hardware video), `atlcbe` (WebViews on the TV's engine), `atlfix32.so`, `atlimg`, `atlglprobe` | [native/README.md](native/README.md) |
+| `runtime-build/` | The 32-bit ATL runtime: GitHub Actions build, pinned upstream commits, patches and the patch set | [runtime-build/README.md](runtime-build/README.md) |
+
+## Contributing
+
+To report a problem with an app, see [REPORTING.md](REPORTING.md). To fix an app, write a patch or open a pull
+request, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Licences
+
+ATL WebOS is GPL-3.0 ([LICENSE](LICENSE)). ATL is GPL-3.0; ART and bionic_translation are Apache-2.0 or GPL-3.0 (see
+each project). FFmpeg is LGPL-2.1+ in this build (decoders only, no GPL encoders). Each IPK carries its notices in
+`licenses/` (generated by `manager/build/mklicenses.py`). For USB storage the manager downloads LG's signed jail
+config (`jail_app.conf` + `.sig`) from developer.lge.com on the TV; it is not part of this repository or the IPK.
+
+ATL WebOS is not affiliated with LG, Google or the ATL project. Android apps you install keep their own licences.

@@ -1,0 +1,124 @@
+From 42d24daba2891dc91605a1c4f225b81b479aefe5 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 17:08:38 +0000
+Subject: [PATCH] native crash dumps name the mapping of pc, lr and the registers, and the Java stack
+
+Error (625-app run on atl32-merged-atl32-fixes-41191082126, 43 apps first error SIGSEGV): every native
+crash dump ends with an empty "Backtrace:" (Android libraries are mapped by bionic_translation's linker,
+which the unwinder does not know), so the faulting library cannot be told from the registers alone.
+Fix: right after the register dump and before the Backtrace (the unwinder can fault, and a SIGSEGV inside
+the handler kills the process at once: twin run 41223655710 lost everything after "Backtrace:"),
+HandleUnexpectedSignalCommonDump (32-bit ARM, SIGSEGV/SIGBUS/SIGILL/SIGFPE) prints for pc, lr, ip,
+r0-r10 and fp the /proc/self/maps entry that contains the value (path, file offset, perms, map start) and,
+if the crashing thread is attached to the runtime, its Java stack (DumpJavaStack without suspend check or
+locks). Diagnostic only; the crash itself is unchanged.
+File: art/runtime/runtime_common.cc. Apps: all native crashes (w07 SIGSEGV groups).
+---
+ art/runtime/runtime_common.cc | 74 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 72 insertions(+), 2 deletions(-)
+
+diff --git a/art/runtime/runtime_common.cc b/art/runtime/runtime_common.cc
+index 5f47f6ff..9bf49b5d 100644
+--- a/art/runtime/runtime_common.cc
++++ b/art/runtime/runtime_common.cc
+@@ -16,9 +16,13 @@
+ 
+ #include "runtime_common.h"
+ 
++#include <fcntl.h>
+ #include <signal.h>
++#include <unistd.h>
+ 
+ #include <cinttypes>
++#include <cstdio>
++#include <cstring>
+ #include <iostream>
+ #include <sstream>
+ #include <string>
+@@ -378,6 +382,64 @@ std::string GetFaultMessageForAbortLogging() {
+   return  (runtime != nullptr) ? runtime->GetFaultMessage() : "";
+ }
+ 
++#if defined(__arm__) && defined(__linux__)
++// the Backtrace is empty on this runtime (Android libraries are mapped by bionic_translation's
++// linker, which the unwinder does not know), so name the mapping and file offset of pc, lr and the other
++// registers from /proc/self/maps, and print the Java stack of the crashing thread if it is attached.
++static void DumpRegisterMappings(std::ostream& os, void* raw_context) NO_THREAD_SAFETY_ANALYSIS {
++  const mcontext_t& mc = reinterpret_cast<ucontext_t*>(raw_context)->uc_mcontext;
++  const struct { const char* name; unsigned long value; } regs[] = {
++      {"pc", mc.arm_pc}, {"lr", mc.arm_lr}, {"ip", mc.arm_ip}, {"r0", mc.arm_r0}, {"r1", mc.arm_r1},
++      {"r2", mc.arm_r2}, {"r3", mc.arm_r3}, {"r4", mc.arm_r4}, {"r5", mc.arm_r5}, {"r6", mc.arm_r6},
++      {"r7", mc.arm_r7}, {"r8", mc.arm_r8}, {"r9", mc.arm_r9}, {"r10", mc.arm_r10}, {"fp", mc.arm_fp}};
++  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
++  if (fd < 0) {
++    return;
++  }
++  os << "Register mappings (file offset):" << std::endl;
++  char buf[4096];
++  char line[512];
++  size_t len = 0;
++  ssize_t n;
++  while ((n = read(fd, buf, sizeof(buf))) > 0) {
++    for (ssize_t i = 0; i < n; i++) {
++      if (buf[i] != '\n') {
++        if (len < sizeof(line) - 1) {
++          line[len++] = buf[i];
++        }
++        continue;
++      }
++      line[len] = '\0';
++      len = 0;
++      unsigned long start, end, offset;
++      char perms[8];
++      if (sscanf(line, "%lx-%lx %7s %lx", &start, &end, perms, &offset) != 4) {
++        continue;
++      }
++      const char* path = strchr(line, '/');
++      if (path == nullptr) {
++        path = strchr(line, '[');
++      }
++      for (const auto& r : regs) {
++        if (r.value >= start && r.value < end) {
++          os << StringPrintf("  %-3s 0x%08lx %s +0x%lx (%s, map 0x%08lx)", r.name, r.value,
++                             path != nullptr ? path : "[anon]", r.value - start + offset, perms, start)
++             << std::endl;
++        }
++      }
++    }
++  }
++  close(fd);
++  os << std::flush;
++  Thread* self = Thread::Current();
++  if (self != nullptr) {
++    os << "Java stack of the crashing thread:" << std::endl;
++    self->DumpJavaStack(os, /* check_suspended= */ false, /* dump_locks= */ false);
++    os << std::flush;
++  }
++}
++#endif
++
+ static void HandleUnexpectedSignalCommonDump(int signal_number,
+                                              siginfo_t* info,
+                                              void* raw_context,
+@@ -406,8 +468,16 @@ static void HandleUnexpectedSignalCommonDump(int signal_number,
+            << "OS: " << Dumpable<OsInfo>(os_info) << std::endl
+            << "Cmdline: " << cmd_line << std::endl
+            << "Thread: " << tid << " \"" << thread_name << "\"" << std::endl
+-           << "Registers:\n" << Dumpable<UContext>(thread_context) << std::endl
+-           << "Backtrace:\n" << Dumpable<Backtrace>(thread_backtrace) << std::endl;
++           << "Registers:\n" << Dumpable<UContext>(thread_context) << std::endl;
++    stream << std::flush;
++#if defined(__arm__) && defined(__linux__)
++    // before the Backtrace: on this runtime the unwinder itself can fault, and a SIGSEGV inside this handler
++    // (SIGSEGV is blocked here) kills the process at once
++    if (has_address) {
++      DumpRegisterMappings(stream, raw_context);
++    }
++#endif
++    stream << "Backtrace:\n" << Dumpable<Backtrace>(thread_backtrace) << std::endl;
+     stream << std::flush;
+   };
+ 
+-- 
+2.50.1
+

@@ -1,0 +1,143 @@
+From dfc96f7cfe4a6f23043c713bc29bbe120a2a44ab Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 12:17:58 +0530
+Subject: [PATCH] NDK AMediaCodec via libmediandk.so name + failure logging
+
+Iteration 1 wired AMediaCodec to atlvdec in libandroid.so, but VLC 3.7.1 dlopens libmediandk.so (modules/codec/omxil/mediacodec_ndk.c, InitSymbols) and the runtime image shipped no such file, so the mediandk module never loaded and VLC fell back to its software decoder with a bare MediaCodec NDK init failed. Ship the same library under the NDK name (meson install_symlink libmediandk.so -> libandroid.so.0, which exports every symbol VLC dlsyms) so any app using the NDK MediaCodec API finds it. Also log every NDK create/configure/start failure return (ATL_HWDEC_NDK:) so a silent software fallback is diagnosable from app.log; dequeue timeouts are normal operation and stay unlogged.
+---
+ meson.build            |  6 ++++
+ src/libandroid/media.c | 69 ++++++++++++++++++++++++++++++++----------
+ 2 files changed, 59 insertions(+), 16 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index 71a999da..6fb049ab 100644
+--- a/meson.build
++++ b/meson.build
+@@ -85,2 +85,8 @@ libandroid_so = shared_library('android', [
+                                           ])
++# NDK MediaCodec lives in libmediandk.so on Android: apps dlopen that name
++# and dlsym the AMediaCodec symbols from it. ATL implements the API in
++# libandroid, so ship the same library under the NDK name too - any app using
++# the NDK MediaCodec API benefits, not just one player.
++install_symlink('libmediandk.so', pointing_to : 'libandroid.so.0', install_dir : get_option('libdir'))
++
+ 
+diff --git a/src/libandroid/media.c b/src/libandroid/media.c
+index 00dc068b..c0d3ce5d 100644
+--- a/src/libandroid/media.c
++++ b/src/libandroid/media.c
+@@ -430,3 +430,10 @@ enum {
+  * output token. Deleting a codec while another thread is blocked inside it
+- * is undefined (same contract as AOSP) — stop the decoder thread first. */
++ * is undefined (same contract as AOSP) — stop the decoder thread first.
++ * The NDK entry points live in libandroid.so, but on Android apps reach them
++ * through libmediandk.so (dlopen("libmediandk.so") + dlsym); ATL ships the
++ * same library under that name too (meson install_symlink, top-level
++ * meson.build), so any app using the NDK MediaCodec API finds it.
++ * Create/configure/start failures are logged (ATL_HWDEC_NDK:) so a silent
++ * software fallback is diagnosable from app.log; dequeue timeouts are normal
++ * operation and are NOT logged. */
+ 
+@@ -1048,4 +1055,7 @@ AMediaCodec *AMediaCodec_createCodecByName(const char *name)
+ 	AMediaCodec *c;
+-	if (!id)
++	if (!id) {
++		fprintf(stderr, "ATL_HWDEC_NDK: createCodecByName(%s): no NDK hardware path (audio, VP8, encoder or unknown name)\n", name ? name : "(null)");
+ 		return NULL; /* audio, VP8, encoders and unknown names: no NDK hardware path */
++	}
++	fprintf(stderr, "ATL_HWDEC_NDK: createCodecByName(%s) -> codec %d\n", name, id);
+ 	c = calloc(1, sizeof(*c));
+@@ -1064,4 +1074,7 @@ AMediaCodec *AMediaCodec_createDecoderByType(const char *mime_type)
+ 	AMediaCodec *c;
+-	if (!id)
++	if (!id) {
++		fprintf(stderr, "ATL_HWDEC_NDK: createDecoderByType(%s): no NDK hardware path (unknown mime)\n", mime_type ? mime_type : "(null)");
+ 		return NULL;
++	}
++	fprintf(stderr, "ATL_HWDEC_NDK: createDecoderByType(%s) -> codec %d\n", mime_type, id);
+ 	c = calloc(1, sizeof(*c));
+@@ -1112,12 +1125,22 @@ media_status_t AMediaCodec_configure(
+ 	size_t hdr_len = 0;
+-	if (!c)
++	if (!c) {
++		fprintf(stderr, "ATL_HWDEC_NDK: configure: null codec\n");
+ 		return AMEDIA_ERROR_INVALID_OBJECT;
+-	if (!format)
++	}
++	if (!format) {
++		fprintf(stderr, "ATL_HWDEC_NDK: configure(%s): null format\n", c->name ? c->name : "?");
+ 		return AMEDIA_ERROR_INVALID_PARAMETER;
+-	if (crypto)
++	}
++	if (crypto) {
++		fprintf(stderr, "ATL_HWDEC_NDK: configure(%s): crypto (DRM) unsupported\n", c->name ? c->name : "?");
+ 		return AMEDIA_ERROR_UNSUPPORTED; /* no DRM in ATL */
+-	if (flags & AMEDIACODEC_CONFIGURE_FLAG_ENCODE)
++	}
++	if (flags & AMEDIACODEC_CONFIGURE_FLAG_ENCODE) {
++		fprintf(stderr, "ATL_HWDEC_NDK: configure(%s): encoder unsupported (decoders only)\n", c->name ? c->name : "?");
+ 		return AMEDIA_ERROR_UNSUPPORTED; /* decoders only */
+-	if (c->state == 2)
++	}
++	if (c->state == 2) {
++		fprintf(stderr, "ATL_HWDEC_NDK: configure(%s): already started, stop first\n", c->name ? c->name : "?");
+ 		return AMEDIA_ERROR_INVALID_OPERATION; /* started: stop first */
++	}
+ 	AMediaFormat_getString((AMediaFormat *)format, "mime", &mime);
+@@ -1125,4 +1148,6 @@ media_status_t AMediaCodec_configure(
+ 		int id = ndk_codec_for_mime(mime);
+-		if (!id || id != c->codec_id)
++		if (!id || id != c->codec_id) {
++			fprintf(stderr, "ATL_HWDEC_NDK: configure(%s): format mime %s does not match the created codec\n", c->name ? c->name : "?", mime);
+ 			return AMEDIA_ERROR_INVALID_PARAMETER;
++		}
+ 	}
+@@ -1157,4 +1182,6 @@ media_status_t AMediaCodec_configure(
+ 	if (ndk_hwdec_open(c, widget) != 0) {
+-		/* no SurfaceView, no helper, or OPEN failed: the app falls back to
+-		 * its own software decoder, exactly as it did when this was a stub */
++		/* no SurfaceView, no helper, or OPEN failed (reason already logged
++		 * by ndk_hwdec_open): the app falls back to its own software decoder,
++		 * exactly as it did when this was a stub */
++		fprintf(stderr, "ATL_HWDEC_NDK: configure(%s): no hardware path, app falls back to its software decoder\n", c->name ? c->name : "?");
+ 		c->window = NULL;
+@@ -1172,6 +1199,10 @@ media_status_t AMediaCodec_start(AMediaCodec *c)
+ {
+-	if (!c)
++	if (!c) {
++		fprintf(stderr, "ATL_HWDEC_NDK: start: null codec\n");
+ 		return AMEDIA_ERROR_INVALID_OBJECT;
+-	if (c->state != 1 && c->state != 3)
++	}
++	if (c->state != 1 && c->state != 3) {
++		fprintf(stderr, "ATL_HWDEC_NDK: start(%s): not configured (state %d)\n", c->name ? c->name : "?", c->state);
+ 		return AMEDIA_ERROR_INVALID_OPERATION;
++	}
+ 	if (!c->hw) {
+@@ -1181,4 +1212,6 @@ media_status_t AMediaCodec_start(AMediaCodec *c)
+ 			widget = SURFACE_VIEW_WIDGET(c->window->surface_view_widget);
+-		if (ndk_hwdec_open(c, widget) != 0)
++		if (ndk_hwdec_open(c, widget) != 0) {
++			fprintf(stderr, "ATL_HWDEC_NDK: start(%s): re-open failed, no hardware path\n", c->name ? c->name : "?");
+ 			return AMEDIA_ERROR_UNSUPPORTED;
++		}
+ 	}
+@@ -1294,4 +1327,6 @@ ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec *c, int64_t timeoutUs)
+ 	gint64 end;
+-	if (!c || !(hw = c->hw) || c->state != 2)
++	if (!c || !(hw = c->hw) || c->state != 2) {
++		fprintf(stderr, "ATL_HWDEC_NDK: dequeueInputBuffer: codec %s (state %d)\n", c ? (c->name ? c->name : "?") : "null", c ? c->state : -1);
+ 		return -1;
++	}
+ 	end = timeoutUs > 0 ? g_get_monotonic_time() + timeoutUs : 0;
+@@ -1396,4 +1431,6 @@ ssize_t AMediaCodec_dequeueOutputBuffer(AMediaCodec *c, AMediaCodecBufferInfo *i
+ 	gint64 end;
+-	if (!c || !(hw = c->hw) || !info || c->state != 2)
++	if (!c || !(hw = c->hw) || !info || c->state != 2) {
++		fprintf(stderr, "ATL_HWDEC_NDK: dequeueOutputBuffer: codec %s (state %d)\n", c ? (c->name ? c->name : "?") : "null", c ? c->state : -1);
+ 		return -1;
++	}
+ 	ndk_hwdec_check_area(hw);
+-- 
+2.43.0
+

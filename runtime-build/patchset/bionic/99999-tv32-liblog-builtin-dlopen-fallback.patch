@@ -1,0 +1,120 @@
+From a86f57460172aa0d4bb7a49e17925f01a5b18608 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 10:10:45 +0530
+Subject: [PATCH] resolve liblog.so via builtin dlopen fallback + liblog.so in the natives dir (iter2, revised)
+
+99984 iteration 1 (cfg line only) verified NOT working: on the
+build2 image 101 still fails with could not find liblog.so. Root
+cause: the cfg override map is empty at runtime (XDG_DATA_DIRS is
+unset in the app process and /etc/bionic_translation/cfg.d does not
+exist on the twin), so the cfg line never fires. The builtin
+dlopen fallback table is the mechanism that works at runtime; add
+liblog.so -> liblog_bio.so.0 to it and consult it in
+apkenv_find_library so DT_NEEDED resolves too, not just explicit
+dlopen().
+REVISED: the first 99999 build (fixer60-all, 73f430d7)
+still fails 101 with couldn't find "liblog.so" from SentryNdk --
+because ART System.loadLibrary never reaches the linker: DexPathList
+.findLibrary only returns a file that EXISTS by name on
+java.library.path (natives dir + app lib dir, set in main.c).
+So ALSO install the same stub as liblog.so into the natives dir
+(get_option('libdir') / 'java/dex/.../natives'), where findLibrary
+can see it; bionic_dlopen then loads it for libsentry.so.
+---
+ linker/dlfcn.c  |  5 +++--
+ linker/linker.c | 13 +++++++++++++
+ linker/linker.h |  2 ++
+ meson.build     | 14 ++++++++++++++
+ 4 files changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/linker/dlfcn.c b/linker/dlfcn.c
+index fdc746a..8a9f259 100644
+--- a/linker/dlfcn.c
++++ b/linker/dlfcn.c
+@@ -95,9 +95,10 @@ static const char *const builtin_dlopen_fallback[][2] = {
+ 	{"libEGL.so", "libEGL.so.1"},
+ 	{"libGLESv2.so", "libGLESv2.so.2"},
+ 	{"libGLESv3.so", "libGLESv2.so.2"},
++	{"liblog.so", "liblog_bio.so.0"},
+ };
+ 
+-static const char *dlopen_fallback_name(const char *filename)
++const char *bionic_dlopen_fallback_name(const char *filename)
+ {
+ 	if (!filename)
+ 		return NULL;
+@@ -123,7 +124,7 @@ void *bionic_dlopen(const char *filename, int flag)
+ 	}
+ 	ret = apkenv_find_library(filename, true, flag, &glibc_handle); // flag only used for glibc dlopen
+ 	if (!ret && !glibc_handle) {
+-		const char *fallback = dlopen_fallback_name(filename);
++		const char *fallback = bionic_dlopen_fallback_name(filename);
+ 		/* these are always loaded in an Android process, so RTLD_NOLOAD must not make the lookup fail */
+ 		if (fallback)
+ 			ret = apkenv_find_library(fallback, true, flag & ~RTLD_NOLOAD, &glibc_handle);
+diff --git a/linker/linker.c b/linker/linker.c
+index d381708..0be5b08 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -1590,6 +1590,19 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+ 		}
+ 	}
+ 
++	/* fixer53 99984 iter2: the cfg override map is empty at runtime
++	 * (XDG_DATA_DIRS unset in the app process, no /etc/bionic_translation/
++	 * cfg.d on the twin), so the cfg line alone does not resolve liblog.so.
++	 * The builtin dlopen fallback table is the mechanism that works here;
++	 * consult it for DT_NEEDED too, not just for explicit dlopen(). */
++	if (!name_overridden) {
++		const char *fallback = bionic_dlopen_fallback_name(name);
++		if (fallback) {
++			name = fallback;
++			name_overridden = true;
++		}
++	}
++
+ 	bname = strrchr(name, '/');
+ 	bname = bname ? bname + 1 : name;
+ 
+diff --git a/linker/linker.h b/linker/linker.h
+index ea550f6..201b4da 100644
+--- a/linker/linker.h
++++ b/linker/linker.h
+@@ -253,6 +253,8 @@ struct soinfo {
+ 
+ extern soinfo apkenv_libdl_info;
+ 
++const char *bionic_dlopen_fallback_name(const char *filename);
++
+ #ifndef DT_INIT_ARRAY
+ #define DT_INIT_ARRAY 25
+ #endif
+diff --git a/meson.build b/meson.build
+index c247736..9a1b2c3 100644
+--- a/meson.build
++++ b/meson.build
+@@ -175,6 +175,21 @@ log_bio = shared_library('log_bio',
+ 	c_args: [
+ 		c_args_common,
+ 	]
+ )
+ 
++# ART System.loadLibrary resolves only
++# files that exist by name on java.library.path (the natives dir + the app
++# lib dir); the linker fallback table cannot help it. Install the same stub
++# as liblog.so into the natives dir so DexPathList.findLibrary("log") finds it.
++log_native = shared_library('log',
++	sources: [
++		'libc/liblog.c',
++	],
++	install: true,
++	install_dir: get_option('libdir') / 'java/dex/android_translation_layer/natives',
++	c_args: [
++		c_args_common,
++	]
++)
++
+ install_data(
+-- 
+2.43.0
+

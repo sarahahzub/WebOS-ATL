@@ -1,0 +1,89 @@
+From 032408274f99b5181f3cc83e4fa0bf9bf494d88d Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 08:46:57 +0000
+Subject: [PATCH] linker matches DT_NEEDED against loaded DT_SONAMEs, tries libfoo.so for libfoo.so.N
+
+ICU libraries in APKs are files libicuXX.so but their SONAME / DT_NEEDED
+names are versioned (libicudata.so.74). Android's linker matches a needed
+name against the SONAME of an already loaded library; ATL's compared only the
+file name, gave libicuuc.so libdl's soinfo for libicudata.so.74 and failed
+with 'cannot locate symbol "icudt74_dat"' (625 app 761 OpenRCT2). Match
+SONAMEs, and when libfoo.so.N is not found load libfoo.so once (not for names
+produced by the library overrides, which map libX.so to glibc's libX.so.N: the
+first version, 8526, recursed on those until the stack overflowed). 'failed
+to link' now prints the linker error (786 Snes9x EX+, 807 Rally Fury).
+---
+ linker/linker.c | 39 +++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/linker/linker.c b/linker/linker.c
+index 05db1d2..aed6935 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -1539,9 +1539,11 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+ 	else if(!strncmp(name, prefix64, prefix64_len))
+ 		name += prefix64_len;
+ 
++	bool name_overridden = false;
+ 	for(int i = 0; i < lib_override_map.len; i++) {
+ 		if(!strcmp(lib_override_map.overrides[i].from, name)) {
+ 			name = lib_override_map.overrides[i].to;
++			name_overridden = true;
+ 			break;
+ 		}
+ 	}
+@@ -1562,8 +1564,41 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+ 		}
+ 	}
+ 
++	/* like Android's linker, a DT_NEEDED name also matches the DT_SONAME of a library that is already
++	 * loaded. ICU builds name their libraries libicuXX.so in the APK but with SONAME/DT_NEEDED libicudata.so.74:
++	 * libicuuc.so then got libdl's soinfo for libicudata.so.74 and failed with 'cannot locate symbol
++	 * "icudt74_dat"' (625 app 761 OpenRCT2). */
++	for (si = apkenv_solist; si != 0; si = si->next) {
++		if (!(si->flags & FLAG_LINKED) || (si->flags & FLAG_ERROR) || !si->dynamic || !si->strtab)
++			continue;
++		for (ElfW(Dyn) *d = si->dynamic; d->d_tag != DT_NULL; d++) {
++			if (d->d_tag == DT_SONAME && !strcmp(bname, si->strtab + d->d_un.d_val))
++				return si;
++		}
++	}
++
+ 	TRACE("[ %5d '%s' has not been loaded yet.  Locating...]\n", apkenv_pid, name);
+-	if (!(si = apkenv_load_library(name, try_glibc, glibc_flag, glibc_handle)) || !(si = apkenv_init_library(si)))
++	if (!(si = apkenv_load_library(name, try_glibc, glibc_flag, glibc_handle))) {
++		/* "libfoo.so.74" not on disk: try the unversioned "libfoo.so" that the APK ships. Only for a name
++		 * that no override produced (the overrides map libX.so -> libX.so.N for glibc libraries: retrying those
++		 * recursed until the stack overflowed), and only one level deep. */
++		static int unversioned_retry;
++		const char *v = strstr(bname, ".so.");
++		if (v && v != bname && bname == name && !name_overridden && !unversioned_retry) {
++			char unversioned[256];
++			size_t n = (size_t)(v - bname) + 3;
++			if (n < sizeof(unversioned)) {
++				memcpy(unversioned, bname, n);
++				unversioned[n] = '\0';
++				unversioned_retry = 1;
++				si = apkenv_find_library(unversioned, try_glibc, glibc_flag, glibc_handle);
++				unversioned_retry = 0;
++				return si;
++			}
++		}
++		return NULL;
++	}
++	if (!(si = apkenv_init_library(si)))
+ 		return NULL;
+ 
+ 	if (!strcmp(bname, "libstdc++.so")) {
+@@ -3025,7 +3060,7 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+ 	return 0;
+ 
+ fail:
+-	ERROR("failed to link %s\n", si->name);
++	ERROR("failed to link %s: %s\n", si->name, apkenv_linker_get_error()); /* say why */
+ 	si->flags |= FLAG_ERROR;
+ 	return -1;
+ }
+-- 
+2.50.1
+

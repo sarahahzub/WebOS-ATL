@@ -1,0 +1,192 @@
+From 8dc0a09004e911905477008daaa233edcef0f21e Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 11:47:01 +0000
+Subject: [PATCH] the app's /data/data/package paths map to its data dir
+
+JUCE (in comScore's analytics lib) writes its helper dex to /data/data/<package>/code_cache, built from /proc/self/cmdline, and loads it with DexClassLoader; ATL keeps app data elsewhere, so FindClass(com/rmsl/juce/JuceInvocationHandler) returned NULL and ART aborted on GetMethodID(NULL). The -rdynamic executable now maps /data/data/<own package>, /data/user/0/<own package> and /data/user_de/0/<own package> to the app data dir in open/openat (existing interposers), mkdir, rmdir, unlink, rename, access and the stat family (forwarded to glibc via dlsym RTLD_NEXT).
+---
+ meson.build                             |   1 +
+ src/main-executable/cmdline_override.c  |   6 +-
+ src/main-executable/data_dir_override.c | 121 ++++++++++++++++++++++++
+ src/main-executable/main.c              |   3 +
+ 4 files changed, 130 insertions(+), 1 deletion(-)
+ create mode 100644 src/main-executable/data_dir_override.c
+
+diff --git a/meson.build b/meson.build
+index 05e7f4a..e04343e 100644
+--- a/meson.build
++++ b/meson.build
+@@ -214,6 +214,7 @@ executable('android-translation-layer', [
+                                         	'src/main-executable/libc_bio_path_overrides.c',
+                                         	'src/main-executable/cmdline_override.c',
+                                         	'src/main-executable/openmaxal_stub.c',
++                                        	'src/main-executable/data_dir_override.c',
+                                         	'src/main-executable/bionic_pthread_exit.c',
+                                         	'src/main-executable/webkit_exec_path.c',
+                                         	resources
+diff --git a/src/main-executable/cmdline_override.c b/src/main-executable/cmdline_override.c
+index 1221ce8..cc2870c 100644
+--- a/src/main-executable/cmdline_override.c
++++ b/src/main-executable/cmdline_override.c
+@@ -29,9 +29,13 @@ static const char *cmdline_path(const char *path)
+ 	return path;
+ }
+ 
++/* /data/data/<own package>/... -> the app data dir (data_dir_override.c) */
++const char *atl_map_data_path(const char *path, char *buf, size_t n);
++
+ static int do_openat(int dirfd, const char *path, int flags, mode_t mode)
+ {
+-	return syscall(SYS_openat, dirfd, cmdline_path(path), flags, mode);
++	char buf[4096];
++	return syscall(SYS_openat, dirfd, atl_map_data_path(cmdline_path(path), buf, sizeof(buf)), flags, mode);
+ }
+ 
+ #define GET_MODE(flags)                                          \
+diff --git a/src/main-executable/data_dir_override.c b/src/main-executable/data_dir_override.c
+new file mode 100644
+index 0000000..305026f
+--- /dev/null
++++ b/src/main-executable/data_dir_override.c
+@@ -0,0 +1,121 @@
++/* Android apps (and SDKs in them) build paths from the package name: JUCE, inside comScore's
++ * analytics library, reads /proc/self/cmdline and writes its helper dex to /data/data/<package>/code_cache, then
++ * loads it with DexClassLoader. ATL keeps the app's data elsewhere (get_app_data_dir()), so the dex was never
++ * written, FindClass(com/rmsl/juce/JuceInvocationHandler) returned NULL and ART aborted on GetMethodID(NULL)
++ * (625 apps 061 VUDU, 236 Fox News, 249 Flipboard). Map /data/data/<own package>, /data/user/0/<own package> and
++ * /data/user_de/0/<own package> to the app data dir for the whole process: the executable is linked with -rdynamic,
++ * so these definitions interpose glibc's for glibc-linked code (libopenjdk's File, ART's dex loading) and for
++ * bionic_translation's wrappers. Only paths of the app's own package change. No system headers that declare
++ * the stat family are included here (their _FILE_OFFSET_BITS/_TIME_BITS redirects would clash). */
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <errno.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#define ATL_AT_FDCWD -100
++#define ATL_AT_REMOVEDIR 0x200
++
++extern char *atl_package_name; /* main.c set_cmdline() */
++extern char *get_app_data_dir(void);
++
++const char *atl_map_data_path(const char *path, char *buf, size_t n)
++{
++	static const char *const prefixes[] = {"/data/data/", "/data/user/0/", "/data/user_de/0/"};
++	const char *pkg = atl_package_name;
++	if (!pkg || !path || path[0] != '/' || path[1] != 'd')
++		return path;
++	size_t pkg_len = strlen(pkg);
++	const char *rest = NULL;
++	for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]) && !rest; i++) {
++		size_t l = strlen(prefixes[i]);
++		if (!strncmp(path, prefixes[i], l) && !strncmp(path + l, pkg, pkg_len) &&
++		    (path[l + pkg_len] == '\0' || path[l + pkg_len] == '/'))
++			rest = path + l + pkg_len;
++	}
++	const char *dir = rest ? get_app_data_dir() : NULL;
++	if (!dir)
++		return path;
++	size_t dir_len = strlen(dir);
++	while (dir_len > 1 && dir[dir_len - 1] == '/')
++		dir_len--;
++	if ((size_t)snprintf(buf, n, "%.*s%s", (int)dir_len, dir, rest) >= n)
++		return path;
++	return buf;
++}
++
++#define MAP(var, p) char var##_buf[4096]; const char *var = atl_map_data_path(p, var##_buf, sizeof(var##_buf))
++
++int mkdir(const char *path, unsigned int mode)
++{
++	MAP(p, path);
++	return syscall(SYS_mkdirat, ATL_AT_FDCWD, p, mode);
++}
++
++int rmdir(const char *path)
++{
++	MAP(p, path);
++	return syscall(SYS_unlinkat, ATL_AT_FDCWD, p, ATL_AT_REMOVEDIR);
++}
++
++int unlink(const char *path)
++{
++	MAP(p, path);
++	return syscall(SYS_unlinkat, ATL_AT_FDCWD, p, 0);
++}
++
++int rename(const char *from, const char *to)
++{
++	MAP(f, from);
++	MAP(t, to);
++	return syscall(SYS_renameat, ATL_AT_FDCWD, f, ATL_AT_FDCWD, t);
++}
++
++int access(const char *path, int mode)
++{
++	MAP(p, path);
++	return syscall(SYS_faccessat, ATL_AT_FDCWD, p, mode);
++}
++
++/* the stat family: forward to glibc's own definition with the mapped path */
++#define FORWARD_PATH_BUF(name)                                         \
++	int name(const char *path, void *buf)                          \
++	{                                                              \
++		static int (*real)(const char *, void *);              \
++		if (!real)                                             \
++			real = dlsym(RTLD_NEXT, #name);                \
++		if (!real) {                                           \
++			errno = ENOSYS;                                \
++			return -1;                                     \
++		}                                                      \
++		MAP(p, path);                                          \
++		return real(p, buf);                                   \
++	}
++#define FORWARD_AT(name)                                               \
++	int name(int dirfd, const char *path, void *buf, int flags)    \
++	{                                                              \
++		static int (*real)(int, const char *, void *, int);    \
++		if (!real)                                             \
++			real = dlsym(RTLD_NEXT, #name);                \
++		if (!real) {                                           \
++			errno = ENOSYS;                                \
++			return -1;                                     \
++		}                                                      \
++		MAP(p, path);                                          \
++		return real(dirfd, p, buf, flags);                     \
++	}
++
++FORWARD_PATH_BUF(stat)
++FORWARD_PATH_BUF(stat64)
++FORWARD_PATH_BUF(lstat)
++FORWARD_PATH_BUF(lstat64)
++#ifndef __LP64__
++FORWARD_PATH_BUF(__stat64_time64)
++FORWARD_PATH_BUF(__lstat64_time64)
++FORWARD_AT(__fstatat64_time64)
++#endif
++FORWARD_AT(fstatat)
++FORWARD_AT(fstatat64)
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 0bea34f..0bbcde1 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -250,9 +250,12 @@ static char *uri_option = NULL;
+  * /proc/self/cmdline and /proc/<pid>/cmdline at a file holding "<package>\0". */
+ char *atl_cmdline_override = NULL;
+ char *atl_cmdline_override_pid = NULL;
++char *atl_package_name = NULL; /* data_dir_override.c maps /data/data/<package> */
+ 
+ static void set_cmdline(const char *name)
+ {
++	if (name && !atl_package_name)
++		atl_package_name = g_strdup(name);
+ 	if (!name || getenv("ATL_KEEP_CMDLINE"))
+ 		return;
+ 	char *file = g_build_filename(get_app_data_dir(), ".atl_cmdline", NULL);
+-- 
+2.50.1
+

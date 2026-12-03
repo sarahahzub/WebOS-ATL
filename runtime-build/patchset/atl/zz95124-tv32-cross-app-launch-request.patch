@@ -1,0 +1,121 @@
+From eeaaefea5f072fe255913fc2e5b70c36bf7c94cd Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 00:29:52 +0530
+Subject: [PATCH] explicit intents for another installed app go to the ATL_LAUNCH_REQ request file
+
+---
+ src/api-impl/android/app/Activity.java        |  3 +
+ src/api-impl/android/app/ContextImpl.java     |  3 +
+ .../android/atl/ATLExternalLaunch.java        | 59 +++++++++++++++++++
+ src/api-impl/meson.build                      |  1 +
+ 4 files changed, 66 insertions(+)
+ create mode 100644 src/api-impl/android/atl/ATLExternalLaunch.java
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index a14892e8..dde1b898 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -594,6 +594,9 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 
+ 	public void startActivityForResult(Intent intent, int requestCode, Bundle options) {
+ 		Slog.i(TAG, "startActivityForResult(" + intent + ", " + requestCode + "," + options + ") called");
++		/* another installed app's activity runs in that app (no result comes back) */
++		if (android.atl.ATLExternalLaunch.tryLaunch(intent))
++			return;
+ 		if (intent.getComponent() != null) {
+ 			/* z98740 - an explicit component naming an <activity-alias> is not a class;
+ 			 * resolve it to its android:targetActivity first, or the shouldResumeExisting loadClass below
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index a58c8307..0c6b1bc9 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -544,6 +544,9 @@ public final class ContextImpl extends Context {
+ 		if (intent.getAction() != null && intent.getAction().equals("android.intent.action.CHOOSER")) {
+ 			intent = (Intent)intent.getExtras().get("android.intent.extra.INTENT");
+ 		}
++		/* another installed app's activity runs in that app */
++		if (android.atl.ATLExternalLaunch.tryLaunch(intent))
++			return;
+ 
+ 		String className = null;
+ 		if (intent.getComponent() != null) {
+diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
+new file mode 100644
+index 00000000..88f86138
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLExternalLaunch.java
+@@ -0,0 +1,59 @@
++package android.atl;
++
++import android.content.ComponentName;
++import android.content.Intent;
++import android.content.pm.PackageParser;
++import android.util.Slog;
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++
++/* an activity of another installed app runs in that app's own process.
++ * When every app is its own runtime process (webOS no-root: one wrapper app per APK), the
++ * launcher script names a request file in ATL_LAUNCH_REQ; an explicit intent for a visible
++ * peer package is written there as "<package>/<class>" and the script starts the peer app.
++ * Without ATL_LAUNCH_REQ nothing changes. */
++public final class ATLExternalLaunch {
++	private static final String TAG = "ATLExternalLaunch";
++
++	private ATLExternalLaunch() {}
++
++	/* true when the intent was handed to another app (the caller must not handle it) */
++	public static boolean tryLaunch(Intent intent) {
++		String req = System.getenv("ATL_LAUNCH_REQ");
++		if (req == null || req.isEmpty() || intent == null)
++			return false;
++		String pkgName = null, className = "";
++		ComponentName cn = intent.getComponent();
++		if (cn != null) {
++			pkgName = cn.getPackageName();
++			className = cn.getClassName();
++		} else if (intent.getPackage() != null) {
++			pkgName = intent.getPackage();
++		}
++		if (pkgName == null || pkgName.equals("atl") || pkgName.equals("android")
++		    || ATLLoadedApp.play_services.contains(pkgName))
++			return false;
++		ATLLoadedApp primary = ATLLoadedApp.getPrimaryApplication();
++		if (primary == null || primary.pkg == null || pkgName.equals(primary.pkg.packageName))
++			return false;
++		/* null when not installed or not visible to the caller (Android 11 rules) */
++		PackageParser.Package pkg = ATLLoadedAppManager.getPackageFromPackageName(pkgName);
++		if (pkg == null)
++			return false;
++		File f = new File(req), tmp = new File(req + ".tmp");
++		try (FileOutputStream out = new FileOutputStream(tmp)) {
++			out.write((pkgName + "/" + className + "\n").getBytes(StandardCharsets.UTF_8));
++		} catch (IOException e) {
++			Slog.w(TAG, "cannot write " + tmp + ": " + e);
++			return false;
++		}
++		if (!tmp.renameTo(f)) {
++			Slog.w(TAG, "cannot rename " + tmp);
++			return false;
++		}
++		Slog.i(TAG, "launch request " + pkgName + "/" + className + " for " + intent);
++		return true;
++	}
++}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 44efd6fe..3b6ad5fc 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -102,6 +102,7 @@ srcs = [
+ 	'android/atl/ATLKeyboardDialog.java',
+ 	'android/atl/ATLKeyboardViewer.java',
+ 	'android/atl/ATLLoadedApp.java',
++	'android/atl/ATLExternalLaunch.java',
+ 	'android/atl/ATLLoadedAppManager.java',
+ 	'android/atl/ATLMediaContentProvider.java',
+ 	'android/atl/ATLPathClassLoader.java',
+-- 
+2.43.0
+

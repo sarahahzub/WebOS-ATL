@@ -1,0 +1,379 @@
+From d3cd2f50635f2593066ccc2746848bb7800aaf44 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 13:16:52 +0530
+Subject: [PATCH 99818] 99818 rev4 AccountManager + CONNECTIVITY_CHANGE networkInfo extra (AT&T TV)
+
+---
+ .../android/accounts/AccountManager.java      | 172 +++++++++++++++++-
+ .../accounts/AccountManagerCallback.java      |   9 +
+ .../accounts/AccountManagerFuture.java        |  13 ++
+ .../accounts/AuthenticatorException.java      |  15 ++
+ .../accounts/OperationCanceledException.java  |  16 ++
+ src/api-impl/android/content/Context.java     |  14 +-
+ src/api-impl/android/net/NetworkInfo.java     |  35 +++-
+ 7 files changed, 267 insertions(+), 7 deletions(-)
+ create mode 100644 src/api-impl/android/accounts/AccountManagerCallback.java
+ create mode 100644 src/api-impl/android/accounts/AccountManagerFuture.java
+ create mode 100644 src/api-impl/android/accounts/AuthenticatorException.java
+ create mode 100644 src/api-impl/android/accounts/OperationCanceledException.java
+
+diff --git a/src/api-impl/android/accounts/AccountManager.java b/src/api-impl/android/accounts/AccountManager.java
+index 66537e6..1921c09 100644
+--- a/src/api-impl/android/accounts/AccountManager.java
++++ b/src/api-impl/android/accounts/AccountManager.java
+@@ -1,24 +1,188 @@
+ package android.accounts;
+ 
++import android.app.Activity;
+ import android.content.Context;
+ import android.os.Bundle;
++import android.os.Handler;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.TimeUnit;
+ 
+ public class AccountManager {
+ 
++	public static final String KEY_ACCOUNT_NAME = "authAccount";
++	public static final String KEY_ACCOUNT_TYPE = "accountType";
++	public static final String KEY_AUTHTOKEN = "authtoken";
++	public static final String KEY_ERROR_CODE = "errorCode";
++	public static final String KEY_ERROR_MESSAGE = "errorMessage";
++	public static final String KEY_INTENT = "intent";
++
++	/* ATL has no authenticator, so
++	 * there is never a real account. Keep the accounts this process
++	 * "creates" in memory so the app's login flow can find them again:
++	 * AccountHolder.open() looks the account up with getAccountsByType()
++	 * and matches on the name, and AuthInfo reads per-account data with
++	 * getUserData(). The store is static because AccountManager.get()
++	 * returns a new instance on every call. */
++	private static final List<Account> accounts = new ArrayList<>();
++	private static final Map<String, Map<String, String>> userData = new HashMap<>();
++
++	private static String accountKey(Account account) {
++		return account.type + "\0" + account.name;
++	}
++
++	private static void storeAccount(Account account) {
++		for (Account a : accounts) {
++			if (a.name.equals(account.name) && a.type.equals(account.type))
++				return;
++		}
++		accounts.add(account);
++	}
++
++	/* a completed future. ATL has no
++	 * authenticator, so there is never a real account to return; the
++	 * result is a non-null Bundle so callers that offer it (or the name
++	 * in it) onward do not NPE. */
++	private static final class CompletedFuture implements AccountManagerFuture<Bundle> {
++		private final Bundle result;
++		CompletedFuture(Bundle result) { this.result = result; }
++		@Override public Bundle getResult() { return result; }
++		@Override public Bundle getResult(long timeout, TimeUnit unit) { return result; }
++		@Override public Bundle get() throws InterruptedException, java.util.concurrent.ExecutionException { return result; }
++
++		@Override public Bundle get(long timeout, TimeUnit unit) throws InterruptedException, java.util.concurrent.ExecutionException, java.util.concurrent.TimeoutException { return result; }
++
++		@Override public boolean cancel(boolean mayInterruptIfRunning) { return false; }
++		@Override public boolean isCancelled() { return false; }
++		@Override public boolean isDone() { return true; }
++	}
++
+ 	public static AccountManager get(Context context) {
+ 		return new AccountManager();
+ 	}
+ 
+ 	public Account[] getAccountsByType(String type) {
+-		return new Account[0];
++		List<Account> out = new ArrayList<>();
++		for (Account a : accounts) {
++			if (a.type.equals(type))
++				out.add(a);
++		}
++		return out.toArray(new Account[0]);
+ 	}
+ 
+ 	public Account[] getAccounts() {
+-		return new Account[0];
++		return accounts.toArray(new Account[0]);
++	}
++
++	public String getUserData(Account account, String key) {
++		if (account == null || key == null)
++			return null;
++		Map<String, String> data = userData.get(accountKey(account));
++		return data == null ? null : data.get(key);
++	}
++
++	public void setUserData(Account account, String key, String value) {
++		if (account == null || key == null)
++			return;
++		Map<String, String> data = userData.get(accountKey(account));
++		if (data == null) {
++			data = new HashMap<>();
++			userData.put(accountKey(account), data);
++		}
++		data.put(key, value);
++	}
++
++	/* previously an ATLSTUB
++	 * returning null, so the app's login callback never fired and the
++	 * login flow offered a null account to a queue (NPE, frozen splash).
++	 * Return a completed future with a non-null result and run the
++	 * callback, so the app proceeds to its real login activity. The
++	 * account name MUST be non-empty: AuthInfo.setUserAccount throws
++	 * IllegalArgumentException("Illegal user ID") for an empty name,
++	 * and AccountHolder.open() finds the account again through
++	 * getAccountsByType(), so the account is stored (see above). */
++	public AccountManagerFuture<Bundle> addAccount(String accountType,
++			String authTokenType, String[] requiredFeatures, Bundle options,
++			Activity activity, AccountManagerCallback<Bundle> callback,
++			Handler handler) {
++		Bundle result = new Bundle();
++		if (accountType != null)
++			result.putString(KEY_ACCOUNT_TYPE, accountType);
++		/* No real account exists on ATL; use a fixed placeholder name.
++		 * It only has to be non-empty and stable, so the login flow can
++		 * look the same account up again via getAccountsByType(). */
++		String accountName = "atluser";
++		if (accountType != null)
++			storeAccount(new Account(accountName, accountType));
++		result.putString(KEY_ACCOUNT_NAME, accountName);
++		final AccountManagerFuture<Bundle> future = new CompletedFuture(result);
++		if (callback != null) {
++			Runnable run = new Runnable() {
++				@Override public void run() { callback.run(future); }
++			};
++			if (handler != null)
++				handler.post(run);
++			else
++				run.run();
++		}
++		return future;
++	}
++
++	public String peekAuthToken(Account account, String authTokenType) {
++		return null;
++	}
++
++	/* on it5 the login flow got past
++	 * addAccount/setUserAccount and then called getAuthToken, which was an
++	 * ATLSTUB returning null; the app offers the returned future into a
++	 * ConcurrentLinkedQueue (which forbids null) and NPEs. Return a
++	 * completed future with a non-null placeholder token, like addAccount. */
++	private static Bundle authTokenResult(Account account, String authTokenType) {
++		Bundle result = new Bundle();
++		if (account != null) {
++			result.putString(KEY_ACCOUNT_NAME, account.name);
++			result.putString(KEY_ACCOUNT_TYPE, account.type);
++		}
++		result.putString(KEY_AUTHTOKEN, "atl-token");
++		return result;
++	}
++
++	private static void dispatchCallback(AccountManagerCallback<Bundle> callback, Handler handler, final AccountManagerFuture<Bundle> future) {
++		if (callback == null)
++			return;
++		Runnable run = new Runnable() {
++			@Override public void run() { callback.run(future); }
++		};
++		if (handler != null)
++			handler.post(run);
++		else
++			run.run();
++	}
++
++	public AccountManagerFuture<Bundle> getAuthToken(Account account, String authTokenType, Bundle options, boolean notifyAuthFailure, AccountManagerCallback<Bundle> callback, Handler handler) {
++		AccountManagerFuture<Bundle> future = new CompletedFuture(authTokenResult(account, authTokenType));
++		dispatchCallback(callback, handler, future);
++		return future;
++	}
++
++	public AccountManagerFuture<Bundle> getAuthToken(Account account, String authTokenType, boolean notifyAuthFailure, AccountManagerCallback<Bundle> callback, Handler handler) {
++		return getAuthToken(account, authTokenType, null, notifyAuthFailure, callback, handler);
++	}
++
++	public AccountManagerFuture<Bundle> getAuthToken(Account account, String authTokenType, Bundle options, Activity activity, AccountManagerCallback<Bundle> callback, Handler handler) {
++		return getAuthToken(account, authTokenType, options, false, callback, handler);
++	}
++
++	public String blockingGetAuthToken(Account account, String authTokenType, boolean notifyAuthFailure) throws OperationCanceledException, AuthenticatorException, java.io.IOException {
++		return "atl-token";
+ 	}
+ 
+ 	public boolean addAccountExplicitly(Account account, String password, Bundle extras) {
+-		System.out.println("addAccountExplicitly(" + account + ", " + password + ", " + extras + ") called");
+-		return false;
++		if (account != null)
++			storeAccount(account);
++		return account != null;
+ 	}
+ }
+diff --git a/src/api-impl/android/accounts/AccountManagerCallback.java b/src/api-impl/android/accounts/AccountManagerCallback.java
+new file mode 100644
+index 0000000..3936d6e
+--- /dev/null
++++ b/src/api-impl/android/accounts/AccountManagerCallback.java
+@@ -0,0 +1,9 @@
++package android.accounts;
++
++/**
++ * Callback for an asynchronous AccountManager call (AOSP API surface).
++ * tv32 fixer36 99818 (057 AT&T TV).
++ */
++public interface AccountManagerCallback<V> {
++	void run(AccountManagerFuture<V> future);
++}
+diff --git a/src/api-impl/android/accounts/AccountManagerFuture.java b/src/api-impl/android/accounts/AccountManagerFuture.java
+new file mode 100644
+index 0000000..45e333f
+--- /dev/null
++++ b/src/api-impl/android/accounts/AccountManagerFuture.java
+@@ -0,0 +1,13 @@
++package android.accounts;
++
++import java.util.concurrent.Future;
++import java.util.concurrent.TimeUnit;
++
++/**
++ * The result of an asynchronous AccountManager call (AOSP API surface).
++ * tv32 fixer36 99818 (057 AT&T TV).
++ */
++public interface AccountManagerFuture<V> extends Future<V> {
++	V getResult() throws AuthenticatorException, OperationCanceledException, java.io.IOException;
++	V getResult(long timeout, TimeUnit unit) throws AuthenticatorException, OperationCanceledException, java.io.IOException;
++}
+diff --git a/src/api-impl/android/accounts/AuthenticatorException.java b/src/api-impl/android/accounts/AuthenticatorException.java
+new file mode 100644
+index 0000000..783faf7
+--- /dev/null
++++ b/src/api-impl/android/accounts/AuthenticatorException.java
+@@ -0,0 +1,15 @@
++package android.accounts;
++
++/**
++ * Exception thrown when an authenticator fails (AOSP API surface).
++ * tv32 fixer36 99818 (057 AT&T TV).
++ */
++public class AuthenticatorException extends Exception {
++	public AuthenticatorException() {
++		super();
++	}
++
++	public AuthenticatorException(String message) {
++		super(message);
++	}
++}
+diff --git a/src/api-impl/android/accounts/OperationCanceledException.java b/src/api-impl/android/accounts/OperationCanceledException.java
+new file mode 100644
+index 0000000..a5c228e
+--- /dev/null
++++ b/src/api-impl/android/accounts/OperationCanceledException.java
+@@ -0,0 +1,16 @@
++package android.accounts;
++
++/**
++ * Exception thrown when an AccountManager operation is cancelled
++ * (AOSP API surface). Distinct from android.os.OperationCanceledException.
++ * tv32 fixer36 99818 (057 AT&T TV).
++ */
++public class OperationCanceledException extends Exception {
++	public OperationCanceledException() {
++		super();
++	}
++
++	public OperationCanceledException(String message) {
++		super(message);
++	}
++}
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 3217b70..5cf3952 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -215,14 +215,24 @@ public abstract class Context {
+ 			   current state and delivers it to the receiver right away. Apps that keep their online flag from this
+ 			   receiver stayed "offline" for good (438 Bandcamp 'You appear to be offline'). */
+ 			boolean online = true;
++			android.net.NetworkInfo info = null;
+ 			try {
+-				android.net.NetworkInfo info = new android.net.ConnectivityManager().getActiveNetworkInfo();
++				info = new android.net.ConnectivityManager().getActiveNetworkInfo();
+ 				online = info != null && info.isConnected();
+ 			} catch (RuntimeException e) {
+ 			}
++			if (info == null)
++				info = new android.net.NetworkInfo(online);
+ 			final Intent sticky = new Intent("android.net.conn.CONNECTIVITY_CHANGE")
+ 			    .putExtra("networkType", 1 /* ConnectivityManager.TYPE_WIFI */)
+-			    .putExtra("inetCondition", online ? 100 : 0);
++			    .putExtra("inetCondition", online ? 100 : 0)
++			    /* AOSP's CONNECTIVITY_CHANGE
++			     * broadcast always carries EXTRA_NETWORK_INFO ("networkInfo").
++			     * Without it, AT&T's NetworkCheckerGatewayImpl receiver stores
++			     * null and its handler NPEs on getState() (it6). NetworkInfo is
++			     * Parcelable (see android.net.NetworkInfo), so it round-trips
++			     * through the extras Bundle. */
++			    .putExtra("networkInfo", info);
+ 			if (!online)
+ 				sticky.putExtra("noConnectivity", true);
+ 			if (receiver == null)
+diff --git a/src/api-impl/android/net/NetworkInfo.java b/src/api-impl/android/net/NetworkInfo.java
+index 75fba76..602e53e 100644
+--- a/src/api-impl/android/net/NetworkInfo.java
++++ b/src/api-impl/android/net/NetworkInfo.java
+@@ -1,6 +1,16 @@
+ package android.net;
+ 
+-public class NetworkInfo {
++import android.os.Parcel;
++import android.os.Parcelable;
++
++/* NetworkInfo must be Parcelable so
++ * the CONNECTIVITY_CHANGE sticky broadcast can carry it as the
++ * EXTRA_NETWORK_INFO ("networkInfo") extra — AOSP always does, and apps
++ * (AT&T NetworkCheckerGatewayImpl) read it back with
++ * Bundle.getParcelable("networkInfo") and dereference it without a null
++ * check. In-process ATL Bundles keep the object itself; writeToParcel +
++ * CREATOR cover the real-parcelling path. */
++public class NetworkInfo implements Parcelable {
+ 	public enum State {
+ 		CONNECTED,
+ 		CONNECTING,
+@@ -18,6 +28,29 @@ public class NetworkInfo {
+ 		state = available ? State.CONNECTED : State.DISCONNECTED;
+ 	}
+ 
++	public NetworkInfo(Parcel in) {
++		int ord = in.readInt();
++		State[] values = State.values();
++		state = (ord >= 0 && ord < values.length) ? values[ord] : State.UNKNOWN;
++	}
++
++	@Override
++	public void writeToParcel(Parcel dest, int flags) {
++		dest.writeInt(state.ordinal());
++	}
++
++	public static final Parcelable.Creator<NetworkInfo> CREATOR = new Parcelable.Creator<NetworkInfo>() {
++		@Override
++		public NetworkInfo createFromParcel(Parcel in) {
++			return new NetworkInfo(in);
++		}
++
++		@Override
++		public NetworkInfo[] newArray(int size) {
++			return new NetworkInfo[size];
++		}
++	};
++
+ 	public NetworkInfo.State getState() {
+ 		return state;
+ 	}
+-- 
+2.43.0
+

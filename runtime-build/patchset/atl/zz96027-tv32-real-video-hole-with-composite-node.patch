@@ -1,0 +1,158 @@
+From 67d57e59b13711dae683d5bed3304b4d59f2e2bc Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 12:58:53 +0530
+Subject: [PATCH] real transparent video hole with GskCompositeNode (meson-detected)
+
+Replace the compile-time GTK >= 4.22 test in surface_view_widget_snapshot()
+with a meson-detected HAVE_GSK_COMPOSITE_NODE (cc.has_function
+gsk_composite_node_new), so the real hole is used whenever GTK provides the
+symbol: GTK >= 4.22, or 4.18.6 with the composite-node backport (plan 3.1).
+The hole body is unchanged: a transparent colour node composited with
+GSK_PORTER_DUFF_CLEAR over a white mask of the widget bounds.
+
+The magenta colour key is kept behind #else, factored into the helper
+surface_view_paint_magenta_key() so both branches share one body, and
+ATL_HWDEC_KEY=magenta forces it even when the composite node exists
+(A/B tests, escape hatch). ATL_DIRECT_EGL behaviour is unchanged: it still
+punches the real hole when the composite node is available; forced-magenta
+plus ATL_DIRECT_EGL falls through to the texture, as on stock 4.18.
+
+Test hook (plan 5.2): ATL_HOLE_TEST=1 makes every SurfaceView punch its
+hole even with no decoder attached; inert unless the variable is set (and
+not "0").
+
+src/libandroid/native_window.c (wl_subsurface_place_below) is untouched:
+per plan 3.2, only after 3.5 shows it is safe.
+
+Compile NOT yet proven: the GTK backport (plan 3.1) must land first; the
+integrated build proves it.
+---
+ doc/Envs.md                                   | 19 +++++++-
+ meson.build                                   | 11 +++++
+ .../widgets/android_view_SurfaceView.c        | 43 +++++++++++++++----
+ 3 files changed, 64 insertions(+), 9 deletions(-)
+
+diff --git a/doc/Envs.md b/doc/Envs.md
+index 531b90bf..f9057914 100644
+--- a/doc/Envs.md
++++ b/doc/Envs.md
+@@ -66,7 +66,24 @@ The following environment variables are recognized by the main executable:
+                    but (on Gtk < 4.22 and on X11) does not allow the application to render other Views on top of
+                    the SurfaceView
+ 
+-                   On Gtk >= 4.22, we punch a hole through the Gtk scene graph and (on Wayland) put the native surface below the Gtk window.
++                   When GTK provides gsk_composite_node_new (Gtk >= 4.22, or 4.18.6 with the
++                   composite-node backport, detected by meson as HAVE_GSK_COMPOSITE_NODE), we punch
++                   a hole through the Gtk scene graph and (on Wayland) put the native surface below
++                   the Gtk window.
++
++---
++
++`ATL_HWDEC_KEY` - how a hardware-decoded video's SurfaceView is keyed when no real hole
++                  is available (or when forced): `magenta` (default) paints the SurfaceView opaque
++                  magenta for xdgshim to key out; `0` draws nothing (older behaviour, the shim's
++                  luminance key). With the composite-node backport (HAVE_GSK_COMPOSITE_NODE),
++                  `magenta` forces the old colour-key path instead of the real transparent hole
++                  (A/B tests, escape hatch).
++
++---
++
++`ATL_HOLE_TEST` - if set (and not `0`), every SurfaceView punches its video hole even with
++                  no decoder attached (twin test hook for the transparent hole; inert unless set).
+ 
+ ---
+ 
+diff --git a/meson.build b/meson.build
+index 198bfda6..fe879f8f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -54,6 +54,17 @@ if layer_shell_dep.found()
+   add_project_arguments('-DATL_HAS_OSK', language: 'c')
+ endif
+ 
++# GTK 4.18.6 has no GskCompositeNode; the backported libgtk-4
++# (video-hole plan 3.1) adds gsk_composite_node_new. Detect the symbol instead
++# of testing the GTK version, so the real transparent hole is used whenever
++# the symbol exists, whatever the version macros say. There is no gtk_dep
++# variable in this file (dependency('gtk4') is called inline below), so one is
++# declared here for the probe; meson deduplicates the underlying dependency.
++gtk_dep = dependency('gtk4')
++if cc.has_function('gsk_composite_node_new', dependencies: gtk_dep)
++  add_project_arguments('-DHAVE_GSK_COMPOSITE_NODE', language: 'c')
++endif
++
+ # libandroid
+ libandroid_so = shared_library('android', [
+                                           	'src/libandroid/aaudio.c',
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index 3eb1f43f..1073a930 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -34,11 +34,38 @@ static void surface_view_widget_size_allocate(GtkWidget *widget, int width, int
+ 	}
+ }
+ 
++/* paint the opaque magenta colour key. One helper so the
++ * HAVE_GSK_COMPOSITE_NODE branch (ATL_HWDEC_KEY=magenta override) and the
++ * #else branch share the same code instead of duplicating it.
++ * ATL_HWDEC_KEY=0 draws nothing (older behaviour, the shim's luminance key). */
++static void surface_view_paint_magenta_key(GtkWidget *widget, GdkSnapshot *snapshot)
++{
++	const char *k = getenv("ATL_HWDEC_KEY");
++	if (!k || strcmp(k, "0")) {
++		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
++		gtk_snapshot_append_color(snapshot, &(GdkRGBA){1, 0, 1, 1}, &bounds);
++	}
++}
++
+ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ {
+ 	SurfaceViewWidget *surface_view_widget = SURFACE_VIEW_WIDGET(widget);
+-#if (GTK_MAJOR_VERSION >= 4 && GTK_MINOR_VERSION >= 22)
+-	if (surface_view_widget->hole_punch || getenv("ATL_DIRECT_EGL")) {
++	/* ATL_HOLE_TEST=1 punches the hole for every SurfaceView even with no decoder
++	 * (twin test hook, plan 5.2). Inert unless the variable is set (and not "0"). */
++	gboolean punch = surface_view_widget->hole_punch;
++	const char *hole_test = getenv("ATL_HOLE_TEST");
++	if (hole_test && strcmp(hole_test, "0"))
++		punch = TRUE;
++	/* ATL_HWDEC_KEY=magenta forces the old colour-key path (A/B tests, escape hatch). */
++	const char *hwdec_key = getenv("ATL_HWDEC_KEY");
++	gboolean force_magenta = hwdec_key && !strcmp(hwdec_key, "magenta");
++#ifdef HAVE_GSK_COMPOSITE_NODE
++	/* Real transparent hole: a transparent colour node composited with GSK_PORTER_DUFF_CLEAR
++	 * over a white mask of the widget bounds clears the SurfaceView rect to alpha 0, so the
++	 * hardware video plane behind the window shows through while anything drawn above it
++	 * (controls, scrims, subtitles) stays on top. Enabled by meson when GTK provides
++	 * gsk_composite_node_new (GTK >= 4.22, or 4.18.6 with the composite-node backport). */
++	if (!force_magenta && (punch || getenv("ATL_DIRECT_EGL"))) {
+ 		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
+ 		/* the exact color doesn't really matter with GSK_PORTER_DUFF_CLEAR */
+ 		GskRenderNode *hole = gsk_color_node_new(&(GdkRGBA){0, 0, 0, 0}, &bounds);
+@@ -47,17 +74,17 @@ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapsho
+ 		gtk_snapshot_append_node(snapshot, holepunch);
+ 		return;
+ 	}
++	if (punch) {
++		surface_view_paint_magenta_key(widget, snapshot);
++		return;
++	}
+ #else
+ 	/* a hardware-decoded video's SurfaceView is painted opaque magenta.
+ 	 * It covers what the app drew below it (a thumbnail, a black shutter), as the hole does on Android, and the
+ 	 * webOS window shim (xdgshim) turns the key and the overlays mixed with it into alpha over the video plane.
+ 	 * ATL_HWDEC_KEY=0: draw nothing (older behaviour, the shim's luminance key). */
+-	if (surface_view_widget->hole_punch) {
+-		const char *k = getenv("ATL_HWDEC_KEY");
+-		if (!k || strcmp(k, "0")) {
+-			graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
+-			gtk_snapshot_append_color(snapshot, &(GdkRGBA){1, 0, 1, 1}, &bounds);
+-		}
++	if (punch) {
++		surface_view_paint_magenta_key(widget, snapshot);
+ 		return;
+ 	}
+ #endif
+-- 
+2.43.0
+

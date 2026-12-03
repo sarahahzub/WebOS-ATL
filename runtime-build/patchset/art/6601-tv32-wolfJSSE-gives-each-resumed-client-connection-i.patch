@@ -1,0 +1,100 @@
+From 9dfa3adf9e16f144c82c75a56e549c2ce95da44e Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 05:28:30 +0000
+Subject: [PATCH] wolfJSSE gives each resumed client connection its own SSLSession
+
+WolfSSLAuthStore added a client session to its table at initHandshake and, for the next connection to the same
+host:port, called resume() on that same object, which pointed its WOLFSSL at the new connection. With two
+connections to one host at once, the first connection's getPeerCertificates() read the second one's unfinished
+handshake (0 certificates: 'No peer certificate'), so okhttp failed with 'Hostname assets-secure.applicaster.com
+not verified (no certificates)' (493 BabyTV, 328 VBTV: Applicaster loads its layout files in parallel); once the
+second connection closed, the first one read a freed WOLFSSL. resumeCopy() now returns a session object per
+connection that resumes from the cached native session; closing it updates the cached sesPtr, and invalidating it
+invalidates the cached one, as before.
+---
+ .../provider/jsse/WolfSSLAuthStore.java       |  2 +-
+ .../jsse/WolfSSLImplementSSLSession.java      | 41 +++++++++++++++++++
+ 2 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLAuthStore.java b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLAuthStore.java
+index 57538b8..be59b65 100644
+--- a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLAuthStore.java
++++ b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLAuthStore.java
+@@ -315,7 +315,7 @@ public class WolfSSLAuthStore {
+         else {
+             WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                     "session found in cache, trying to resume");
+-            ses.resume(ssl);
++            ses = ses.resumeCopy(ssl);
+         }
+         return ses;
+     }
+diff --git a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLImplementSSLSession.java b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLImplementSSLSession.java
+index e5eb1a9..cf1b3b1 100644
+--- a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLImplementSSLSession.java
++++ b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLImplementSSLSession.java
+@@ -192,6 +192,10 @@ public class WolfSSLImplementSSLSession implements SSLSession {
+      */
+     public void invalidate() {
+         this.valid = false;
++        /* a failed resumption also drops the cached session it came from, as before */
++        if (this.resumedFrom != null) {
++            this.resumedFrom.invalidate();
++        }
+     }
+ 
+     /**
+@@ -535,6 +539,39 @@ public class WolfSSLImplementSSLSession implements SSLSession {
+         ssl.setSession(this.sesPtr);
+     }
+ 
++    /* cached session this per-connection copy resumes from */
++    private WolfSSLImplementSSLSession resumedFrom = null;
++
++    /**
++     * Returns a new session object for one more connection to the same peer, resuming from this
++     * cached one. resume() made every connection to a host share one object and pointed its WOLFSSL
++     * at the newest connection: with two connections at once, the first one's getPeerCertificates()
++     * read the second one's unfinished handshake ("No peer certificate"; okhttp: "Hostname ... not
++     * verified (no certificates)"), and after the second one closed, a freed WOLFSSL.
++     * @param in WOLFSSL session of the new connection
++     * @return session object owned by that connection
++     */
++    protected synchronized WolfSSLImplementSSLSession resumeCopy(
++            WolfSSLSession in) {
++        WolfSSLImplementSSLSession copy = new WolfSSLImplementSSLSession(in,
++            this.port, this.host, this.authStore);
++        copy.valid = true;
++        copy.fromTable = true;
++        copy.sesPtr = this.sesPtr;
++        copy.resumedFrom = this;
++        if (this.pseudoSessionID != null) {
++            copy.pseudoSessionID = this.pseudoSessionID.clone();
++        }
++        if (this.sesPtr != 0) {
++            in.setSession(this.sesPtr);
++        }
++        return copy;
++    }
++
++    private synchronized void updateResume(long ptr) {
++        this.sesPtr = ptr;
++    }
++
+ 
+     /**
+      * Should be called on shutdown to save the session pointer
+@@ -542,6 +579,10 @@ public class WolfSSLImplementSSLSession implements SSLSession {
+     protected synchronized void setResume() {
+         if (ssl != null) {
+             this.sesPtr = ssl.getSession();
++            /* the cached session resumes from the newest closed connection, as before */
++            if (this.resumedFrom != null) {
++                this.resumedFrom.updateResume(this.sesPtr);
++            }
+         }
+     }
+ 
+-- 
+2.50.1
+

@@ -1,0 +1,15 @@
+# Changes
+
+Release notes: the section of a version is the text of its GitHub release.
+
+## 0.2.125
+
+First release without root. Runs in Developer Mode; each Android app becomes its own webOS app.
+
+- Android TV style D-pad focus, or the Magic Remote pointer; BACK works in every app
+- Hardware video through LG's decoder, GPU drawing, WebViews on the TV's own web engine
+- Apps added from your phone (.apk, .apks, .xapk, .apkm); app data can move to USB
+- Faster starts: the web engine starts only when an app shows a page, and the manager prepares apps again after
+  an update
+- Clean uninstall: removing the manager removes its Android apps
+- One-tap problem reports (see REPORTING.md)

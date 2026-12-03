@@ -1,0 +1,337 @@
+name: atl-build32
+run-name: ${{ inputs.name }} (atl32)
+# 32-bit (armel softfp, armv7) ATL runtime build: pinned upstream commits (runtime-build/build/32/pins.env) + the Oracle patches
+# (runtime-build/patches/oracle32) + the patch set (runtime-build/patchset/<comp>/*.patch of this checkout, or of the
+# branch named in `patchset`),
+# packaged like Oracle's runtime32.sqfs (bundle32.sh + bootimage32.sh). Output: release `builds-2`, asset
+# atl32-<name>-<run_id>.sqfs and .sha256. Per-component Actions caches (keys atl32-<comp>-<commit>-...): an unchanged
+# component is restored from its install cache, a changed one is rebuilt from its cached build directory.
+# Dispatched on its own (workflow_dispatch) or called (workflow_call). See runtime-build/README.md and CONTRIBUTING.md.
+on:
+  workflow_call:
+    inputs:
+      patchset:
+        description: "another branch or tag of this repo whose runtime-build/patchset is built (empty = the checked-out one)"
+        type: string
+        default: ""
+      rebuild:
+        description: "auto | all (cold, no caches) | comma list of components (vixl,wolfssl,bionic,art,opensles,atl)"
+        type: string
+        default: auto
+      name:
+        description: "build name, part of the asset name atl32-<name>-<run_id>.sqfs"
+        type: string
+        default: build
+      debug:
+        description: "debug variant: gdbserver + strace (+ ltrace) and DWARF .debug files in the image (on-demand, not the default)"
+        type: boolean
+        default: false
+    outputs:
+      asset:
+        description: "asset name in release builds"
+        value: ${{ jobs.build.outputs.asset }}
+      sha256:
+        description: "sha256 of the asset"
+        value: ${{ jobs.build.outputs.sha256 }}
+  workflow_dispatch:
+    inputs:
+      patchset:
+        description: "another branch or tag of this repo whose runtime-build/patchset is built (empty = the checked-out one)"
+        default: ""
+      rebuild:
+        description: "auto | all (cold, no caches) | comma list of components (vixl,wolfssl,bionic,art,opensles,atl)"
+        default: auto
+      name:
+        description: "build name, part of the asset name atl32-<name>-<run_id>.sqfs"
+        default: build
+      debug:
+        description: "debug variant: gdbserver + strace (+ ltrace) and DWARF .debug files in the image (on-demand, not the default)"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    outputs:
+      asset: ${{ steps.post.outputs.asset }}
+      sha256: ${{ steps.post.outputs.sha256 }}
+    env:
+      PATCHSET: ${{ inputs.patchset }}
+      REBUILD: ${{ inputs.rebuild }}
+      NAME: ${{ inputs.name }}
+    steps:
+      - name: Check inputs
+        run: |
+          [[ "$NAME" =~ ^[A-Za-z0-9._-]{1,60}$ ]] || { echo "::error::name: letters, digits, . _ - only"; exit 1; }
+          [[ -z "$PATCHSET" || "$PATCHSET" =~ ^[A-Za-z0-9._/-]{1,120}$ ]] || { echo "::error::bad patchset ref"; exit 1; }
+          [[ "$REBUILD" =~ ^[a-z_,-]{1,120}$ ]] || { echo "::error::bad rebuild value"; exit 1; }
+          echo "asset: atl32-$NAME-${{ github.run_id }}.sqfs"
+          nproc; free -m; df -h / | tail -1
+      - uses: actions/checkout@v4
+      - name: Check out the patch set
+        if: inputs.patchset != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.patchset }}
+          path: ps
+          sparse-checkout: runtime-build/patchset
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Run 32-bit ARM natively (no QEMU handlers)
+        run: |
+          for f in /proc/sys/fs/binfmt_misc/qemu-*; do [ -e "$f" ] && { echo "disable $f"; echo -1 | sudo tee "$f" >/dev/null; }; done; true
+      - name: Plan (cache keys, what to build)
+        id: plan
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh plan "$GITHUB_WORKSPACE/${{ inputs.patchset != '' && 'ps/' || '' }}runtime-build"
+      - name: "cache: build environment image"
+        id: renv
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/env.tar.zst
+          key: ${{ steps.plan.outputs.env_key }}
+      - name: "build environment (Dockerfile: debian trixie armel, Oracle atl32-build packages)"
+        id: env
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh env
+      - name: "save: build environment image"
+        if: steps.env.outputs.built == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/env.tar.zst
+          key: ${{ steps.plan.outputs.env_key }}
+      - name: "cache: vixl install"
+        id: ri_vixl
+        if: steps.plan.outputs.vixl_force != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/vixl-inst.tar
+          key: ${{ steps.plan.outputs.vixl_inst }}
+      - name: "cache: vixl build directory"
+        if: steps.plan.outputs.vixl_usebld == 'true' && steps.ri_vixl.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/vixl-bld.tar
+          key: ${{ steps.plan.outputs.vixl_bld }}
+          restore-keys: ${{ steps.plan.outputs.vixl_bldp }}
+      - name: "build: vixl"
+        id: b_vixl
+        timeout-minutes: 90
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh comp vixl "${{ steps.ri_vixl.outputs.cache-hit }}"
+      - name: "save: vixl install"
+        if: steps.b_vixl.outputs.built == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/vixl-inst.tar
+          key: ${{ steps.plan.outputs.vixl_inst }}
+      - name: "pack: vixl build directory"
+        id: p_vixl
+        if: always() && steps.b_vixl.outputs.started == 'true' && steps.plan.outputs.vixl_cachebld == 'true'
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh pack vixl "${{ steps.b_vixl.outcome }}"
+      - name: "save: vixl build directory"
+        if: always() && steps.p_vixl.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/vixl-bld.tar
+          key: ${{ steps.plan.outputs.vixl_bld }}
+      - name: "cache: wolfssl install"
+        id: ri_wolfssl
+        if: steps.plan.outputs.wolfssl_force != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/wolfssl-inst.tar
+          key: ${{ steps.plan.outputs.wolfssl_inst }}
+      - name: "cache: wolfssl build directory"
+        if: steps.plan.outputs.wolfssl_usebld == 'true' && steps.ri_wolfssl.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/wolfssl-bld.tar
+          key: ${{ steps.plan.outputs.wolfssl_bld }}
+          restore-keys: ${{ steps.plan.outputs.wolfssl_bldp }}
+      - name: "build: wolfssl"
+        id: b_wolfssl
+        timeout-minutes: 90
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh comp wolfssl "${{ steps.ri_wolfssl.outputs.cache-hit }}"
+      - name: "save: wolfssl install"
+        if: steps.b_wolfssl.outputs.built == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/wolfssl-inst.tar
+          key: ${{ steps.plan.outputs.wolfssl_inst }}
+      - name: "pack: wolfssl build directory"
+        id: p_wolfssl
+        if: always() && steps.b_wolfssl.outputs.started == 'true' && steps.plan.outputs.wolfssl_cachebld == 'true'
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh pack wolfssl "${{ steps.b_wolfssl.outcome }}"
+      - name: "save: wolfssl build directory"
+        if: always() && steps.p_wolfssl.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/wolfssl-bld.tar
+          key: ${{ steps.plan.outputs.wolfssl_bld }}
+      - name: "cache: bionic install"
+        id: ri_bionic
+        if: steps.plan.outputs.bionic_force != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/bionic-inst.tar
+          key: ${{ steps.plan.outputs.bionic_inst }}
+      - name: "cache: bionic build directory"
+        if: steps.plan.outputs.bionic_usebld == 'true' && steps.ri_bionic.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/bionic-bld.tar
+          key: ${{ steps.plan.outputs.bionic_bld }}
+          restore-keys: ${{ steps.plan.outputs.bionic_bldp }}
+      - name: "build: bionic"
+        id: b_bionic
+        timeout-minutes: 90
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh comp bionic "${{ steps.ri_bionic.outputs.cache-hit }}"
+      - name: "save: bionic install"
+        if: steps.b_bionic.outputs.built == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/bionic-inst.tar
+          key: ${{ steps.plan.outputs.bionic_inst }}
+      - name: "pack: bionic build directory"
+        id: p_bionic
+        if: always() && steps.b_bionic.outputs.started == 'true' && steps.plan.outputs.bionic_cachebld == 'true'
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh pack bionic "${{ steps.b_bionic.outcome }}"
+      - name: "save: bionic build directory"
+        if: always() && steps.p_bionic.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/bionic-bld.tar
+          key: ${{ steps.plan.outputs.bionic_bld }}
+      - name: "cache: art install"
+        id: ri_art
+        if: steps.plan.outputs.art_force != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/art-inst.tar
+          key: ${{ steps.plan.outputs.art_inst }}
+      - name: "cache: art build directory"
+        if: steps.plan.outputs.art_usebld == 'true' && steps.ri_art.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/art-bld.tar
+          key: ${{ steps.plan.outputs.art_bld }}
+          restore-keys: ${{ steps.plan.outputs.art_bldp }}
+      - name: "build: art"
+        id: b_art
+        timeout-minutes: 300
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh comp art "${{ steps.ri_art.outputs.cache-hit }}"
+      - name: "save: art install"
+        if: steps.b_art.outputs.built == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/art-inst.tar
+          key: ${{ steps.plan.outputs.art_inst }}
+      - name: "pack: art build directory"
+        id: p_art
+        if: always() && steps.b_art.outputs.started == 'true' && steps.plan.outputs.art_cachebld == 'true'
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh pack art "${{ steps.b_art.outcome }}"
+      - name: "save: art build directory"
+        if: always() && steps.p_art.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/art-bld.tar
+          key: ${{ steps.plan.outputs.art_bld }}
+      - name: "cache: opensles install"
+        id: ri_opensles
+        if: steps.plan.outputs.opensles_force != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/opensles-inst.tar
+          key: ${{ steps.plan.outputs.opensles_inst }}
+      - name: "cache: opensles build directory"
+        if: steps.plan.outputs.opensles_usebld == 'true' && steps.ri_opensles.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/opensles-bld.tar
+          key: ${{ steps.plan.outputs.opensles_bld }}
+          restore-keys: ${{ steps.plan.outputs.opensles_bldp }}
+      - name: "build: opensles"
+        id: b_opensles
+        timeout-minutes: 90
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh comp opensles "${{ steps.ri_opensles.outputs.cache-hit }}"
+      - name: "save: opensles install"
+        if: steps.b_opensles.outputs.built == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/opensles-inst.tar
+          key: ${{ steps.plan.outputs.opensles_inst }}
+      - name: "pack: opensles build directory"
+        id: p_opensles
+        if: always() && steps.b_opensles.outputs.started == 'true' && steps.plan.outputs.opensles_cachebld == 'true'
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh pack opensles "${{ steps.b_opensles.outcome }}"
+      - name: "save: opensles build directory"
+        if: always() && steps.p_opensles.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/opensles-bld.tar
+          key: ${{ steps.plan.outputs.opensles_bld }}
+      - name: "cache: atl install"
+        id: ri_atl
+        if: steps.plan.outputs.atl_force != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/atl-inst.tar
+          key: ${{ steps.plan.outputs.atl_inst }}
+      - name: "cache: atl build directory"
+        if: steps.plan.outputs.atl_usebld == 'true' && steps.ri_atl.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/atl-bld.tar
+          key: ${{ steps.plan.outputs.atl_bld }}
+          restore-keys: ${{ steps.plan.outputs.atl_bldp }}
+      - name: "build: atl"
+        id: b_atl
+        timeout-minutes: 90
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh comp atl "${{ steps.ri_atl.outputs.cache-hit }}"
+      - name: "save: atl install"
+        if: steps.b_atl.outputs.built == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/atl-inst.tar
+          key: ${{ steps.plan.outputs.atl_inst }}
+      - name: "pack: atl build directory"
+        id: p_atl
+        if: always() && steps.b_atl.outputs.started == 'true' && steps.plan.outputs.atl_cachebld == 'true'
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh pack atl "${{ steps.b_atl.outcome }}"
+      - name: "save: atl build directory"
+        if: always() && steps.p_atl.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/a32/cache/atl-bld.tar
+          key: ${{ steps.plan.outputs.atl_bld }}
+      - name: "post32 (StubGen, dx, libatlbmpfix.so), bundle32.sh, [debug32.sh,] bootimage32.sh"
+        id: post
+        env:
+          DEBUG: ${{ inputs.debug }}
+        run: |
+          A=atl32-$NAME-${{ github.run_id }}.sqfs
+          sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh post "$A"
+          echo "asset=$A" >> "$GITHUB_OUTPUT"
+      - name: Upload to release builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          F: ${{ steps.post.outputs.file }}
+        run: |
+          # release builds hit the 1000-asset cap on 2026-11-14; new images go to builds-2 (builds kept as history)
+          REL=builds-2
+          gh release view $REL -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create $REL -R "$GITHUB_REPOSITORY" --prerelease --title $REL --notes "atl-build outputs" ||
+            gh release view $REL -R "$GITHUB_REPOSITORY" >/dev/null
+          gh release upload $REL -R "$GITHUB_REPOSITORY" "$F" "$F.sha256"
+          echo "### atl32 build" >> "$GITHUB_STEP_SUMMARY"
+          echo "asset \`$(basename "$F")\` sha256 \`${{ steps.post.outputs.sha256 }}\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare with Oracle runtime32.sqfs (file list, sizes, sha256 per file)
+        continue-on-error: true
+        run: |
+          sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh compare "atl32-$NAME-${{ github.run_id }}.sqfs"
+          { echo '```'; head -c 60000 "$RUNNER_TEMP/a32/out/compare.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Disk and cache files
+        if: always()
+        run: df -h / | tail -1; ls -la "$RUNNER_TEMP/a32/cache" || true

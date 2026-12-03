@@ -1,0 +1,125 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] D-pad focus honours android:nextFocus*/setNextFocus*Id like AOSP FocusFinder
+
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index fd59e950..6348f19e 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -231,6 +231,13 @@ public final class DpadFocus {
+ 			return focusFirst(root);
+ 		if (waitForReveal(target, e))
+ 			return true;
++		View user = userNext(root, current, d);
++		if (user != null) {
++			set(user, d);
++			reveal(user);
++			enter(user, code);
++			return true;
++		}
+ 		View next = search(root, current, d);
+ 		if (next != null) {
+ 			set(next, d);
+@@ -748,7 +755,25 @@ public final class DpadFocus {
+ 		View root = src.getRootView();
+ 		if (root == null)
+ 			return null;
+-		return search(root, src, direction);
++		View user = userNext(root, src, direction);
++		return user != null ? user : search(root, src, direction);
++	}
++
++	/* AOSP FocusFinder.findNextUserSpecifiedFocus: the view named by the focused view's
++	 * nextFocus<Dir>Id wins over the geometric search; one that cannot take focus passes on to its own next id
++	 * for that direction (cycle-safe); none usable -> null and the geometric search runs as before */
++	private static View userNext(View root, View from, int d) {
++		java.util.HashSet<View> seen = new java.util.HashSet<>();
++		View v = from.atlFindUserSetNextFocus(root, d);
++		while (v != null && seen.add(v)) {
++			if (v != from && candidate(v) && valid(v) && within(v, root)) {
++				if (DEBUG)
++					Log.i(TAG, "user-set next focus " + d + ": " + from + " -> " + v);
++				return v;
++			}
++			v = v.atlFindUserSetNextFocus(root, d);
++		}
++		return null;
+ 	}
+ 
+ 	/* ---- FocusFinder ---- */
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 96240fd5..b5d82e65 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1119,6 +1119,11 @@ public class View implements Drawable.Callback {
+ 			tag = a.getText(com.android.internal.R.styleable.View_tag);
+ 		if (a.hasValue(com.android.internal.R.styleable.View_transitionName))
+ 			transitionName = a.getString(com.android.internal.R.styleable.View_transitionName);
++		next_focus_left_id = a.getResourceId(com.android.internal.R.styleable.View_nextFocusLeft, NO_ID);
++		next_focus_right_id = a.getResourceId(com.android.internal.R.styleable.View_nextFocusRight, NO_ID);
++		next_focus_up_id = a.getResourceId(com.android.internal.R.styleable.View_nextFocusUp, NO_ID);
++		next_focus_down_id = a.getResourceId(com.android.internal.R.styleable.View_nextFocusDown, NO_ID);
++		next_focus_forward_id = a.getResourceId(com.android.internal.R.styleable.View_nextFocusForward, NO_ID);
+ 
+ 		if (a.hasValue(com.android.internal.R.styleable.View_textAlignment)) {
+ 			int textAlignment = a.getInt(com.android.internal.R.styleable.View_textAlignment, 0);
+@@ -2907,13 +2912,56 @@ public class View implements Drawable.Callback {
+ 		atlApplyBackgroundTint();
+ 	}
+ 
+-	public void setNextFocusLeftId(int id) {}
++	/* android:nextFocusLeft/Right/Up/Down/Forward and setNextFocus*Id() were dropped, so D-pad
++	 * moves only ever used the geometric search. AOSP FocusFinder asks the focused view for its user-set next
++	 * focus first (OneTrust/leanback/TV menus route focus through these ids, often to small redirector views). */
++	private int next_focus_left_id = NO_ID, next_focus_right_id = NO_ID, next_focus_up_id = NO_ID, next_focus_down_id = NO_ID, next_focus_forward_id = NO_ID;
+ 
+-	public void setNextFocusRightId(int id) {}
++	public void setNextFocusLeftId(int id) { next_focus_left_id = id; }
+ 
+-	public void setNextFocusDownId(int id) {}
++	public void setNextFocusRightId(int id) { next_focus_right_id = id; }
+ 
+-	public void setNextFocusUpId(int id) {}
++	public void setNextFocusDownId(int id) { next_focus_down_id = id; }
++
++	public void setNextFocusUpId(int id) { next_focus_up_id = id; }
++
++	public void setNextFocusForwardId(int id) { next_focus_forward_id = id; }
++
++	public int getNextFocusLeftId() { return next_focus_left_id; }
++
++	public int getNextFocusRightId() { return next_focus_right_id; }
++
++	public int getNextFocusUpId() { return next_focus_up_id; }
++
++	public int getNextFocusDownId() { return next_focus_down_id; }
++
++	public int getNextFocusForwardId() { return next_focus_forward_id; }
++
++	/* AOSP View.findUserSetNextFocus + findViewInsideOutShouldExist: the view with the id set for `direction`,
++	 * searched in this view's subtree first, then in each ancestor's subtree up to `root` */
++	public View atlFindUserSetNextFocus(View root, int direction) {
++		int id;
++		switch (direction) {
++			case FOCUS_LEFT: id = next_focus_left_id; break;
++			case FOCUS_RIGHT: id = next_focus_right_id; break;
++			case FOCUS_UP: id = next_focus_up_id; break;
++			case FOCUS_DOWN: id = next_focus_down_id; break;
++			case FOCUS_FORWARD: id = next_focus_forward_id; break;
++			default: return null;
++		}
++		if (id == NO_ID)
++			return null;
++		for (View p = this; p != null; ) {
++			View r = p.findViewById(id);
++			if (r != null)
++				return r;
++			if (p == root)
++				break;
++			ViewParent pp = p.getParent();
++			p = pp instanceof View ? (View)pp : null;
++		}
++		return null;
++	}
+ 
+ 	public void setHasTransientState(boolean hasTransientState) {}
+ 

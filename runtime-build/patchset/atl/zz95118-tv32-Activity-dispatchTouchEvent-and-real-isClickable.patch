@@ -1,0 +1,387 @@
+From 3b8d940901a084f3b7397a64ee5fa7713d37f36f Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 15:05:56 +0530
+Subject: [PATCH] unhandled touches go to Activity.dispatchTouchEvent; isClickable from the real flag
+
+---
+ src/api-impl-jni/app/android_app_Activity.c   |  28 ++++
+ src/api-impl-jni/app/android_app_Activity.h   |   1 +
+ src/api-impl-jni/views/android_view_View.c    | 147 +++++++++++++++++-
+ src/api-impl/android/app/Activity.java        |  21 +++
+ src/api-impl/android/app/Dialog.java          |   6 +
+ src/api-impl/android/view/View.java           |  35 ++++-
+ src/api-impl/android/widget/Button.java       |   3 +
+ .../android/widget/CompoundButton.java        |   2 +
+ src/api-impl/android/widget/EditText.java     |   2 +
+ src/api-impl/android/widget/ImageButton.java  |   4 +
+ src/main-executable/main.c                    |   1 +
+ 11 files changed, 238 insertions(+), 12 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index f892573f..1def4110 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -642,2 +642,30 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 
++/* ---- touches no view consumed go to the current Activity/Dialog (Android: PhoneWindow ->
++ * Activity.dispatchTouchEvent; mirrors activity_key above, same target order) ---- */
++gboolean atl_activity_dispatch_touch(JNIEnv *env, jobject motion_event)
++{
++	jobject target = atl_inline_popup_top(); /* a popup (menu, spinner list) over everything gets touches first */
++	if (!target)
++		target = atl_inline_window_top(); /* a focusable WindowManager window (Compose Popup) */
++	if (target)
++		return FALSE; /* their own views already had the touch through GTK; nothing further to offer it to */
++	target = atl_inline_dialog_top(); /* a dialog shown inside the window gets the touch */
++	if (!target && !activity_current)
++		return FALSE;
++	if (!target)
++		target = activity_current;
++	/* a local reference: dispatching can dismiss the popup/dialog, which deletes
++	 * the global reference that target came from */
++	target = (*env)->NewLocalRef(env, target);
++	jmethodID dispatch = _METHOD(_CLASS(target), "dispatchTouchEvent", "(Landroid/view/MotionEvent;)Z");
++	gboolean ret = (*env)->CallBooleanMethod(env, target, dispatch, motion_event);
++	if ((*env)->ExceptionCheck(env)) { /* ART keeps it pending after Describe: the next JNI call would abort */
++		atl_describe_exception(env, __func__);
++		(*env)->ExceptionClear(env);
++		ret = FALSE;
++	}
++	(*env)->DeleteLocalRef(env, target);
++	return ret;
++}
++
+ static gboolean on_window_key_pressed(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
+diff --git a/src/api-impl-jni/app/android_app_Activity.h b/src/api-impl-jni/app/android_app_Activity.h
+index 5667840d..58711a7c 100644
+--- a/src/api-impl-jni/app/android_app_Activity.h
++++ b/src/api-impl-jni/app/android_app_Activity.h
+@@ -8,2 +8,3 @@ void current_activity_back_pressed(void);
+ void activity_install_key_controller(GtkWindow *w);
++void activity_install_touch_controller(GtkWindow *w);
+ 
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index c824256f..23b70629 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -119,7 +119,8 @@ bool view_dispatch_motionevent(JNIEnv *env, WrapperWidget *wrapper, GtkPropagati
+ 
+-static bool call_ontouch_callback(WrapperWidget *wrapper, int action, struct pointer pointers[MAX_POINTERS], GPtrArray *pointer_indices, GtkPropagationPhase phase, guint32 timestamp, GdkEvent *event)
++/* the MotionEvent for a touch, built from the shared pointer state. window_coords
++ * uses the raw (window-relative) coordinates for every pointer: the Activity's decor fills the
++ * window, so those are the coordinates Activity.dispatchTouchEvent sees on Android. */
++static jobject build_motion_event(int action, GPtrArray *pointer_indices, guint32 timestamp, gboolean window_coords)
+ {
+-	bool ret;
+ 	JNIEnv *env = get_jni_env();
+-
+ 	int num_pointers = pointer_indices->len;
+@@ -130,7 +131,16 @@ static bool call_ontouch_callback(WrapperWidget *wrapper, int action, struct poi
+ 		(*env)->SetIntArrayRegion(env, ids, i, 1, &pointer->id);
+-		/* put in all four float values starting at coord_x */
+-		(*env)->SetFloatArrayRegion(env, coords, 4 * i, 4, &pointer->coord_x);
++		float vals[4] = { window_coords ? pointer->raw_x : pointer->coord_x,
++		                  window_coords ? pointer->raw_y : pointer->coord_y,
++		                  pointer->raw_x, pointer->raw_y };
++		(*env)->SetFloatArrayRegion(env, coords, 4 * i, 4, vals);
+ 	}
++	return (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor, SOURCE_TOUCHSCREEN, action, (jlong)timestamp, ids, coords);
++}
++
++static bool call_ontouch_callback(WrapperWidget *wrapper, int action, struct pointer pointers[MAX_POINTERS], GPtrArray *pointer_indices, GtkPropagationPhase phase, guint32 timestamp, GdkEvent *event)
++{
++	bool ret;
++	JNIEnv *env = get_jni_env();
+ 
+-	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor, SOURCE_TOUCHSCREEN, action, (jlong)timestamp, ids, coords);
++	jobject motion_event = build_motion_event(action, pointer_indices, timestamp, FALSE);
+ 
+@@ -361,2 +371,3 @@ static const char *jcls(jobject o)
+ gboolean atl_widget_takes_pointer(GtkWidget *widget);
++gboolean atl_activity_dispatch_touch(JNIEnv *env, jobject motion_event); /* android_app_Activity.c: unhandled touch -> Activity/Dialog */
+ static void touch_debug_tree(GtkWidget *w, GtkWidget *root, int depth)
+@@ -515,2 +526,126 @@ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, Gdk
+ 
++/* ---- touches no view consumed: the window is the last stop (Android: PhoneWindow ->
++ * Activity.dispatchTouchEvent) ---- */
++/* a touch no view consumed never reached the Activity. No view in VLC's player
++ * hierarchy has a touch controller, so GTK had nothing to deliver the tap to and it vanished
++ * without a line in app.log. A bubble-phase controller on the GtkWindow runs after every view
++ * controller — and also when GTK picks no view at all (the target is then the window itself) —
++ * so it is the one place that sees every unhandled touch. It offers the event to the current
++ * Activity (or the dialog on top of it), exactly as activity_key() does for keys no widget
++ * consumed. Once the Activity takes a DOWN it owns the sequence (AOSP): the rest of it goes to
++ * the Activity too, so a view that only reacts to a MOVE cannot steal a tap the Activity already
++ * claimed. Pointer bookkeeping mirrors on_pointer_event (same shared pointers[] array, same
++ * add/remove guards); the coordinates are window-relative, which is what the decor-relative
++ * coordinates of Activity.dispatchTouchEvent are on a fullscreen TV window. */
++static gboolean activity_owned[MAX_POINTERS]; /* pointer ids whose DOWN the Activity took */
++
++static gboolean activity_gesture_owned(void)
++{
++	for (int i = 0; i < MAX_POINTERS; i++)
++		if (activity_owned[i])
++			return TRUE;
++	return FALSE;
++}
++
++static gboolean on_window_pointer_event(GtkEventControllerLegacy *event_controller, GdkEvent *event, gpointer user_data)
++{
++	if (!pointer_indices) /* no view ever had a touch controller: first touch in the process */
++		pointer_indices = g_ptr_array_new_full(20, NULL);
++
++	uintptr_t id = (uintptr_t)gdk_event_get_event_sequence(event);
++	if (id > MAX_POINTERS - 1) /* sequence id is a real pointer for drag and drop events */
++		return false;
++
++	/* FIXME: this will clash with touchscreen */
++	if (id == 0)
++		id = 1;
++
++	int pointer_index;
++	if (pointers[id].id) {
++		pointer_index = pointers[id].index;
++	} else {
++		/* index of a hypothetical next appended element */
++		pointer_index = pointer_indices->len;
++	}
++
++	int action;
++	GdkEventType event_type = gdk_event_get_event_type(event);
++	switch (event_type) {
++		case GDK_BUTTON_PRESS:
++		case GDK_TOUCH_BEGIN:
++			action = pointer_index > 0 ? (ACTION_POINTER_DOWN | (pointer_index << 8)) : ACTION_DOWN;
++			break;
++		case GDK_BUTTON_RELEASE:
++		case GDK_TOUCH_END:
++			action = pointer_index > 0 ? (ACTION_POINTER_UP | (pointer_index << 8)) : ACTION_UP;
++			break;
++		case GDK_MOTION_NOTIFY:
++			if (!(gdk_event_get_modifier_state(event) & GDK_BUTTON1_MASK))
++				return false;
++		case GDK_TOUCH_UPDATE:
++			action = ACTION_MOVE;
++			break;
++		default: /* not a touch or mouse event, nothing to do here */
++			return false;
++	}
++
++	guint32 timestamp = gdk_event_get_time(event);
++	double raw_x, raw_y;
++	gdk_event_get_position(event, &raw_x, &raw_y);
++
++	if (!pointers[id].id) {
++		/* if this is a new sequence, add a slot for it */
++		g_ptr_array_add(pointer_indices, &pointers[id]);
++		/* we appended a single element, so it must be at pointer_index */
++		pointers[id].index = pointer_index;
++		pointers[id].id = id;
++	}
++
++	pointers[id].coord_x = raw_x;
++	pointers[id].coord_y = raw_y;
++	pointers[id].raw_x = raw_x;
++	pointers[id].raw_y = raw_y;
++
++	int base_action = action & 0xff; /* pointer index rides in bits 8-15 for POINTER_DOWN/UP */
++	gboolean owned = activity_owned[id] || activity_gesture_owned();
++	if (base_action != ACTION_DOWN && base_action != ACTION_POINTER_DOWN && !owned) {
++		/* a MOVE/UP no one owns: the Activity already declined this sequence (or a view owns it) */
++		if (event_type == GDK_BUTTON_RELEASE || event_type == GDK_TOUCH_END) {
++			if (pointers[id].id)
++				remove_pointer_fast(pointer_indices, &pointers[id]);
++		}
++		return false;
++	}
++
++	JNIEnv *env = get_jni_env();
++	jobject motion_event = build_motion_event(action, pointer_indices, timestamp, TRUE);
++	gboolean ret = atl_activity_dispatch_touch(env, motion_event);
++	(*env)->DeleteLocalRef(env, motion_event);
++	if ((*env)->ExceptionCheck(env))
++		atl_describe_exception(env, __func__);
++
++	if (base_action == ACTION_DOWN || base_action == ACTION_POINTER_DOWN) {
++		if (ret)
++			activity_owned[id] = TRUE;
++	} else if (base_action == ACTION_UP || base_action == ACTION_POINTER_UP || base_action == ACTION_CANCEL) {
++		activity_owned[id] = FALSE;
++	}
++	if (getenv("ATL_TOUCH_DEBUG") || base_action != ACTION_MOVE)
++		fprintf(stderr, "ATLTOUCH activity action=%d at %.0f,%.0f -> %d\n", action, raw_x, raw_y, ret);
++
++	if (event_type == GDK_BUTTON_RELEASE || event_type == GDK_TOUCH_END) {
++		if (pointers[id].id)
++			remove_pointer_fast(pointer_indices, &pointers[id]);
++	}
++	return ret;
++}
++
++void activity_install_touch_controller(GtkWindow *w)
++{
++	GtkEventController *controller = GTK_EVENT_CONTROLLER(gtk_event_controller_legacy_new());
++	gtk_event_controller_set_propagation_phase(controller, GTK_PHASE_BUBBLE);
++	g_signal_connect(controller, "event", G_CALLBACK(on_window_pointer_event), NULL);
++	gtk_widget_add_controller(GTK_WIDGET(w), controller);
++}
++
+ static gboolean on_event(GtkEventControllerLegacy *event_controller, GdkEvent *event, gpointer user_data)
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index ecafa78c..6c633cb4 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -26,2 +26,3 @@ import android.view.MenuInflater;
+ import android.view.MenuItem;
++import android.view.MotionEvent;
+ import android.view.View;
+@@ -992,2 +993,22 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 
++	/* AOSP Activity.dispatchTouchEvent — Window -> view hierarchy ->
++	 * Activity.onTouchEvent. In ATL the window views already had the event through GTK
++	 * propagation before the window touch controller consults the Activity
++	 * (android_view_View.c: on_window_pointer_event), so this must NOT re-offer it to the decor
++	 * view: that would deliver the same touch to the views twice. The views-first half of the
++	 * AOSP order already happened; this is the Activity half. Apps that override onTouchEvent
++	 * (VLC's VideoPlayerActivity -> VideoTouchDelegate: tap = overlay, double tap at the sides =
++	 * seek, hold = 2x) get the touch here when no view consumed it. */
++	public boolean dispatchTouchEvent(MotionEvent event) {
++		onUserInteraction();
++		boolean handled = onTouchEvent(event);
++		if (System.getenv("ATL_TOUCH_DEBUG") != null)
++			Slog.i(TAG, "Activity.dispatchTouchEvent " + getClass().getName() + " action=" + event.getAction() + " -> " + handled);
++		return handled;
++	}
++
++	public boolean onTouchEvent(MotionEvent event) {
++		return false;
++	}
++
+ 	public void onUserInteraction() {}
+diff --git a/src/api-impl/android/app/Dialog.java b/src/api-impl/android/app/Dialog.java
+index ee269298..4aba6317 100644
+--- a/src/api-impl/android/app/Dialog.java
++++ b/src/api-impl/android/app/Dialog.java
+@@ -118,2 +118,8 @@ public class Dialog implements Window.Callback, DialogInterface {
+ 
++	/* as Activity.dispatchTouchEvent — the dialog's window views already had the
++	 * event through GTK propagation, so this goes straight to onTouchEvent. */
++	public boolean dispatchTouchEvent(MotionEvent event) {
++		return onTouchEvent(event);
++	}
++
+ 	// AOSP: BACK/ESCAPE are handled in onKeyDown/onKeyUp; androidx AppCompatDialog/ComponentDialog route keys
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 6a4a56ef..8d7f1af6 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -977,2 +977,10 @@ public class View implements Drawable.Callback {
+ 	private boolean atl_takes_focus = false; /* a D-pad focus candidate (android.atl.DpadFocus) */
++	/* the real clickable flags (AOSP mViewFlags CLICKABLE/LONG_CLICKABLE).
++	 * isClickable() used to return true for every view, so full-screen layouts reported clk=true
++	 * in the DpadFocus dump and any code trusting isClickable() believed them clickable. Default
++	 * false; set from android:clickable / android:longClickable in XML, by setClickable /
++	 * setLongClickable, by setOnClickListener (AOSP makes a view clickable when it gets a click
++	 * listener), and by the Button/ImageButton/CompoundButton/EditText constructors (AOSP Widget.*
++	 * styles make them clickable; ATL does not apply those styles). */
++	private int mViewFlags;
+ 	private boolean atl_dpad_focused = false;
+@@ -1062,4 +1070,6 @@ public class View implements Drawable.Callback {
+ 		}
+-		if (a.hasValue(com.android.internal.R.styleable.View_clickable) && a.getBoolean(com.android.internal.R.styleable.View_clickable, false))
+-			atl_takes_focus = true;
++		if (a.getBoolean(com.android.internal.R.styleable.View_clickable, false))
++			setClickable(true);
++		if (a.getBoolean(com.android.internal.R.styleable.View_longClickable, false))
++			setLongClickable(true);
+ 		if (a.hasValue(com.android.internal.R.styleable.View_alpha)) // XML android:alpha (CloudStream brightness overlay)
+@@ -1283,2 +1293,4 @@ public class View implements Drawable.Callback {
+ 	public void setOnClickListener(OnClickListener l) {
++		/* AOSP: a view that gets a click listener becomes clickable */
++		setClickable(true);
+ 		nativeSetOnClickListener(widget);
+@@ -1617,4 +1629,8 @@ public class View implements Drawable.Callback {
+ 	public void setClickable(boolean clickable) {
+-		if (clickable)
++		if (clickable) {
++			mViewFlags |= CLICKABLE;
+ 			atl_takes_focus = true;
++		} else {
++			mViewFlags &= ~CLICKABLE;
++		}
+ 	}
+@@ -1641,2 +1657,4 @@ public class View implements Drawable.Callback {
+ 	public void setOnLongClickListener(OnLongClickListener listener) {
++		/* AOSP: a view that gets a long-click listener becomes long-clickable */
++		setLongClickable(true);
+ 		nativeSetOnLongClickListener(widget);
+@@ -1646,3 +1664,8 @@ public class View implements Drawable.Callback {
+ 
+-	public void setLongClickable(boolean longClickable) {}
++	public void setLongClickable(boolean longClickable) {
++		if (longClickable)
++			mViewFlags |= LONG_CLICKABLE;
++		else
++			mViewFlags &= ~LONG_CLICKABLE;
++	}
+ 
+@@ -2195,4 +2218,4 @@ public class View implements Drawable.Callback {
+ 	public final boolean isFocusable() { return atl_focusable; }
+-	public boolean isClickable() { return true; }
+-	public boolean isLongClickable() { return true; }
++	public boolean isClickable() { return (mViewFlags & CLICKABLE) != 0; }
++	public boolean isLongClickable() { return (mViewFlags & LONG_CLICKABLE) != 0; }
+ 
+diff --git a/src/api-impl/android/widget/Button.java b/src/api-impl/android/widget/Button.java
+index 723a1810..75929570 100644
+--- a/src/api-impl/android/widget/Button.java
++++ b/src/api-impl/android/widget/Button.java
+@@ -25,2 +25,5 @@ public class Button extends TextView {
+ 		super(context, attrs, defStyleAttr, defStyleRes);
++		/* AOSP Widget.Button makes every Button clickable; ATL does not apply the
++		 * style, so set it here (isClickable() is now the real flag, default false). */
++		setClickable(true);
+ 
+diff --git a/src/api-impl/android/widget/CompoundButton.java b/src/api-impl/android/widget/CompoundButton.java
+index 329ea60b..1985fd92 100644
+--- a/src/api-impl/android/widget/CompoundButton.java
++++ b/src/api-impl/android/widget/CompoundButton.java
+@@ -28,2 +28,4 @@ public abstract class CompoundButton extends Button implements Checkable {
+ 		super(context, attrs, defStyleAttr, defStyleRes);
++		/* AOSP CompoundButton is clickable (checkboxes, radio buttons, switches). */
++		setClickable(true);
+ 		TypedArray typedArray = context.obtainStyledAttributes(
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index 1230f7c7..4f8eb220 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -28,2 +28,4 @@ public class EditText extends TextView {
+ 		super(context, attrs, defStyle, defStyleRes);
++		/* AOSP Widget.EditText is clickable (a tap focuses it); see Button. */
++		setClickable(true);
+ 	}
+diff --git a/src/api-impl/android/widget/ImageButton.java b/src/api-impl/android/widget/ImageButton.java
+index 6156f4df..031c831e 100644
+--- a/src/api-impl/android/widget/ImageButton.java
++++ b/src/api-impl/android/widget/ImageButton.java
+@@ -13,2 +13,4 @@ public class ImageButton extends ImageView {
+ 		super(context, attributeSet, com.android.internal.R.attr.imageButtonStyle);
++		/* AOSP Widget.ImageButton is clickable; see Button. */
++		setClickable(true);
+ 	}
+@@ -17,2 +19,4 @@ public class ImageButton extends ImageView {
+ 		super(context, attributeSet, defStyleAttr);
++		/* AOSP Widget.ImageButton is clickable; see Button. */
++		setClickable(true);
+ 	}
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 21e8613b..c51b158d 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -604,2 +604,3 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	activity_install_key_controller(GTK_WINDOW(window));
++	activity_install_touch_controller(GTK_WINDOW(window)); /* unhandled touches -> Activity */
+ 
+-- 
+2.43.0
+

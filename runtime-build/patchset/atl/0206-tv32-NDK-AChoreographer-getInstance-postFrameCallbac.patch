@@ -1,0 +1,156 @@
+From 34ee31ea68d5628375b7ab3f398ed0dea0db7ee3 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 09:47:55 +0000
+Subject: [PATCH 11/57] NDK AChoreographer (getInstance, postFrameCallback, postFrameCallbackDelayed)
+
+625 run 638 com.futo.fcast.receiver.playstore: `cannot locate symbol "AChoreographer_getInstance" referenced by
+"libfcastreceiver.so"`. Frame callbacks run on the looper of the thread that got the instance, through a timerfd
+on that looper (the main thread's goes to the GLib loop, after/atl/0201), at a 60 Hz clock. postFrameCallback64
+(API 29) is not exported on purpose: Flutter's engine uses the NDK choreographer on 32-bit only with it, so
+Flutter apps keep their current Java Choreographer path. File: src/libandroid/looper.c. Untested.
+---
+ src/libandroid/looper.c | 131 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 131 insertions(+)
+
+diff --git a/src/libandroid/looper.c b/src/libandroid/looper.c
+index 520f4e4..87fa914 100644
+--- a/src/libandroid/looper.c
++++ b/src/libandroid/looper.c
+@@ -201,3 +201,134 @@ bool ALooper_isPolling(ALooper *looper)
+ {
+ 	return _ZNK7android6Looper9isPollingEv(looper);
+ }
++
++/* webosATL atl32 (625 run 638 com.futo.fcast.receiver.playstore: `cannot locate symbol "AChoreographer_getInstance"
++ * referenced by "libfcastreceiver.so"`): the NDK AChoreographer, delivering frame callbacks on the looper of the
++ * thread that got the instance, through a timerfd added to that looper (on the main thread that fd goes to the GLib
++ * main loop, see ALooper_addFd). Frames are a 60 Hz clock, not the display's vsync.
++ * Only the API 24 calls (postFrameCallback, postFrameCallbackDelayed) are provided, not postFrameCallback64 (API 29):
++ * Flutter's engine uses the NDK choreographer on 32-bit only when postFrameCallback64 exists, so Flutter apps keep the
++ * Java Choreographer path they use today. */
++#include <stdint.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/timerfd.h>
++
++typedef void (*AChoreographer_frameCallback)(long frameTimeNanos, void *data);
++
++#define ATL_FRAME_NS 16666667LL
++
++struct choreographer_cb {
++	AChoreographer_frameCallback callback;
++	void *data;
++	int64_t due_ns;
++};
++
++typedef struct AChoreographer {
++	ALooper *looper;
++	int timer_fd;
++	GMutex lock;
++	GArray *pending; /* struct choreographer_cb */
++} AChoreographer;
++
++static __thread AChoreographer *thread_choreographer;
++
++static int64_t choreographer_now_ns(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++}
++
++/* call with c->lock held */
++static void choreographer_arm_locked(AChoreographer *c)
++{
++	int64_t first = INT64_MAX;
++	for (guint i = 0; i < c->pending->len; i++) {
++		int64_t due = g_array_index(c->pending, struct choreographer_cb, i).due_ns;
++		if (due < first)
++			first = due;
++	}
++	struct itimerspec its = {0};
++	if (first != INT64_MAX) {
++		if (first <= 0)
++			first = 1;
++		its.it_value.tv_sec = first / 1000000000LL;
++		its.it_value.tv_nsec = first % 1000000000LL;
++	}
++	timerfd_settime(c->timer_fd, TFD_TIMER_ABSTIME, &its, NULL); /* all zero disarms */
++}
++
++static int choreographer_fd_callback(int fd, int events, void *data)
++{
++	AChoreographer *c = data;
++	uint64_t expirations;
++	while (read(fd, &expirations, sizeof(expirations)) > 0)
++		;
++	int64_t now = choreographer_now_ns();
++	/* the frame time is the last 60 Hz tick, as Choreographer reports the vsync time */
++	int64_t frame_ns = now - now % ATL_FRAME_NS;
++	GArray *run = g_array_new(FALSE, FALSE, sizeof(struct choreographer_cb));
++	g_mutex_lock(&c->lock);
++	for (guint i = 0; i < c->pending->len;) {
++		struct choreographer_cb *cb = &g_array_index(c->pending, struct choreographer_cb, i);
++		if (cb->due_ns <= now) {
++			g_array_append_val(run, *cb);
++			g_array_remove_index(c->pending, i);
++		} else {
++			i++;
++		}
++	}
++	choreographer_arm_locked(c);
++	g_mutex_unlock(&c->lock);
++	/* callbacks may post the next frame, so they run without the lock */
++	for (guint i = 0; i < run->len; i++) {
++		struct choreographer_cb *cb = &g_array_index(run, struct choreographer_cb, i);
++		cb->callback((long)frame_ns, cb->data);
++	}
++	g_array_free(run, TRUE);
++	return 1;
++}
++
++AChoreographer *AChoreographer_getInstance(void)
++{
++	if (thread_choreographer)
++		return thread_choreographer;
++	ALooper *looper = ALooper_forThread();
++	if (!looper)
++		return NULL; /* as on Android: the thread has no looper */
++	int fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
++	if (fd < 0)
++		return NULL;
++	AChoreographer *c = g_new0(AChoreographer, 1);
++	c->looper = looper;
++	c->timer_fd = fd;
++	g_mutex_init(&c->lock);
++	c->pending = g_array_new(FALSE, FALSE, sizeof(struct choreographer_cb));
++	ALooper_addFd(looper, fd, -2 /* ALOOPER_POLL_CALLBACK */, 1 /* ALOOPER_EVENT_INPUT */, choreographer_fd_callback, c);
++	thread_choreographer = c;
++	return c;
++}
++
++void AChoreographer_postFrameCallbackDelayed(AChoreographer *choreographer, AChoreographer_frameCallback callback, void *data, long delayMillis)
++{
++	if (!choreographer || !callback)
++		return;
++	int64_t now = choreographer_now_ns();
++	int64_t due = now + (int64_t)(delayMillis > 0 ? delayMillis : 0) * 1000000LL;
++	struct choreographer_cb cb = {
++		.callback = callback,
++		.data = data,
++		.due_ns = due - due % ATL_FRAME_NS + ATL_FRAME_NS, /* the next 60 Hz tick */
++	};
++	g_mutex_lock(&choreographer->lock);
++	g_array_append_val(choreographer->pending, cb);
++	choreographer_arm_locked(choreographer);
++	g_mutex_unlock(&choreographer->lock);
++}
++
++void AChoreographer_postFrameCallback(AChoreographer *choreographer, AChoreographer_frameCallback callback, void *data)
++{
++	AChoreographer_postFrameCallbackDelayed(choreographer, callback, data, 0);
++}
+-- 
+2.50.1
+

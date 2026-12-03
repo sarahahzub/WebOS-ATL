@@ -1,0 +1,157 @@
+From 114298929768989f84c98cb44cb3af72f105de64 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 00:30:51 +0530
+Subject: [PATCH] clear (don't re-throw) a pending JNI exception at the onDestroy and Looper-loop boundaries
+
+IMPlayer (com.myiptvonline.implayer) works through the deep phase
+on the missing4 image, then dies on BACK/teardown: its MainActivity
+w63.onDestroy() throws a bare java.lang.OutOfMemoryError, ATL logs it in
+activity_close and again in dispatch_func, and ART aborts the whole
+process with "No pending exception expected: java.lang.OutOfMemoryError"
+(thread.cc:2349).
+
+The OOM is NOT heap exhaustion and NOT a leak or a heap-cap issue:
+- heap at the OOM is ~20 MB / 24 MB with 16% free after the last GC
+  (8.5 MB -> 24 MB across 26 GCs, each freeing ~100k objects);
+  it is the first and only OOM in the 2,177-line run-2 log.
+- Disassembling w63.onDestroy (classes.dex) shows the app itself
+  constructs and throws it: `new OutOfMemoryError(); setStackTrace(new
+  StackTraceElement[0]); throw` -- a deliberate, stackless throw.
+  The throw is gated on the PreEmptive/DashO anti-tamper score:
+  Bootstrap.poll() bits each add ~100.0 to a double (bit16: 400.23)
+  and the throw fires when the score >= 100.0, i.e. when poll()
+  returns ANY nonzero bit. On ATL at least one tamper signal trips
+  (e.g. PackageManager.hasSigningCertificate is an ATL stub during
+  onCreate). The Guava SafeAtomicHelper NoSuchFieldException seen in
+  the same log is a caught fallback, not this.
+- ATL's atl_describe_exception() (0401) logs a pending exception and
+  then deliberately re-throws it ("it stays pending"). That is correct
+  for JNI methods that should propagate the exception to their Java
+  caller, but fatal at the two native-driven boundaries in this chain:
+  activity_close is called from the JNI method nativeFinish, so the
+  re-thrown OOM propagates through Activity$2.run / Handler /
+  Looper.loop back to dispatch_func, which describes and re-throws it
+  again and returns G_SOURCE_CONTINUE to glib with the exception still
+  pending; the next glib dispatch re-enters Looper.loop() with a
+  pending exception and ART aborts.
+
+Fix: new helper atl_describe_and_clear_exception() -- identical logging
+(stack + root cause) but the exception is cleared instead of re-thrown
+-- used at exactly those two sites:
+- activity_close, after the onDestroy call: the activity still closes,
+  the LC_DESTROY post-callback now also runs (it was skipped before,
+  since lifecycle_pre_post bails on a pending exception), and
+  nativeFinish returns normally so the app exits cleanly.
+- dispatch_func, after Looper.loop(): the glib loop must never
+  re-enter loop() with an exception pending; an exception escaping the
+  Java Looper is logged and the loop continues.
+No other atl_describe_exception call site changes: JNI methods that
+should propagate keep the re-throw behaviour.
+
+---
+ src/api-impl-jni/android_os_MessageQueue.c  | 7 ++++++-
+ src/api-impl-jni/app/android_app_Activity.c | 8 +++++++-
+ src/api-impl-jni/util.c                     | 26 +++++++++++++++++++++++---
+ src/api-impl-jni/util.h                     | 5 +++++
+ 4 files changed, 41 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl-jni/android_os_MessageQueue.c b/src/api-impl-jni/android_os_MessageQueue.c
+index 3df6623d..94e891ad 100644
+--- a/src/api-impl-jni/android_os_MessageQueue.c
++++ b/src/api-impl-jni/android_os_MessageQueue.c
+@@ -246,7 +246,12 @@ static gboolean dispatch_func(GSource *source, GSourceFunc callback, gpointer us
+ 	(*env)->CallStaticVoidMethod(env, handle_cache.looper.class, handle_cache.looper.loop);
+ 	__atomic_store_n(&wd_java_enter_us, 0, __ATOMIC_RELAXED);
+ 	if ((*env)->ExceptionCheck(env))
+-		atl_describe_exception(env, __func__);
++		/* 99969 - an exception escaping the Java Looper (e.g. an
++		 * onDestroy throw that survived nativeFinish) must be logged and CLEARED here:
++		 * dispatch_func is the glib-driven loop entry, and re-entering Looper.loop()
++		 * with a pending exception makes ART abort the whole process ("No pending
++		 * exception expected", thread.cc) instead of continuing the loop. */
++		atl_describe_and_clear_exception(env, __func__);
+ 
+ 	return G_SOURCE_CONTINUE;
+ }
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 25b2603a..76ae77fc 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -58,7 +58,13 @@ static void activity_close(JNIEnv *env, jobject activity)
+ 	lifecycle_pre_post(env, activity, LC_DESTROY, JNI_FALSE);
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onDestroy);
+ 	if ((*env)->ExceptionCheck(env))
+-		atl_describe_exception(env, __func__);
++		/* 99969 - an onDestroy throw (e.g. the app's own deliberate
++		 * OutOfMemoryError from an anti-tamper check) must be logged and CLEARED here, not
++		 * left pending: it would otherwise survive nativeFinish into the Looper dispatch
++		 * and ART aborts the whole process ("No pending exception expected") instead of
++		 * letting the activity close and the app exit cleanly. Clearing also lets the
++		 * LC_DESTROY post-callback below run. */
++		atl_describe_and_clear_exception(env, __func__);
+ 	lifecycle_pre_post(env, activity, LC_DESTROY, JNI_TRUE);
+ }
+ 
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index 3366e0b1..9858e01b 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -406,11 +406,13 @@ const char *intent_actionname_from_type(int type)
+ }
+ 
+ /* Prints the pending Java exception with its Java stack and all causes (Throwable.printStackTrace through
+- * ExceptionDescribe) and one "ATL: root cause" line, then flushes. The exception stays pending, as before.
++ * ExceptionDescribe) and one "ATL: root cause" line, then flushes. The exception stays pending, as before,
++ * unless rethrow is 0 (atl_describe_and_clear_exception: the two native-driven boundaries that must never
++ * return to their caller with a Java exception pending).
+  * Without this, CheckJNI aborts at the next JNI call and its dump has neither the Java stack ("Throwable with no
+  * stack trace") nor the target of an InvocationTargetException (getCause(), not the cause field), and its native
+  * backtrace pushes the Java output out of a log tail. */
+-void atl_describe_exception(JNIEnv *env, const char *where)
++static void atl_describe_exception_inner(JNIEnv *env, const char *where, int rethrow)
+ {
+ 	jthrowable t = (*env)->ExceptionOccurred(env);
+ 	if (!t)
+@@ -447,7 +449,25 @@ void atl_describe_exception(JNIEnv *env, const char *where)
+ 		}
+ 	}
+ 	fflush(stderr);
+-	(*env)->Throw(env, t);
++	if (rethrow)
++		(*env)->Throw(env, t);
++}
++
++void atl_describe_exception(JNIEnv *env, const char *where)
++{
++	atl_describe_exception_inner(env, where, 1);
++}
++
++/* Same logging as atl_describe_exception, but the pending exception is cleared instead of re-thrown.
++ * Use only where native code drives Java and must not hand a pending exception back across the
++ * boundary: activity_close (an onDestroy throw must not survive into the Looper dispatch) and
++ * dispatch_func (the glib loop must never re-enter Looper.loop() with an exception pending --
++ * ART aborts with "No pending exception expected", thread.cc). IMPlayer throws its own
++ * bare OutOfMemoryError from an anti-tamper check in onDestroy; without the clear the whole
++ * ATL process dies on BACK instead of exiting cleanly. */
++void atl_describe_and_clear_exception(JNIEnv *env, const char *where)
++{
++	atl_describe_exception_inner(env, where, 0);
+ }
+ 
+ extern GtkWidget *window;
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index 2209c681..faee4495 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -50,6 +50,11 @@ int android_log_printf(android_LogPriority prio, const char *tag, const char *fm
+ /* print the pending Java exception (stack and causes) and its root cause; it stays pending */
+ void atl_describe_exception(JNIEnv *env, const char *where);
+ 
++/* same logging, but the pending exception is cleared instead of re-thrown; for the native-driven
++ * boundaries (activity_close onDestroy, MessageQueue dispatch_func) that must never return with
++ * a Java exception pending */
++void atl_describe_and_clear_exception(JNIEnv *env, const char *where);
++
+ void *get_nio_buffer(JNIEnv *env, jobject buffer, jarray *array_ref, jbyte **array);
+ void release_nio_buffer(JNIEnv *env, jarray array_ref, jbyte *array);
+ int get_nio_buffer_size(JNIEnv *env, jobject buffer);

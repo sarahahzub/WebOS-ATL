@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 20:30:00 +0530
+Subject: [PATCH] DpadFocus candidates + collect, merged stack
+
+Merged DpadFocus patch replacing 99507/99508/99509 (candidate
+changes), 99510's DpadFocus hunk (isListItem superclass walk), 99934
+(collect tree-merge), 99554 (collect fallback + requestFocus
+activation), and the DpadFocus hunks of 99966/99970 (fixer16
+coversWindow guard, hasCurrent/hasUsableCurrent, focusFirst
+re-engagement, dumpTree). Number 99922: it must apply AFTER 99811 +
+99920 (base DpadFocus upgrade + Compose-roots candidate change),
+which the fixer branches already had in their trees but which sort
+after 99507-99554 in the merge — that ordering gap is why the
+originals fail. 99922 is free in the merged patchset (fixer1's old
+99922 was excluded from the merge). 99506 (findNext) still applies at
+its own position; 99934 itself is subsumed here (its tree-merge is
+inside collect()).
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index 20714f1..fd59e95 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -151,6 +151,18 @@ public final class DpadFocus {
+ 		return code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER;
+ 	}
+ 
++	/* native activity_key: whether D-pad focus currently sits on a view (a direction key the window dispatch
++	 * consumed must still reach focusFirst when there is none) */
++	public static boolean hasCurrent() {
++		return current != null;
++	}
++
++	/* native: activity_key recovery — whether the current focus is a *usable* target (a full-screen
++	 * video surface is not: searchFrom can never leave its rect, so the focus is stuck there) */
++	public static boolean hasUsableCurrent() {
++		return current != null && !coversWindow(current);
++	}
++
+ 	/* native: keys no view and no Activity/dialog consumed */
+ 	public static boolean unhandled(Object target, KeyEvent e) {
+ 		if (!ENABLED)
+@@ -205,9 +217,18 @@ public final class DpadFocus {
+ 			return true;
+ 		}
+ 		if (!down)
+-			return current != null;
++			/* a direction key-up re-engages focus too — and re-runs focusFirst when
++			 * the current focus covers the whole window (YourTV : the full-screen SurfaceView — with
++			 * current non-null the old code returned early, so focus stayed parked on the surface forever
++			 * even after the toolbar/sidebar rows appeared). */
++			return (current != null && !coversWindow(current)) || focusFirst(root);
+ 		if (current == null)
+ 			return focusFirst(root);
++		if (coversWindow(current))
++			/* the current focus is a full-screen view (video surface):
++			 * searchFrom can never leave its rect — every candidate is contained in it and the
++			 * contains-skip drops them all — so re-acquire instead of searching. */
++			return focusFirst(root);
+ 		if (waitForReveal(target, e))
+ 			return true;
+ 		View next = search(root, current, d);
+@@ -279,12 +300,12 @@ public final class DpadFocus {
+ 		return false;
+ 	}
+ 
+-	/* DEBUG: why no view is a D-pad candidate (once per root) */
+-	private static View dumped;
++	/* DEBUG: why no view is a D-pad candidate (dump on EVERY focusFirst — the
++	 * once-per-root guard blinded the probe-2 run — with a sequence number, so repeated dumps of an
++	 * unchanged tree are distinguishable) */
++	private static int dumpSeq;
+ 	private static void dumpTree(View root) {
+-		if (root == dumped)
+-			return;
+-		dumped = root;
++		Log.i(TAG, "tree dump #" + (++dumpSeq) + " root " + name(root));
+ 		int[] n = {0};
+ 		dump(root, 0, n);
+ 	}
+@@ -293,7 +314,7 @@ public final class DpadFocus {
+ 		if (n[0]++ > 80)
+ 			return;
+ 		Rect r = rect(v);
+-		Log.i(TAG, "tree " + depth + " " + v.getClass().getName() + " vis=" + v.getVisibility() + " a=" + v.getAlpha() + " att=" + v.isAttachedToWindow()
++		Log.i(TAG, "tree " + depth + " " + v.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(v)) + " vis=" + v.getVisibility() + " a=" + v.getAlpha() + " att=" + v.isAttachedToWindow()
+ 		      + " en=" + v.isEnabled() + " foc=" + v.isFocusable() + " clk=" + v.isClickable() + " takes=" + v.atlTakesFocus() + " custom=" + v.atlCustomKeys()
+ 		      + " " + v.getWidth() + "x" + v.getHeight() + " " + r);
+ 		if (v instanceof ViewGroup) {
+@@ -343,6 +364,10 @@ public final class DpadFocus {
+ 	}
+ 
+ 	private static boolean focusFirst(View root) {
++		if (DEBUG)
++			dumpTree(root); /* one hierarchy dump per root when focus is (re-)acquired, so a
++			 * later run can tell whether an unreachable control (YourTV toolbar buttons) measures 0
++			 * or merely fails candidate() — width/height/focusable/takes are in the dump. */
+ 		View v = requested != null && valid(requested) && within(requested, root) && candidate(requested) && onScreen(requested) ? requested : null;
+ 		if (v == null && requested != null && valid(requested) && within(requested, root)) {
+ 			/* <requestFocus /> or requestFocus() on a container: Android gives the focus to its first focusable descendant */
+@@ -496,6 +521,20 @@ public final class DpadFocus {
+ 		if (old != null)
+ 			old.atlSetDpadFocused(false, d);
+ 		if (v != null) {
++			/* views with their own key handling (Compose) only activate their internal focus
++			 * in requestFocus() — AndroidComposeView.requestFocus routes into its FocusOwner; the ATL-only
++			 * atlSetDpadFocused/onFocusChanged path leaves the internal focus null (MyTV: innerRect
++			 * stayed null, arrows returned false). Call it while isFocused() is still false, before
++			 * atlSetDpadFocused marks the view focused, so the override runs its activation branch — the
++			 * same order real Android uses. Plain views keep the old path: their requestFocus() would
++			 * re-enter DpadFocus.requested(). enter() is a no-op once the inner focus exists. */
++			if (v.atlCustomKeys()) {
++				try {
++					v.requestFocus(d);
++				} catch (RuntimeException e) {
++					Log.w(TAG, "requestFocus on " + v + " threw: " + e);
++				}
++			}
+ 			v.atlSetDpadFocused(true, d);
+ 			if (v.atlInnerFocus())
+ 				handler.post(innerTick);
+@@ -525,9 +564,45 @@ public final class DpadFocus {
+ 		return false;
+ 	}
+ 
++	/* a list/grid ITEM is a D-pad candidate even when the app never marked it
++	 * focusable/clickable. Leanback/RecyclerView items rely on the grid to manage focus (no per-item
++	 * OnClickListener, no focusable attr), so without this the grid container itself becomes the only
++	 * candidate and cannot navigate. The parent is an AdapterView, or an androidx RecyclerView
++	 * (Leanback grids extend it) - detected by class name, since the androidx class is not on
++	 * ATL's classpath. */
++	private static boolean isListItem(View v) {
++		if (v == null || !v.isEnabled() || !v.isFocusable())
++			return false;
++		android.view.ViewParent p = v.getParent();
++		if (p == null)
++			return false;
++		if (p instanceof android.widget.AdapterView)
++			return true;
++		// Walk the superclass chain: Leanback grids are named HorizontalGridView (extends
++		// BaseGridView extends RecyclerView), so only the runtime class name is not enough.
++		Class<?> c = p.getClass();
++		while (c != null) {
++			if (c.getName().contains("RecyclerView"))
++				return true;
++			c = c.getSuperclass();
++		}
++		return false;
++	}
++
+ 	public static boolean candidate(View v) {
+ 		if (!v.isEnabled())
+ 			return false;
++		if (v instanceof ViewGroup && coversWindow(v) && hasUsableDescendant((ViewGroup) v))
++			return false; /* a container that covers the whole window is never a D-pad target
++			 * (YourTV : focus landed on the 1920x1080 root LinearLayout and searchFrom could never leave
++			 * it — no on-screen rect has bottom > 1080. In AOSP a clickable container is not focusable; only
++			 * android:focusable counts. Leaf full-screen views — WebView, Compose — still qualify: they have
++			 * no usable focusable descendant, so the guard does not fire. A container stays a candidate when
++			 * nothing usable sits under it, so a list whose items are all unreachable keeps its old behaviour. */
++		if (v instanceof android.view.SurfaceView || v instanceof android.view.TextureView)
++			return false; /* a video surface is not a D-pad control. A focusable hero SurfaceView
++			 * took the D-pad focus and swallowed OK (Vimeo: OK went to the empty hero surface instead of the
++			 * Skip button, whose Compose view owns the keys). The surface still gets media keys via the Activity. */
+ 		/* a row of a list with an item-click handler: D-pad selects it even when the
+ 		 * row itself is not focusable (ListView rows are not focusable by default;
+ 		 * without this a ListActivity has no candidates and focus never engages,
+@@ -540,7 +615,27 @@ public final class DpadFocus {
+ 		 * through getFocusedRect): D-pad focuses the view and enter() moves the inner
+ 		 * focus to its first item (e.g. 208 Twine onboarding GET STARTED). Without this
+ 		 * the Compose root is not a candidate and focus never engages. */
+-		return v.atlTakesFocus() || v instanceof EditText || v instanceof CompoundButton || v.atlInnerFocus();
++		return v.atlTakesFocus() || v instanceof EditText || v instanceof CompoundButton || v.atlInnerFocus() || v instanceof android.webkit.WebView || isListItem(v);
++	}
++
++	/* a view whose rect is the whole window (the decor view, or an activity content root at 0,0-1920,1080) */
++	private static boolean coversWindow(View v) {
++		View root = v.getRootView();
++		return root != null && rect(v).equals(rect(root));
++	}
++
++	/* a descendant that is itself a usable D-pad target (candidate, laid out, on screen) */
++	private static boolean hasUsableDescendant(ViewGroup g) {
++		for (int i = 0; i < g.getChildCount(); i++) {
++			View c = g.getChildAt(i);
++			if (c == null)
++				continue;
++			if (candidate(c) && valid(c) && onScreen(c))
++				return true;
++			if (c instanceof ViewGroup && hasUsableDescendant((ViewGroup) c))
++				return true;
++		}
++		return false;
+ 	}
+ 
+ 	/* a row of a list with an item-click handler (ListView rows have no click listener of their own) */
+@@ -594,9 +689,30 @@ public final class DpadFocus {
+ 				all.clear();
+ 				collectTree(v, all);
+ 			}
++			int before = out.size();
+ 			for (View c : all)
+ 				if (c != null && !out.contains(c) && candidate(c) && valid(c) && onScreen(c))
+ 					out.add(c);
++			if (out.size() == before) {
++				/* a pure-Compose tree yields nothing here: AndroidComposeView.addFocusables
++				 * only keeps itself when its FocusOwner already has focus, so collect() found zero candidates
++				 * and focusFirst() could never land (MyTV: current stayed null forever). The tree walk
++				 * finds the Compose root, whose requestFocus() activates the internal focus. Only fires when
++				 * the primary path found nothing in this subtree, so app overrides (DrawerLayout etc.) keep
++				 * their semantics whenever they yield anything. */
++				if (DEBUG)
++					Log.i(TAG, "collect: addFocusables empty, walking the tree for " + v);
++				collectTree(v, out);
++			}
++			/* addFocusables misses RecyclerView/Leanback children (RecyclerView only exposes
++			 * its focused child, so a grid with no focused child contributes nothing and DpadFocus focuses the
++			 * grid container, which cannot navigate). Merge the tree walk so every focusable descendant is a
++			 * candidate; the same candidate()/valid()/onScreen() filters apply. */
++			ArrayList<View> tree = new ArrayList<>();
++			collectTree(v, tree);
++			for (View c : tree)
++				if (c != null && !out.contains(c))
++					out.add(c);
+ 			return;
+ 		}
+ 		collectTree(v, out);
+-- 
+2.43.0

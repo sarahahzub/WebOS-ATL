@@ -1,0 +1,103 @@
+From 8a810644593d7935ec867c4262412ac54f2806b1 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 06:19:29 +0530
+Subject: [PATCH 2/2] UiAutomation.takeScreenshot(): the resumed activity's window
+
+CTS uirendering takes its test captures with UiAutomation.takeScreenshot(), which returned null (NullPointerException
+in the capture helper). It now draws the resumed activity's decor view into a Bitmap on the main thread (View.draw on
+a Bitmap's Canvas draws the GTK-drawn parts, zzz93511) and returns it; window coordinates are the screen coordinates
+View.getLocationOnScreen() reports, so the test's crop of its view lines up. Called from another thread (the
+instrumentation thread) it waits up to 10 s for the main thread. null when no activity is resumed.
+
+The resumed activity is tracked with ActivityLifecycleCallbacks registered when the UiAutomation is created.
+---
+ src/api-impl/android/app/UiAutomation.java | 65 +++++++++++++++++++++-
+ 1 file changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/app/UiAutomation.java b/src/api-impl/android/app/UiAutomation.java
+index f225fa21..deeb26bb 100644
+--- a/src/api-impl/android/app/UiAutomation.java
++++ b/src/api-impl/android/app/UiAutomation.java
+@@ -22,7 +22,30 @@ public final class UiAutomation {
+ 	public static final int ROTATION_FREEZE_180 = 2;
+ 	public static final int ROTATION_FREEZE_270 = 3;
+ 
+-	UiAutomation() {}
++	/* the activity on screen, for takeScreenshot() */
++	private static volatile Activity resumed_activity;
++
++	UiAutomation() {
++		Application app = null;
++		try {
++			app = android.atl.ATLLoadedApp.getPrimaryApplication().getApplication();
++		} catch (RuntimeException e) {
++		}
++		if (app != null) {
++			app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
++				public void onActivityCreated(Activity a, android.os.Bundle b) {}
++				public void onActivityStarted(Activity a) {}
++				public void onActivityResumed(Activity a) { resumed_activity = a; }
++				public void onActivityPaused(Activity a) {}
++				public void onActivityStopped(Activity a) {}
++				public void onActivitySaveInstanceState(Activity a, android.os.Bundle b) {}
++				public void onActivityDestroyed(Activity a) {
++					if (resumed_activity == a)
++						resumed_activity = null;
++				}
++			});
++		}
++	}
+ 
+ 	public void adoptShellPermissionIdentity() {}
+ 
+@@ -59,8 +82,46 @@ public final class UiAutomation {
+ 		return true;
+ 	}
+ 
++	/* what the screen shows of the app: the resumed activity's window (decor view) drawn into a Bitmap on the main
++	 * thread, window coordinates = screen coordinates (as View.getLocationOnScreen() reports them). null when no
++	 * activity is resumed. CTS uirendering takes its test captures this way. */
+ 	public Bitmap takeScreenshot() {
+-		return null;
++		final Activity activity = resumed_activity;
++		if (activity == null)
++			return null;
++		final Bitmap[] out = new Bitmap[1];
++		final Runnable shot = new Runnable() {
++			@Override
++			public void run() {
++				android.view.View decor = activity.getWindow() != null ? activity.getWindow().peekDecorView() : null;
++				if (decor == null || decor.getWidth() <= 0 || decor.getHeight() <= 0)
++					return;
++				Bitmap b = Bitmap.createBitmap(decor.getWidth(), decor.getHeight(), Bitmap.Config.ARGB_8888);
++				decor.draw(new android.graphics.Canvas(b));
++				out[0] = b;
++			}
++		};
++		if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
++			shot.run();
++		} else {
++			final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
++			new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
++				@Override
++				public void run() {
++					try {
++						shot.run();
++					} finally {
++						done.countDown();
++					}
++				}
++			});
++			try {
++				done.await(10, java.util.concurrent.TimeUnit.SECONDS);
++			} catch (InterruptedException e) {
++				Thread.currentThread().interrupt();
++			}
++		}
++		return out[0];
+ 	}
+ 
+ 	public void setRunAsMonkey(boolean enable) {}
+-- 
+2.43.0
+

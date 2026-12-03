@@ -1,0 +1,97 @@
+From ba3965d7cc7c8d119b2f2f3b4d38bd51693e1cbc Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 00:27:13 +0530
+Subject: [PATCH] RenderNode keeps its position apart from the translation
+
+setLeftTopRightBottom stored the position in the translation behind a
+short-circuit ||, so a size change (every first layout) dropped the
+position and a Compose layer (GraphicsLayerV23 at SDK 19) drew at its
+parent origin until a later setPosition with an unchanged size; a
+graphicsLayer translation also replaced the position. 808 painted only
+board row 1 and then exactly the moved tiles; 841 stacked its Mood and
+Genres chips on one row. Keep left/top as on AOSP: drawn at position +
+translation, offsetLeftAndRight/TopAndBottom move the position, getMatrix
+is relative to the position, and the outline clip is applied in node
+coordinates before the transform.
+---
+ src/api-impl/android/view/RenderNode.java | 38 ++++++++++++++++++-----
+ 1 file changed, 30 insertions(+), 8 deletions(-)
+
+diff --git a/src/api-impl/android/view/RenderNode.java b/src/api-impl/android/view/RenderNode.java
+index 529f71c7..958fac3a 100644
+--- a/src/api-impl/android/view/RenderNode.java
++++ b/src/api-impl/android/view/RenderNode.java
+@@ -22,6 +22,9 @@ public class RenderNode {
+ 	private float scaleY = 1.0f;
+ 	private float translationX = 0.0f;
+ 	private float translationY = 0.0f;
++	/* the node's position (setLeftTopRightBottom), kept apart from the translation as on AOSP */
++	private int left = 0;
++	private int top = 0;
+ 	private float elevation = 0.0f;
+ 	private int spotShadowColor = 0;
+ 	private int ambientShadowColor = 0;
+@@ -273,20 +276,34 @@ public class RenderNode {
+ 		return render_node != 0;
+ 	}
+ 
++	/* the position used to be stored in the translation, behind a short-circuit `||`: when the
++	 * size changed (every first layout) the position was never stored, so a Compose layer (GraphicsLayerV23, ATL reports
++	 * SDK 19) drew at its parent's origin until a later setPosition came with an unchanged size. 808 Couch Puzzles
++	 * painted only the first row of its board (rows 2-4 sat on row 1) and then exactly the tiles that had moved; 841
++	 * stacked its Mood and Genres chips on the first row. A graphicsLayer translation (setTranslationX/Y) also replaced
++	 * the position. AOSP keeps both: the node is drawn at position + translation, and getMatrix() is the transform
++	 * relative to the position. */
+ 	public boolean setLeftTopRightBottom(int left, int top, int right, int bottom) {
+-		float old_width = width;
+-		float old_height = height;
++		boolean changed = width != right - left || height != bottom - top || this.left != left || this.top != top;
+ 		width = right - left;
+ 		height = bottom - top;
+-		return old_width != width || old_height != height || setTranslationX(left) || setTranslationY(top);
++		if (this.left != left || this.top != top) {
++			this.left = left;
++			this.top = top;
++			if (transformed_node != 0) {
++				nativeUnref(transformed_node);
++				transformed_node = 0;
++			}
++		}
++		return changed;
+ 	}
+ 
+ 	public boolean offsetLeftAndRight(int offset) {
+-		return setTranslationX(translationX + offset);
++		return setLeftTopRightBottom(left + offset, top, left + offset + (int)width, top + (int)height);
+ 	}
+ 
+ 	public boolean offsetTopAndBottom(int offset) {
+-		return setTranslationY(translationY + offset);
++		return setLeftTopRightBottom(left, top + offset, left + (int)width, top + offset + (int)height);
+ 	}
+ 
+ 	public void discardDisplayList() {
+@@ -341,12 +358,17 @@ public class RenderNode {
+ 		}
+ 		if (transformed_node == 0 || old_render_node != render_node) {
+ 			nativeUnref(transformed_node);
+-			transformed_node = nativeTransform(render_node, scaleX, scaleY, translationX, translationY, rotation, pivotX, pivotY);
+-			if (clipToOutline) {
++			/* the outline clip is in the node's own coordinates, so it goes on before the
++			 * transform (it used to clip the already moved node; harmless only while positions were lost, see
++			 * setLeftTopRightBottom). nativeTransform with identity arguments is a plain reference. */
++			long content = nativeTransform(render_node, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
++			if (clipToOutline && outline != null) {
+ 				Rect bounds = new Rect();
+ 				outline.getRect(bounds);
+-				transformed_node = nativeClip(transformed_node, bounds.left, bounds.top, bounds.right, bounds.bottom);
++				content = nativeClip(content, bounds.left, bounds.top, bounds.right, bounds.bottom);
+ 			}
++			transformed_node = nativeTransform(content, scaleX, scaleY, left + translationX, top + translationY, rotation, pivotX, pivotY);
++			nativeUnref(content);
+ 			/* RenderNode alpha (Compose graphicsLayer { alpha }): hidden and fading content must not draw opaque */
+ 			if (alpha < 1.0f)
+ 				transformed_node = nativeOpacity(transformed_node, alpha);
+-- 
+2.43.0
+

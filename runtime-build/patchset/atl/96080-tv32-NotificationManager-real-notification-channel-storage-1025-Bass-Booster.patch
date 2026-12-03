@@ -1,0 +1,198 @@
+From cda645c545469589164bb1f93a70649b5ad24ff1 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 21:00:48 +0530
+Subject: [PATCH 96080] NotificationManager stores real notification channels (1025 Bass Booster) (1025 Bass Booster)
+
+NotificationChannel was a pure stub (constructor stored nothing, no
+getters) and NotificationManager.createNotificationChannel() was a no-op,
+getNotificationChannel() always returned null. Any app gating on
+getNotificationChannel(id) != null therefore always saw the channel as
+missing and showed its permission / enable-notifications dialog forever
+(1025 Bass Booster: first-run dialog, Grant inert).
+
+Implement real per-app channel storage: NotificationChannel stores id,
+name, importance and the other settable properties with getters, and
+NotificationManager keeps them in a static map (getSystemService returns
+a new NotificationManager per call, so the map must be static; one ATL
+process hosts one app, so static is still per-app). create/get/getList/
+delete/createList now round-trip. General AOSP behaviour, no app-specific
+checks.
+---
+ .../android/app/NotificationChannel.java      | 82 +++++++++++++++----
+ .../android/app/NotificationManager.java      | 31 +++++--
+ 2 files changed, 92 insertions(+), 21 deletions(-)
+
+diff --git a/src/api-impl/android/app/NotificationChannel.java b/src/api-impl/android/app/NotificationChannel.java
+index 4cf40929..13a3094a 100644
+--- a/src/api-impl/android/app/NotificationChannel.java
++++ b/src/api-impl/android/app/NotificationChannel.java
+@@ -3,22 +3,72 @@ package android.app;
+ import android.media.AudioAttributes;
+ import android.net.Uri;
+ 
++/**
++ * Notification channel (API 26). ATL now stores the values the app sets, so
++ * an app that creates a channel and later reads it back (getId / getName /
++ * getImportance / ...) sees what it set, matching AOSP behaviour. Previously
++ * the constructor stored nothing and there were no getters at all, so any
++ * app that gated on getNotificationChannel(id) != null always saw null.
++ */
+ public class NotificationChannel {
+ 
+-	public NotificationChannel(String id, CharSequence name, int importance) {}
+-
+-	public void setLockscreenVisibility(int a) {}
+-	public void setShowBadge(boolean a) {}
+-	public void setGroup(String grp) {}
+-	public void enableLights(boolean en) {}
+-	public void setLightColor(int color) {}
+-	public void setVibrationPattern(long[] pattern) {}
+-	public void enableVibration(boolean en) {}
+-	public void setSound(Uri uri, AudioAttributes attrs) {}
+-	public boolean shouldShowLights() { return false; }
+-	public int getLightColor() { return 0; }
+-	public boolean shouldVibrate() { return false; }
+-	public Uri getSound() { return null; }
+-	public void setDescription(String description) {}
+-	public void setBypassDnd(boolean bypassDnd) {}
++	private final String mId;
++	private final CharSequence mName;
++	private int mImportance;
++	private String mDescription;
++	private String mGroup;
++	private boolean mShowBadge = true;
++	private boolean mBypassDnd;
++	private int mLockscreenVisibility;
++	private boolean mEnableLights;
++	private int mLightColor;
++	private boolean mEnableVibration;
++	private long[] mVibrationPattern;
++	private Uri mSound;
++	private AudioAttributes mAudioAttributes;
++
++	public NotificationChannel(String id, CharSequence name, int importance) {
++		mId = id;
++		mName = name;
++		mImportance = importance;
++	}
++
++	public String getId() { return mId; }
++	public CharSequence getName() { return mName; }
++	public int getImportance() { return mImportance; }
++	public void setImportance(int importance) { mImportance = importance; }
++
++	public String getDescription() { return mDescription; }
++	public void setDescription(String description) { mDescription = description; }
++
++	public String getGroup() { return mGroup; }
++	public void setGroup(String grp) { mGroup = grp; }
++
++	public boolean canShowBadge() { return mShowBadge; }
++	public void setShowBadge(boolean a) { mShowBadge = a; }
++
++	public boolean canBypassDnd() { return mBypassDnd; }
++	public void setBypassDnd(boolean bypassDnd) { mBypassDnd = bypassDnd; }
++
++	public int getLockscreenVisibility() { return mLockscreenVisibility; }
++	public void setLockscreenVisibility(int a) { mLockscreenVisibility = a; }
++
++	public boolean shouldShowLights() { return mEnableLights; }
++	public void enableLights(boolean en) { mEnableLights = en; }
++
++	public int getLightColor() { return mLightColor; }
++	public void setLightColor(int color) { mLightColor = color; }
++
++	public boolean shouldVibrate() { return mEnableVibration; }
++	public void enableVibration(boolean en) { mEnableVibration = en; }
++
++	public long[] getVibrationPattern() { return mVibrationPattern; }
++	public void setVibrationPattern(long[] pattern) { mVibrationPattern = pattern; }
++
++	public Uri getSound() { return mSound; }
++	public AudioAttributes getAudioAttributes() { return mAudioAttributes; }
++	public void setSound(Uri uri, AudioAttributes attrs) {
++		mSound = uri;
++		mAudioAttributes = attrs;
++	}
+ }
+diff --git a/src/api-impl/android/app/NotificationManager.java b/src/api-impl/android/app/NotificationManager.java
+index ef47e68d..f50e9369 100644
+--- a/src/api-impl/android/app/NotificationManager.java
++++ b/src/api-impl/android/app/NotificationManager.java
+@@ -7,13 +7,22 @@ import android.content.Intent;
+ import android.os.Handler;
+ import android.os.Looper;
+ import android.service.notification.StatusBarNotification;
++import java.util.ArrayList;
+ import java.util.Collections;
++import java.util.HashMap;
+ import java.util.List;
++import java.util.Map;
+ 
+ public class NotificationManager {
+ 
+ 	private static int mpris_notification_id = -1;
+ 
++	// Notification channels are per-app state. ContextImpl.getSystemService
++	// returns a new NotificationManager per call, so this must be static;
++	// each app runs in its own ATL process, so static is still per-app.
++	private static final Map<String, NotificationChannel> mChannels =
++		new HashMap<String, NotificationChannel>();
++
+ 	public void cancelAll() {}
+ 
+ 	public void notify(String tag, int id, Notification notification) {
+@@ -71,7 +80,11 @@ public class NotificationManager {
+ 		cancel(null, id);
+ 	}
+ 
+-	public void createNotificationChannel(NotificationChannel channel) {}
++	public void createNotificationChannel(NotificationChannel channel) {
++		if (channel != null && channel.getId() != null) {
++			mChannels.put(channel.getId(), channel);
++		}
++	}
+ 
+ 	protected native long nativeInitBuilder();
+ 	protected native void nativeAddAction(long builder, String title, int intentType, Intent intent);
+@@ -83,7 +96,7 @@ public class NotificationManager {
+ 	public void createNotificationChannelGroup(NotificationChannelGroup v) {}
+ 
+ 	public List<NotificationChannel> getNotificationChannels() {
+-		return Collections.emptyList();
++		return new ArrayList<NotificationChannel>(mChannels.values());
+ 	}
+ 
+ 	public List<NotificationChannelGroup> getNotificationChannelGroups() {
+@@ -94,17 +107,25 @@ public class NotificationManager {
+ 		return true;
+ 	}
+ 
+-	public void deleteNotificationChannel(String channelId) {}
++	public void deleteNotificationChannel(String channelId) {
++		mChannels.remove(channelId);
++	}
+ 
+ 	public void createNotificationChannelGroups(List<NotificationChannelGroup> groups) {}
+ 
+-	public void createNotificationChannels(List<NotificationChannel> channels) {}
++	public void createNotificationChannels(List<NotificationChannel> channels) {
++		if (channels != null) {
++			for (NotificationChannel channel : channels) {
++				createNotificationChannel(channel);
++			}
++		}
++	}
+ 
+ 	public StatusBarNotification[] getActiveNotifications() {
+ 		return new StatusBarNotification[0];
+ 	}
+ 
+ 	public NotificationChannel getNotificationChannel(String channel) {
+-		return null;
++		return mChannels.get(channel);
+ 	}
+ }
+-- 
+2.43.0
+

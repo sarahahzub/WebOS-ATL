@@ -1,0 +1,315 @@
+From bfbbc4180ddad8ae234ae36676db6e2c035877e8 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 17:12:27 +0000
+Subject: [PATCH 2901/2904] D-pad focus enters Compose views and frames their focused item; clearFocus, requestFocus on a container (no-input)
+
+DpadFocus gave an AndroidComposeView only the view focus: nothing inside was
+focused, no focus was drawn (Compose views get no frame) and the first OK did
+nothing (625 run 464 Der Die Das, 309 GymRoutines, 220 Keryx, 308 SimpleHIIT,
+187 KnightStalker, 188 Zapp: arrows moved Compose's own, barely visible focus).
+- a view whose app/library class overrides getFocusedRect (Compose) gets an
+  arrow in the direction of travel when DpadFocus moves to it without an inner
+  focus, so its first item is focused (Android TV: the first arrow does this)
+- the D-pad frame follows Compose's focused item (getFocusedRect, polled every
+  200 ms while such a view has the focus): nativeSetDpadOutlineRect
+- View.clearFocus() drops the D-pad focus when it is on the view or inside it
+- requestFocus() on a container: the first D-pad focus goes to its first
+  candidate (Android: first focusable descendant)
+- Dialog key routing hook dispatchToFocused(KeyEvent, root)
+- focus-change exceptions are logged with their stack (625 run 046 FlexTV NPE)
+Untested on apps (no local builds; twinci build only).
+---
+ src/api-impl-jni/views/android_view_View.c | 43 ++++++++++
+ src/api-impl/android/atl/DpadFocus.java    | 95 +++++++++++++++++++++-
+ src/api-impl/android/view/View.java        | 27 +++++-
+ 3 files changed, 162 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 42a5115..56d9fbc 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1359,6 +1359,8 @@ __attribute__((constructor)) static void atltree_init(void)
+  * moved over the focused view's widget on every frame (a tick callback follows scrolling), so it works for any view
+  * however it is nested (ListView rows included); never a pointer target. */
+ static GtkWidget *dpad_frame, *dpad_target;
++/* a part of the target (Compose's inner focus): view coordinates and the view size they refer to; sub_w 0: whole target */
++static int dpad_sub_on, dpad_sub_l, dpad_sub_t, dpad_sub_r, dpad_sub_b, dpad_sub_w, dpad_sub_h;
+ 
+ static void dpad_target_gone(gpointer data, GObject *where_the_object_was)
+ {
+@@ -1378,6 +1380,23 @@ static gboolean dpad_tick(GtkWidget *frame, GdkFrameClock *clock, gpointer data)
+ 		return G_SOURCE_CONTINUE;
+ 	}
+ 	int x = b.origin.x, y = b.origin.y, w = b.size.width, h = b.size.height, cw, ch;
++	if (dpad_sub_on) {
++		if (dpad_sub_w <= 0 || dpad_sub_h <= 0 || dpad_sub_r <= dpad_sub_l || dpad_sub_b <= dpad_sub_t) {
++			if (gtk_widget_get_opacity(frame) != 0)
++				gtk_widget_set_opacity(frame, 0);
++			return G_SOURCE_CONTINUE;
++		}
++		double sx = b.size.width / dpad_sub_w, sy = b.size.height / dpad_sub_h;
++		x = b.origin.x + dpad_sub_l * sx;
++		y = b.origin.y + dpad_sub_t * sy;
++		w = (dpad_sub_r - dpad_sub_l) * sx;
++		h = (dpad_sub_b - dpad_sub_t) * sy;
++		if (w < 2 || h < 2) {
++			if (gtk_widget_get_opacity(frame) != 0)
++				gtk_widget_set_opacity(frame, 0);
++			return G_SOURCE_CONTINUE;
++		}
++	}
+ 	if (gtk_widget_get_margin_start(frame) != x)
+ 		gtk_widget_set_margin_start(frame, x);
+ 	if (gtk_widget_get_margin_top(frame) != y)
+@@ -1407,6 +1426,7 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env,
+ 		w = parent;
+ 	if (!on) {
+ 		if (dpad_target == w || dpad_target == GTK_WIDGET(_PTR(widget_ptr))) {
++			dpad_sub_on = 0;
+ 			g_object_weak_unref(G_OBJECT(dpad_target), dpad_target_gone, NULL);
+ 			dpad_target = NULL;
+ 			if (dpad_frame)
+@@ -1436,6 +1456,29 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env,
+ 	}
+ 	if (dpad_target)
+ 		g_object_weak_unref(G_OBJECT(dpad_target), dpad_target_gone, NULL);
++	dpad_sub_on = 0;
+ 	dpad_target = w;
+ 	g_object_weak_ref(G_OBJECT(w), dpad_target_gone, NULL);
+ }
++
++/* the frame around a part of the view (android.atl.DpadFocus: Compose's focused item from getFocusedRect) */
++JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutlineRect(JNIEnv *env, jobject this, jlong widget_ptr, jint l, jint t, jint r, jint b, jint vw, jint vh)
++{
++	if (!widget_ptr)
++		return;
++	GtkWidget *w = GTK_WIDGET(_PTR(widget_ptr));
++	GtkWidget *parent = gtk_widget_get_parent(w);
++	if (parent && WRAPPER_IS_WIDGET(parent) && WRAPPER_WIDGET(parent)->child == w)
++		w = parent;
++	if (dpad_target != w)
++		Java_android_view_View_nativeSetDpadOutline(env, this, widget_ptr, TRUE);
++	if (dpad_target != w)
++		return;
++	dpad_sub_l = l;
++	dpad_sub_t = t;
++	dpad_sub_r = r;
++	dpad_sub_b = b;
++	dpad_sub_w = vw;
++	dpad_sub_h = vh;
++	dpad_sub_on = 1;
++}
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index fa61d6f..0677ac2 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -5,6 +5,7 @@ import android.app.Dialog;
+ import android.graphics.Rect;
+ import android.os.Handler;
+ import android.os.Looper;
++import android.os.SystemClock;
+ import android.util.Log;
+ import android.view.KeyEvent;
+ import android.view.View;
+@@ -46,6 +47,14 @@ public final class DpadFocus {
+ 		return false;
+ 	}
+ 
++	/* Dialog.dispatchKeyEvent: the focused view gets the key first when it is in that dialog */
++	public static boolean dispatchToFocused(KeyEvent e, View root) {
++		View v = current;
++		if (!ENABLED || v == null || root == null || !within(v, root))
++			return false; /* the focus is not in this window (a dialog over the Activity) */
++		return dispatchToFocused(e);
++	}
++
+ 	/* Activity.dispatchKeyEvent / Window.superDispatchKeyEvent: the focused view gets the key first */
+ 	public static boolean dispatchToFocused(KeyEvent e) {
+ 		if (!ENABLED || e == lastDispatched)
+@@ -56,6 +65,8 @@ public final class DpadFocus {
+ 			return false; /* a GTK-focused view had the key already through its own controller */
+ 		try {
+ 			boolean h = v.dispatchKeyEvent(e); /* OnKeyListener, onKeyDown/onKeyUp (OK clicks) */
++			if (v.atlInnerFocus())
++				handler.post(innerTick); /* Compose moved its own focus: the frame follows */
+ 			if (DEBUG)
+ 				Log.i(TAG, "key " + e.getKeyCode() + "/" + e.getAction() + " -> " + v.getClass().getName() + ": " + h);
+ 			if (h)
+@@ -138,6 +149,7 @@ public final class DpadFocus {
+ 		if (next != null) {
+ 			set(next, d);
+ 			reveal(next);
++			enter(next, code);
+ 			return true;
+ 		}
+ 		ArrayList<View> inner = inside(root, current);
+@@ -158,6 +170,7 @@ public final class DpadFocus {
+ 					if (n != null) {
+ 						set(n, fd);
+ 						reveal(n);
++						enter(n, dirKey(fd));
+ 					}
+ 				}
+ 			}, 120);
+@@ -226,6 +239,13 @@ public final class DpadFocus {
+ 
+ 	private static boolean focusFirst(View root) {
+ 		View v = requested != null && valid(requested) && within(requested, root) && candidate(requested) && onScreen(requested) ? requested : null;
++		if (v == null && requested != null && valid(requested) && within(requested, root)) {
++			/* <requestFocus /> or requestFocus() on a container: Android gives the focus to its first focusable descendant */
++			ArrayList<View> in = new ArrayList<>();
++			collect(requested, in);
++			if (!in.isEmpty())
++				v = firstOf(in);
++		}
+ 		if (v == null || !inside(root, v).isEmpty()) {
+ 			ArrayList<View> all = new ArrayList<>();
+ 			collect(root, all);
+@@ -236,9 +256,73 @@ public final class DpadFocus {
+ 			return false;
+ 		set(v, View.FOCUS_DOWN);
+ 		reveal(v);
++		enter(v, KeyEvent.KEYCODE_DPAD_DOWN);
+ 		return true;
+ 	}
+ 
++	private static int dirKey(int d) {
++		switch (d) {
++			case View.FOCUS_UP: return KeyEvent.KEYCODE_DPAD_UP;
++			case View.FOCUS_LEFT: return KeyEvent.KEYCODE_DPAD_LEFT;
++			case View.FOCUS_RIGHT: return KeyEvent.KEYCODE_DPAD_RIGHT;
++		}
++		return KeyEvent.KEYCODE_DPAD_DOWN;
++	}
++
++	/* A view with a focus of its own inside (Compose's AndroidComposeView reports it through getFocusedRect) only has
++	 * the view focus after set(); nothing inside is focused, so no focus is drawn and OK does nothing (Android TV: the
++	 * first arrow focuses the first item). An arrow in the direction of travel moves the inner focus to its first item. */
++	private static void enter(View v, int code) {
++		if (!v.atlInnerFocus() || !v.atlCustomKeys() || v.atlGtkFocused())
++			return;
++		Rect r = innerRect(v);
++		if (r != null)
++			return; /* it has an inner focus already */
++		long t = SystemClock.uptimeMillis();
++		try {
++			v.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0));
++			v.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, code, 0));
++		} catch (RuntimeException ex) {
++			Log.w(TAG, "entering " + v.getClass().getName() + " threw", ex);
++		}
++		if (DEBUG)
++			Log.i(TAG, "enter " + v + " -> " + innerRect(v));
++		handler.post(innerTick);
++	}
++
++	/* the inner focus of the focused view in its own coordinates, null without one (or when it covers the whole view) */
++	private static Rect innerRect(View v) {
++		Rect r = new Rect(Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE);
++		try {
++			v.getFocusedRect(r);
++		} catch (RuntimeException ex) {
++			return null;
++		}
++		if (r.left == Integer.MIN_VALUE || r.width() <= 0 || r.height() <= 0)
++			return null;
++		int w = v.getWidth(), h = v.getHeight();
++		if (r.left <= 0 && r.top <= 0 && r.right >= w && r.bottom >= h)
++			return null;
++		if (r.right <= 0 || r.bottom <= 0 || r.left >= w || r.top >= h)
++			return null;
++		return r;
++	}
++
++	/* the frame follows the inner focus of a Compose view while it has the D-pad focus (lists scroll after a move) */
++	private static final Runnable innerTick = new Runnable() {
++		public void run() {
++			handler.removeCallbacks(this);
++			View v = current;
++			if (v == null || !v.atlInnerFocus() || !valid(v))
++				return;
++			if (OUTLINE) {
++				Rect r = innerRect(v);
++				v.atlSetDpadOutlineRect(r);
++			}
++			handler.postDelayed(this, 200);
++		}
++	};
++
+ 	static void set(View v, int d) {
+ 		View old = current;
+ 		if (old == v)
+@@ -248,8 +332,17 @@ public final class DpadFocus {
+ 			Log.i(TAG, "focus " + old + " -> " + v);
+ 		if (old != null)
+ 			old.atlSetDpadFocused(false, d);
+-		if (v != null)
++		if (v != null) {
+ 			v.atlSetDpadFocused(true, d);
++			if (v.atlInnerFocus())
++				handler.post(innerTick);
++		}
++	}
++
++	/* View.clearFocus() on the focused view or one of its parents */
++	public static void cleared(View v) {
++		if (ENABLED && current != null && hasFocus(v))
++			set(null, 0);
+ 	}
+ 
+ 	/* ---- candidates ---- */
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index bac2f9a..62da948 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -2066,7 +2066,9 @@ public class View implements Drawable.Callback {
+ 	public static class BaseSavedState extends AbsSavedState {
+ 	}
+ 
+-	public void clearFocus() {}
++	public void clearFocus() {
++		android.atl.DpadFocus.cleared(this);
++	}
+ 
+ 	public static View inflate(Context context, int resource, ViewGroup root) {
+ 		LayoutInflater factory = LayoutInflater.from(context);
+@@ -2580,6 +2582,27 @@ public class View implements Drawable.Callback {
+ 		}
+ 		return b;
+ 	}
++	private static java.util.HashMap<Class, Boolean> atl_inner_focus = new java.util.HashMap<>();
++	public boolean atlInnerFocus() { /* an app or library class (Compose's AndroidComposeView) reports an inner focus through getFocusedRect */
++		Class c = getClass();
++		Boolean b = atl_inner_focus.get(c);
++		if (b == null) {
++			b = false;
++			for (Class k = c; k != null && !k.getName().startsWith("android."); k = k.getSuperclass()) {
++				try { k.getDeclaredMethod("getFocusedRect", Rect.class); b = true; break; } catch (NoSuchMethodException e) {}
++			}
++			atl_inner_focus.put(c, b);
++		}
++		return b;
++	}
++	/* the D-pad frame around a part of this view (r in view coordinates; null: no frame) */
++	public void atlSetDpadOutlineRect(Rect r) {
++		if (r == null)
++			nativeSetDpadOutlineRect(widget, 0, 0, 0, 0, 0, 0);
++		else
++			nativeSetDpadOutlineRect(widget, r.left, r.top, r.right, r.bottom, getWidth(), getHeight());
++	}
++	private native void nativeSetDpadOutlineRect(long widget, int left, int top, int right, int bottom, int width, int height);
+ 	protected void onFocusChanged(boolean gainFocus, int direction, android.graphics.Rect previouslyFocusedRect) {}
+ 	private native void nativeSetDpadOutline(long widget, boolean on);
+ 	public void atlSetDpadFocused(boolean focused, int direction) {
+@@ -2595,7 +2618,7 @@ public class View implements Drawable.Callback {
+ 			if (on_focus_change_listener != null)
+ 				on_focus_change_listener.onFocusChange(this, focused);
+ 		} catch (RuntimeException e) {
+-			android.util.Log.w("DpadFocus", "focus change of " + this + " threw " + e);
++			android.util.Log.w("DpadFocus", "focus change of " + this + " threw " + e, e);
+ 		}
+ 	}
+ 
+-- 
+2.50.1
+

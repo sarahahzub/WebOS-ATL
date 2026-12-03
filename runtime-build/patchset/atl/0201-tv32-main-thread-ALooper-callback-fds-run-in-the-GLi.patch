@@ -1,0 +1,308 @@
+From fa35ba98e2ad75f4ca9840ab52d6b025ff452e0d Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:58:04 +0000
+Subject: [PATCH 06/57] main-thread ALooper callback fds run in the GLib main loop; main loop watchdog
+
+Port of webosATL fix64 g3 rounds 4 and 6 (DIAGNOSIS.md cause 4; a086 FLauncher, xg13 HTV, xg17 Ghosten,
+xg02 Moonfin, xg30 LTV Launcher: Flutter black window, no frame). ATL's main thread runs the GLib loop and never
+polls the main thread's android::Looper, so Flutter's platform task runner (timerfd added with ALooper_addFd on
+the main looper) never ran: no vsync request, no frame. MessageQueue.nativeInit registers the main looper;
+ALooper_addFd with a callback on it uses g_unix_fd_add_full with Looper semantics (event flags, return 0
+removes, re-add replaces), ALooper_removeFd removes the source, ALooper_wake also wakes GLib. Other loopers and
+fds without callback are unchanged. Diagnostic: a watchdog thread prints (at most 24 lines) when the main thread
+is blocked or the redraw-priority sources starve. Arch-independent (64-bit atomics on gint64 are lock-free on
+armv7-a). Files: src/libandroid/looper.{c,h}, src/api-impl-jni/android_os_MessageQueue.c. Untested.
+---
+ src/api-impl-jni/android_os_MessageQueue.c |  86 ++++++++++++++++
+ src/libandroid/looper.c                    | 113 +++++++++++++++++++++
+ src/libandroid/looper.h                    |   2 +
+ 3 files changed, 201 insertions(+)
+
+diff --git a/src/api-impl-jni/android_os_MessageQueue.c b/src/api-impl-jni/android_os_MessageQueue.c
+index ff62da6..ca71b50 100644
+--- a/src/api-impl-jni/android_os_MessageQueue.c
++++ b/src/api-impl-jni/android_os_MessageQueue.c
+@@ -3,7 +3,10 @@
+ 
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
+ 
+ #include <glib.h>
+ 
+@@ -18,6 +21,83 @@ struct native_message_queue {
+ 
+ GThread *main_thread_id;
+ 
++/* webosATL fix64 g3 round 6 (Flutter apps and a079 Parsec: black window; xg17 makes no write after its 2nd swap):
++ * tell a blocked main thread from a starved one. A default-priority timeout and an idle at GTK's redraw priority
++ * (G_PRIORITY_HIGH_IDLE + 20: GTK paint, queue_texture of older builds, SurfaceView created/changed callbacks) each
++ * record when they last ran; a watchdog thread prints a line when either is late by more than 3 s, with the main
++ * thread's current syscall and wchan, and how long the Java Looper source has been running. At most 24 lines. */
++static gint64 wd_default_us, wd_idle_us, wd_java_enter_us;
++static gint wd_idle_pending, wd_java_dispatches;
++
++static gboolean wd_idle_beat(gpointer data)
++{
++	g_atomic_int_set(&wd_idle_pending, 0);
++	__atomic_store_n(&wd_idle_us, g_get_monotonic_time(), __ATOMIC_RELAXED);
++	return G_SOURCE_REMOVE;
++}
++
++static gboolean wd_default_beat(gpointer data)
++{
++	__atomic_store_n(&wd_default_us, g_get_monotonic_time(), __ATOMIC_RELAXED);
++	if (g_atomic_int_compare_and_exchange(&wd_idle_pending, 0, 1))
++		g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, wd_idle_beat, NULL, NULL);
++	return G_SOURCE_CONTINUE;
++}
++
++static void wd_read_proc(const char *name, char *buf, size_t len)
++{
++	char path[64];
++	snprintf(path, sizeof(path), "/proc/self/task/%d/%s", (int)getpid(), name);
++	buf[0] = 0;
++	FILE *f = fopen(path, "r");
++	if (!f)
++		return;
++	if (!fgets(buf, len, f))
++		buf[0] = 0;
++	fclose(f);
++	buf[strcspn(buf, "\n")] = 0;
++}
++
++static gpointer wd_thread(gpointer data)
++{
++	int lines = 0, state = 0; /* 0 ok, 1 blocked, 2 starved */
++	gint64 since = 0;
++	while (lines < 24) {
++		g_usleep(1000000);
++		gint64 now = g_get_monotonic_time();
++		gint64 def = __atomic_load_n(&wd_default_us, __ATOMIC_RELAXED);
++		gint64 idle = __atomic_load_n(&wd_idle_us, __ATOMIC_RELAXED);
++		gint64 java = __atomic_load_n(&wd_java_enter_us, __ATOMIC_RELAXED);
++		int new_state = now - def > 3000000 ? 1 : now - idle > 3000000 ? 2 : 0;
++		if (new_state == state)
++			continue;
++		char syscall[160], wchan[64];
++		wd_read_proc("syscall", syscall, sizeof(syscall));
++		wd_read_proc("wchan", wchan, sizeof(wchan));
++		if (new_state == 1)
++			fprintf(stderr, "main loop watchdog: main thread blocked for %.1f s (syscall %s, wchan %s, %s, %d Java Looper dispatches)\n",
++			        (now - def) / 1e6, syscall, wchan, java ? "inside the Java Looper source" : "not in the Java Looper source",
++			        g_atomic_int_get(&wd_java_dispatches));
++		else if (new_state == 2)
++			fprintf(stderr, "main loop watchdog: idle/redraw-priority sources have not run for %.1f s while default-priority sources do (%d Java Looper dispatches)\n",
++			        (now - idle) / 1e6, g_atomic_int_get(&wd_java_dispatches));
++		else
++			fprintf(stderr, "main loop watchdog: main loop running normally again after %.1f s\n", (now - since) / 1e6);
++		since = now;
++		state = new_state;
++		lines++;
++	}
++	return NULL;
++}
++
++static void start_main_loop_watchdog(void)
++{
++	gint64 now = g_get_monotonic_time();
++	wd_default_us = wd_idle_us = now;
++	g_timeout_add_full(G_PRIORITY_DEFAULT, 500, wd_default_beat, NULL, NULL);
++	g_thread_unref(g_thread_new("atl-loop-watchdog", wd_thread, NULL));
++}
++
+ /**
+  * callback to execute java handlers on glib managed thread loops
+  */
+@@ -27,7 +107,10 @@ static gboolean dispatch_func(GSource *source, GSourceFunc callback, gpointer us
+ 	JNIEnv *env;
+ 	(*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6);
+ 	g_source_set_ready_time(source, -1); // clear previous timeout
++	g_atomic_int_inc(&wd_java_dispatches);
++	__atomic_store_n(&wd_java_enter_us, g_get_monotonic_time(), __ATOMIC_RELAXED);
+ 	(*env)->CallStaticVoidMethod(env, handle_cache.looper.class, handle_cache.looper.loop);
++	__atomic_store_n(&wd_java_enter_us, 0, __ATOMIC_RELAXED);
+ 	if ((*env)->ExceptionCheck(env))
+ 		(*env)->ExceptionDescribe(env);
+ 
+@@ -51,6 +134,7 @@ void prepare_main_looper(JNIEnv *env)
+ 	g_source_set_callback(source, NULL, jvm, NULL); // func can be NULL, as we handle everything in the dispatch_func
+ 	g_source_set_ready_time(source, 0);             // first call will be immediately
+ 	g_source_attach(source, NULL);
++	start_main_loop_watchdog();
+ }
+ 
+ JNIEXPORT jlong JNICALL Java_android_os_MessageQueue_nativeInit(JNIEnv *env, jclass this)
+@@ -60,6 +144,8 @@ JNIEXPORT jlong JNICALL Java_android_os_MessageQueue_nativeInit(JNIEnv *env, jcl
+ 	message_queue->in_callback = false;
+ 	message_queue->looper = ALooper_prepare(0);
+ 	message_queue->is_main_thread = g_thread_self() == main_thread_id;
++	if (message_queue->is_main_thread)
++		ALooper_atl_set_main_looper(message_queue->looper);
+ 
+ 	return _INTPTR(message_queue);
+ }
+diff --git a/src/libandroid/looper.c b/src/libandroid/looper.c
+index dbfeb4d..520f4e4 100644
+--- a/src/libandroid/looper.c
++++ b/src/libandroid/looper.c
+@@ -1,6 +1,10 @@
+ #include <stdbool.h>
+ #include <stddef.h>
+ #include <stdio.h>
++#include <stdlib.h>
++
++#include <glib.h>
++#include <glib-unix.h>
+ 
+ #include "looper.h"
+ 
+@@ -63,21 +67,130 @@ int ALooper_pollOnce(int timeoutMillis, int *outFd, int *outEvents, void **outDa
+ 	return _ZN7android6Looper8pollOnceEiPiS1_PPv(looper, timeoutMillis, outFd, outEvents, outData);
+ }
+ 
++/* webosATL fix64 g3 round 4 (a086 FLauncher, xg13 HTV and the other Flutter apps: black window, no frame ever drawn):
++ * ATL's main thread runs the GLib main loop (android_os_MessageQueue.c), so nobody polls the main thread's
++ * android::Looper. Flutter's platform task runner (fml MessageLoopAndroid) adds a timerfd to ALooper_forThread() on
++ * the main thread and runs its tasks from that fd's callback, so none of them ran: no vsync request reached
++ * Choreographer, no platform message reached Java, and the raster thread never got a frame. A callback fd added to
++ * the main thread's looper is now watched by the GLib main loop instead, with the same callback semantics
++ * (events in, return 0 = remove). Fds without a callback (ident + pollOnce) still go to android::Looper. */
++static ALooper *main_looper;
++static GMutex main_fds_lock;
++static GHashTable *main_fds; /* fd -> struct main_fd */
++
++struct main_fd {
++	int fd;
++	int events;
++	Looper_callbackFunc callback;
++	void *data;
++	guint source_id;
++	bool removed;
++};
++
++void ALooper_atl_set_main_looper(ALooper *looper)
++{
++	main_looper = looper;
++}
++
++static GIOCondition alooper_to_gio(int events)
++{
++	GIOCondition cond = G_IO_ERR | G_IO_HUP; /* epoll always reports these, and so does Looper */
++	if (events & 1 /* ALOOPER_EVENT_INPUT */)
++		cond |= G_IO_IN | G_IO_PRI;
++	if (events & 2 /* ALOOPER_EVENT_OUTPUT */)
++		cond |= G_IO_OUT;
++	return cond;
++}
++
++static int gio_to_alooper(GIOCondition cond)
++{
++	int events = 0;
++	if (cond & (G_IO_IN | G_IO_PRI))
++		events |= 1;
++	if (cond & G_IO_OUT)
++		events |= 2;
++	if (cond & G_IO_ERR)
++		events |= 4 /* ALOOPER_EVENT_ERROR */;
++	if (cond & G_IO_HUP)
++		events |= 8 /* ALOOPER_EVENT_HANGUP */;
++	return events;
++}
++
++static gboolean main_fd_dispatch(gint fd, GIOCondition cond, gpointer user_data)
++{
++	struct main_fd *e = user_data;
++	if (e->removed)
++		return G_SOURCE_REMOVE;
++	int ret = e->callback(fd, gio_to_alooper(cond), e->data);
++	/* e stays valid until the source's destroy notify, which GLib runs only after this dispatch returns */
++	if (e->removed)
++		return G_SOURCE_REMOVE;
++	if (ret == 0) {
++		g_mutex_lock(&main_fds_lock);
++		if (g_hash_table_lookup(main_fds, GINT_TO_POINTER(fd)) == e)
++			g_hash_table_remove(main_fds, GINT_TO_POINTER(fd));
++		e->removed = true;
++		g_mutex_unlock(&main_fds_lock);
++		return G_SOURCE_REMOVE;
++	}
++	return G_SOURCE_CONTINUE;
++}
++
++/* call with main_fds_lock held */
++static bool main_fd_remove_locked(int fd)
++{
++	struct main_fd *e = main_fds ? g_hash_table_lookup(main_fds, GINT_TO_POINTER(fd)) : NULL;
++	if (!e)
++		return false;
++	g_hash_table_remove(main_fds, GINT_TO_POINTER(fd));
++	e->removed = true;
++	g_source_remove(e->source_id);
++	return true;
++}
++
+ int _ZN7android6Looper5addFdEiiiPFiiiPvES1_(ALooper *this, int fd, int ident, int events, Looper_callbackFunc callback, void *data);
+ int ALooper_addFd(ALooper *looper, int fd, int ident, int events, Looper_callbackFunc callback, void *data)
+ {
++	if (looper && looper == main_looper && callback) {
++		static int logged = 0;
++		struct main_fd *e = g_new0(struct main_fd, 1);
++		e->fd = fd;
++		e->events = events;
++		e->callback = callback;
++		e->data = data;
++		g_mutex_lock(&main_fds_lock);
++		if (!main_fds)
++			main_fds = g_hash_table_new(g_direct_hash, g_direct_equal);
++		main_fd_remove_locked(fd); /* Looper replaces an fd that is added again */
++		g_hash_table_insert(main_fds, GINT_TO_POINTER(fd), e);
++		e->source_id = g_unix_fd_add_full(G_PRIORITY_DEFAULT, fd, alooper_to_gio(events), main_fd_dispatch, e, g_free);
++		g_mutex_unlock(&main_fds_lock);
++		if (logged++ < 8)
++			fprintf(stderr, "ALooper_addFd: fd %d (events 0x%x) on the main thread's looper -> GLib main loop\n", fd, events);
++		g_main_context_wakeup(NULL);
++		return 1;
++	}
+ 	return _ZN7android6Looper5addFdEiiiPFiiiPvES1_(looper, fd, ident, events, callback, data);
+ }
+ 
+ void _ZN7android6Looper4wakeEv(ALooper *this);
+ void ALooper_wake(ALooper *looper)
+ {
++	if (looper && looper == main_looper)
++		g_main_context_wakeup(NULL);
+ 	_ZN7android6Looper4wakeEv(looper);
+ }
+ 
+ int _ZN7android6Looper8removeFdEi(ALooper *this, int fd);
+ int ALooper_removeFd(ALooper *looper, int fd)
+ {
++	if (looper && looper == main_looper) {
++		g_mutex_lock(&main_fds_lock);
++		bool found = main_fd_remove_locked(fd);
++		g_mutex_unlock(&main_fds_lock);
++		if (found)
++			return 1;
++	}
+ 	return _ZN7android6Looper8removeFdEi(looper, fd);
+ }
+ 
+diff --git a/src/libandroid/looper.h b/src/libandroid/looper.h
+index a0222e8..e978a2d 100644
+--- a/src/libandroid/looper.h
++++ b/src/libandroid/looper.h
+@@ -9,5 +9,7 @@ void ALooper_wake(ALooper *looper);
+ bool ALooper_isPolling(ALooper *looper);
+ int ALooper_pollOnce(int timeoutMillis, int *outFd, int *outEvents, void **outData);
+ int ALooper_addFd(ALooper *looper, int fd, int ident, int events, Looper_callbackFunc callback, void *data);
++/* webosATL: the main thread's looper, whose callback fds are watched by the GLib main loop */
++void ALooper_atl_set_main_looper(ALooper *looper);
+ 
+ #endif
+-- 
+2.50.1
+

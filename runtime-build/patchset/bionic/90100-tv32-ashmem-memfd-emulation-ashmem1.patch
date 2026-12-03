@@ -1,0 +1,177 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 02:45:01 +0530
+Subject: [PATCH] ashmem-1 90100: emulate /dev/ashmem with memfd + correct 0x77 ioctl magic
+
+99882 emulated open("/dev/ashmem") with a memfd and 99883
+ added ioctl emulation, but both gated the emulation on ioctl
+magic 'a' (0x61). The kernel UAPI magic is 0x77 (__ASHMEMIOC,
+linux/ashmem.h): Puffin's libpuffin.so issues 0x41007701 =
+_IOW(0x77,1,256) for SET_NAME and 0x40047703 = _IOW(0x77,3,4) for
+SET_SIZE (confirmed by disassembly of ashmem_dev_create_region and by
+a live strace on twin run 43760006677, where the ioctl went straight to
+the kernel and failed ENOTTY on the memfd). So bionic_ioctl fell through
+to the host ioctl and the compositor FATALS in AllocateAndMapSharedMemory.
+
+This consolidates 99882 + 99883 against the r2 base (ps/opus-merged-r2,
+including the 5602 hunk) with the magic corrected to 0x77 ('a' still
+accepted defensively), dispatch by ioctl NUMBER only, and logging of every
+ioctl on a fake-ashmem fd so a future miss is visible.
+
+---
+  libc/libc-open-overrides.c | 130 +++++++++++++++++++++++++++++++++++++++++++++
+  1 file changed, 130 insertions(+)
+
+diff --git a/libc/libc-open-overrides.c b/libc/libc-open-overrides.c
+index 55d3be2..20fa7b1 100644
+--- a/libc/libc-open-overrides.c
++++ b/libc/libc-open-overrides.c
+@@ -5,6 +5,11 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <stdint.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
+ #include <unistd.h>
+ 
+ #define OPEN_NEEDS_MODE(flags) ((flags & O_CREAT) || (flags & O_TMPFILE))
+@@ -37,6 +42,22 @@ int bionic_open(char *path, int oflag, ...)
+ 
+ 	bool free_path = (*apply_path_overrides_func)(&path);
+ 
++	/* ashmem-1 90100 (PuffinTV, Chromium family): /dev/ashmem does not
++	 * exist in the twin or on webOS (no ashmem kernel driver), so Chromium's
++	 * bundled third_party/ashmem (open("/dev/ashmem") + ASHMEM ioctls) fails
++	 * and the compositor FATALS in AllocateAndMapSharedMemory. Emulate it
++	 * with a memfd, as ASharedMemory_create already does in libandroid;
++	 * bionic_ioctl() below emulates the ASHMEM_* ioctls on the memfd.
++	 * No MFD_CLOEXEC: a real ashmem fd is not cloexec either. */
++	if (!strcmp(path, "/dev/ashmem")) {
++		int ashmem_fd = syscall(SYS_memfd_create, "ashmem", 0);
++		if (ashmem_fd >= 0)
++			fprintf(stderr, "ATL ashmem: /dev/ashmem -> memfd %d\n", ashmem_fd);
++		if (free_path)
++			free(path);
++		return ashmem_fd;
++	}
++
+ 	// Hide TracerPid from /proc/self/status for hideous apps that check for debugger.
+ 	// Note, since /proc/self/status doesn't get updated anymore, this may break some stuff.
+ 	// XXX: Turn this ON/OFF with env var maybe?
+@@ -95,3 +116,112 @@ FILE *bionic_fopen(char *path, const char *restrict mode)
+ 		free(path);
+ 	return file;
+ }
++
++/* ashmem UAPI (linux/ashmem.h): the ioctl magic is 0x77 (__ASHMEMIOC), NOT
++ * 'a'. 99882/99883 used 'a' and therefore never matched a real Chromium
++ * request: Puffin's libpuffin.so issues 0x41007701 = _IOW(0x77,1,256) for
++ * SET_NAME and 0x40047703 = _IOW(0x77,3,4) for SET_SIZE, so bionic_ioctl
++ * fell through to the host ioctl and the memfd answered ENOTTY. 'a' is
++ * accepted too, defensively, in case some app was built against it. */
++#define ASHMEM_IOC_MAGIC 0x77
++#define ASHMEM_IOC_MAGIC_ALT 'a'
++#define ASHMEM_NAME_LEN 256
++#define ASHMEM_NOT_PURGED 0
++#define ASHMEM_WAS_PURGED 1
++#define ASHMEM_IS_PINNED 0
++#define ASHMEM_IS_UNPINNED 1
++struct ashmem_pin { uint32_t offset; uint32_t len; };
++#define ASHMEM_SET_NAME _IOW(ASHMEM_IOC_MAGIC, 1, char[ASHMEM_NAME_LEN])
++#define ASHMEM_GET_NAME _IOR(ASHMEM_IOC_MAGIC, 2, char[ASHMEM_NAME_LEN])
++#define ASHMEM_SET_SIZE _IOW(ASHMEM_IOC_MAGIC, 3, size_t)
++#define ASHMEM_GET_SIZE _IO(ASHMEM_IOC_MAGIC, 4)
++#define ASHMEM_SET_PROT_MASK _IOW(ASHMEM_IOC_MAGIC, 5, unsigned long)
++#define ASHMEM_GET_PROT_MASK _IO(ASHMEM_IOC_MAGIC, 6)
++#define ASHMEM_PIN _IOW(ASHMEM_IOC_MAGIC, 7, struct ashmem_pin)
++#define ASHMEM_UNPIN _IOW(ASHMEM_IOC_MAGIC, 8, struct ashmem_pin)
++#define ASHMEM_GET_PIN_STATUS _IOW(ASHMEM_IOC_MAGIC, 9, struct ashmem_pin)
++#define ASHMEM_PURGE_ALL_CACHES _IO(ASHMEM_IOC_MAGIC, 10)
++
++/* Is this fd one of our memfd-backed fake-ashmem regions? A memfd is an
++ * unlinked regular file (st_nlink == 0); a real ashmem fd is a char device
++ * and is passed through to the kernel below. */
++static bool fd_is_fake_ashmem(int fd)
++{
++	struct stat st;
++	return fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 0;
++}
++
++/* ashmem-1 90100: the app's ioctl() resolves here via the linker's bionic_
++ * prefix lookup (as open() resolves to bionic_open()). Emulate the ASHMEM_*
++ * ioctls on memfd-backed fake-ashmem fds; everything else (including a real
++ * ashmem char device, if one ever exists) goes to the host ioctl. Dispatch
++ * on the ioctl NUMBER only (_IOC_NR), not the full _IOW/_IOR constant: the
++ * full constant encodes sizeof(arg), so a size_t-width mismatch between the
++ * bionic build and the app would silently miss every case and fall through
++ * to the host ioctl (ENOTTY on a memfd). Log every ioctl on a fake-ashmem
++ * fd, ashmem-magic or not, so a future miss is visible. */
++int bionic_ioctl(int fd, unsigned long request, ...)
++{
++	va_list arg;
++	void *argp;
++	va_start(arg, request);
++	argp = va_arg(arg, void *);
++	va_end(arg);
++
++	if (_IOC_TYPE(request) == ASHMEM_IOC_MAGIC ||
++	    _IOC_TYPE(request) == ASHMEM_IOC_MAGIC_ALT) {
++		struct stat st;
++		int stat_ok = fstat(fd, &st) == 0;
++		bool fake = fd_is_fake_ashmem(fd);
++		fprintf(stderr, "ATL ashmem ioctl: fd=%d req=0x%lx nr=%u fake=%d mode=0%o nlink=%lu size=%lld\n",
++			fd, request, _IOC_NR(request), (int)fake,
++			stat_ok ? (unsigned)st.st_mode : 0,
++			stat_ok ? (unsigned long)st.st_nlink : 0,
++			stat_ok ? (long long)st.st_size : -1);
++		if (fake) {
++			int r;
++			switch (_IOC_NR(request)) {
++			case 1: /* ASHMEM_SET_NAME */
++				return 0;
++			case 2: /* ASHMEM_GET_NAME */
++				if (argp)
++					strncpy((char *)argp, "ashmem", ASHMEM_NAME_LEN);
++				return 0;
++			case 3: /* ASHMEM_SET_SIZE */
++				/* arg is a size_t value, not a pointer */
++				r = ftruncate(fd, (off_t)(uintptr_t)argp);
++				fprintf(stderr, "ATL ashmem ioctl: SET_SIZE fd=%d size=%lu -> ftruncate=%d\n",
++					fd, (unsigned long)(uintptr_t)argp, r);
++				return r;
++			case 4: { /* ASHMEM_GET_SIZE */
++				if (!stat_ok)
++					return -1;
++				return (int)st.st_size;
++			}
++			case 5: /* ASHMEM_SET_PROT_MASK */
++				return 0;
++			case 6: /* ASHMEM_GET_PROT_MASK */
++				return PROT_READ | PROT_WRITE;
++			case 7: /* ASHMEM_PIN */
++				/* memfd pages are never purged */
++				return ASHMEM_NOT_PURGED;
++			case 8: /* ASHMEM_UNPIN */
++				return 0;
++			case 9: /* ASHMEM_GET_PIN_STATUS */
++				return ASHMEM_IS_PINNED;
++			case 10: /* ASHMEM_PURGE_ALL_CACHES */
++				return 0;
++			default:
++				fprintf(stderr, "ATL ashmem ioctl: unknown nr=%u on fake ashmem fd=%d, host ioctl\n",
++					_IOC_NR(request), fd);
++				break;
++			}
++		} else {
++			fprintf(stderr, "ATL ashmem ioctl: fd=%d is NOT fake ashmem, host ioctl\n", fd);
++		}
++	} else if (fd_is_fake_ashmem(fd)) {
++		fprintf(stderr, "ATL ashmem ioctl: fd=%d NON-ASHMEM req=0x%lx (type 0x%x nr=%u) on fake ashmem fd, host ioctl\n",
++			fd, request, _IOC_TYPE(request), _IOC_NR(request));
++	}
++	return ioctl(fd, request, argp);
++}
+-- 
+2.43.0

@@ -1,0 +1,648 @@
+From 3db0e77c8b92135992bb58743ce18a9596857047 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 7 Nov 2026 18:10:40 +0530
+Subject: [PATCH] focusable WindowManager windows take the keys; D-pad focus through addFocusables, descendantFocusability, canScroll*
+
+---
+ src/api-impl-jni/app/android_app_Activity.c   |  30 ++++-
+ .../android_view_WindowManagerImpl.h          |   8 ++
+ src/api-impl-jni/views/android_view_View.c    |   4 +
+ .../views/android_view_WindowManagerImpl.c    | 125 ++++++++++++++++++
+ src/api-impl/android/atl/DpadFocus.java       | 114 +++++++++++++++-
+ src/api-impl/android/view/View.java           |  43 +++++-
+ src/api-impl/android/view/ViewGroup.java      |  49 ++++++-
+ .../android/view/WindowManagerImpl.java       |   6 +
+ 8 files changed, 367 insertions(+), 12 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 2f846e52..f892573f 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -439,6 +439,7 @@ JNIEXPORT jboolean JNICALL Java_android_app_Activity_isTaskRoot(JNIEnv *env, job
+ int atl_map_key_code(guint keyval, guint keycode);
+ jobject atl_inline_dialog_top(void);
+ jobject atl_inline_popup_top(void); /* a focusable popup shown inside the window (android_widget_PopupWindow.c) */
++jobject atl_inline_window_top(void); /* a focusable window added inline with WindowManager.addView (Compose Popup) */
+ int atl_map_meta_state(GdkModifierType state);
+ void atl_key_event_set_hw(JNIEnv *env, jobject key_event, guint keycode);
+ 
+@@ -574,6 +575,9 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
+ 	atl_key_event_set_hw(env, key_event, keycode);
+ 	jobject target = atl_inline_popup_top(); /* a popup (menu, spinner list) over everything gets keys first */
++	gboolean in_key_window = FALSE;
++	if (!target && (target = atl_inline_window_top())) /* a focusable WindowManager window (Compose Popup) */
++		in_key_window = TRUE;
+ 	if (!target)
+ 		target = atl_inline_dialog_top(); /* a dialog shown inside the window gets keys first (BACK cancels it) */
+ 	if (!target)
+@@ -581,8 +585,24 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 	/* a local reference: BACK on an inline popup dismisses it during dispatchKeyEvent, which deletes the
+ 	 * popup's global reference that target came from (DSub: 'JNI ERROR: accessed deleted Global' in the trace below) */
+ 	target = (*env)->NewLocalRef(env, target);
+-	jmethodID dispatch = _METHOD(_CLASS(target), "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
+-	gboolean ret = (*env)->CallBooleanMethod(env, target, dispatch, key_event);
++	gboolean ret;
++	if (in_key_window) { /* its D-pad focused view first (android.atl.DpadFocus.dispatchInWindow), then its root */
++		static jclass dcls;
++		static jmethodID dm;
++		if (!dm) {
++			jclass c = (*env)->FindClass(env, "android/atl/DpadFocus");
++			if (c) {
++				dcls = _REF(c);
++				dm = (*env)->GetStaticMethodID(env, dcls, "dispatchInWindow", "(Landroid/view/View;Landroid/view/KeyEvent;)Z");
++			}
++			if ((*env)->ExceptionCheck(env))
++				(*env)->ExceptionClear(env);
++		}
++		ret = dm ? (*env)->CallStaticBooleanMethod(env, dcls, dm, target, key_event) : FALSE;
++	} else {
++		jmethodID dispatch = _METHOD(_CLASS(target), "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
++		ret = (*env)->CallBooleanMethod(env, target, dispatch, key_event);
++	}
+ 	if ((*env)->ExceptionCheck(env)) { /* ART keeps it pending after Describe: the next JNI call would abort */
+ 		atl_describe_exception(env, __func__);
+ 		(*env)->ExceptionClear(env);
+@@ -608,6 +628,12 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 		l->key_event = (*env)->NewGlobalRef(env, key_event);
+ 		g_idle_add_full(G_PRIORITY_DEFAULT, dpad_later_cb, l, NULL);
+ 	}
++	/* keys never leave a focused window (Android): GTK's own arrow navigation would move the GTK focus to the screen
++	 * behind the popup (WuPlay: RIGHT inside "Update Available" focused the main AndroidComposeView) */
++	if (in_key_window && !ret && ((code >= 19 && code <= 23) || code == 66 /* KEYCODE_ENTER */)) {
++		trace_where = "window+kept";
++		ret = TRUE;
++	}
+ 	atl_key_trace(env, trace_where, target, key_event, ret, gf);
+ 	(*env)->DeleteLocalRef(env, key_event);
+ 	(*env)->DeleteLocalRef(env, target);
+diff --git a/src/api-impl-jni/generated_headers/android_view_WindowManagerImpl.h b/src/api-impl-jni/generated_headers/android_view_WindowManagerImpl.h
+index f7a3d4de..d247ab35 100644
+--- a/src/api-impl-jni/generated_headers/android_view_WindowManagerImpl.h
++++ b/src/api-impl-jni/generated_headers/android_view_WindowManagerImpl.h
+@@ -31,6 +31,14 @@ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1updateViewLay
+ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1removeView
+   (JNIEnv *, jclass, jlong);
+ 
++/*
++ * Class:     android_view_WindowManagerImpl
++ * Method:    native_setKeyWindow
++ * Signature: (JLandroid/view/View;Z)V
++ */
++JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1setKeyWindow
++  (JNIEnv *, jclass, jlong, jobject, jboolean);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index bd0b4dea..c824256f 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1269,10 +1269,14 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1removeClasses(JNIEnv *env,
+ 	}
+ }
+ 
++gboolean atl_key_window_defer_focus(GtkWidget *w); /* android_view_WindowManagerImpl.c */
++
+ JNIEXPORT void JNICALL Java_android_view_View_nativeRequestFocus(JNIEnv *env, jobject this, jlong widget_ptr, jint direction)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+ 	GtkWidget *wrapper = gtk_widget_get_parent(widget);
++	if (atl_key_window_defer_focus(gtk_widget_get_focusable(widget) ? widget : wrapper))
++		return;
+ 	if (gtk_widget_get_focusable(widget))
+ 		gtk_widget_grab_focus(widget);
+ 	else
+diff --git a/src/api-impl-jni/views/android_view_WindowManagerImpl.c b/src/api-impl-jni/views/android_view_WindowManagerImpl.c
+index 9cc35a4a..4342e939 100644
+--- a/src/api-impl-jni/views/android_view_WindowManagerImpl.c
++++ b/src/api-impl-jni/views/android_view_WindowManagerImpl.c
+@@ -66,6 +66,131 @@ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1updateViewLay
+ 	gtk_popover_set_pointing_to(popover, &(GdkRectangle){.x = x, .y = y});
+ }
+ 
++/* focusable windows added inline (WindowManager.addView without FLAG_NOT_FOCUSABLE, e.g. Compose Popup(focusable =
++ * true)), topmost first. Android gives such a window the key focus; here keys went on to the GTK focus in the window
++ * below (WuPlay: the main AndroidComposeView kept moving its own focus behind the "Update Available" popup, whose
++ * buttons were never reachable). The window gets the GTK focus, is the first key target (BACK reaches its
++ * PopupLayout, which dismisses it) and gives the focus back to the widget that had it when it goes away. */
++struct key_window {
++	GtkWidget *wrapper;
++	jobject view;     /* global ref */
++	GtkWidget *prev;  /* weak: the GTK focus before the window was added */
++};
++static GList *key_windows;
++
++jobject atl_inline_window_top(void)
++{
++	return key_windows ? ((struct key_window *)key_windows->data)->view : NULL;
++}
++
++/* View.requestFocus() of a view below the topmost key window: on Android it only moves the focus inside its own
++ * window, the key focus stays with the window on top (WuPlay's rows request the focus again while the popup is
++ * shown, which took the GTK focus back to the screen behind it). The request is kept and done when the windows on
++ * top are gone. TRUE: deferred. */
++gboolean atl_key_window_defer_focus(GtkWidget *w)
++{
++	if (!key_windows || !w)
++		return FALSE;
++	struct key_window *top = key_windows->data;
++	if (w == top->wrapper || gtk_widget_is_ancestor(w, top->wrapper))
++		return FALSE;
++	for (GList *l = key_windows; l; l = l->next) {
++		struct key_window *k = l->data;
++		if (w == k->wrapper || gtk_widget_is_ancestor(w, k->wrapper))
++			return TRUE; /* inside a key window below the top one: it gets the focus back from the top one's removal */
++	}
++	struct key_window *bottom = g_list_last(key_windows)->data;
++	if (bottom->prev)
++		g_object_remove_weak_pointer(G_OBJECT(bottom->prev), (gpointer *)&bottom->prev);
++	bottom->prev = w;
++	g_object_add_weak_pointer(G_OBJECT(w), (gpointer *)&bottom->prev);
++	fprintf(stderr, "WMKEYS: focus request of %s below a key window: kept for later\n", G_OBJECT_TYPE_NAME(w));
++	return TRUE;
++}
++
++/* the content (Compose's AndroidComposeView) can become focusable a frame after addView: move the focus in then */
++static gboolean key_window_retry(gpointer data)
++{
++	GtkWidget *wrapper = data;
++	int n = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(wrapper), "atl-wm-focus-tries"));
++	gboolean live = FALSE;
++	for (GList *l = key_windows; l; l = l->next)
++		if (((struct key_window *)l->data)->wrapper == wrapper)
++			live = l == key_windows;
++	GtkWidget *f = live && window ? gtk_root_get_focus(GTK_ROOT(window)) : NULL;
++	if (live && (!f || f == wrapper) && gtk_widget_child_focus(wrapper, GTK_DIR_TAB_FORWARD)) {
++		fprintf(stderr, "WMKEYS: focus moved into the window (%s)\n", G_OBJECT_TYPE_NAME(gtk_root_get_focus(GTK_ROOT(window))));
++		live = FALSE;
++	}
++	if (!live || (f && f != wrapper) || ++n >= 20) {
++		g_object_set_data(G_OBJECT(wrapper), "atl-wm-focus-tries", NULL);
++		g_object_unref(wrapper);
++		return G_SOURCE_REMOVE;
++	}
++	g_object_set_data(G_OBJECT(wrapper), "atl-wm-focus-tries", GINT_TO_POINTER(n));
++	return G_SOURCE_CONTINUE;
++}
++
++static void key_window_focus(GtkWidget *wrapper)
++{
++	if (gtk_widget_child_focus(wrapper, GTK_DIR_TAB_FORWARD))
++		return;
++	gtk_widget_set_focusable(wrapper, TRUE); /* nothing focusable inside yet: keep the focus off the window below */
++	if (!gtk_widget_grab_focus(wrapper) && window)
++		gtk_root_set_focus(GTK_ROOT(window), NULL);
++	g_timeout_add(100, key_window_retry, g_object_ref(wrapper));
++}
++
++JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1setKeyWindow(JNIEnv *env, jclass clazz, jlong widget_ptr, jobject view, jboolean on)
++{
++	GtkWidget *wrapper = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	if (!wrapper)
++		return;
++	if (on) {
++		if (!g_object_get_data(G_OBJECT(wrapper), "atl-wm-inline") || !window)
++			return; /* a GtkPopover (not inline) has its own focus handling */
++		for (GList *l = key_windows; l; l = l->next)
++			if (((struct key_window *)l->data)->wrapper == wrapper)
++				return;
++		struct key_window *k = g_new0(struct key_window, 1);
++		k->wrapper = wrapper;
++		k->view = _REF(view);
++		GtkWidget *f = gtk_root_get_focus(GTK_ROOT(window));
++		if (f && !gtk_widget_is_ancestor(f, wrapper)) {
++			k->prev = f;
++			g_object_add_weak_pointer(G_OBJECT(f), (gpointer *)&k->prev);
++		}
++		key_windows = g_list_prepend(key_windows, k);
++		key_window_focus(wrapper);
++		fprintf(stderr, "WMKEYS: window %s takes the keys (focus was %s, now %s)\n", G_OBJECT_TYPE_NAME(wrapper), f ? G_OBJECT_TYPE_NAME(f) : "-",
++		        gtk_root_get_focus(GTK_ROOT(window)) ? G_OBJECT_TYPE_NAME(gtk_root_get_focus(GTK_ROOT(window))) : "-");
++		return;
++	}
++	for (GList *l = key_windows; l; l = l->next) {
++		struct key_window *k = l->data;
++		if (k->wrapper != wrapper)
++			continue;
++		gboolean top = l == key_windows;
++		key_windows = g_list_delete_link(key_windows, l);
++		GtkWidget *f = window ? gtk_root_get_focus(GTK_ROOT(window)) : NULL;
++		if (top && window && (!f || f == wrapper || gtk_widget_is_ancestor(f, wrapper))) {
++			if (key_windows) /* the window below is focusable too */
++				key_window_focus(((struct key_window *)key_windows->data)->wrapper);
++			else if (k->prev && gtk_widget_get_root(k->prev) == GTK_ROOT(window) && gtk_widget_get_mapped(k->prev))
++				gtk_widget_grab_focus(k->prev);
++			else
++				gtk_root_set_focus(GTK_ROOT(window), NULL);
++		}
++		fprintf(stderr, "WMKEYS: window %s removed, focus back on %s\n", G_OBJECT_TYPE_NAME(wrapper),
++		        window && gtk_root_get_focus(GTK_ROOT(window)) ? G_OBJECT_TYPE_NAME(gtk_root_get_focus(GTK_ROOT(window))) : "-");
++		if (k->prev)
++			g_object_remove_weak_pointer(G_OBJECT(k->prev), (gpointer *)&k->prev);
++		_UNREF(k->view);
++		g_free(k);
++		return;
++	}
++}
++
+ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1removeView(JNIEnv *env, jclass clazz, jlong widget_ptr)
+ {
+ 	GtkWidget *wrapper = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index 5581c464..c0e92ae1 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -92,6 +92,19 @@ public final class DpadFocus {
+ 		return dispatchToFocused(e);
+ 	}
+ 
++	/* native: a key for a focusable WindowManager window (Compose Popup): the D-pad focused view in it first, as
++	 * Dialog.dispatchKeyEvent does, then the window's root view (PopupLayout: BACK dismisses) */
++	public static boolean dispatchInWindow(View root, KeyEvent e) {
++		try {
++			if (dispatchToFocused(e, root))
++				return true;
++			return root.dispatchKeyEvent(e);
++		} catch (RuntimeException ex) {
++			Log.w(TAG, "window key " + e.getKeyCode() + ": " + ex);
++			return false;
++		}
++	}
++
+ 	/* Activity.dispatchKeyEvent / Window.superDispatchKeyEvent: the focused view gets the key first */
+ 	public static boolean dispatchToFocused(KeyEvent e) {
+ 		if (!ENABLED || e == lastDispatched)
+@@ -160,6 +173,8 @@ public final class DpadFocus {
+ 			return ((Activity)target).getWindow().getDecorView();
+ 		if (target instanceof android.widget.PopupWindow) /* inline popup (android_widget_PopupWindow.c) */
+ 			return ((android.widget.PopupWindow)target).getContentView();
++		if (target instanceof View) /* a focusable WindowManager window (android_view_WindowManagerImpl.c) */
++			return (View)target;
+ 		return null;
+ 	}
+ 
+@@ -193,6 +208,8 @@ public final class DpadFocus {
+ 			return current != null;
+ 		if (current == null)
+ 			return focusFirst(root);
++		if (waitForReveal(target, e))
++			return true;
+ 		View next = search(root, current, d);
+ 		if (next != null) {
+ 			set(next, d);
+@@ -214,7 +231,14 @@ public final class DpadFocus {
+ 		if (scroll(from, d) || scrollAny(root, d)) {
+ 			final View sc = lastScrolled;
+ 			handler.postDelayed(new Runnable() {
++				int waits;
+ 				public void run() {
++					/* the scrolled list lays out on a later frame (slow on the TV): until then the rects are the old
++					 * ones and the search picked a view by where it had been (focus on the wrong or a hidden item) */
++					if (waits++ < 8 && valid(from) && sc != null && within(from, sc) && rect(from).equals(old)) {
++						handler.postDelayed(this, 60);
++						return;
++					}
+ 					View src = valid(from) ? from : null;
+ 					View n = src != null ? search(fr, src, fd) : searchFrom(fr, old, fd, null);
+ 					if (n == null && sc != null && valid(sc)) { /* scrollAny: the first focusable view now shown in it */
+@@ -229,7 +253,7 @@ public final class DpadFocus {
+ 						enter(n, dirKey(fd));
+ 					}
+ 				}
+-			}, 120);
++			}, 60);
+ 			return true;
+ 		}
+ 		/* nothing in that direction: a candidate that covers the focused view and has its own key handling
+@@ -428,6 +452,9 @@ public final class DpadFocus {
+ 		}
+ 	}
+ 
++	private static Rect innerLast;
++	private static boolean innerShown;
++
+ 	/* the frame follows the inner focus of a Compose view while it has the D-pad or GTK focus (lists scroll after a move) */
+ 	private static final Runnable innerTick = new Runnable() {
+ 		public void run() {
+@@ -436,10 +463,23 @@ public final class DpadFocus {
+ 			if (v == null || !valid(v) || (v != current && !v.atlGtkFocused()))
+ 				return;
+ 			if (OUTLINE) {
++				/* only a settled inner focus gets the frame: while the app animates its scroll (Compose TV rows) the
++				 * frame jumped to wherever the item was mid-animation, over other items (TorrVilla's home rows looked
++				 * "possessed"). The app's own focus look shows the move; the frame comes back once the rect has
++				 * stayed the same for two polls (100 ms apart). */
+ 				Rect r = innerRect(v);
+-				v.atlSetDpadOutlineRect(r);
++				boolean same = r == null ? innerLast == null : r.equals(innerLast);
++				innerLast = r;
++				if (!same)
++					innerShown = false;
++				else if (!innerShown) {
++					v.atlSetDpadOutlineRect(r);
++					innerShown = true;
++				}
++				if (!same)
++					v.atlSetDpadOutlineRect(new Rect(0, 0, 0, 0)); /* hidden while it moves */
+ 			}
+-			handler.postDelayed(this, 200);
++			handler.postDelayed(this, 100);
+ 		}
+ 	};
+ 
+@@ -485,7 +525,7 @@ public final class DpadFocus {
+ 		return false;
+ 	}
+ 
+-	static boolean candidate(View v) {
++	public static boolean candidate(View v) {
+ 		if (!v.isEnabled() || !v.isFocusable())
+ 			return false;
+ 		return v.atlTakesFocus() || v instanceof EditText || v instanceof CompoundButton || listOf(v) != null;
+@@ -526,7 +566,31 @@ public final class DpadFocus {
+ 		return r.width() > 0 && r.height() > 0 && Rect.intersects(r, w);
+ 	}
+ 
++	/* candidates through addFocusables (app overrides: DrawerLayout, FOCUS_BLOCK_DESCENDANTS); ATL_DPAD_ADDFOCUSABLES=0:
++	 * the plain tree walk as before. Both keep only views that are shown, on screen and candidates. */
++	private static final boolean VIA_ADD_FOCUSABLES = !"0".equals(System.getenv("ATL_DPAD_ADDFOCUSABLES"));
++
+ 	private static void collect(View v, ArrayList<View> out) {
++		if (v.getVisibility() != View.VISIBLE || v.getAlpha() < 0.01f || !v.isAttachedToWindow())
++			return;
++		if (VIA_ADD_FOCUSABLES) {
++			ArrayList<View> all = new ArrayList<>();
++			try {
++				v.addFocusables(all, View.FOCUS_DOWN, View.FOCUSABLES_ALL);
++			} catch (RuntimeException e) {
++				Log.w(TAG, "addFocusables threw, walking the tree: " + e);
++				all.clear();
++				collectTree(v, all);
++			}
++			for (View c : all)
++				if (c != null && !out.contains(c) && candidate(c) && valid(c) && onScreen(c))
++					out.add(c);
++			return;
++		}
++		collectTree(v, out);
++	}
++
++	private static void collectTree(View v, ArrayList<View> out) {
+ 		if (v.getVisibility() != View.VISIBLE || v.getAlpha() < 0.01f || !v.isAttachedToWindow())
+ 			return;
+ 		if (candidate(v) && v.getWidth() > 0 && v.getHeight() > 0 && onScreen(v))
+@@ -536,7 +600,7 @@ public final class DpadFocus {
+ 			for (int i = 0; i < g.getChildCount(); i++) {
+ 				View c = g.getChildAt(i);
+ 				if (c != null)
+-					collect(c, out);
++					collectTree(c, out);
+ 			}
+ 		}
+ 	}
+@@ -639,6 +703,10 @@ public final class DpadFocus {
+ 	private static View lastScrolled;
+ 
+ 	private static boolean scrollAny(View root, int d) {
++		/* vertical only: with real canScrollHorizontally RIGHT on the toolbar's last icon paged NewPipe's
++		 * ViewPager and threw the focus into the next tab */
++		if (d != View.FOCUS_UP && d != View.FOCUS_DOWN)
++			return false;
+ 		View[] best = {null};
+ 		findScrollable(root, d, best);
+ 		if (best[0] == null)
+@@ -679,6 +747,7 @@ public final class DpadFocus {
+ 		View p = scrollParent(v, d);
+ 		if (p == null)
+ 			return false;
++		lastScrolled = p;
+ 		int sign = (d == View.FOCUS_DOWN || d == View.FOCUS_RIGHT) ? 1 : -1;
+ 		if (d == View.FOCUS_UP || d == View.FOCUS_DOWN)
+ 			scrollV(p, sign * Math.max(1, p.getHeight() / 2));
+@@ -687,8 +756,37 @@ public final class DpadFocus {
+ 		return true;
+ 	}
+ 
++	/* After reveal() scrolled, the list lays out on a later frame (100-300 ms on the TV). An arrow in that time searched
++	 * from the old rects and focus jumped past the next row onto one that was mostly off screen (NewPipe: UP twice
++	 * from a row at the bottom). Until the focused view has moved (or 400 ms passed) the arrow waits. */
++	private static View revealView;
++	private static Rect revealRect;
++	private static long revealAt;
++
++	private static boolean waitForReveal(final Object target, final KeyEvent e) {
++		if (revealView == null || revealView != current)
++			return false;
++		long now = SystemClock.uptimeMillis();
++		if (now - revealAt > 400 || !valid(revealView) || !rect(revealView).equals(revealRect)) {
++			revealView = null;
++			return false;
++		}
++		handler.postDelayed(new Runnable() {
++			public void run() {
++				try {
++					unhandled0(target, e);
++				} catch (RuntimeException ex) {
++					Log.w(TAG, "delayed key " + e.getKeyCode() + ": " + ex);
++				}
++			}
++		}, 40);
++		return true;
++	}
++
+ 	/* scroll the focused view into its scrollable parents */
+ 	private static void reveal(View v) {
++		Rect before = rect(v);
++		boolean scrolled = false;
+ 		for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) {
+ 			View pv = (View)p;
+ 			boolean cv = canV(pv, 1) || canV(pv, -1);
+@@ -713,6 +811,12 @@ public final class DpadFocus {
+ 				scrollV(pv, dy);
+ 			if (dx != 0)
+ 				pv.scrollBy(dx, 0);
++			scrolled |= dy != 0 || dx != 0;
++		}
++		if (scrolled) {
++			revealView = v;
++			revealRect = before;
++			revealAt = SystemClock.uptimeMillis();
+ 		}
+ 	}
+ }
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 5628a5c5..d4148575 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1499,7 +1499,7 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	protected int computeVerticalScrollOffset() {
+-		return -1;
++		return scrollY; /* as on Android (was -1); NestedScrollView adds its own range on top of it */
+ 	}
+ 
+ 	protected void onScrollChanged(int l, int t, int oldl, int oldt) {}
+@@ -2323,7 +2323,16 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setForegroundGravity(int gravity) { mForegroundGravity = gravity; }
+ 
+-	public boolean canScrollVertically(int value) { return false; }
++	/* as on Android, from the compute*Scroll* values (ATL's defaults give range 0: false). RecyclerView and
++	 * NestedScrollView override them; without this DpadFocus never scrolled a RecyclerView (NewPipe: DOWN on a row
++	 * that was cut off at the bottom did nothing) */
++	public boolean canScrollVertically(int direction) {
++		final int offset = computeVerticalScrollOffset();
++		final int range = computeVerticalScrollRange() - computeVerticalScrollExtent();
++		if (range <= 0 || offset < 0)
++			return false;
++		return direction < 0 ? offset > 0 : offset < range - 1;
++	}
+ 
+ 	public boolean isInTouchMode() { return false; }
+ 
+@@ -2448,7 +2457,17 @@ public class View implements Drawable.Callback {
+ 
+ 	public boolean dispatchTouchEvent(MotionEvent event) { return false; }
+ 
+-	public boolean canScrollHorizontally(int direction) { return false; }
++	public boolean canScrollHorizontally(int direction) {
++		final int offset = computeHorizontalScrollOffset();
++		final int range = computeHorizontalScrollRange() - computeHorizontalScrollExtent();
++		if (range <= 0 || offset < 0)
++			return false;
++		return direction < 0 ? offset > 0 : offset < range - 1;
++	}
++
++	protected int computeHorizontalScrollOffset() {
++		return scrollX;
++	}
+ 
+ 	protected native boolean native_getGlobalVisibleRect(long widget, Rect visibleRect);
+ 
+@@ -2948,7 +2967,23 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setLabelFor(int id) {}
+ 
+-	public ArrayList<View> getFocusables(int direction) { return new ArrayList<View>(); }
++	/* the D-pad candidates of this view and its children (android.atl.DpadFocus collects through the root's
++	 * addFocusables, so app overrides apply as on Android: DrawerLayout offers only the open drawer, the content behind
++	 * it is skipped; a ViewGroup with FOCUS_BLOCK_DESCENDANTS hides its children) */
++	public ArrayList<View> getFocusables(int direction) {
++		ArrayList<View> r = new ArrayList<View>();
++		addFocusables(r, direction);
++		return r;
++	}
++
++	public void addFocusables(ArrayList<View> views, int direction) {
++		addFocusables(views, direction, FOCUSABLES_ALL);
++	}
++
++	public void addFocusables(ArrayList<View> views, int direction, int focusableMode) {
++		if (views != null && android.atl.DpadFocus.candidate(this))
++			views.add(this);
++	}
+ 
+ 	public WindowInsets onApplyWindowInsets(WindowInsets insets) {
+ 		return insets;
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 275ffa39..251b754b 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -61,6 +61,53 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 
+ 		children = new ArrayList<View>();
+ 		detachedChildren = new ArrayList<View>();
++		if (attrs != null) { /* android:descendantFocusability (beforeDescendants 0, afterDescendants 1, blocksDescendants 2) */
++			try {
++				android.content.res.TypedArray a = context.obtainStyledAttributes(attrs, new int[] {android.R.attr.descendantFocusability});
++				int v = a.getInt(0, -1);
++				a.recycle();
++				if (v >= 0 && v <= 2)
++					descendantFocusability = (v + 1) << 17;
++			} catch (RuntimeException e) {
++			}
++		}
++	}
++
++	/* kept and used for D-pad focus (android.atl.DpadFocus via addFocusables), as on Android */
++	private int descendantFocusability = FOCUS_BEFORE_DESCENDANTS;
++
++	@Override
++	public void setDescendantFocusability(int focusability) {
++		switch (focusability) {
++			case FOCUS_BEFORE_DESCENDANTS:
++			case FOCUS_AFTER_DESCENDANTS:
++			case FOCUS_BLOCK_DESCENDANTS:
++				descendantFocusability = focusability;
++				break;
++			default:
++				throw new IllegalArgumentException("must be one of FOCUS_BEFORE_DESCENDANTS, FOCUS_AFTER_DESCENDANTS, FOCUS_BLOCK_DESCENDANTS");
++		}
++	}
++
++	@Override
++	public void addFocusables(java.util.ArrayList<View> views, int direction, int focusableMode) {
++		if (views == null)
++			return;
++		final int count = views.size();
++		final int fd = getDescendantFocusability();
++		if (fd == FOCUS_BLOCK_DESCENDANTS) {
++			super.addFocusables(views, direction, focusableMode);
++			return;
++		}
++		if (fd == FOCUS_BEFORE_DESCENDANTS)
++			super.addFocusables(views, direction, focusableMode);
++		for (int i = 0; i < children.size(); i++) {
++			View c = children.get(i);
++			if (c != null && c.getVisibility() == VISIBLE)
++				c.addFocusables(views, direction, focusableMode);
++		}
++		if (fd == FOCUS_AFTER_DESCENDANTS && views.size() == count)
++			super.addFocusables(views, direction, focusableMode);
+ 	}
+ 
+ 	public void addView(View child) {
+@@ -422,7 +469,7 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		return null;
+ 	}
+ 
+-	public int getDescendantFocusability() { return 0; }
++	public int getDescendantFocusability() { return descendantFocusability; }
+ 
+ 	public void startViewTransition(View view) {}
+ 	public void endViewTransition(View view) {}
+diff --git a/src/api-impl/android/view/WindowManagerImpl.java b/src/api-impl/android/view/WindowManagerImpl.java
+index ed591350..a1ec4019 100644
+--- a/src/api-impl/android/view/WindowManagerImpl.java
++++ b/src/api-impl/android/view/WindowManagerImpl.java
+@@ -106,6 +106,10 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 		view.internalSetDefaultMeasureSpec(View.MeasureSpec.AT_MOST | displayFrame.width(), View.MeasureSpec.AT_MOST | displayFrame.height());
+ 		WindowManager.LayoutParams windowParams = (WindowManager.LayoutParams)params;
+ 		native_addView(view.widget, windowParams.type, windowParams.x, windowParams.y, params.width, params.height);
++		/* a focusable window (no FLAG_NOT_FOCUSABLE: Compose Popup(focusable = true), WuPlay's "Update Available")
++		 * takes the key focus from the window below, as on Android; it goes back when the window is removed */
++		if ((windowParams.flags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0 && !"0".equals(System.getenv("ATL_WM_KEYS")))
++			native_setKeyWindow(view.widget, view, true);
+ 	}
+ 
+ 	@Override
+@@ -121,6 +125,7 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 
+ 	@Override
+ 	public void removeView(View view) {
++		native_setKeyWindow(view.widget, view, false);
+ 		native_removeView(view.widget);
+ 		view.parent = null;
+ 	}
+@@ -133,4 +138,5 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 	private static native void native_addView(long widget, int type, int x, int y, int width, int height);
+ 	private static native void native_updateViewLayout(long widget, int x, int y, int width, int height);
+ 	private static native void native_removeView(long widget);
++	private static native void native_setKeyWindow(long widget, View view, boolean on);
+ }
+-- 
+2.43.0
+

@@ -1,0 +1,156 @@
+From 665b5fe664208a90d0362dde96a26254e606dd06 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 7 Nov 2026 09:51:53 +0530
+Subject: [PATCH] software video decoder without a SurfaceView decodes nothing
+
+Frames of an FFmpeg video decoder with no SurfaceView could never be shown (render_texture drops them, the
+FFmpeg path ignores setOutputSurface, and the output buffer holds only an AVFrame pointer). BitChord TV kept
+a 1080x1080 H.264 artwork loop decoding in software while its view was detached: over one CPU core, and the
+lyrics and the audio fell behind. Now one empty output per input (presentation order, 4-frame reorder window);
+ATL_SWDEC_NOSURFACE=decode restores decoding.
+---
+ .../media/android_media_MediaCodec.c          | 80 ++++++++++++++++++-
+ 1 file changed, 78 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index 05cf640e..bde095ff 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -47,6 +47,10 @@ struct ATL_codec_context {
+ 			SurfaceViewWidget *surface_view_widget;
+ 			size_t extradata_size;
+ 			uint8_t *extradata;
++			/* no SurfaceView -> no decode (see video_discard_*) */
++			gboolean discard, discard_eos;
++			int64_t discard_pts[32];
++			int discard_n;
+ 		} video;
+ 	};
+ 	struct hwdec *hw; /* ATL_HWDEC: video goes to the atlvdec helper */
+@@ -760,6 +764,52 @@ static GdkTexture *import_drm_frame_desc_as_texture(const AVDRMFrameDescriptor *
+ 	return texture;
+ }
+ 
++#define INFO_TRY_AGAIN_LATER -1
++#define INFO_TRY_AGAIN_LATER_DISCARD INFO_TRY_AGAIN_LATER
++
++/* a software video decoder without a SurfaceView (no Surface, a SurfaceTexture or a placeholder Surface) has
++ * nowhere to show its frames: render_texture drops them, setOutputSurface does not retarget the FFmpeg path, and the
++ * output buffer only carries an AVFrame pointer, so an app cannot read pixels from it either. Decoding anyway cost a
++ * TV more than one CPU core (BitChord TV: a 1080x1080 H.264 artwork loop while its view was not attached; the lyrics
++ * and the audio fell behind). Such a decoder now returns one empty output per input, in presentation order (a small
++ * reorder window for B-frames), and decodes nothing. ATL_SWDEC_NOSURFACE=decode restores decoding. */
++#define DISCARD_REORDER 4
++static void video_discard_push(struct ATL_codec_context *ctx, int64_t pts)
++{
++	if (ctx->video.discard_n == (int)(sizeof(ctx->video.discard_pts) / sizeof(ctx->video.discard_pts[0])))
++		ctx->video.discard_n--; /* full: forget the latest (never happens with ExoPlayer's input pacing) */
++	int i = ctx->video.discard_n++;
++	while (i > 0 && ctx->video.discard_pts[i - 1] > pts) {
++		ctx->video.discard_pts[i] = ctx->video.discard_pts[i - 1];
++		i--;
++	}
++	ctx->video.discard_pts[i] = pts;
++}
++
++static jint video_discard_dequeue(JNIEnv *env, struct ATL_codec_context *ctx, jobject buffer, jobject buffer_info)
++{
++	jarray array_ref;
++	jbyte *array;
++	if (ctx->video.discard_n == 0 || (!ctx->video.discard_eos && ctx->video.discard_n <= DISCARD_REORDER)) {
++		if (ctx->video.discard_n || !ctx->video.discard_eos)
++			return INFO_TRY_AGAIN_LATER_DISCARD;
++		_SET_INT_FIELD(buffer_info, "flags", android_media_MediaCodec_BUFFER_FLAG_END_OF_STREAM);
++		_SET_LONG_FIELD(buffer_info, "presentationTimeUs", 0);
++		ctx->video.discard_eos = FALSE;
++	} else {
++		_SET_INT_FIELD(buffer_info, "flags", 0);
++		_SET_LONG_FIELD(buffer_info, "presentationTimeUs", ctx->video.discard_pts[0]);
++		ctx->video.discard_n--;
++		memmove(ctx->video.discard_pts, ctx->video.discard_pts + 1, ctx->video.discard_n * sizeof(int64_t));
++	}
++	uint8_t *raw_buffer = get_nio_buffer(env, buffer, &array_ref, &array);
++	*((AVFrame **)raw_buffer) = NULL; /* releaseOutputBuffer: nothing to render */
++	release_nio_buffer(env, array_ref, array);
++	_SET_INT_FIELD(buffer_info, "offset", 0);
++	_SET_INT_FIELD(buffer_info, "size", sizeof(AVFrame *));
++	return 0;
++}
++
+ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1video(JNIEnv *env, jobject this, jlong codec, jobject csd0, jobject csd1, jobject surface_obj)
+ {
+ 	struct ATL_codec_context *ctx = _PTR(codec);
+@@ -826,8 +876,19 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1video(JN
+ 		i++;
+ 	}
+ 
+-	SurfaceViewWidget *surface_view_widget = SURFACE_VIEW_WIDGET(gtk_widget_get_first_child(_PTR(_GET_LONG_FIELD(surface_obj, "widget"))));
++	SurfaceViewWidget *surface_view_widget = NULL;
++	if (surface_obj) {
++		jlong wp = _GET_LONG_FIELD(surface_obj, "widget");
++		GtkWidget *child = wp ? gtk_widget_get_first_child(_PTR(wp)) : NULL;
++		surface_view_widget = child && SURFACE_VIEW_IS_WIDGET(child) ? SURFACE_VIEW_WIDGET(child) : NULL;
++	}
+ 	ctx->video.surface_view_widget = surface_view_widget;
++	const char *nd = getenv("ATL_SWDEC_NOSURFACE");
++	if (!surface_view_widget && !(nd && !strcmp(nd, "decode"))) {
++		ctx->video.discard = TRUE;
++		fprintf(stderr, "MediaCodec: %s without a SurfaceView: frames are not decoded (nothing can show them)\n",
++		        codec_ctx->codec->name);
++	}
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1start(JNIEnv *env, jobject this, jlong codec)
+@@ -837,12 +898,13 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1start(JNIEnv *env,
+ 
+ 	if (ctx->hw)
+ 		return;
++	if (codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.discard)
++		return;
+ 	if (avcodec_open2(codec_ctx, codec_ctx->codec, NULL) < 0) {
+ 		printf("Codec cannot be found");
+ 	}
+ }
+ 
+-#define INFO_TRY_AGAIN_LATER -1
+ 
+ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1queueInputBuffer(JNIEnv *env, jobject this, jlong codec, jobject buffer, jlong presentationTimeUs)
+ {
+@@ -854,6 +916,13 @@ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1queueInputBuffer(JN
+ 	AVPacket *pkt = NULL;
+ 	if (ctx->hw)
+ 		return hwdec_queue(env, ctx->hw, buffer, presentationTimeUs);
++	if (codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.discard) {
++		if (buffer)
++			video_discard_push(ctx, presentationTimeUs);
++		else
++			ctx->video.discard_eos = TRUE;
++		return 0;
++	}
+ 	if (buffer) { // buffer can be null if we're sending EOF
+ 		pkt = av_packet_alloc();
+ 		pkt->size = get_nio_buffer_size(env, buffer);
+@@ -885,6 +954,8 @@ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1dequeueOutputBuffer
+ 	AVCodecContext *codec_ctx = ctx->codec;
+ 	if (ctx->hw)
+ 		return hwdec_dequeue(env, ctx->hw, buffer, buffer_info);
++	if (codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.discard)
++		return video_discard_dequeue(env, ctx, buffer, buffer_info);
+ 	AVFrame *frame = av_frame_alloc();
+ 	int ret;
+ 	jarray array_ref;
+@@ -1086,6 +1157,11 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1flush(JNIEnv *env,
+ 		hw_send(ctx->hw, AVD_FLUSH, NULL, 0, NULL, 0, 0);
+ 		return;
+ 	}
++	if (ctx->codec->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.discard) {
++		ctx->video.discard_n = 0;
++		ctx->video.discard_eos = FALSE;
++		return;
++	}
+ 	avcodec_flush_buffers(ctx->codec);
+ }
+ 
+-- 
+2.43.0
+

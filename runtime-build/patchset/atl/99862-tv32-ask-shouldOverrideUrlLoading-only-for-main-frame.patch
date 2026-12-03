@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 11:55:00 +0530
+Subject: [PATCH] ask shouldOverrideUrlLoading only for main-frame navigations
+
+Android calls WebViewClient.shouldOverrideUrlLoading only for the main
+frame; WebKitGTK's decide-policy fires for subframe navigations too.
+A client that does view.loadUrl(url); return true; (the classic
+pattern) then hijacks the top frame for every iframe navigation.
+
+Proven on 963 Aquarium Online (com.xstar.aquariumn2r, androguard
+decompile of MainActivity$myWebViewclient.shouldOverrideUrlLoading):
+the app unconditionally loadUrls whatever it is consulted about and
+returns true. The page embeds a YouTube player whose iframe starts at
+about:blank, then the embed URL; ATL consulted the app for both, the
+app loadUrl'd about:blank into the TOP frame (cancelling the page
+load), then the embed URL, then about:blank again, so the WebView ends
+on about:blank and the screen stays white even though the real WebView
+is on and the page + embed both load. The app's dex contains no
+"about:blank" literal and the page JS never navigates there; the
+loadUrl("about:blank") calls in the app log are the app answering ATL's
+subframe consultations.
+
+Fix in decide_policy (android_webkit_WebView.c): do not consult the app
+for subframe navigations, identified by the Fetch Metadata
+Sec-Fetch-Dest header (document = top-level navigation, iframe =
+subframe; Safari 16.4+ / WebKitGTK 2.48 sends it), and never consult it
+for about:blank, which no main-frame navigation usefully consults
+about. A missing header falls back to asking the app (current
+behaviour), so local-origin (atl-http) and non-HTTP(S) navigations are
+unchanged. Logs each navigation's URI + Sec-Fetch-Dest + type so the
+header's presence at decide-policy time is visible in the app log.
+
+NOTE: patch number 99851 here is fixer43's Wave-6 block
+assignment; wave-5's own W8 quickfix 99851 (WifiManager) is a different
+patch on ps/idris-wave5. Cite fixer43 +
+ps/fixer43-webview-cors-keys-paint; renumber at the wave-6 merge.
+---
+ src/api-impl-jni/widgets/android_webkit_WebView.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index 365e1a8..15ac284 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -4,6 +4,7 @@
+ #include <gio/gunixinputstream.h>
+ #include <gtk/gtk.h>
+ #include <webkit/webkit.h>
++#include <libsoup/soup.h>
+ 
+ #include <androidfw/androidfw_c_api.h>
+ 
+@@ -111,6 +112,26 @@ static gboolean decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *dec
+ 		WebKitURIRequest *request = webkit_navigation_action_get_request(action);
+ 		const gchar *uri = webkit_uri_request_get_uri(request);
+ 
++		/* Android calls WebViewClient.shouldOverrideUrlLoading only for the main frame; WebKitGTK's
++		 * decide-policy fires for subframe navigations too. A client that does view.loadUrl(url);
++		 * return true; (the classic pattern, e.g. 963 Aquarium Online) then hijacks the top frame
++		 * for every iframe navigation: the YouTube player's iframe starts at about:blank, then the
++		 * embed URL, so the page ends on about:blank. Skip the app for subframe navigations,
++		 * identified by the Fetch Metadata Sec-Fetch-Dest header (document = top-level navigation,
++		 * iframe = subframe), and for about:blank, which no main-frame navigation usefully
++		 * consults about. A missing header falls back to asking the app (current behaviour). */
++		const gchar *dest = NULL;
++		if (uri && g_strcmp0(uri, "about:blank") != 0) {
++			SoupMessageHeaders *headers = webkit_uri_request_get_http_headers(request);
++			if (headers)
++				dest = soup_message_headers_get_one(headers, "Sec-Fetch-Dest");
++		}
++		fprintf(stderr, "WebView: decide-policy %s dest=%s type=%d\n", uri ? uri : "(null)", dest ? dest : "(none)", (int)webkit_navigation_action_get_navigation_type(action));
++		if ((uri && g_strcmp0(uri, "about:blank") == 0) || (dest && g_strcmp0(dest, "document") != 0)) {
++			webkit_policy_decision_use(decision);
++			return FALSE;
++		}
++
+ 		JNIEnv *env = get_jni_env();
+ 		jobject view = live_view(env, wrapper);
+ 		if (!view) {
+-- 
+2.43.0

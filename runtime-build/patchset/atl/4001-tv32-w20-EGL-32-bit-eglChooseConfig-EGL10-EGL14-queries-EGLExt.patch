@@ -1,0 +1,549 @@
+From d5231fc37b5645d00256e6bb976a06cb53fb95e9 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 15:47:14 +0000
+Subject: [PATCH] EGL on 32-bit: eglChooseConfig keeps every config, EGL10/EGL14 queries implemented, EGLExt
+
+eglChooseConfig wrote 4-byte EGLConfig pointers into the Java long[]: config i
+read back as config 2i and the upper half as 0 (821 Zen Pinball null EGLConfig,
+794 ScummVM 'No EGL configs'). eglGetError, eglQueryString, eglGetCurrent*,
+eglQueryContext/Surface, eglGetConfigs, eglReleaseThread and the EGL14 wrappers
+(eglCreateWindowSurface, eglSwapBuffers, eglSwapInterval, eglBindAPI, ...) call
+EGL instead of returning stub values. EGLExt.eglPresentationTimeANDROID exists.
+---
+ .../egl/com_google_android_gles_jni_EGLImpl.c | 113 ++++++++++++++++-
+ .../com_google_android_gles_jni_EGLImpl.h     | 104 +++++++++++++++
+ src/api-impl/android/opengl/EGL14.java        | 120 +++++++++++++++++-
+ src/api-impl/android/opengl/EGLExt.java       |  17 +++
+ .../com/google/android/gles_jni/EGLImpl.java  |  74 +++++++++--
+ src/api-impl/meson.build                      |   1 +
+ 6 files changed, 407 insertions(+), 22 deletions(-)
+ create mode 100644 src/api-impl/android/opengl/EGLExt.java
+
+diff --git a/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c b/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c
+index a31ab6f9..f9b2ce6e 100644
+--- a/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c
++++ b/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ #include <EGL/egl.h>
+ 
+ #include "../defines.h"
+@@ -91,8 +92,20 @@ JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1egl
+ 	jlong *configs_base = get_long_array_crit(env, egl_configs);
+ 	jint *num_config_base = get_int_array_crit(env, num_config);
+ 
+-	ret = eglChooseConfig(_PTR(egl_display), attrib_base, egl_configs ? _PTR(configs_base) : NULL, config_size, num_config_base);
+-	printf(".. eglChooseConfig: egl_display: %w64x, egl_configs: %p, _PTR(configs_base): %p, config_size: %d, num_config_base[0]: %d\n", egl_display, egl_configs, _PTR(configs_base), config_size, num_config_base[0]);
++	/* EGLConfig is a 4-byte pointer on 32-bit, the Java array holds jlongs. Mesa wrote the configs
++	 * packed two per jlong, so config i read back as config 2i (low half) and configs n/2..n-1 as 0 (821 Zen
++	 * Pinball: null EGLConfig in eglCreateContext; ScummVM "No EGL configs"). Choose into an EGLConfig array. */
++	EGLConfig *tmp = (egl_configs && config_size > 0) ? calloc(config_size, sizeof(EGLConfig)) : NULL;
++	EGLint n = 0;
++	ret = eglChooseConfig(_PTR(egl_display), attrib_base, tmp, tmp ? config_size : 0, &n);
++	if (num_config_base)
++		num_config_base[0] = n;
++	if (tmp) {
++		for (int i = 0; i < config_size; i++)
++			configs_base[i] = (i < n) ? _INTPTR(tmp[i]) : 0;
++		free(tmp);
++	}
++	printf(".. eglChooseConfig: egl_display: %p, config_size: %d, num_config: %d\n", _PTR(egl_display), config_size, n);
+ 
+ 	release_int_array_crit(env, attrib_list, attrib_base);
+ 	release_long_array_crit(env, egl_configs, configs_base);
+@@ -159,3 +172,99 @@ JNIEXPORT jlong JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglCre
+ 	release_int_array_crit(env, _attrib_list, attrib_list);
+ 	return _INTPTR(ret);
+ }
++
++/* the EGL10/EGL14 queries that were stubs (eglGetError always EGL_SUCCESS, eglQueryString "FIXME",
++ * eglGetCurrentContext null, ...) */
++EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint attribute, EGLint *value);
++EGLSurface bionic_eglGetCurrentSurface(EGLint readdraw);
++
++JNIEXPORT jint JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglGetError(JNIEnv *env, jobject this)
++{
++	return eglGetError();
++}
++
++JNIEXPORT jstring JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglQueryString(JNIEnv *env, jobject this, jlong display, jint name)
++{
++	const char *s = eglQueryString(_PTR(display), name);
++	return s ? _JSTRING(s) : NULL;
++}
++
++JNIEXPORT jlong JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglGetCurrentContext(JNIEnv *env, jobject this)
++{
++	return _INTPTR(eglGetCurrentContext());
++}
++
++JNIEXPORT jlong JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglGetCurrentDisplay(JNIEnv *env, jobject this)
++{
++	return _INTPTR(eglGetCurrentDisplay());
++}
++
++JNIEXPORT jlong JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglGetCurrentSurface(JNIEnv *env, jobject this, jint readdraw)
++{
++	/* ATL window surfaces are made current surfaceless; their handle is in bionic's table */
++	EGLSurface s = eglGetCurrentContext() != EGL_NO_CONTEXT ? bionic_eglGetCurrentSurface(readdraw) : NULL;
++	if (!s)
++		s = eglGetCurrentSurface(readdraw);
++	return _INTPTR(s);
++}
++
++JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglQueryContext(JNIEnv *env, jobject this, jlong display, jlong context, jint attribute, jintArray _value)
++{
++	EGLint v = 0;
++	EGLBoolean ret = eglQueryContext(_PTR(display), _PTR(context), attribute, &v);
++	if (ret && _value)
++		(*env)->SetIntArrayRegion(env, _value, 0, 1, &v);
++	return ret;
++}
++
++JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglQuerySurface(JNIEnv *env, jobject this, jlong display, jlong surface, jint attribute, jintArray _value)
++{
++	EGLint v = 0;
++	EGLBoolean ret = bionic_eglQuerySurface(_PTR(display), _PTR(surface), attribute, &v);
++	if (ret && _value)
++		(*env)->SetIntArrayRegion(env, _value, 0, 1, &v);
++	return ret;
++}
++
++JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglGetConfigs(JNIEnv *env, jobject this, jlong display, jlongArray egl_configs, jint config_size, jintArray num_config)
++{
++	EGLConfig *tmp = (egl_configs && config_size > 0) ? calloc(config_size, sizeof(EGLConfig)) : NULL;
++	EGLint n = 0;
++	EGLBoolean ret = eglGetConfigs(_PTR(display), tmp, tmp ? config_size : 0, &n);
++	if (tmp) {
++		jlong *out = calloc(config_size, sizeof(jlong));
++		for (int i = 0; i < n && i < config_size; i++)
++			out[i] = _INTPTR(tmp[i]);
++		(*env)->SetLongArrayRegion(env, egl_configs, 0, config_size, out);
++		free(out);
++		free(tmp);
++	}
++	if (num_config)
++		(*env)->SetIntArrayRegion(env, num_config, 0, 1, &n);
++	return ret;
++}
++
++JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglSwapInterval(JNIEnv *env, jobject this, jlong display, jint interval)
++{
++	return eglSwapInterval(_PTR(display), interval);
++}
++
++JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglBindAPI(JNIEnv *env, jobject this, jint api)
++{
++	return eglBindAPI(api);
++}
++
++JNIEXPORT jint JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglQueryAPI(JNIEnv *env, jobject this)
++{
++	return eglQueryAPI();
++}
++
++JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglReleaseThread(JNIEnv *env, jobject this)
++{
++	return eglReleaseThread();
++}
++
++JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglWaitClient(JNIEnv *env, jobject this)
++{
++	return eglWaitClient();
++}
+diff --git a/src/api-impl-jni/generated_headers/com_google_android_gles_jni_EGLImpl.h b/src/api-impl-jni/generated_headers/com_google_android_gles_jni_EGLImpl.h
+index 10608a7e..3f9e5aeb 100644
+--- a/src/api-impl-jni/generated_headers/com_google_android_gles_jni_EGLImpl.h
++++ b/src/api-impl-jni/generated_headers/com_google_android_gles_jni_EGLImpl.h
+@@ -95,6 +95,110 @@ JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1egl
+ JNIEXPORT jlong JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglCreatePbufferSurface
+   (JNIEnv *, jobject, jlong, jlong, jintArray);
+ 
++/*
++ * Class:     com_google_android_gles_jni_EGLImpl
++ * Method:    native_eglGetError
++ * Signature: ()I
++ */
++JNIEXPORT jint JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglGetError
++  (JNIEnv *, jobject);
++
++/*
++ * Class:     com_google_android_gles_jni_EGLImpl
++ * Method:    native_eglQueryString
++ * Signature: (JI)Ljava/lang/String;
++ */
++JNIEXPORT jstring JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglQueryString
++  (JNIEnv *, jobject, jlong, jint);
++
++/*
++ * Class:     com_google_android_gles_jni_EGLImpl
++ * Method:    native_eglGetCurrentContext
++ * Signature: ()J
++ */
++JNIEXPORT jlong JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglGetCurrentContext
++  (JNIEnv *, jobject);
++
++/*
++ * Class:     com_google_android_gles_jni_EGLImpl
++ * Method:    native_eglGetCurrentDisplay
++ * Signature: ()J
++ */
++JNIEXPORT jlong JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglGetCurrentDisplay
++  (JNIEnv *, jobject);
++
++/*
++ * Class:     com_google_android_gles_jni_EGLImpl
++ * Method:    native_eglGetCurrentSurface
++ * Signature: (I)J
++ */
++JNIEXPORT jlong JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglGetCurrentSurface
++  (JNIEnv *, jobject, jint);
++
++/*
++ * Class:     com_google_android_gles_jni_EGLImpl
++ * Method:    native_eglQueryContext
++ * Signature: (JJI[I)Z
++ */
++JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglQueryContext
++  (JNIEnv *, jobject, jlong, jlong, jint, jintArray);
++
++/*
++ * Class:     com_google_android_gles_jni_EGLImpl
++ * Method:    native_eglQuerySurface
++ * Signature: (JJI[I)Z
++ */
++JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglQuerySurface
++  (JNIEnv *, jobject, jlong, jlong, jint, jintArray);
++
++/*
++ * Class:     com_google_android_gles_jni_EGLImpl
++ * Method:    native_eglGetConfigs
++ * Signature: (J[JI[I)Z
++ */
++JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglGetConfigs
++  (JNIEnv *, jobject, jlong, jlongArray, jint, jintArray);
++
++/*
++ * Class:     com_google_android_gles_jni_EGLImpl
++ * Method:    native_eglSwapInterval
++ * Signature: (JI)Z
++ */
++JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglSwapInterval
++  (JNIEnv *, jobject, jlong, jint);
++
++/*
++ * Class:     com_google_android_gles_jni_EGLImpl
++ * Method:    native_eglBindAPI
++ * Signature: (I)Z
++ */
++JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglBindAPI
++  (JNIEnv *, jobject, jint);
++
++/*
++ * Class:     com_google_android_gles_jni_EGLImpl
++ * Method:    native_eglQueryAPI
++ * Signature: ()I
++ */
++JNIEXPORT jint JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglQueryAPI
++  (JNIEnv *, jobject);
++
++/*
++ * Class:     com_google_android_gles_jni_EGLImpl
++ * Method:    native_eglReleaseThread
++ * Signature: ()Z
++ */
++JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglReleaseThread
++  (JNIEnv *, jobject);
++
++/*
++ * Class:     com_google_android_gles_jni_EGLImpl
++ * Method:    native_eglWaitClient
++ * Signature: ()Z
++ */
++JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglWaitClient
++  (JNIEnv *, jobject);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/api-impl/android/opengl/EGL14.java b/src/api-impl/android/opengl/EGL14.java
+index 67b2793f..3ea82c63 100644
+--- a/src/api-impl/android/opengl/EGL14.java
++++ b/src/api-impl/android/opengl/EGL14.java
+@@ -30,14 +30,14 @@ public class EGL14 {
+ 	}
+ 
+ 	public static boolean eglChooseConfig(EGLDisplay display, int[] attrib_list, int attrib_list_offset, EGLConfig[] configs, int config_offset, int config_size, int[] num_config, int num_config_offset) {
+-		int[] raw_attrib_list = new int[attrib_list.length - attrib_list_offset];
+-		System.arraycopy(attrib_list, attrib_list_offset, raw_attrib_list, 0, attrib_list.length - attrib_list_offset);
++		int[] raw_attrib_list = copyFrom(attrib_list, attrib_list_offset);
+ 		javax.microedition.khronos.egl.EGLConfig[] raw_configs = new javax.microedition.khronos.egl.EGLConfig[config_size];
+ 		int raw_num_config[] = new int[1];
+ 		boolean ret = impl.eglChooseConfig(new javax.microedition.khronos.egl.EGLDisplay(display.getNativeHandle()), raw_attrib_list, raw_configs, config_size, raw_num_config);
++		/* only the chosen configs, written from config_offset (the loop over configs.length overran raw_configs) */
+ 		if (configs != null) {
+-			for (int i = 0; i < configs.length; i++) {
+-				configs[i + config_offset] = new EGLConfig(raw_configs[i].native_egl_config);
++			for (int i = 0; i < raw_num_config[0] && i < config_size && config_offset + i < configs.length; i++) {
++				configs[i + config_offset] = raw_configs[i] != null ? new EGLConfig(raw_configs[i].native_egl_config) : null;
+ 			}
+ 		}
+ 		if (num_config != null)
+@@ -45,9 +45,117 @@ public class EGL14 {
+ 		return ret;
+ 	}
+ 
++	private static int[] copyFrom(int[] list, int offset) {
++		if (list == null)
++			return null;
++		int[] raw = new int[list.length - offset];
++		System.arraycopy(list, offset, raw, 0, list.length - offset);
++		return raw;
++	}
++
++	private static javax.microedition.khronos.egl.EGLDisplay raw(EGLDisplay display) {
++		return new javax.microedition.khronos.egl.EGLDisplay(display.getNativeHandle());
++	}
++
++	/* the EGL14 calls that were StubGen stubs (eglQueryString null, eglGetError 0, eglCreateWindowSurface
++	 * null, eglGetCurrentContext null, ...) */
++	public static String eglQueryString(EGLDisplay display, int name) {
++		return impl.eglQueryString(raw(display), name);
++	}
++
++	public static int eglGetError() {
++		return impl.eglGetError();
++	}
++
++	public static EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config, Object win, int[] attrib_list, int offset) {
++		javax.microedition.khronos.egl.EGLSurface s = impl.eglCreateWindowSurface(raw(display),
++		    new javax.microedition.khronos.egl.EGLConfig(config.getNativeHandle()), win, copyFrom(attrib_list, offset));
++		long handle = (s instanceof com.google.android.gles_jni.EGLSurfaceImpl) ? ((com.google.android.gles_jni.EGLSurfaceImpl)s).mEGLSurface : 0;
++		return handle == 0 ? EGL_NO_SURFACE : new EGLSurface(handle);
++	}
++
++	public static EGLContext eglGetCurrentContext() {
++		javax.microedition.khronos.egl.EGLContext c = impl.eglGetCurrentContext();
++		return c.native_egl_context == 0 ? EGL_NO_CONTEXT : new EGLContext(c.native_egl_context);
++	}
++
++	public static EGLDisplay eglGetCurrentDisplay() {
++		javax.microedition.khronos.egl.EGLDisplay d = impl.eglGetCurrentDisplay();
++		return d.native_egl_display == 0 ? EGL_NO_DISPLAY : new EGLDisplay(d.native_egl_display);
++	}
++
++	public static EGLSurface eglGetCurrentSurface(int readdraw) {
++		long s = ((com.google.android.gles_jni.EGLSurfaceImpl)impl.eglGetCurrentSurface(readdraw)).mEGLSurface;
++		return s == 0 ? EGL_NO_SURFACE : new EGLSurface(s);
++	}
++
++	public static boolean eglQueryContext(EGLDisplay display, EGLContext context, int attribute, int[] value, int offset) {
++		int[] v = new int[1];
++		boolean ret = impl.eglQueryContext(raw(display), new javax.microedition.khronos.egl.EGLContext(context.getNativeHandle()), attribute, v);
++		if (ret && value != null)
++			value[offset] = v[0];
++		return ret;
++	}
++
++	public static boolean eglQuerySurface(EGLDisplay display, EGLSurface surface, int attribute, int[] value, int offset) {
++		int[] v = new int[1];
++		boolean ret = impl.eglQuerySurface(raw(display), new com.google.android.gles_jni.EGLSurfaceImpl(surface.getNativeHandle()), attribute, v);
++		if (ret && value != null)
++			value[offset] = v[0];
++		return ret;
++	}
++
++	public static boolean eglGetConfigAttrib(EGLDisplay display, EGLConfig config, int attribute, int[] value, int offset) {
++		int[] v = new int[1];
++		boolean ret = impl.eglGetConfigAttrib(raw(display), new javax.microedition.khronos.egl.EGLConfig(config.getNativeHandle()), attribute, v);
++		if (ret && value != null)
++			value[offset] = v[0];
++		return ret;
++	}
++
++	public static boolean eglGetConfigs(EGLDisplay display, EGLConfig[] configs, int configs_offset, int config_size, int[] num_config, int num_config_offset) {
++		javax.microedition.khronos.egl.EGLConfig[] raw_configs = configs != null ? new javax.microedition.khronos.egl.EGLConfig[config_size] : null;
++		int[] n = new int[1];
++		boolean ret = impl.eglGetConfigs(raw(display), raw_configs, raw_configs != null ? config_size : 0, n);
++		if (raw_configs != null)
++			for (int i = 0; i < n[0] && i < config_size && configs_offset + i < configs.length; i++)
++				configs[configs_offset + i] = raw_configs[i] != null ? new EGLConfig(raw_configs[i].native_egl_config) : null;
++		if (num_config != null)
++			num_config[num_config_offset] = n[0];
++		return ret;
++	}
++
++	public static boolean eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
++		return impl.eglSwapBuffers(raw(display), new com.google.android.gles_jni.EGLSurfaceImpl(surface.getNativeHandle()));
++	}
++
++	public static boolean eglSwapInterval(EGLDisplay display, int interval) {
++		return ((EGLImpl)impl).eglSwapInterval(display.getNativeHandle(), interval);
++	}
++
++	public static boolean eglBindAPI(int api) {
++		return ((EGLImpl)impl).eglBindAPI(api);
++	}
++
++	public static int eglQueryAPI() {
++		return ((EGLImpl)impl).eglQueryAPI();
++	}
++
++	public static boolean eglWaitClient() {
++		return ((EGLImpl)impl).eglWaitClient();
++	}
++
++	public static boolean eglWaitGL() {
++		return impl.eglWaitGL();
++	}
++
++	/* ATL window surfaces are not Mesa surfaces; the attributes apps set (swap behavior, timestamps) are ignored */
++	public static boolean eglSurfaceAttrib(EGLDisplay display, EGLSurface surface, int attribute, int value) {
++		return true;
++	}
++
+ 	public static EGLContext eglCreateContext(EGLDisplay display, EGLConfig config, EGLContext share_context, int[] attrib_list, int attrib_list_offset) {
+-		int[] raw_attrib_list = new int[attrib_list.length - attrib_list_offset];
+-		System.arraycopy(attrib_list, attrib_list_offset, raw_attrib_list, 0, attrib_list.length - attrib_list_offset);
++		int[] raw_attrib_list = copyFrom(attrib_list, attrib_list_offset);
+ 		javax.microedition.khronos.egl.EGLConfig raw_config = new javax.microedition.khronos.egl.EGLConfig(config.getNativeHandle());
+ 		javax.microedition.khronos.egl.EGLContext raw_share_context = (share_context != null) ? new javax.microedition.khronos.egl.EGLContext(share_context.getNativeHandle()) : null;
+ 		javax.microedition.khronos.egl.EGLContext raw_egl_context = impl.eglCreateContext(new javax.microedition.khronos.egl.EGLDisplay(display.getNativeHandle()), raw_config, raw_share_context, raw_attrib_list);
+diff --git a/src/api-impl/android/opengl/EGLExt.java b/src/api-impl/android/opengl/EGLExt.java
+new file mode 100644
+index 00000000..5e8d2144
+--- /dev/null
++++ b/src/api-impl/android/opengl/EGLExt.java
+@@ -0,0 +1,17 @@
++package android.opengl;
++
++/* EGLExt was a StubGen class whose native eglPresentationTimeANDROID had no JNI symbol
++ * (UnsatisfiedLinkError in MediaCodec encoder / video effect paths). ATL's EGL has no presentation time. */
++public class EGLExt {
++	public static final int EGL_CONTEXT_FLAGS_KHR = 0x30FC;
++	public static final int EGL_CONTEXT_MAJOR_VERSION_KHR = 0x3098;
++	public static final int EGL_CONTEXT_MINOR_VERSION_KHR = 0x30FB;
++	public static final int EGL_OPENGL_ES3_BIT_KHR = 0x0040;
++	public static final int EGL_RECORDABLE_ANDROID = 0x3142;
++
++	public EGLExt() {}
++
++	public static boolean eglPresentationTimeANDROID(EGLDisplay dpy, EGLSurface sur, long time) {
++		return true;
++	}
++}
+diff --git a/src/api-impl/com/google/android/gles_jni/EGLImpl.java b/src/api-impl/com/google/android/gles_jni/EGLImpl.java
+index 2772d5ce..4eac7323 100644
+--- a/src/api-impl/com/google/android/gles_jni/EGLImpl.java
++++ b/src/api-impl/com/google/android/gles_jni/EGLImpl.java
+@@ -46,9 +46,11 @@ public class EGLImpl implements EGL10 {
+ 
+ 		boolean ret = native_eglChooseConfig(display.native_egl_display, attrib_list, native_egl_configs, config_size, num_config);
+ 
+-		if (configs != null) {
+-			for (int i = 0; i < configs.length; i++) {
+-				configs[i] = new EGLConfig(native_egl_configs[i]);
++		/* like Android: only the num_config chosen entries are written */
++		if (configs != null && native_egl_configs != null) {
++			int n = Math.min(Math.min(configs.length, config_size), (num_config != null && num_config.length > 0) ? num_config[0] : config_size);
++			for (int i = 0; i < n; i++) {
++				configs[i] = native_egl_configs[i] != 0 ? new EGLConfig(native_egl_configs[i]) : null;
+ 			}
+ 		}
+ 
+@@ -128,20 +130,51 @@ public class EGLImpl implements EGL10 {
+ 	/* STUBS */
+ 	public boolean eglCopyBuffers(EGLDisplay display, EGLSurface surface, Object native_pixmap) { return false; }
+ 	public EGLSurface eglCreatePixmapSurface(EGLDisplay display, EGLConfig config, Object native_pixmap, int[] attrib_list) { return null; }
+-	public boolean eglGetConfigs(EGLDisplay display, EGLConfig[] configs, int config_size, int[] num_config) { return false; }
+-	public EGLContext eglGetCurrentContext() { return null; }
+-	public EGLDisplay eglGetCurrentDisplay() { return null; }
+-	public EGLSurface eglGetCurrentSurface(int readdraw) { return null; }
+-	public int eglGetError() { return EGL_SUCCESS; } // don't let yourself get fooled, this is also a stub :P
+-	public boolean eglQueryContext(EGLDisplay display, EGLContext context, int attribute, int[] value) { return false; }
+-	public String eglQueryString(EGLDisplay display, int name) { return "FIXME"; }
+-	public boolean eglQuerySurface(EGLDisplay display, EGLSurface surface, int attribute, int[] value) { return false; }
++	public boolean eglGetConfigs(EGLDisplay display, EGLConfig[] configs, int config_size, int[] num_config) {
++		long[] native_configs = (configs != null && config_size > 0) ? new long[config_size] : null;
++		boolean ret = native_eglGetConfigs(display.native_egl_display, native_configs, native_configs != null ? config_size : 0, num_config);
++		if (native_configs != null) {
++			int n = Math.min(Math.min(configs.length, config_size), (num_config != null && num_config.length > 0) ? num_config[0] : config_size);
++			for (int i = 0; i < n; i++)
++				configs[i] = native_configs[i] != 0 ? new EGLConfig(native_configs[i]) : null;
++		}
++		return ret;
++	}
++	public EGLContext eglGetCurrentContext() {
++		long c = native_eglGetCurrentContext();
++		return c == 0 ? EGL10.EGL_NO_CONTEXT : new EGLContext(c);
++	}
++	public EGLDisplay eglGetCurrentDisplay() {
++		long d = native_eglGetCurrentDisplay();
++		return d == 0 ? EGL10.EGL_NO_DISPLAY : new EGLDisplay(d);
++	}
++	public EGLSurface eglGetCurrentSurface(int readdraw) {
++		long s = native_eglGetCurrentSurface(readdraw);
++		return s == 0 ? EGL10.EGL_NO_SURFACE : new EGLSurfaceImpl(s);
++	}
++	public int eglGetError() { return native_eglGetError(); }
++	public boolean eglQueryContext(EGLDisplay display, EGLContext context, int attribute, int[] value) {
++		return native_eglQueryContext(display.native_egl_display, context.native_egl_context, attribute, value);
++	}
++	public String eglQueryString(EGLDisplay display, int name) {
++		return native_eglQueryString(display.native_egl_display, name);
++	}
++	public boolean eglQuerySurface(EGLDisplay display, EGLSurface surface, int attribute, int[] value) {
++		return native_eglQuerySurface(display.native_egl_display, ((EGLSurfaceImpl)surface).mEGLSurface, attribute, value);
++	}
+ 	/**
+ 	 * @hide *
+ 	 */
+-	public boolean eglReleaseThread() { return false; }
+-	public boolean eglTerminate(EGLDisplay display) { return false; }
+-	public boolean eglWaitGL() { return false; }
++	public boolean eglReleaseThread() { return native_eglReleaseThread(); }
++	/* the display is the one GTK renders with (same native display), so it is not terminated */
++	public boolean eglTerminate(EGLDisplay display) { return true; }
++	public boolean eglWaitGL() { return native_eglWaitClient(); }
++
++	/* EGL 1.4 calls of android.opengl.EGL14 */
++	public boolean eglSwapInterval(long display, int interval) { return native_eglSwapInterval(display, interval); }
++	public boolean eglBindAPI(int api) { return native_eglBindAPI(api); }
++	public int eglQueryAPI() { return native_eglQueryAPI(); }
++	public boolean eglWaitClient() { return native_eglWaitClient(); }
+ 	public boolean eglWaitNative(int engine, Object bindTarget) { return false; }
+ 
+ 	private native long native_eglCreateWindowSurface(long native_egl_display, long native_egl_config, Surface surface, int[] attrib_list);
+@@ -153,4 +186,17 @@ public class EGLImpl implements EGL10 {
+ 	private native boolean native_eglDestroySurface(long native_egl_display, long native_surface);
+ 	private native boolean native_eglDestroyContext(long native_egl_display, long native_context);
+ 	private native long native_eglCreatePbufferSurface(long native_egl_display, long native_egl_config, int[] attrib_list);
++	private native int native_eglGetError();
++	private native String native_eglQueryString(long native_egl_display, int name);
++	private native long native_eglGetCurrentContext();
++	private native long native_eglGetCurrentDisplay();
++	private native long native_eglGetCurrentSurface(int readdraw);
++	private native boolean native_eglQueryContext(long native_egl_display, long native_context, int attribute, int[] value);
++	private native boolean native_eglQuerySurface(long native_egl_display, long native_surface, int attribute, int[] value);
++	private native boolean native_eglGetConfigs(long native_egl_display, long[] egl_configs, int config_size, int[] num_config);
++	private native boolean native_eglSwapInterval(long native_egl_display, int interval);
++	private native boolean native_eglBindAPI(int api);
++	private native int native_eglQueryAPI();
++	private native boolean native_eglReleaseThread();
++	private native boolean native_eglWaitClient();
+ }
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index dda789c7..61bae2de 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -406,6 +406,7 @@ srcs = [
+ 	'android/nfc/NfcAdapter.java',
+ 	'android/nfc/NfcManager.java',
+ 	'android/opengl/EGL14.java',
++	'android/opengl/EGLExt.java',
+ 	'android/opengl/EGLConfig.java',
+ 	'android/opengl/EGLContext.java',
+ 	'android/opengl/EGLDisplay.java',
+-- 
+2.50.1
+

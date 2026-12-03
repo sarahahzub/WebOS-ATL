@@ -1,0 +1,280 @@
+From fd364a0c4d4f39a6cb4e5b9b9f5ae97df11f4808 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 05:56:35 +0000
+Subject: [PATCH] FragmentTransaction add/replace/remove into a container view run the fragment lifecycle up to the activity's state
+
+---
+ src/api-impl/android/app/Activity.java        |  23 ++-
+ src/api-impl/android/app/Fragment.java        |   2 +
+ src/api-impl/android/app/FragmentManager.java |   1 +
+ .../android/app/FragmentTransaction.java      | 145 ++++++++++++++++++
+ 4 files changed, 165 insertions(+), 6 deletions(-)
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 55c3596..78dcc96 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -53,6 +53,9 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	private CharSequence title = null;
+ 	List<Fragment> fragments = new ArrayList<>();
+ 	boolean destroyed = false;
++	/* how far the fragments were brought (FragmentTransaction brings a fragment added later up to this) */
++	static final int FRAGMENTS_CREATED = 1, FRAGMENTS_STARTED = 2, FRAGMENTS_RESUMED = 3;
++	int fragmentState = 0;
+ 	private boolean finishing = false;
+ 
+ 	public static Activity internalCreateActivity(String className, long native_window, Intent intent) throws ReflectiveOperationException {
+@@ -166,9 +169,13 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	protected void onCreate(Bundle savedInstanceState) {
+ 		Slog.i(TAG, "- onCreate - yay!");
+ 
+-		for (Fragment fragment : fragments) {
+-			fragment.onCreate(savedInstanceState);
++		for (Fragment fragment : new ArrayList<>(fragments)) {
++			if (!fragment.mCreated) {
++				fragment.mCreated = true;
++				fragment.onCreate(savedInstanceState);
++			}
+ 		}
++		fragmentState = FRAGMENTS_CREATED;
+ 
+ 		Application app = lifecycleApplication();
+ 		if (app != null)
+@@ -195,9 +202,10 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 			app.dispatchActivityStarted(this);
+ 		dispatchOwnLifecycle(LC_START, null);
+ 
+-		for (Fragment fragment : fragments) {
++		for (Fragment fragment : new ArrayList<>(fragments)) {
+ 			fragment.onStart();
+ 		}
++		fragmentState = FRAGMENTS_STARTED;
+ 
+ 		return;
+ 	}
+@@ -218,9 +226,10 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 			app.dispatchActivityResumed(this);
+ 		dispatchOwnLifecycle(LC_RESUME, null);
+ 
+-		for (Fragment fragment : fragments) {
++		for (Fragment fragment : new ArrayList<>(fragments)) {
+ 			fragment.onResume();
+ 		}
++		fragmentState = FRAGMENTS_RESUMED;
+ 		return;
+ 	}
+ 
+@@ -232,7 +241,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	protected void onPause() {
+ 		Slog.i(TAG, "- onPause - yay!");
+ 
+-		for (Fragment fragment : fragments) {
++		fragmentState = FRAGMENTS_STARTED;
++		for (Fragment fragment : new ArrayList<>(fragments)) {
+ 			fragment.onPause();
+ 		}
+ 
+@@ -247,7 +257,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	protected void onStop() {
+ 		Slog.i(TAG, "- onStop - yay!");
+ 
+-		for (Fragment fragment : fragments) {
++		fragmentState = FRAGMENTS_CREATED;
++		for (Fragment fragment : new ArrayList<>(fragments)) {
+ 			fragment.onStop();
+ 		}
+ 
+diff --git a/src/api-impl/android/app/Fragment.java b/src/api-impl/android/app/Fragment.java
+index 3772b6d..111f6c9 100644
+--- a/src/api-impl/android/app/Fragment.java
++++ b/src/api-impl/android/app/Fragment.java
+@@ -25,6 +25,8 @@ public class Fragment {
+ 	View mView;
+ 	Bundle mArguments;
+ 	boolean mHidden;
++	/* onCreate already called (FragmentTransaction, <fragment> tag), so Activity.onCreate does not repeat it */
++	boolean mCreated;
+ 
+ 	public Fragment() {}
+ 
+diff --git a/src/api-impl/android/app/FragmentManager.java b/src/api-impl/android/app/FragmentManager.java
+index 972c74e..54d030e 100644
+--- a/src/api-impl/android/app/FragmentManager.java
++++ b/src/api-impl/android/app/FragmentManager.java
+@@ -81,6 +81,7 @@ public class FragmentManager {
+ 
+ 		fragment.onInflate(context, attrs, null);
+ 		fragment.onAttach((Context)activity);
++		fragment.mCreated = true;
+ 		fragment.onCreate(null);
+ 		View view = fragment.onCreateView(fragment.onGetLayoutInflater(null), parent instanceof ViewGroup ? (ViewGroup)parent : null, null);
+ 		if (view == null)
+diff --git a/src/api-impl/android/app/FragmentTransaction.java b/src/api-impl/android/app/FragmentTransaction.java
+index 06a660b..c45ee3d 100644
+--- a/src/api-impl/android/app/FragmentTransaction.java
++++ b/src/api-impl/android/app/FragmentTransaction.java
+@@ -1,8 +1,19 @@
+ package android.app;
+ 
++import android.content.Context;
++import android.os.Handler;
++import android.os.Looper;
++import android.view.View;
++import android.view.ViewGroup;
++import java.util.ArrayList;
++import java.util.List;
++
+ public class FragmentTransaction {
+ 
+ 	private Activity activity;
++	/* add(containerId, ...) / replace / remove operations, run by commit() (AOSP BackStackRecord) */
++	private final List<Object[]> ops = new ArrayList<>();
++	private static final Integer OP_ADD = 1, OP_REPLACE = 2, OP_REMOVE = 3;
+ 
+ 	public FragmentTransaction(Activity activity) {
+ 		this.activity = activity;
+@@ -16,7 +27,141 @@ public class FragmentTransaction {
+ 		return this;
+ 	}
+ 
++	public FragmentTransaction add(int containerViewId, Fragment fragment) {
++		return add(containerViewId, fragment, null);
++	}
++
++	public FragmentTransaction add(int containerViewId, Fragment fragment, String tag) {
++		ops.add(new Object[] {OP_ADD, containerViewId, fragment, tag});
++		return this;
++	}
++
++	public FragmentTransaction replace(int containerViewId, Fragment fragment) {
++		return replace(containerViewId, fragment, null);
++	}
++
++	public FragmentTransaction replace(int containerViewId, Fragment fragment, String tag) {
++		ops.add(new Object[] {OP_REPLACE, containerViewId, fragment, tag});
++		return this;
++	}
++
++	public FragmentTransaction remove(Fragment fragment) {
++		ops.add(new Object[] {OP_REMOVE, 0, fragment, null});
++		return this;
++	}
++
++	public FragmentTransaction addToBackStack(String name) {
++		return this;
++	}
++
+ 	public int commit() {
++		if (ops.isEmpty())
++			return 0;
++		final List<Object[]> run = new ArrayList<>(ops);
++		ops.clear();
++		/* AOSP runs a commit later on the main thread; run it now when every container is already in the
++		 * activity's views (the usual commit after setContentView in onCreate), else on the next main loop turn */
++		boolean ready = true;
++		for (Object[] op : run)
++			if (op[0] != OP_REMOVE && !(activity.findViewById((Integer)op[1]) instanceof ViewGroup))
++				ready = false;
++		if (ready) {
++			execute(run);
++		} else {
++			new Handler(Looper.getMainLooper()).post(new Runnable() {
++				@Override
++				public void run() {
++					execute(run);
++				}
++			});
++		}
+ 		return 0;
+ 	}
++
++	public int commitAllowingStateLoss() {
++		return commit();
++	}
++
++	public void commitNow() {
++		commit();
++	}
++
++	public void commitNowAllowingStateLoss() {
++		commit();
++	}
++
++	private void execute(List<Object[]> run) {
++		if (activity.destroyed)
++			return;
++		for (Object[] op : run) {
++			int containerId = (Integer)op[1];
++			Fragment fragment = (Fragment)op[2];
++			if (op[0] == OP_REMOVE) {
++				removeFragment(fragment);
++				continue;
++			}
++			if (op[0] == OP_REPLACE) {
++				for (Fragment old : new ArrayList<>(activity.fragments))
++					if (old != fragment && old.mContainerId == containerId && old.mView != null)
++						removeFragment(old);
++			}
++			View container = activity.findViewById(containerId);
++			if (!(container instanceof ViewGroup)) {
++				android.util.Slog.w("FragmentTransaction", "no container view 0x" + Integer.toHexString(containerId) + " for " + fragment);
++				continue;
++			}
++			addFragment((ViewGroup)container, containerId, fragment, (String)op[3]);
++		}
++	}
++
++	/* bring a fragment up to the activity's state: attach, create, view into the container, start, resume */
++	private void addFragment(ViewGroup container, int containerId, Fragment fragment, String tag) {
++		if (activity.fragments.contains(fragment) && fragment.mView != null)
++			return;
++		fragment.activity = activity;
++		if (tag != null)
++			fragment.tag = tag;
++		fragment.mContainerId = containerId;
++		fragment.mFragmentId = containerId;
++		if (!activity.fragments.contains(fragment))
++			activity.fragments.add(fragment);
++		fragment.onAttach((Context)activity);
++		if (!fragment.mCreated) {
++			fragment.mCreated = true;
++			fragment.onCreate(null);
++		}
++		View view = fragment.onCreateView(fragment.onGetLayoutInflater(null), container, null);
++		if (view != null) {
++			fragment.mView = view;
++			if (view.getParent() == null)
++				container.addView(view);
++			fragment.onViewCreated(view, null);
++		}
++		fragment.onActivityCreated(null);
++		fragment.onViewStateRestored(null);
++		if (activity.fragmentState >= Activity.FRAGMENTS_STARTED)
++			fragment.onStart();
++		if (activity.fragmentState >= Activity.FRAGMENTS_RESUMED)
++			fragment.onResume();
++	}
++
++	private void removeFragment(Fragment fragment) {
++		if (!activity.fragments.contains(fragment))
++			return;
++		if (activity.fragmentState >= Activity.FRAGMENTS_RESUMED)
++			fragment.onPause();
++		if (activity.fragmentState >= Activity.FRAGMENTS_STARTED)
++			fragment.onStop();
++		if (fragment.mView != null) {
++			if (fragment.mView.getParent() instanceof ViewGroup)
++				((ViewGroup)fragment.mView.getParent()).removeView(fragment.mView);
++			fragment.onDestroyView();
++			fragment.mView = null;
++		}
++		fragment.onDestroy();
++		fragment.onDetach();
++		fragment.mCreated = false;
++		activity.fragments.remove(fragment);
++		fragment.activity = null;
++	}
+ }
+-- 
+2.50.1
+

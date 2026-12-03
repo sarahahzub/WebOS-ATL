@@ -1,0 +1,201 @@
+From 5d18a78f0ba6c27c566830308a673859a15d9409 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 3 Nov 2026 13:19:52 +0530
+Subject: [PATCH] WebView JNI code in its own library, loaded on the first real WebView (WebKit on demand)
+
+---
+ meson.build                                   | 19 ++++++++-
+ .../android_webkit_WebView.h                  |  2 +-
+ .../widgets/android_webkit_WebView.c          |  2 +-
+ .../android/webkit/CookieManager.java         |  4 +-
+ src/api-impl/android/webkit/WebView.java      | 40 +++++++++++++++----
+ 5 files changed, 54 insertions(+), 13 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index e04343e1..71a999da 100644
+--- a/meson.build
++++ b/meson.build
+@@ -159,7 +159,6 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/widgets/WrapperWidget.c',
+                                                                   	'src/api-impl-jni/widgets/android_view_SurfaceView.c',
+                                                                   	'src/api-impl-jni/widgets/android_view_TextureView.c',
+-                                                                  	'src/api-impl-jni/widgets/android_webkit_WebView.c',
+                                                                   	'src/api-impl-jni/widgets/android_widget_Button.c',
+                                                                   	'src/api-impl-jni/widgets/android_widget_CheckBox.c',
+                                                                   	'src/api-impl-jni/widgets/android_widget_CompoundButton.c',
+@@ -192,7 +191,7 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                         extra_deps,
+                                                                   	dependency('gtk4', version: '>=4.14'), dependency('gl'), dependency('egl'), dependency('wayland-client'), dependency('jni'),
+                                                                   	dependency('libportal'), dependency('sqlite3'), dependency('libavcodec', version: '>=59'), dependency('libdrm'),
+-                                                                  	dependency('gudev-1.0'), dependency('libswscale'), dependency('webkitgtk-6.0'), dependency('libsecret-1'),
++                                                                  	dependency('gudev-1.0'), dependency('libswscale'), dependency('libsecret-1'),
+                                                                         libart_dep, wayland_protos_dep
+                                                                   ],
+                                                                   link_with: [ libandroid_so ],
+@@ -203,6 +202,22 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'-D_LARGEFILE64_SOURCE',
+                                                                   ])
+ 
++# the WebView JNI code is the only user of WebKitGTK, libsoup and JavaScriptCore. In its own library (loaded by
++# android.webkit.WebView only when the real WebView is on, ATL_UGLY_ENABLE_WEBVIEW) every other app starts without
++# loading WebKit and the ~75 libraries behind it (TV 2026-11-03: about 1 s per launch).
++libtranslationlayer_webview_so = shared_library('translation_layer_webview', [
++                                                	'src/api-impl-jni/widgets/android_webkit_WebView.c',
++                                                ],
++                                                install: true,
++                                                install_dir : get_option('libdir') / 'java/dex/android_translation_layer/natives',
++                                                install_rpath: '$ORIGIN/:' + get_option('prefix') / get_option('libdir') / 'art',
++                                                dependencies: [
++                                                	extra_deps, dependency('gtk4', version: '>=4.14'), dependency('jni'),
++                                                	dependency('webkitgtk-6.0'), dependency('libsoup-3.0'), dependency('gio-unix-2.0'), libart_dep,
++                                                ],
++                                                link_with: [ libtranslationlayer_so, libandroid_so ],
++                                                c_args: [ '-D_LARGEFILE64_SOURCE' ])
++
+ # atl.gresources.xml
+ resources = gnome.compile_resources('com.gitlab.android_translation_layer.android_translation_layer', files('src/main-executable/atl.gresource.xml'))
+ 
+diff --git a/src/api-impl-jni/generated_headers/android_webkit_WebView.h b/src/api-impl-jni/generated_headers/android_webkit_WebView.h
+index e2aa2048..c57897a7 100644
+--- a/src/api-impl-jni/generated_headers/android_webkit_WebView.h
++++ b/src/api-impl-jni/generated_headers/android_webkit_WebView.h
+@@ -246,7 +246,7 @@ extern "C" {
+  * Method:    native_constructor
+  * Signature: (Landroid/content/Context;Landroid/util/AttributeSet;)J
+  */
+-JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor
++JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructorReal
+   (JNIEnv *, jobject, jobject, jobject);
+ 
+ /*
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index afaafdd5..b673c61e 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -109,7 +109,7 @@ static void web_process_terminated(WebKitWebView *web_view, WebKitWebProcessTerm
+ 
+ static gboolean script_dialog(WebKitWebView *web_view, WebKitScriptDialog *dialog, WrapperWidget *wrapper);
+ 
+-JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
++JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructorReal(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+ 	/*
+ 	 * many apps use webview just for fingerprinting or displaying ads, which seems like
+diff --git a/src/api-impl/android/webkit/CookieManager.java b/src/api-impl/android/webkit/CookieManager.java
+index 5d4466f6..c3b7e07a 100644
+--- a/src/api-impl/android/webkit/CookieManager.java
++++ b/src/api-impl/android/webkit/CookieManager.java
+@@ -43,7 +43,7 @@ public class CookieManager {
+ 	public void flush() {}
+ 
+ 	public String getCookie(String url) {
+-		if (WebView.REAL && url != null) {
++		if (WebView.REAL && WebView.lib() && url != null) {
+ 			String c = native_getCookie(url.contains("://") ? url : "https://" + url);
+ 			return c == null || c.isEmpty() ? null : c;
+ 		}
+@@ -51,7 +51,7 @@ public class CookieManager {
+ 	}
+ 
+ 	public void setCookie(String url, String value) {
+-		if (WebView.REAL && url != null && value != null)
++		if (WebView.REAL && WebView.lib() && url != null && value != null)
+ 			native_setCookie(url.contains("://") ? url : "https://" + url, value);
+ 	}
+ 
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index e1e645d4..a53d0191 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -32,7 +32,23 @@ public class WebView extends ViewGroup {
+ 	// WebKitGTK widget behind this view (native code returns a plain View widget without ATL_UGLY_ENABLE_WEBVIEW)
+ 	/* not final and read again by every WebView: main.c may switch the real WebView on after this class
+ 	 * was initialised (WebView TV apps, 9205); a stale false skipped addJavascriptInterface for a real WebKit view */
+-	static boolean REAL = System.getenv("ATL_UGLY_ENABLE_WEBVIEW") != null;
++	static boolean REAL = System.getenv("ATL_UGLY_ENABLE_WEBVIEW") != null && lib();
++
++	/* the WebKit side is libtranslation_layer_webview.so (WebKitGTK, libsoup, JavaScriptCore), loaded on the
++	 * first real WebView only; without it the placeholder view needs none of them */
++	private static boolean libLoaded, libFailed;
++	static synchronized boolean lib() {
++		if (!libLoaded && !libFailed) {
++			try {
++				System.loadLibrary("translation_layer_webview");
++				libLoaded = true;
++			} catch (Throwable t) {
++				libFailed = true;
++				System.err.println("WebView: libtranslation_layer_webview.so not loaded (" + t + "), placeholder view");
++			}
++		}
++		return libLoaded;
++	}
+ 
+ 	/* local origin: apps that serve their UI from a virtual origin (Cordova/Capacitor/WebViewAssetLoader https://localhost/,
+ 	 * Tauri http://tauri.localhost/) answer it in WebViewClient.shouldInterceptRequest. WebKitGTK cannot intercept
+@@ -56,7 +72,7 @@ public class WebView extends ViewGroup {
+ 
+ 	public WebView(Context context, AttributeSet attrs, int defStyleAttr) {
+ 		super(context, attrs, defStyleAttr);
+-		REAL = System.getenv("ATL_UGLY_ENABLE_WEBVIEW") != null;
++		REAL = System.getenv("ATL_UGLY_ENABLE_WEBVIEW") != null && lib();
+ 		Looper l = Looper.myLooper();
+ 		looper = l != null ? l : Looper.getMainLooper();
+ 	}
+@@ -360,7 +376,8 @@ public class WebView extends ViewGroup {
+ 			if (!mapped.equals(url)) {
+ 				mainFrameUrl = url;
+ 				appLoadUrl = mapped;
+-				native_loadUrl(widget, mapped);
++				if (REAL)
++					native_loadUrl(widget, mapped);
+ 				return true;
+ 			}
+ 		}
+@@ -463,7 +480,8 @@ public class WebView extends ViewGroup {
+ 		js.append("].forEach(function(m){o[m]=function(){var r=prompt('" + JSI_MARKER + "',JSON.stringify({o:n,m:m,a:Array.prototype.slice.call(arguments)}));")
+ 		  .append("if(r==null)return undefined;r=JSON.parse(r);if(r.e!==undefined)throw new Error(r.e);return r.v;};});")
+ 		  .append("try{Object.defineProperty(window,n,{value:o,configurable:true,writable:true});}catch(e){window[n]=o;}})();");
+-		native_addUserScript(widget, js.toString());
++		if (REAL)
++			native_addUserScript(widget, js.toString());
+ 	}
+ 
+ 	public void removeJavascriptInterface(String name) {
+@@ -604,7 +622,8 @@ public class WebView extends ViewGroup {
+ 		}
+ 		// webkit doesn't allow overwriting the file:// uri scheme. So we replace it with the android-asset:// scheme
+ 		data = data.replace("file:///android_asset/", "android-asset:///assets/");
+-		native_loadDataWithBaseURL(widget, toEngineUrl(baseUrl), data, mimeType, encoding);
++		if (REAL)
++			native_loadDataWithBaseURL(widget, toEngineUrl(baseUrl), data, mimeType, encoding);
+ 	}
+ 
+ 	public void loadUrl(String url) {
+@@ -626,7 +645,8 @@ public class WebView extends ViewGroup {
+ 			native_allowAssetCors(widget);
+ 			assetCors = true;
+ 		}
+-		native_loadUrl(widget, appLoadUrl);
++		if (REAL)
++			native_loadUrl(widget, appLoadUrl);
+ 	}
+ 
+ 	public void loadUrl(String url, Map<String, String> additionalHttpHeaders) {
+@@ -709,7 +729,13 @@ public class WebView extends ViewGroup {
+ 	}
+ 
+ 	@Override
+-	protected native long native_constructor(Context context, AttributeSet attrs);
++	/* called from View's constructor, before ours: the real (WebKit) widget only with the WebView library */
++	protected long native_constructor(Context context, AttributeSet attrs) {
++		if (System.getenv("ATL_UGLY_ENABLE_WEBVIEW") != null && lib())
++			return native_constructorReal(context, attrs);
++		return super.native_constructor(context, attrs);
++	}
++	private native long native_constructorReal(Context context, AttributeSet attrs);
+ 	private native void native_loadDataWithBaseURL(long widget, String baseUrl, String data, String mimeType, String encoding);
+ 	private native void native_loadUrl(long widget, String url);
+ 	private static native String native_getTitle(long widget);
+-- 
+2.43.0
+

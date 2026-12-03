@@ -1,0 +1,189 @@
+From 37e37aad5610e87725ef2cfcf294268bb0342c07 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:57:49 +0000
+Subject: [PATCH 38/57] api-impl-jni: give Pango valid UTF-8 and JNI valid strings (NewStringUTF 0xf8 abort)
+
+Java text with an unpaired surrogate (for example an emoji cut in two) reaches
+pango_layout_set_text as invalid UTF-8 ('Invalid UTF-8 string passed to
+pango_layout_set_text'); Pango rewrites the bad bytes, and when that layout text
+or GTK text goes back through NewStringUTF, CheckJNI aborts with 'input is not
+valid Modified UTF-8: illegal start byte 0xf8' (rc -11). Text set on Pango
+layouts (Layout, Paint.getTextBounds, GskCanvas.drawText) is now validated and
+repaired with g_utf8_make_valid, and Layout lines drawn on a custom canvas,
+EditText text and Button labels are converted with the same check.
+625-run apps (signature jni-newstringutf-f8): 198 com.orbital.iptv,
+258 com.innologica.inoreader, 557 com.dkanada.gramophone and others.
+
+Files: src/api-impl-jni/util.{c,h}, text/android_text_Layout.c,
+graphics/android_graphics_Paint.c, graphics/android_atl_GskCanvas.c,
+widgets/android_widget_EditText.c, widgets/android_widget_Button.c.
+Untested (no local GTK headers; compile proven by the atl-build32 run).
+---
+ .../graphics/android_atl_GskCanvas.c          |  5 ++--
+ .../graphics/android_graphics_Paint.c         |  5 ++--
+ src/api-impl-jni/text/android_text_Layout.c   |  6 ++---
+ src/api-impl-jni/util.c                       | 23 +++++++++++++++++++
+ src/api-impl-jni/util.h                       |  6 +++++
+ .../widgets/android_widget_Button.c           |  2 +-
+ .../widgets/android_widget_EditText.c         |  4 ++--
+ 7 files changed, 38 insertions(+), 13 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index b2a2d46..a9a7231 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -4,6 +4,7 @@
+ #include <pango/pango.h>
+ 
+ #include "../defines.h"
++#include "../util.h"
+ #include "AndroidPaint.h"
+ 
+ #include "../generated_headers/android_atl_GskCanvas.h"
+@@ -130,9 +131,7 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawText(JNIEnv *env,
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+ 	PangoLayout *layout = pango_layout_new(gtk_widget_get_pango_context(window));
+ 	pango_layout_set_font_description(layout, paint->font);
+-	const char *str = (*env)->GetStringUTFChars(env, text, NULL);
+-	pango_layout_set_text(layout, str, -1);
+-	(*env)->ReleaseStringUTFChars(env, text, str);
++	atl_pango_layout_set_jstring(env, layout, text);
+ 	PangoRectangle rect;
+ 	pango_layout_get_pixel_extents(layout, NULL, &rect);
+ 	y -= (float)pango_layout_get_baseline(layout) / PANGO_SCALE;
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index b7a12a3..5c8c5e4 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -3,6 +3,7 @@
+ #include <gtk/gtk.h>
+ 
+ #include "../defines.h"
++#include "../util.h"
+ #include "AndroidPaint.h"
+ #include "pango/pango-font.h"
+ 
+@@ -160,9 +161,7 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1get_1text_1bounds(JNI
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+ 	PangoLayout *layout = pango_layout_new(gtk_widget_get_pango_context(window));
+ 	pango_layout_set_font_description(layout, paint->font);
+-	const char *str = (*env)->GetStringUTFChars(env, text_ptr, NULL);
+-	pango_layout_set_text(layout, str, -1);
+-	(*env)->ReleaseStringUTFChars(env, text_ptr, str);
++	atl_pango_layout_set_jstring(env, layout, text_ptr);
+ 	PangoRectangle rect;
+ 	pango_layout_get_pixel_extents(layout, NULL, &rect);
+ 	rect.y -= (float)pango_layout_get_baseline(layout) / PANGO_SCALE;
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index 4eb5b0e..9a60153 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -13,9 +13,7 @@ JNIEXPORT jlong JNICALL Java_android_text_Layout_native_1constructor(JNIEnv *env
+ 	struct AndroidPaint *android_paint = _PTR(paint);
+ 	PangoLayout *layout = pango_layout_new(gtk_widget_get_pango_context(window));
+ 	pango_layout_set_font_description(layout, android_paint->font);
+-	const char *str = (*env)->GetStringUTFChars(env, text, NULL);
+-	pango_layout_set_text(layout, str, -1);
+-	(*env)->ReleaseStringUTFChars(env, text, str);
++	atl_pango_layout_set_jstring(env, layout, text);
+ 	pango_layout_set_width(layout, width == -1 ? -1 : width * PANGO_SCALE);
+ 	return _INTPTR(layout);
+ }
+@@ -179,7 +177,7 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw_1custom_1canvas(JNI
+ 	do {
+ 		PangoLayoutLine *pango_line = pango_layout_iter_get_line_readonly(pango_iter);
+ 
+-		jstring text_jstr = (*env)->NewStringUTF(env, text + pango_line->start_index);
++		jstring text_jstr = atl_jstring_from_utf8(env, text + pango_line->start_index);
+ 		jint end = (*env)->GetStringLength(env, text_jstr);
+ 		if (pango_line->length < end)
+ 			end = pango_line->length;
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index 6433d65..8d24c99 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -206,6 +206,29 @@ void atl_ensure_widget_snapshotability(GtkWidget *widget)
+ 	}
+ }
+ 
++void atl_pango_layout_set_jstring(JNIEnv *env, PangoLayout *layout, jstring text)
++{
++	const char *str = (*env)->GetStringUTFChars(env, text, NULL);
++	if (g_utf8_validate(str, -1, NULL)) {
++		pango_layout_set_text(layout, str, -1);
++	} else {
++		char *valid = g_utf8_make_valid(str, -1);
++		pango_layout_set_text(layout, valid, -1);
++		g_free(valid);
++	}
++	(*env)->ReleaseStringUTFChars(env, text, str);
++}
++
++jstring atl_jstring_from_utf8(JNIEnv *env, const char *str)
++{
++	if (!str || g_utf8_validate(str, -1, NULL))
++		return (*env)->NewStringUTF(env, str);
++	char *valid = g_utf8_make_valid(str, -1);
++	jstring ret = (*env)->NewStringUTF(env, valid);
++	g_free(valid);
++	return ret;
++}
++
+ void atl_safe_gtk_label_set_text(GtkLabel *label, const char *str)
+ {
+ 	if (!snapshot_in_progress) {
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index 1ab84b8..7bf1741 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -60,6 +60,12 @@ void atl_safe_gtk_widget_set_visible(GtkWidget *widget, gboolean visible);
+ void atl_safe_gtk_widget_queue_allocate(GtkWidget *widget);
+ void atl_safe_gtk_widget_queue_resize(GtkWidget *widget);
+ 
++/* Pango/GTK need valid UTF-8 and JNI's NewStringUTF needs valid (modified) UTF-8; a Java string with an unpaired
++ * surrogate (e.g. text cut in the middle of an emoji) is neither, and Pango rewrites invalid bytes into sequences
++ * that make CheckJNI abort ("input is not valid Modified UTF-8: illegal start byte 0xf8"). */
++void atl_pango_layout_set_jstring(JNIEnv *env, PangoLayout *layout, jstring text);
++jstring atl_jstring_from_utf8(JNIEnv *env, const char *str);
++
+ #define INTENT_G_VARIANT_TYPE_STRING "(sssa{sv}s)" // (action, className, data, extras, sender_dbus_name)
+ GVariant *intent_serialize(JNIEnv *env, jobject intent);
+ jobject intent_deserialize(JNIEnv *env, GVariant *variant);
+diff --git a/src/api-impl-jni/widgets/android_widget_Button.c b/src/api-impl-jni/widgets/android_widget_Button.c
+index dd5eda5..4f005ac 100644
+--- a/src/api-impl-jni/widgets/android_widget_Button.c
++++ b/src/api-impl-jni/widgets/android_widget_Button.c
+@@ -63,7 +63,7 @@ JNIEXPORT void JNICALL Java_android_widget_Button_nativeSetOnClickListener(JNIEn
+ JNIEXPORT jobject JNICALL Java_android_widget_Button_getText(JNIEnv *env, jobject this)
+ {
+ 	GtkButton *button = GTK_BUTTON(_PTR(_GET_LONG_FIELD(this, "widget")));
+-	return (*env)->NewStringUTF(env, gtk_label_get_text(box_get_label(env, gtk_button_get_child(button))));
++	return atl_jstring_from_utf8(env, gtk_label_get_text(box_get_label(env, gtk_button_get_child(button))));
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_Button_native_1setCompoundDrawables(JNIEnv *env, jobject this, jlong widget_ptr, jlong paintable_ptr)
+diff --git a/src/api-impl-jni/widgets/android_widget_EditText.c b/src/api-impl-jni/widgets/android_widget_EditText.c
+index f023d7c..dd3c3c8 100644
+--- a/src/api-impl-jni/widgets/android_widget_EditText.c
++++ b/src/api-impl-jni/widgets/android_widget_EditText.c
+@@ -21,7 +21,7 @@ JNIEXPORT jstring JNICALL Java_android_widget_EditText_native_1getText(JNIEnv *e
+ {
+ 	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
+ 	const char *text = gtk_entry_buffer_get_text(gtk_text_get_buffer(gtk_text));
+-	return _JSTRING(text);
++	return atl_jstring_from_utf8(env, text);
+ }
+ 
+ struct changed_callback_data {
+@@ -38,7 +38,7 @@ static void changed_cb(GtkEditable *self, jobject listener)
+ 	const char *text = gtk_editable_get_text(self);
+ 	jclass spannable_string_builder = (*env)->FindClass(env, "android/text/SpannableStringBuilder");
+ 	jmethodID spannable_string_builder_constructor = _METHOD(spannable_string_builder, "<init>", "(Ljava/lang/CharSequence;)V");
+-	jobject text_obj = (*env)->NewObject(env, spannable_string_builder, spannable_string_builder_constructor, _JSTRING(text));
++	jobject text_obj = (*env)->NewObject(env, spannable_string_builder, spannable_string_builder_constructor, atl_jstring_from_utf8(env, text));
+ 	jmethodID onTextChanged = _METHOD(_CLASS(listener), "onTextChanged", "(Ljava/lang/CharSequence;III)V");
+ 	(*env)->CallVoidMethod(env, listener, onTextChanged, text_obj, 0, 0, strlen(text));
+ 	if ((*env)->ExceptionCheck(env))
+-- 
+2.50.1
+

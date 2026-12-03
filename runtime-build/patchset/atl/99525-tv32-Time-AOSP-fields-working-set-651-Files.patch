@@ -1,0 +1,198 @@
+From 393fb4b5861375e802a1b19ae8de19e1dc1d865a Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 18:42:02 +0530
+Subject: [PATCH 99815] android.text.format.Time full AOSP fields + working set (Files)
+
+651 Files (me.zhanghai.android.files) crashes on first input with
+NoSuchFieldError: no instance field year of type I in
+android.text.format.Time, then the runtime aborts in
+android_layout_allocate (exit -11). The ATL Time stub only declared
+gmtoff and a no-op set().
+
+Adds all AOSP public fields (year, month, monthDay, hour, minute,
+second, weekDay, yearDay, isDst, gmtoff) plus the time constants, and
+implements set()/setToNow()/toMillis()/normalize()/format() with pure
+arithmetic (civil-from-days). UTC only: ATL has no
+java.util.TimeZone/Calendar, so no local-time conversion is possible;
+dates render in UTC. No libcore dependencies.
+---
+ src/api-impl/android/text/format/Time.java | 163 ++++++++++++++++++++-
+ 1 file changed, 162 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/text/format/Time.java b/src/api-impl/android/text/format/Time.java
+index 5c280e2..cb3301f 100644
+--- a/src/api-impl/android/text/format/Time.java
++++ b/src/api-impl/android/text/format/Time.java
+@@ -2,7 +2,168 @@ package android.text.format;
+ 
+ public class Time {
+ 
++	public static final int SECOND_IN_MILLIS = 1000;
++	public static final int MINUTE_IN_MILLIS = 60000;
++	public static final int HOUR_IN_MILLIS = 3600000;
++	public static final int DAY_IN_MILLIS = 86400000;
++	public static final int WEEK_IN_MILLIS = 604800000;
++	public static final String TIMEZONE_UTC = "UTC";
++	public static final int EPOCH_JULIAN_DAY = 2440588;
++	public static final int MONDAY_BEFORE_JULIAN_EPOCH = 2440585;
++
++	/* AOSP public fields: Files (651) dies with
++	 * NoSuchFieldError for "year"; the ATL stub only had gmtoff. All
++	 * fields are real ints, populated by set() below. */
++	public int year;
++	public int month;
++	public int monthDay;
++	public int hour;
++	public int minute;
++	public int second;
++	public int weekDay;
++	public int yearDay;
++	public int isDst;
+ 	public long gmtoff = 0;
+ 
+-	public void set(long millis) {}
++	private String timezone;
++
++	public Time() {
++		this(TIMEZONE_UTC);
++	}
++
++	public Time(String timezone) {
++		this.timezone = timezone;
++		clear(timezone);
++	}
++
++	public void clear(String timezone) {
++		this.timezone = timezone;
++		year = 1970;
++		month = 0;
++		monthDay = 1;
++		hour = 0;
++		minute = 0;
++		second = 0;
++		weekDay = 4;
++		yearDay = 0;
++		isDst = 0;
++		gmtoff = 0;
++	}
++
++	public void setToNow() {
++		set(System.currentTimeMillis());
++	}
++
++	/* Populate all fields from epoch millis. UTC only: ATL has no
++	 * java.util.TimeZone/Calendar, so no local-time conversion is
++	 * possible; dates render in UTC (gmtoff 0, isDst 0). Pure
++	 * arithmetic (Howard Hinnant civil-from-days), no libcore deps. */
++	public void set(long millis) {
++		long days = Math.floorDiv(millis, 86400000L);
++		long secs = Math.floorMod(millis, 86400000L);
++		long z = days + 719468;
++		long era = (z >= 0 ? z : z - 146096) / 146097;
++		long doe = z - era * 146097;
++		long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
++		long y = yoe + era * 400;
++		long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++		long mp = (5 * doy + 2) / 153;
++		long d = doy - (153 * mp + 2) / 5 + 1;
++		long m = mp < 10 ? mp + 3 : mp - 9;
++		y += (m <= 2) ? 1 : 0;
++		year = (int) y;
++		month = (int) m - 1;
++		monthDay = (int) d;
++		hour = (int) (secs / 3600);
++		minute = (int) ((secs % 3600) / 60);
++		second = (int) (secs % 60);
++		weekDay = (int) Math.floorMod(days + 4, 7);
++		yearDay = dayOfYear(year, month, monthDay);
++		isDst = 0;
++		gmtoff = 0;
++	}
++
++	private static int dayOfYear(int y, int m0, int d) {
++		int[] cum = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
++		int doy = cum[m0] + d - 1;
++		if (m0 > 1 && isLeap(y)) doy += 1;
++		return doy;
++	}
++
++	private static boolean isLeap(int y) {
++		return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
++	}
++
++	public long toMillis(boolean ignoreDst) {
++		long days = daysFromCivil(year, month + 1, monthDay);
++		return days * 86400000L + hour * 3600000L + minute * 60000L + second * 1000L;
++	}
++
++	private static long daysFromCivil(int y, int m, int d) {
++		y -= (m <= 2) ? 1 : 0;
++		long era = (y >= 0 ? y : y - 399) / 400;
++		long yoe = y - era * 400;
++		long mp = (m > 2) ? m - 3 : m + 9;
++		long doy = (153 * mp + 2) / 5 + d - 1;
++		long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
++		return era * 146097 + doe - 719468;
++	}
++
++	public long normalize(boolean ignoreDst) {
++		long millis = toMillis(ignoreDst);
++		set(millis);
++		return millis;
++	}
++
++	/* Minimal strftime-style formatting (subset: %Y %y %m %d %e %H %M %S
++	 * %b %h %B %a %A %j %p %I %%). Enough for file-manager date display. */
++	public String format(String format) {
++		String[] monthsShort = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
++			"Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
++		String[] monthsLong = {"January", "February", "March", "April",
++			"May", "June", "July", "August", "September", "October",
++			"November", "December"};
++		String[] daysShort = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
++		String[] daysLong = {"Sunday", "Monday", "Tuesday", "Wednesday",
++			"Thursday", "Friday", "Saturday"};
++		StringBuilder sb = new StringBuilder();
++		for (int i = 0; i < format.length(); i++) {
++			char c = format.charAt(i);
++			if (c != 37 || i + 1 >= format.length()) { sb.append(c); continue; }
++			char s = format.charAt(++i);
++			switch (s) {
++				case 89: sb.append(year); break;
++				case 121: sb.append(pad2(year % 100)); break;
++				case 109: sb.append(pad2(month + 1)); break;
++				case 100: sb.append(pad2(monthDay)); break;
++				case 101: sb.append(monthDay); break;
++				case 72: sb.append(pad2(hour)); break;
++				case 77: sb.append(pad2(minute)); break;
++				case 83: sb.append(pad2(second)); break;
++				case 98: case 104: sb.append(monthsShort[month]); break;
++				case 66: sb.append(monthsLong[month]); break;
++				case 97: sb.append(daysShort[weekDay]); break;
++				case 65: sb.append(daysLong[weekDay]); break;
++				case 106: sb.append(pad3(yearDay + 1)); break;
++				case 112: sb.append(hour < 12 ? "AM" : "PM"); break;
++				case 73: { int h12 = hour % 12; if (h12 == 0) h12 = 12; sb.append(pad2(h12)); break; }
++				case 37: sb.append((char) 37); break;
++				default: sb.append((char) 37).append(s); break;
++			}
++		}
++		return sb.toString();
++	}
++
++	private static String pad2(int v) {
++		return v < 10 ? "0" + v : String.valueOf(v);
++	}
++
++	private static String pad3(int v) {
++		return v < 10 ? "00" + v : (v < 100 ? "0" + v : String.valueOf(v));
++	}
++
++	public void switchTimezone(String timezone) {
++		this.timezone = timezone;
++		set(toMillis(false));
++	}
+ }
+-- 
+2.43.0
+

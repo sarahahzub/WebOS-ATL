@@ -1,0 +1,92 @@
+From 6ed999ad531665a5db5015321eda5896500556ff Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 12:41:04 +0000
+Subject: [PATCH] android_dlopen_ext honours ANDROID_DLEXT_RESERVED_ADDRESS
+
+android_dlopen_ext ignored android_dlextinfo. Chromium's ModernLinker (libchromium_android_linker) reserves address space, asks for the library there with ANDROID_DLEXT_RESERVED_ADDRESS and then reads the ELF image and RELRO at the reserved address: SEGV_ACCERR on the PROT_NONE reservation (Brave). The requested library (matched by name, not its dependencies) is now mapped into the reserved region (MAP_FIXED, as bionic does); _HINT falls back to any address when the region is too small. Other dlext flags stay ignored.
+---
+ linker/dlfcn.c  | 27 +++++++++++++++++++++++++++
+ linker/linker.c | 20 ++++++++++++++++++++
+ 2 files changed, 47 insertions(+)
+
+diff --git a/linker/dlfcn.c b/linker/dlfcn.c
+index 590c358..1dd4d32 100644
+--- a/linker/dlfcn.c
++++ b/linker/dlfcn.c
+@@ -166,8 +166,35 @@ struct android_dlextinfo {
+ 	struct android_namespace_t* library_namespace;
+ };
+ 
++#define ATL_DLEXT_RESERVED_ADDRESS 0x1
++#define ATL_DLEXT_RESERVED_ADDRESS_HINT 0x2
++extern void *apkenv_dlext_reserved_addr;
++extern size_t apkenv_dlext_reserved_size;
++extern int apkenv_dlext_hint;
++extern char apkenv_dlext_name[128];
++
+ void *bionic_android_dlopen_ext(const char *filename, int flags, const struct android_dlextinfo *info)
+ {
++	/* ANDROID_DLEXT_RESERVED_ADDRESS(_HINT) loads the library into the caller's reserved region
++	 * (Chromium's ModernLinker); other dlext flags are still ignored */
++	if (info && filename && (info->flags & (ATL_DLEXT_RESERVED_ADDRESS | ATL_DLEXT_RESERVED_ADDRESS_HINT)) && info->reserved_addr) {
++		const char *bname = strrchr(filename, '/');
++		bname = bname ? bname + 1 : filename;
++		pthread_mutex_lock(&apkenv_dl_lock);
++		snprintf(apkenv_dlext_name, sizeof(apkenv_dlext_name), "%s", bname);
++		apkenv_dlext_reserved_size = info->reserved_size;
++		apkenv_dlext_hint = !(info->flags & ATL_DLEXT_RESERVED_ADDRESS);
++		apkenv_dlext_reserved_addr = info->reserved_addr;
++		pthread_mutex_unlock(&apkenv_dl_lock);
++		if (info->flags & ~(uint64_t)(ATL_DLEXT_RESERVED_ADDRESS | ATL_DLEXT_RESERVED_ADDRESS_HINT))
++			fprintf(stderr, "android_dlopen_ext(%s): flags 0x%llx beyond RESERVED_ADDRESS ignored\n", bname,
++			        (unsigned long long)info->flags);
++		void *ret = bionic_dlopen(filename, flags);
++		pthread_mutex_lock(&apkenv_dl_lock);
++		apkenv_dlext_reserved_addr = NULL;
++		pthread_mutex_unlock(&apkenv_dl_lock);
++		return ret;
++	}
+ 	if (info) {
+ 		fprintf(stderr, "ERROR: android_dlopen_ext with android_dlextinfo not implemented\n");
+ 	}
+diff --git a/linker/linker.c b/linker/linker.c
+index 5af41aa..c6422c7 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -1084,6 +1084,12 @@ apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t *total_sz)
+  *     the virtual address at which the library will be mapped.
+  */
+ 
++/* set by bionic_android_dlopen_ext for the library it opens (see the load code) */
++void *apkenv_dlext_reserved_addr;
++size_t apkenv_dlext_reserved_size;
++int apkenv_dlext_hint;
++char apkenv_dlext_name[128];
++
+ static int apkenv_reserve_mem_region(soinfo *si)
+ {
+ 	void *base = mmap((void *)si->base, si->size, PROT_NONE,
+@@ -1461,6 +1467,20 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+ 	/* Carve out a chunk of memory where we will map in the individual
+ 	 * segments */
+ 	si->base = req_base;
++	/* android_dlopen_ext(ANDROID_DLEXT_RESERVED_ADDRESS[_HINT]): load the requested library into the
++	 * region the caller reserved (Chromium's own linker reserves it and then reads the library's ELF image and RELRO
++	 * there: SEGV_ACCERR in libchromium_android_linker, 625 app 666 Brave) */
++	if (!req_base && apkenv_dlext_reserved_addr && !strcmp(si->name, apkenv_dlext_name)) {
++		if (ext_sz <= apkenv_dlext_reserved_size) {
++			si->base = (intptr_t)apkenv_dlext_reserved_addr;
++		} else if (!apkenv_dlext_hint) {
++			DL_ERR("%5d reserved address space too small for '%s': 0x%zx < 0x%zx", apkenv_pid, name,
++			       apkenv_dlext_reserved_size, (size_t)ext_sz);
++			apkenv_dlext_reserved_addr = NULL;
++			goto fail;
++		}
++		apkenv_dlext_reserved_addr = NULL;
++	}
+ 	si->size = ext_sz;
+ 	si->flags = 0;
+ 	si->entry = 0;
+-- 
+2.50.1
+

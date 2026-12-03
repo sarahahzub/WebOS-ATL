@@ -1,0 +1,147 @@
+From 5f9dadd533d8a913f2c6f7cdbad5386795682e80 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 09:10:08 +0530
+Subject: [PATCH] add liblog.so stub (log_bio) so NDK libs needing __android_log_* load
+
+ATL ships no liblog.so, so any NDK library that links it fails to load
+(UnsatisfiedLinkError: could not find liblog.so); e.g. Sentry NDK in
+101 Planet Marathi (libsentry.so needs only __android_log_vprint).
+New log_bio shared library implements the small log API surface and
+forwards it to stderr (lands in the app log); cfg maps liblog.so to
+liblog_bio.so.0. Fixes 101 Planet Marathi no-window.
+---
+ cfg.d/bionic_translation.cfg |  1 +
+ libc/liblog.c                | 87 ++++++++++++++++++++++++++++++++++++
+ meson.build                  | 11 +++++
+ 3 files changed, 99 insertions(+)
+ create mode 100644 libc/liblog.c
+
+diff --git a/cfg.d/bionic_translation.cfg b/cfg.d/bionic_translation.cfg
+index 3108cbf..13c89b4 100644
+--- a/cfg.d/bionic_translation.cfg
++++ b/cfg.d/bionic_translation.cfg
+@@ -1,5 +1,6 @@
+ # libc_bio.so pulls in libptread_bio.so (pthreads are in libc.so on android)
+ libc.so             libc_bio.so.0
++liblog.so           liblog_bio.so.0
+ libstdc++.so        libstdc++_bio.so.0
+ # TODO: put in separate cfg file, installed by atl
+ libandroid.so       libandroid.so.0
+diff --git a/libc/liblog.c b/libc/liblog.c
+new file mode 100644
+index 0000000..a8b16b3
+--- /dev/null
++++ b/libc/liblog.c
+@@ -0,0 +1,87 @@
++/* minimal liblog.so stub.
++ *
++ * ATL ships no liblog.so, so any NDK library that links it fails to load
++ * (UnsatisfiedLinkError: could not find liblog.so), e.g. Sentry NDK in
++ * 101 Planet Marathi (libsentry.so needs only __android_log_vprint).
++ * Implement the small set of logging entry points apps actually use and
++ * forward them to stderr, where they land in the app log. Return values
++ * follow AOSP (bytes written, or 0/negative on error); __android_log_assert
++ * prints and aborts, as on Android.
++ */
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static const char *log_prio_name(int prio)
++{
++	switch (prio) {
++	case 2: return "V";
++	case 3: return "D";
++	case 4: return "I";
++	case 5: return "W";
++	case 6: return "E";
++	case 7: return "F";
++	default: return "?";
++	}
++}
++
++int __android_log_write(int prio, const char *tag, const char *text)
++{
++	fprintf(stderr, "[%s/%s] %s\n", log_prio_name(prio), tag ? tag : "", text ? text : "");
++	return text ? (int)strlen(text) : 0;
++}
++
++int __android_log_vprint(int prio, const char *tag, const char *fmt, va_list ap)
++{
++	int n;
++	fprintf(stderr, "[%s/%s] ", log_prio_name(prio), tag ? tag : "");
++	n = vfprintf(stderr, fmt ? fmt : "", ap);
++	fputc(10, stderr);
++	return n;
++}
++
++int __android_log_print(int prio, const char *tag, const char *fmt, ...)
++{
++	va_list ap;
++	int n;
++	va_start(ap, fmt);
++	n = __android_log_vprint(prio, tag, fmt, ap);
++	va_end(ap);
++	return n;
++}
++
++void __android_log_assert(const char *cond, const char *tag, const char *fmt, ...)
++{
++	va_list ap;
++	fprintf(stderr, "[ASSERT/%s] %s: ", tag ? tag : "", cond ? cond : "");
++	va_start(ap, fmt);
++	vfprintf(stderr, fmt ? fmt : "", ap);
++	va_end(ap);
++	fputc(10, stderr);
++	fflush(stderr);
++	abort();
++}
++
++int __android_log_buf_write(int bufID, int prio, const char *tag, const char *text)
++{
++	(void)bufID;
++	return __android_log_write(prio, tag, text);
++}
++
++int __android_log_buf_vprint(int bufID, int prio, const char *tag, const char *fmt, va_list ap)
++{
++	(void)bufID;
++	return __android_log_vprint(prio, tag, fmt, ap);
++}
++
++int __android_log_buf_print(int bufID, int prio, const char *tag, const char *fmt, ...)
++{
++	va_list ap;
++	int n;
++	(void)bufID;
++	va_start(ap, fmt);
++	n = __android_log_vprint(prio, tag, fmt, ap);
++	va_end(ap);
++	return n;
++}
+diff --git a/meson.build b/meson.build
+index 7c03944..c247736 100644
+--- a/meson.build
++++ b/meson.build
+@@ -166,6 +166,17 @@ stdcpp_bio = shared_library('stdc++_bio',
+ 	]
+ )
+ 
++log_bio = shared_library('log_bio',
++	sources: [
++		'libc/liblog.c',
++	],
++	soversion: 0, # stable ABI; this should never need to change
++	install: true,
++	c_args: [
++		c_args_common,
++	]
++)
++
+ install_data(
+ 	sources: [
+ 		'cfg.d/bionic_translation.cfg'
+-- 
+2.43.0
+

@@ -1,0 +1,116 @@
+From 3ff6eba29a33fa1b05c15100292d574b7dd1284a Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 13:40:16 +0530
+Subject: [PATCH] call Application.onCreate() after ContentProviders install (corrected 99933)
+
+---
+ src/api-impl/android/atl/ATLLoadedApp.java    | 40 +++++++++++++++++++
+ .../android/content/ContentProvider.java      |  9 +++++
+ src/main-executable/main.c                    | 13 +++---
+ 3 files changed, 56 insertions(+), 6 deletions(-)
+
+diff --git a/src/api-impl/android/atl/ATLLoadedApp.java b/src/api-impl/android/atl/ATLLoadedApp.java
+index 815dd53..bfb7a86 100644
+--- a/src/api-impl/android/atl/ATLLoadedApp.java
++++ b/src/api-impl/android/atl/ATLLoadedApp.java
+@@ -35,6 +35,13 @@ public final class ATLLoadedApp {
+ 	    "com.android.vending", "com.google.android.gms", "com.google.android.gsf"));
+ 	private static ATLLoadedApp system_application;
+ 	private static ATLLoadedApp primary_application;
++
++	/* Application classes whose onCreate()
++	 * already ran in this process. ATL can load the same APK into several
++	 * ATLLoadedApp instances; onCreate must still run exactly once (cf.
++	 * fixer19 99934). The flag is set before the call, so a throwing or
++	 * re-entrant onCreate is never retried. */
++	private static final java.util.Set<String> onCreateCalledClasses = new java.util.HashSet<String>();
+ 	public final Resources default_resources;
+ 	public final ClassLoader class_loader;
+ 	public final PackageParser.Package pkg;
+@@ -199,6 +206,39 @@ public final class ATLLoadedApp {
+ 		return application;
+ 	}
+ 
++	/* call Application.onCreate() in AOSP
++	 * order -- AFTER the ContentProviders install, never before. The first
++	 * 99933 version called onCreate() in getApplicationUnsafe(), right
++	 * after attachBaseContext and before the providers (main.c calls
++	 * createContentProviders() only after createApplication()). Apps whose
++	 * onCreate reads provider-initialised state then die: ZDF reads
++	 * a provider-initialised lateinit environment, the early call throws
++	 * and poisons half-initialised state, and the second (native, in
++	 * main.c) call re-throws it as a pending JNI exception -> SIGSEGV.
++	 * This method is called from ContentProvider.createContentProviders()
++	 * once all providers are installed; the native call in main.c is
++	 * dropped by this same patch, so onCreate runs exactly once, after
++	 * the providers, before the first Activity. A throwing onCreate is
++	 * logged and swallowed (instead of killing the app), as 99933
++	 * originally intended. */
++	public void callApplicationOnCreateOnce() {
++		Application app = this.getApplication();
++		boolean callOnCreate;
++		synchronized (onCreateCalledClasses) {
++			callOnCreate = onCreateCalledClasses.add(app.getClass().getName());
++		}
++		if (!callOnCreate) {
++			System.err.println("ATLLoadedApp: skipping duplicate Application.onCreate() for " + app.getClass().getName());
++			return;
++		}
++		try {
++			app.onCreate();
++		} catch (Throwable t) {
++			System.err.println("ATLLoadedApp: Application.onCreate() threw, continuing: " + t);
++			t.printStackTrace();
++		}
++	}
++
+ 	public Class<?> loadClass(String name) throws ClassNotFoundException {
+ 		return Class.forName(name, false, class_loader);
+ 	}
+diff --git a/src/api-impl/android/content/ContentProvider.java b/src/api-impl/android/content/ContentProvider.java
+index e58ed79..2f2ef31 100644
+--- a/src/api-impl/android/content/ContentProvider.java
++++ b/src/api-impl/android/content/ContentProvider.java
+@@ -58,6 +58,15 @@ public abstract class ContentProvider {
+ 				return atlProvider.getContentProvider() == null;
+ 			}
+ 		});
++
++		/* AOSP order is attach -> providers
++		 * -> Application.onCreate, so onCreate runs here, once all providers
++		 * are installed -- never in getApplicationUnsafe() before them
++		 * (the first 99933 version did that and broke ZDF, whose
++		 * App.onCreate reads a provider-initialised lateinit). The native
++		 * onCreate call in main.c is dropped by this same patch, so
++		 * onCreate runs exactly once. */
++		primary.callApplicationOnCreateOnce();
+ 	}
+ 
+ 	static ContentProvider atl_get_content_provider(String authority) {
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 096ceaa..fdcdf56 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -663,12 +663,13 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	if ((*env)->ExceptionCheck(env))
+ 		atl_describe_exception(env, __func__);
+ 
+-	jmethodID on_create_method = _METHOD(handle_cache.application.class, "onCreate", "()V");
+-	if ((*env)->ExceptionCheck(env))
+-		atl_describe_exception(env, __func__);
+-	(*env)->CallVoidMethod(env, application_object, on_create_method);
+-	if ((*env)->ExceptionCheck(env))
+-		atl_describe_exception(env, __func__);
++	/* do NOT call Application.onCreate()
++	 * here. It already ran (once, guarded, exception-contained) in
++	 * ContentProvider.createContentProviders(), after the providers
++	 * installed, via ATLLoadedApp.callApplicationOnCreateOnce(). Calling
++	 * it again via JNI breaks apps that do once-only init there, and a
++	 * throw here leaves a pending JNI exception that aborts the runtime
++	 * (ZDF: SIGSEGV, rc -11). */
+ 
+ 	if (d->apk_instrumentation_class) {
+ 		if (d->apk_main_activity_class) {
+-- 
+2.43.0
+

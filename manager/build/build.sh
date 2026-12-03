@@ -1,0 +1,204 @@
+#!/bin/bash
+# build.sh RUNTIME32_SQFS VERSION OUT: the no-root ATL WebOS manager (io.github.sarahahzub.webosatl) from source.
+#   RUNTIME32_SQFS  a runtime32 CI image (runtime-build/, e.g. atl32-compat22-<run>.sqfs)
+#   OUT             output folder: io.github.sarahahzub.webosatl_<VERSION>_arm.ipk
+# Sources: this folder (manager/, run, bootimage.sh, dex2oat-nr, patchapprun.py, mkipk.py, tools/), ../xdgshim
+# (XDGSHIM=<dir> picks another xdgshim source) and ../../native (TV helpers). Needs an aarch64 host with docker, squashfs-tools and the
+# Debian trixie armel build container (ATL32_CONTAINER, default atl32-build; image: runtime-build/build/32/Dockerfile).
+# One build: the runtime without WebKitGTK, Mesa and GStreamer. Android WebViews run on the TV's own web engine
+# (LG's libcbe.so through native/atlcbe, ATL's CbeEngine), so the WebKit stack is not shipped.
+set -euo pipefail
+IMG=$(readlink -f "$1"); VER=$2; OUT=$(mkdir -p "$3" && readlink -f "$3")
+Z=$(cd "$(dirname "$0")" && pwd)
+TOP=$(cd "$Z/../.." && pwd)   # the repository: native/, LICENSE, runtime-build/
+NAT=$TOP/native
+XS=${XDGSHIM:-$Z/../xdgshim}
+C=${ATL32_CONTAINER:-atl32-build}
+W=$(mktemp -d /tmp/nrbuild.XXXX)
+# NR_KEEP_WORK=1 keeps the work dir (staged tree) and prints its path at exit.
+if [ -n "${NR_KEEP_WORK:-}" ]; then trap 'rm -f /tmp/atlnr/atl; echo "NR_KEEP_WORK: kept work dir $W"' EXIT; else trap 'sudo rm -rf "$W"; rm -f /tmp/atlnr/atl' EXIT; fi
+RT=$W/rt; S=$W/stage/io.github.sarahahzub.webosatl; B=$W/bin-native
+echo "== relocatable runtime from $(basename "$IMG")"
+sudo unsquashfs -q -d "$RT" "$IMG" >/dev/null; sudo chown -R "$(id -u):$(id -g)" "$RT"
+( cd "$RT/atl/sys/lib"
+  rm -f libLLVM.so* libgallium-*.so libz3.so* libwebkitgtk-6.0.so* libjavascriptcoregtk-6.0.so* libEGL_mesa.so* libGLX_mesa.so*
+  rm -rf dri gbm webkitgtk-6.0
+  rm -f ../share/glvnd/egl_vendor.d/50_mesa.json )
+rm -f "$RT/atl/lib/java/dex/android_translation_layer/natives/libtranslation_layer_webview.so" "$RT/atl/lib/java/core-all_classes.jar"
+# GStreamer's only user outside itself is libwebkitgtk, removed above.
+rm -f "$RT/atl/sys/lib"/libgst*.so*
+rm -rf "$RT/atl/sys/lib/gstreamer-1.0" "$RT/atl/sys/lib/gstreamer1.0"
+# gconv modules are never loaded: libc looks in /usr/lib/arm-linux-gnueabi/gconv, which webOS
+# doesn't have, and GCONV_PATH is not set. mime/packages/*.xml are only inputs for
+# update-mime-database.
+rm -rf "$RT/atl/sys/lib/gconv"
+rm -f "$RT/atl/sys/share/mime/packages/"*.xml
+# Libraries nothing links to (checked over all DT_NEEDED edges and against
+# /proc/*/maps of running apps). Some unlinked ones are kept on purpose because they
+# are loaded by name at runtime: librt, libwayland-server, libnss_*, libGLES*.
+( cd "$RT/atl/sys/lib"
+  rm -f libavfilter.so.10 libplacebo.so.349 liblapack.so.3 libflite_cmu_us_kal16.so.1 libflite_cmu_time_awb.so.1 libflite_cmu_us_rms.so.1
+  rm -f libavformat.so.61 libflite_cmu_us_slt.so.1 libflite_cmu_us_awb.so.1 libopenmpt.so.0 libfftw3.so.3 libflite_cmu_us_kal.so.1
+  rm -f libgfortran.so.5 libgav1.so.1 libflite_cmu_grapheme_lex.so.1 libsrt-gnutls.so.1.5 liborc-0.4.so.0 libblas.so.3
+  rm -f libzmq.so.5 libflite_cmulex.so.1 libmbedcrypto.so.16 libssh.so.4 libnorm.so.1 librubberband.so.2
+  rm -f libsodium.so.23 libyuv.so.0 libpgm-5.3.so.0 libbluray.so.2 libavif.so.16 libpocketsphinx.so.3
+  rm -f libass.so.9 libsphinxbase.so.3 libgme.so.0 libzimg.so.2 libflite.so.1 librist.so.4
+  rm -f libchromaprint.so.1 libabsl_time.so.20240722 libabsl_synchronization.so.20240722 libabsl_time_zone.so.20240722 libabsl_strings.so.20240722 librabbitmq.so.4
+  rm -f libserd-0.so.0 liblilv-0.so.0 libdvdread.so.8 libflite_usenglish.so.1 libflite_cmu_indic_lang.so.1 libdvdnav.so.4
+  rm -f libvidstab.so.1.1 libzix-0.so.0 libabsl_base.so.20240722 libabsl_strings_internal.so.20240722 libabsl_malloc_internal.so.20240722 libabsl_demangle_internal.so.20240722
+  rm -f libabsl_raw_logging_internal.so.20240722 libabsl_debugging_internal.so.20240722 libabsl_throw_delegate.so.20240722 libabsl_symbolize.so.20240722 libabsl_string_view.so.20240722 libabsl_int128.so.20240722
+  rm -f libabsl_graphcycles_internal.so.20240722 libabsl_stacktrace.so.20240722 libabsl_spinlock_wait.so.20240722 libabsl_kernel_timeout_internal.so.20240722 libabsl_demangle_rust.so.20240722 libabsl_decode_rust_punycode.so.20240722
+  rm -f libpostproc.so.58 libabsl_utf8_for_code_point.so.20240722 libcjson.so.1 libsratom-0.so.0 libsord-0.so.0 libmysofa.so.1
+  rm -f libflite_cmu_indic_lex.so.1 libudfread.so.0 libflite_cmu_grapheme_lang.so.1 libbs2b.so.0
+)
+# drop symlinks whose target was removed
+find "$RT/atl/sys/lib" -xtype l -delete
+# Decoder-only FFmpeg 7.1.5 (tools/ffbuild.sh; same sonames as Debian's, LGPL 2.1+). Debian's build
+# pulls in about 50 encoder and filter libraries; ours links only libc, libm, zlib, lzma and dav1d.
+# It exports everything ATL and the ALSA plugins import (only the unused av_vdpau_* calls are gone).
+mkdir -p "$W/ffdec" && tar xzf "$Z/ffmpeg-dec-7.1.5-armel.tgz" -C "$W/ffdec"
+cp "$W/ffdec/libavcodec.so.61.19.101" "$RT/atl/sys/lib/libavcodec.so.61"
+cp "$W/ffdec/libavutil.so.59.39.100" "$RT/atl/sys/lib/libavutil.so.59"
+cp "$W/ffdec/libswscale.so.8.3.100" "$RT/atl/sys/lib/libswscale.so.8"
+cp "$W/ffdec/libswresample.so.5.3.100" "$RT/atl/sys/lib/libswresample.so.5"
+chmod 644 "$RT/atl/sys/lib/libavcodec.so.61" "$RT/atl/sys/lib/libavutil.so.59" "$RT/atl/sys/lib/libswscale.so.8" "$RT/atl/sys/lib/libswresample.so.5"
+for l in libavcodec.so.61 libavutil.so.59 libswscale.so.8 libswresample.so.5; do
+  arm-linux-gnueabi-readelf -d "$RT/atl/sys/lib/$l" | grep -q "(SONAME).*\\[$l\\]" || { echo "ffmpeg $l SONAME mismatch" >&2; exit 1; }
+done
+( cd "$RT/atl/sys/lib"
+  # libraries only Debian's FFmpeg used
+  for l in libOpenCL.so.1 libSvtAv1Enc.so.2 libaom.so.3 libbrotlienc.so.1 libcodec2.so.1.2 libgomp.so.1 libgsm.so.1 libjxl.so.0.11 libjxl_cms.so.0.11 libjxl_threads.so.0.11 liblcms2.so.2 libopenjp2.so.7 librav1e.so.0.7 libshine.so.3 libsnappy.so.1 libsoxr.so.0 libspeex.so.1 libtheoradec.so.1 libtheoraenc.so.1 libtwolame.so.0 libva-drm.so.2 libva-x11.so.2 libva.so.2 libvdpau.so.1 libvpx.so.9 libwebpmux.so.3 libx264.so.164 libx265.so.215 libxvidcore.so.4 libzvbi.so.0; do rm -f "$l" "$l".*; done
+  # the GIO libproxy module and the libraries only it needs (GIO falls back to the
+  # direct resolver). libresolv.so.2 stays: it is part of glibc.
+  rm -f gio/modules/libgiolibproxy.so
+  grep -v libgiolibproxy gio/modules/giomodule.cache > "$W/giomodule.cache" && mv "$W/giomodule.cache" gio/modules/giomodule.cache
+  for l in libcom_err.so.2 libcurl-gnutls.so.4 libduktape.so.207 libgssapi_krb5.so.2 libk5crypto.so.3 libkeyutils.so.1 libkrb5.so.3 libkrb5support.so.0 liblber.so.2 libldap.so.2 libnghttp2.so.14 libnghttp3.so.9 libngtcp2.so.16 libngtcp2_crypto_gnutls.so.8 libproxy.so.1 libpsl.so.5 libpxbackend-1.0.so librtmp.so.1 libsasl2.so.2 libssh2.so.1; do rm -f "$l" "$l".*; done
+  # libsoup was only used by libwebkitgtk, and it links libraries removed above.
+  # The a52 ALSA plugin is an AC3 encoder, useless without FFmpeg's encoders.
+  rm -f libsoup-3.0.so.0 alsa-lib/libasound_module_pcm_a52.so
+)
+# The per-type MIME XML files only hold descriptions; lookups use mime.cache and the files
+# at the top of share/mime/.
+rm -f "$RT/atl/sys/share/mime/"*/*.xml
+# X11 compose tables. Keep xkb: GTK crashes at startup without it.
+rm -rf "$RT/atl/sys/share/X11/locale"
+# needed.py treats a dangling symlink as present, which would hide a missing library
+find "$RT/atl/sys/lib" -xtype l -delete
+M=$(python3 "$Z/needed.py" "$RT/atl" | grep -v -e "^libjavascriptcore" -e "^libwebkitgtk" || true)
+[ -z "$M" ] || { echo "missing NEEDED libraries:"; echo "$M"; exit 1; }
+python3 - "$RT" <<'EOF'
+import os, sys
+for d, _, fs in os.walk(sys.argv[1]):
+    for f in fs:
+        p = os.path.join(d, f)
+        if os.path.islink(p) or p.endswith("boot.oat"):
+            continue
+        b = open(p, "rb").read()
+        if b"/tmp/atl32" in b:
+            open(p, "wb").write(b.replace(b"/tmp/atl32", b"/tmp/atlnr"))
+EOF
+mkdir -p /tmp/atlnr; ln -sfn "$RT/atl" /tmp/atlnr/atl
+NR_RT=$RT NR_BI=$W/bi sh "$Z/bootimage.sh"
+cp "$W"/bi/boot*.art "$W"/bi/boot*.oat "$W"/bi/boot*.vdex "$RT/atl/lib/java/dex/art/oat/arm/"
+cp "$Z/dex2oat-nr" "$RT/atl/bin/dex2oat-nr"; chmod 755 "$RT/atl/bin/dex2oat-nr"
+NR_APPRUN=$RT/AppRun python3 "$Z/patchapprun.py"
+sh -n "$RT/AppRun"
+cp "$Z/manager/app-env.conf" "$RT/app-env.conf"; chmod 644 "$RT/app-env.conf"   # per-app switches AppRun applies
+echo "== native helpers"
+mkdir -p "$B"
+sh "$NAT/build.sh" "$B" > "$W/native.log" 2>&1       # atlvdec, atlfix32.so
+# the web engine helper atlvdec loads for --atlcbe (WebViews on the TV's own engine, native/atlcbe)
+sh "$NAT/atlcbe/build.sh" "$B" > "$W/atlcbe.log" 2>&1 || { tail -20 "$W/atlcbe.log"; exit 1; }
+docker exec "$C" rm -rf /tmp/nrb-src /tmp/nrb-out
+docker cp "$NAT" "$C":/tmp/nrb-src
+docker exec -e SRC=/tmp/nrb-src "$C" sh /tmp/nrb-src/build32.sh /tmp/nrb-out >/dev/null   # atlimg, atlglprobe
+docker cp "$C":/tmp/nrb-out/atlimg "$B/atlimg"
+# the GL driver check AppRun runs before each app (patchapprun.py): in the runtime, next to the programs it checks for
+docker cp "$C":/tmp/nrb-out/atlglprobe "$RT/atl/bin/atlglprobe"; chmod 755 "$RT/atl/bin/atlglprobe"
+# The runtime ships libc.so.6 but not libpthread, librt or libdl, so on webOS 4 (glibc 2.24) the TV's
+# copies got loaded and failed against our newer libc (__libc_vfork and other GLIBC_PRIVATE symbols).
+# Ship the copies from the build container's glibc, which matches the bundled libc.
+for l in libpthread.so.0 librt.so.1 libdl.so.2; do
+  docker exec "$C" cat /usr/lib/arm-linux-gnueabi/$l > "$RT/atl/sys/lib/$l"
+  chmod 644 "$RT/atl/sys/lib/$l"
+done
+# Check: no __libc_vfork, and every GLIBC_PRIVATE symbol librt needs exists in our libc.
+# objdump writes to files first: with pipefail, grep -q closing the pipe early would fail the step.
+for l in libpthread.so.0 librt.so.1 libdl.so.2; do
+  arm-linux-gnueabi-objdump -T "$RT/atl/sys/lib/$l" > "$W/syms-$l.txt"
+  if grep -q __libc_vfork "$W/syms-$l.txt"; then echo "bundled $l references __libc_vfork" >&2; exit 1; fi
+done
+arm-linux-gnueabi-objdump -T "$RT/atl/sys/lib/librt.so.1" > "$W/syms-librt.txt"
+arm-linux-gnueabi-objdump -T "$RT/atl/sys/lib/libc.so.6" > "$W/syms-libc.txt"
+for s in $(grep GLIBC_PRIVATE "$W/syms-librt.txt" | awk '{print $NF}'); do
+  grep -q " $s$" "$W/syms-libc.txt" || { echo "bundled libc lacks $s needed by librt" >&2; exit 1; }
+done
+docker exec "$C" sh -c 'rm -rf /tmp/nrb-x; mkdir /tmp/nrb-x'
+docker cp "$XS/." "$C":/tmp/nrb-x/
+docker exec "$C" sh -c 'cd /tmp/nrb-x && mkdir -p /tmp/nrb-out && arm-linux-gnueabi-gcc -static -O2 -Wall -Wextra -o /tmp/nrb-out/xdgshim.unstripped *.c -lm && arm-linux-gnueabi-strip -o /tmp/nrb-out/xdgshim /tmp/nrb-out/xdgshim.unstripped'   # xdgshim (strip as a separate step; -s gives different bytes)
+docker cp "$C":/tmp/nrb-out/xdgshim "$B/xdgshim"
+# Fail if xdgshim doesn't match the tested binary: a source or toolchain change must not ship unnoticed.
+XSHA=$(sha256sum "$B/xdgshim" | cut -d' ' -f1)
+[ "$XSHA" = "f3537d9b211de8575ae4b5bba8dc6a0a259082e73cf2ce0525596c05c63d4e66" ] || { echo "xdgshim sha mismatch: $XSHA (expected f3537d9b…: BACK in the key mask)"; exit 1; }
+docker cp "$Z/manager/nrui.c" "$C":/tmp/nrb-out/nrui.c
+docker exec "$C" sh -c 'cd /tmp/nrb-out && gcc -O2 -Wall -o nrui nrui.c $(pkg-config --cflags --libs gtk4)'   # manager window
+docker cp "$C":/tmp/nrb-out/nrui "$B/nrui"
+# The app's main must be an ELF: the webOS apps repo checker rejects a shell script, and webOS 1 gives
+# the luna role only to main. bin/run is a small static ELF that runs sh bin/run.sh (manager/runelf.c).
+docker cp "$Z/manager/runelf.c" "$C":/tmp/nrb-out/runelf.c
+docker exec "$C" sh -c 'cd /tmp/nrb-out && arm-linux-gnueabi-gcc -static -O2 -Wall -o runelf runelf.c && arm-linux-gnueabi-strip runelf'
+docker cp "$C":/tmp/nrb-out/runelf "$B/runelf"
+# bundled python3: the TV's may be missing or too old on webOS 4-6
+docker cp "$Z/tools/mkpy3.sh" "$C":/tmp/mkpy3.sh
+docker exec "$C" sh /tmp/mkpy3.sh >/dev/null
+# Pack the stdlib into a .pyc zip (pyz.py). It has to run with the same python3.13 that mkpy3.sh
+# packages, so the bytecode magic matches.
+docker cp "$Z/pyz.py" "$C":/tmp/pyz.py
+docker exec "$C" /usr/bin/python3.13 /tmp/pyz.py
+docker exec "$C" rm -f /tmp/pyz.py
+docker exec "$C" rm -rf /tmp/py3.tgz; docker exec "$C" tar czf /tmp/py3.tgz -C /tmp py3
+docker cp "$C":/tmp/py3.tgz "$W/py3.tgz"; mkdir -p "$W/py3x"; tar xzf "$W/py3.tgz" -C "$W/py3x"
+docker exec "$C" rm -rf /tmp/mkpy3.sh /tmp/py3.tgz
+docker exec "$C" rm -rf /tmp/nrb-src /tmp/nrb-out /tmp/nrb-x
+echo "== stage"
+mkdir -p "$S/bin" "$S/run"; chmod 777 "$S/run"
+cp "$Z/manager/nrmgr.py" "$Z/manager/bundleapk.py" "$B/nrui" "$B/xdgshim" "$B/atlfix32.so" "$B/atlimg" "$B/atlvdec" "$B/libatlcbe.so" "$S/bin/"
+cp "$Z/manager/run" "$S/bin/run.sh"   # the manager script; bin/run (the ELF above) execs it
+# USB storage: LG's signed jail config (jail_app.conf + .sig) is not shipped. The manager downloads it from
+# developer.lge.com for the TV's own webOS release and checks it (nrmgr.py jail_files()), as Kodi's jailer-fix add-on does.
+cp "$B/runelf" "$S/bin/run"
+cp -a "$W/py3x/py3" "$S/bin/py3"   # bin/py3/bin/python3 with its own loader and libs
+cp "$Z/manager/apkinfo.py" "$Z/manager/atlicon.py" "$Z/manager/atlfont.dat" "$Z/manager/report.py" "$Z/manager/qrcodegen.py" "$S/bin/"   # atlfont.dat: splash text (tools/mkfont.py)
+cp "$Z/manager/default-icon.png" "$S/bin/default-icon.png"
+cp "$Z/manager/art/icon512.png" "$S/bin/logo.png"; cp "$Z/manager/art/icon.png" "$S/icon.png"; cp "$Z/manager/art/splash.png" "$S/splash.png"
+chmod 755 "$S"/bin/run "$S"/bin/run.sh "$S"/bin/xdgshim "$S"/bin/nrui "$S"/bin/atlimg "$S"/bin/nrmgr.py "$S"/bin/atlvdec
+basename "$IMG" > "$RT/IMAGE"   # the runtime build, named in problem reports
+mv "$RT" "$S/rt"; ln -sfn "$S/rt/atl" /tmp/atlnr/atl
+# The manager runs jailed as another uid, so every file must be world-readable (a 0660
+# bundleapk.py once made nrmgr fail at import). Files 0644 or 0755, dirs 0755, run/ 0777 for logs
+# and the PIN. mkipk.py normalizes modes again when packing.
+find "$S" -type d -exec chmod 755 {} +
+chmod 777 "$S/run"
+find "$S" -type f -perm /111 -exec chmod 755 {} +
+find "$S" -type f ! -perm /111 -exec chmod 644 {} +
+# Libraries in bin/py3 that are identical to the runtime's become symlinks into rt/.
+# ld-linux is not one of them (same size, different bytes). _test*.so are CPython test modules.
+for l in libatomic.so.1 libbz2.so.1.0 libc.so.6 libcrypto.so.3 libexpat.so.1 libgcc_s.so.1 liblzma.so.5 libm.so.6 libssl.so.3 libz.so.1 libzstd.so.1; do
+  if cmp -s "$S/bin/py3/lib/$l" "$S/rt/atl/sys/lib/$l"; then
+    rm "$S/bin/py3/lib/$l"; ln -s "../../../rt/atl/sys/lib/$l" "$S/bin/py3/lib/$l"
+  else
+    echo "py3 lib $l differs from the runtime copy (kept, not deduped)" >&2
+  fi
+done
+rm -f "$S/bin/py3/lib/python3.13/lib-dynload/_test"*.so "$S/bin/py3/lib/python3.13/lib-dynload/_ctypes_test"*.so
+# licence notices, generated from the runtime build's pins, packages.lock and Debian copyright files
+python3 "$Z/mklicenses.py" --root "$TOP" --stage "$S/licenses" --variant nonroot --py3 "$S/bin/py3" --runtime-sqfs "$IMG" --container "$C"
+# uninstall cleanup (nrmgr.py): the manager's marker service in this package, the helper as bin/clean.ipk
+SV=$W/services/io.github.sarahahzub.webosatl.service; mkdir -p "$SV"
+cp "$Z/manager/service/service.js" "$SV/service.js"
+printf '{"name": "io.github.sarahahzub.webosatl.service", "main": "service.js"}\n' > "$SV/package.json"
+printf '{"id": "io.github.sarahahzub.webosatl.service", "description": "ATL WebOS uninstall marker", "services": [{"name": "io.github.sarahahzub.webosatl.service", "description": "ATL WebOS uninstall marker"}]}\n' > "$SV/services.json"
+python3 "$Z/mkhelper.py" "$S/bin"
+chmod 644 "$S/bin/clean.ipk" "$S/bin/clean.version"
+NR_SERVICES=$W/services NR_STAGE=$S NR_OUT=$OUT python3 "$Z/mkipk.py" "$VER"
+sha256sum "$B"/* | sed "s#$B/##"

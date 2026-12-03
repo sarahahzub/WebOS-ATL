@@ -1,0 +1,179 @@
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index ca2bca30..b61fb181 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -142,6 +142,22 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setCompoundDrawables
+ 	}
+ }
+ 
++/* compound drawables are drawn at their bounds (0 = the paintable's own size), drawablePadding
++ * is the gap to the text (GtkBox spacing) */
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setCompoundDrawableLayout(JNIEnv *env, jobject this, jlong widget_ptr, jint padding, jint w1, jint h1, jint w2, jint h2)
++{
++	GtkWidget *box = GTK_WIDGET(_PTR(widget_ptr));
++	if (!GTK_IS_BOX(box))
++		return;
++	gtk_box_set_spacing(GTK_BOX(box), padding > 0 ? padding : 0);
++	GtkWidget *first = gtk_widget_get_first_child(box);
++	GtkWidget *last = gtk_widget_get_last_child(box);
++	if (GTK_IS_PICTURE(first))
++		gtk_widget_set_size_request(first, w1 > 0 ? w1 : -1, h1 > 0 ? h1 : -1);
++	if (last != first && GTK_IS_PICTURE(last))
++		gtk_widget_set_size_request(last, w2 > 0 ? w2 : -1, h2 > 0 ? h2 : -1);
++}
++
+ /* TextView gravity -> label alignment (xalign < 0: leave the horizontal alignment alone) */
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setGravityAlign(JNIEnv *env, jobject this, jfloat xalign, jfloat yalign, jint justify)
+ {
+diff --git a/src/api-impl/android/widget/Button.java b/src/api-impl/android/widget/Button.java
+index 4dbcc77c..f7c93ae4 100644
+--- a/src/api-impl/android/widget/Button.java
++++ b/src/api-impl/android/widget/Button.java
+@@ -78,6 +78,7 @@ public class Button extends TextView {
+ 	@Override
+ 	public void setCompoundDrawables(Drawable left, Drawable top, Drawable right, Drawable bottom) {
+ 		compoundDrawableLeft = left;
++		atlStoreCompoundDrawables(left, top, right, bottom); /* getCompoundDrawables() */
+ 		native_setCompoundDrawables(widget, left != null ? left.paintable : 0);
+ 		/* as on Android, the compound drawable is drawn at its bounds (MaterialButton/
+ 		 * ExtendedFloatingActionButton set them to iconSize before setCompoundDrawablesRelative); the GtkPicture
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 59ebaea1..a0d4a350 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -111,6 +111,27 @@ public class TextView extends View {
+ 				atlMinHeight = a.getDimensionPixelSize(com.android.internal.R.styleable.TextView_minHeight, 0);
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_maxHeight))
+ 				atlMaxHeight = a.getDimensionPixelSize(com.android.internal.R.styleable.TextView_maxHeight, Integer.MAX_VALUE);
++			/* android:drawableLeft/Top/Right/Bottom/Start/End + drawablePadding were ignored
++			 * (icons next to labels in lists, menus and cards were missing). AOSP sets them at their intrinsic
++			 * size, start/end win over left/right (LTR). Only for the plain TextView box: Button, EditText and
++			 * CompoundButton have their own widgets. */
++			if (!(this instanceof Button || this instanceof EditText || this instanceof CompoundButton)) try {
++				atlCompoundPadding = a.getDimensionPixelSize(com.android.internal.R.styleable.TextView_drawablePadding, 0);
++				Drawable dl = a.getDrawable(com.android.internal.R.styleable.TextView_drawableLeft);
++				Drawable dt = a.getDrawable(com.android.internal.R.styleable.TextView_drawableTop);
++				Drawable dr = a.getDrawable(com.android.internal.R.styleable.TextView_drawableRight);
++				Drawable db = a.getDrawable(com.android.internal.R.styleable.TextView_drawableBottom);
++				Drawable ds = a.getDrawable(com.android.internal.R.styleable.TextView_drawableStart);
++				Drawable de = a.getDrawable(com.android.internal.R.styleable.TextView_drawableEnd);
++				if (ds != null) dl = ds;
++				if (de != null) dr = de;
++				if (dl != null || dt != null || dr != null || db != null) {
++					atlIntrinsicBounds(dl); atlIntrinsicBounds(dt); atlIntrinsicBounds(dr); atlIntrinsicBounds(db);
++					atlSetCompoundDrawables(dl, dt, dr, db);
++				}
++			} catch (java.lang.Exception e) {
++				System.out.println("TextView compound drawables: " + e);
++			}
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_textAllCaps)) {
+ 				boolean allCaps = a.getBoolean(com.android.internal.R.styleable.TextView_textAllCaps, false);
+ 				setAllCaps(allCaps);
+@@ -435,7 +456,32 @@ public class TextView extends View {
+ 		return text;
+ 	};
+ 
+-	public void setCompoundDrawablePadding(int pad) {}
++	/* drawablePadding is the gap between the compound drawables and the text */
++	private int atlCompoundPadding;
++	public void setCompoundDrawablePadding(int pad) {
++		atlCompoundPadding = pad;
++		if (!(this instanceof Button || this instanceof EditText || this instanceof CompoundButton))
++			atlApplyCompoundLayout();
++	}
++	protected native void native_setCompoundDrawableLayout(long widget, int padding, int w1, int h1, int w2, int h2);
++	private void atlApplyCompoundLayout() {
++		Drawable first = drawableLeft != null ? drawableLeft : drawableTop;
++		Drawable last = drawableRight != null ? drawableRight : drawableBottom;
++		android.graphics.Rect r1 = first != null ? first.getBounds() : new android.graphics.Rect();
++		android.graphics.Rect r2 = last != null ? last.getBounds() : new android.graphics.Rect();
++		native_setCompoundDrawableLayout(widget, atlCompoundPadding, r1.width(), r1.height(), r2.width(), r2.height());
++	}
++	private static void atlIntrinsicBounds(Drawable d) {
++		if (d != null)
++			d.setBounds(0, 0, d.getIntrinsicWidth(), d.getIntrinsicHeight());
++	}
++	/* Button keeps its own single-picture code but records its drawables so getCompoundDrawables() sees them */
++	void atlStoreCompoundDrawables(Drawable left, Drawable top, Drawable right, Drawable bottom) {
++		drawableLeft = left;
++		drawableTop = top;
++		drawableRight = right;
++		drawableBottom = bottom;
++	}
+ 
+ 	protected native void native_setCompoundDrawables(long widget, long left, long top, long right, long bottom);
+ 
+@@ -446,6 +492,9 @@ public class TextView extends View {
+ 	private Drawable drawableBottom = null;
+ 
+ 	public void setCompoundDrawables(Drawable left, Drawable top, Drawable right, Drawable bottom) {
++		atlSetCompoundDrawables(left, top, right, bottom);
++	}
++	private void atlSetCompoundDrawables(Drawable left, Drawable top, Drawable right, Drawable bottom) {
+ 		native_setCompoundDrawables(widget,
+ 		                            left != null ? left.paintable : 0,
+ 		                            top != null ? top.paintable : 0,
+@@ -455,6 +504,8 @@ public class TextView extends View {
+ 		drawableTop = top;
+ 		drawableRight = right;
+ 		drawableBottom = bottom;
++		/* the picture is drawn at the drawable's bounds (as on Android), with drawablePadding */
++		atlApplyCompoundLayout();
+ 	}
+ 
+ 	public void setAllCaps(boolean allCaps) {
+@@ -553,23 +604,39 @@ public class TextView extends View {
+ 
+ 	public float getLetterSpacing() { return 0.f; }
+ 
+-	public void setCompoundDrawablesRelativeWithIntrinsicBounds(int start, int top, int end, int bottom) {}
++	/* the *WithIntrinsicBounds setters were no-ops and getCompoundDrawables*() returned four
++	 * nulls, so icons set from code (and AppCompat's drawableStartCompat, which goes through these) never showed */
++	private Drawable atlDrawable(int id) {
++		return id != 0 ? getContext().getDrawable(id) : null;
++	}
+ 
+-	public void setCompoundDrawablesRelativeWithIntrinsicBounds(Drawable start, Drawable top, Drawable end, Drawable bottom) {}
++	public void setCompoundDrawablesRelativeWithIntrinsicBounds(int start, int top, int end, int bottom) {
++		setCompoundDrawablesRelativeWithIntrinsicBounds(atlDrawable(start), atlDrawable(top), atlDrawable(end), atlDrawable(bottom));
++	}
++
++	public void setCompoundDrawablesRelativeWithIntrinsicBounds(Drawable start, Drawable top, Drawable end, Drawable bottom) {
++		atlIntrinsicBounds(start); atlIntrinsicBounds(top); atlIntrinsicBounds(end); atlIntrinsicBounds(bottom);
++		setCompoundDrawablesRelative(start, top, end, bottom);
++	}
+ 
+ 	public boolean getLinksClickable() { return true; }
+ 
+ 	public boolean isTextSelectable() { return true; }
+ 
+-	public void setCompoundDrawablesWithIntrinsicBounds(int left, int top, int right, int bottom) {}
++	public void setCompoundDrawablesWithIntrinsicBounds(int left, int top, int right, int bottom) {
++		setCompoundDrawablesWithIntrinsicBounds(atlDrawable(left), atlDrawable(top), atlDrawable(right), atlDrawable(bottom));
++	}
+ 
+-	public void setCompoundDrawablesWithIntrinsicBounds(Drawable left, Drawable top, Drawable right, Drawable bottom) {}
++	public void setCompoundDrawablesWithIntrinsicBounds(Drawable left, Drawable top, Drawable right, Drawable bottom) {
++		atlIntrinsicBounds(left); atlIntrinsicBounds(top); atlIntrinsicBounds(right); atlIntrinsicBounds(bottom);
++		setCompoundDrawables(left, top, right, bottom);
++	}
+ 
+ 	public void setHint(CharSequence s) {}
+ 
+-	public Drawable[] getCompoundDrawablesRelative() { return new Drawable[4]; }
++	public Drawable[] getCompoundDrawablesRelative() { return new Drawable[] {drawableLeft, drawableTop, drawableRight, drawableBottom}; }
+ 
+-	public Drawable[] getCompoundDrawables() { return new Drawable[4]; }
++	public Drawable[] getCompoundDrawables() { return new Drawable[] {drawableLeft, drawableTop, drawableRight, drawableBottom}; }
+ 
+ 	public void setTextAppearance(int dummy) {}
+ 
+@@ -618,7 +685,7 @@ public class TextView extends View {
+ 
+ 	public void setSelectAllOnFocus(boolean selectAllOnFocus) {}
+ 
+-	public int getCompoundDrawablePadding() { return 0; }
++	public int getCompoundDrawablePadding() { return atlCompoundPadding; }
+ 
+ 	public int getPaintFlags() { return 0; }
+ 

@@ -1,0 +1,65 @@
+From fixer308 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 17:45:00 +0000
+Subject: [PATCH] DpadFocus scope Activity/Window keys to the current decor view — stale focus after an Activity change
+
+557 Gramophone: after LoginActivity starts SelectActivity, OK on the Add
+button re-opens SelectActivity instead of returning to LoginActivity, and
+every further OK stacks another identical SelectActivity (BACK only peels
+them off one by one). The Add button listener is fine — a pointer click on
+it starts LoginActivity, and a DOWN then OK also starts LoginActivity.
+
+Root cause: DpadFocus.current is a process-wide static that is never reset
+on an Activity change, and Activity.dispatchKeyEvent / Window.superDispatchKeyEvent
+call the no-root dispatchToFocused(event), which checks only valid(v)
+(attached + visible + sized — still true for a stopped Activity whose
+views stay attached in ATL) and never checks that the focused view belongs
+to the current window. So the stopped LoginActivity Select button keeps
+eating every confirm key, its onClick runs (view == binding.select) and
+starts SelectActivity again, and unhandled0 — which does the within(root)
+reset — never runs because dispatchToFocused already returned true. The
+frozen focus outline at the old button rect (y 888-998) in the twin
+screenshots is the same stale view.
+
+Fix: route Activity and Window keys through the existing root-checked
+dispatchToFocused(event, root) overload — the same scoping Dialog (2903)
+and PopupWindow already use — with the Activity window decor view (null
+window falls back to the old call). Behaviour is unchanged whenever the
+focused view is inside the current window; a stale focus now falls through
+to unhandled0, which resets it and focuses the first view of the new
+window, so the first OK after a transition presses the view it focuses
+(8641 firstPress). General fix, no package/app-specific checks.
+
+---
+ src/api-impl/android/app/Activity.java | 4 +++-
+ src/api-impl/android/view/Window.java  | 2 +-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index ecafa78c..038e38d9 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -985,7 +985,9 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	 * through GTK (WrapperWidget controllers), so this only sees keys no view consumed. */
+ 	public boolean dispatchKeyEvent(KeyEvent event) {
+ 		onUserInteraction();
+-		if (android.atl.DpadFocus.dispatchToFocused(event)) /* the D-pad focused view first, as Window.superDispatchKeyEvent */
++		if (getWindow() != null && android.atl.DpadFocus.dispatchToFocused(event, getWindow().getDecorView())) /* the D-pad focused view first, as Window.superDispatchKeyEvent — scoped to this window, so a focus left over from a previous Activity cannot eat the key (Gramophone: OK on Add re-opened Select) */
++			return true;
++		if (getWindow() == null && android.atl.DpadFocus.dispatchToFocused(event))
+ 			return true;
+ 		return event.dispatch(this, null, this);
+ 	}
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 8d4c1fa7..a2b6e9b6 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -173,7 +173,7 @@ public class Window {
+ 
+ 	/* androidx KeyEventDispatcher (SDK_INT < 28): the view hierarchy already had the key through GTK */
+ 	public boolean superDispatchKeyEvent(KeyEvent event) {
+-		return android.atl.DpadFocus.dispatchToFocused(event); /* the D-pad focused view */
++		return android.atl.DpadFocus.dispatchToFocused(event, getDecorView()); /* the D-pad focused view in this window */
+ 	}
+ 
+ 	public boolean hasFeature(int featureId) {

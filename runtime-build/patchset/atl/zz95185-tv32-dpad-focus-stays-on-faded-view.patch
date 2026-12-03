@@ -1,0 +1,141 @@
+From 1f06877742bfc0b861c0e537dbe10c50ecbafcbf Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 17:20:45 +0530
+Subject: [PATCH] D-pad focus can stay on or land on a view faded to alpha 0 (AOSP)
+
+Alpha does not take the focus away on Android. Leanback playback fades its controls row to alpha 0 and keeps the focus there; its grid key intercept shows the controls again. ATL dropped such a focus (valid() checks alpha) and, with no visible target, put it on the full-window video surface, so the player controls never came back (SmartTube). The focused view now keeps getting keys while only its alpha is 0, and a faded control under a view with its own key handling is tried before the surface fallback.
+---
+ src/api-impl/android/atl/DpadFocus.java | 63 ++++++++++++++++++++++---
+ 1 file changed, 56 insertions(+), 7 deletions(-)
+
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index a5c21258..0adf02bb 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -145,7 +145,7 @@ public final class DpadFocus {
+ 		if (DEBUG && e.getAction() == KeyEvent.ACTION_DOWN)
+ 			Log.i(TAG, "activity key " + e.getKeyCode() + " current " + current);
+ 		View v = current;
+-		if (v == null || !valid(v) || v.atlGtkFocused())
++		if (v == null || !keyable(v) || v.atlGtkFocused())
+ 			return false; /* a GTK-focused view had the key already through its own controller */
+ 		try {
+ 			boolean h = v.dispatchKeyEvent(e); /* OnKeyListener, onKeyDown/onKeyUp (OK clicks) */
+@@ -242,7 +242,7 @@ public final class DpadFocus {
+ 		View root = root(target);
+ 		if (root == null)
+ 			return false;
+-		if (current != null && (!valid(current) || !within(current, root)))
++		if (current != null && (!keyable(current) || !within(current, root)))
+ 			set(null, 0);
+ 		if (isConfirm(code)) {
+ 			if (current == null) {
+@@ -442,6 +442,8 @@ public final class DpadFocus {
+ 			if (!all.isEmpty())
+ 				v = firstOf(all);
+ 		}
++		if (v == null)
++			v = fadedTarget(root);
+ 		if (v == null) {
+ 			/* a full-window GLSurfaceView is the app's whole UI (libGDX doodle game)
+ 			 * but candidate() excludes every SurfaceView/TextureView (Vimeo hero surface), so
+@@ -707,12 +709,59 @@ public final class DpadFocus {
+ 			set(null, 0);
+ 	}
+ 
++	/* whether the focused view still gets keys. As on Android, alpha does not take the focus away: leanback
++	 * playback fades its controls row to alpha 0 and keeps the focus in it, and its grid's key intercept is what
++	 * shows the controls again. valid() dropped such a focus, the next key moved it to the video surface, and the
++	 * controls never came back (SmartTube). New focus still needs valid() (visible). */
++	private static boolean keyable(View v) {
++		if (!v.isAttachedToWindow())
++			return false;
++		for (View c = v; c != null; c = (c.getParent() instanceof View) ? (View)c.getParent() : null)
++			if (c.getVisibility() != View.VISIBLE)
++				return false;
++		return v.getWidth() > 0 && v.getHeight() > 0;
++	}
++
++	/* while fadedPass is set, alpha 0 does not hide a view from the candidate search (see fadedTarget) */
++	private static boolean fadedPass;
++	private static boolean faded(View v) {
++		return !fadedPass && v.getAlpha() < 0.01f;
++	}
++
++	/* no visible target, but a control faded to alpha 0 inside a view with its own key handling: as on Android
++	 * it can hold the focus, and keys reach that ancestor (leanback playback: the controls row faded out, the grid's
++	 * key intercept shows it again). Without this the focus went to the full-window video surface and the player
++	 * controls never came back (SmartTube). Only views that are hidden by alpha alone, only under such an ancestor. */
++	private static View fadedTarget(View root) {
++		ArrayList<View> all = new ArrayList<>();
++		fadedPass = true;
++		try {
++			collect(root, all);
++		} finally {
++			fadedPass = false;
++		}
++		ArrayList<View> out = new ArrayList<>();
++		for (View c : all) {
++			if (valid(c) || !keyable(c))
++				continue; /* visible ones were already tried */
++			for (ViewParent p = c.getParent(); p instanceof View && p != root.getParent(); p = p.getParent())
++				if (((View)p).atlCustomKeys()) {
++					out.add(c);
++					break;
++				}
++		}
++		View v = out.isEmpty() ? null : firstOf(out);
++		if (v != null && DEBUG)
++			Log.i(TAG, "faded target " + v);
++		return v;
++	}
++
+ 	/* ---- candidates ---- */
+ 	private static boolean valid(View v) {
+ 		if (!v.isAttachedToWindow())
+ 			return false;
+ 		for (View c = v; c != null; c = (c.getParent() instanceof View) ? (View)c.getParent() : null)
+-			if (c.getVisibility() != View.VISIBLE || c.getAlpha() < 0.01f)
++			if (c.getVisibility() != View.VISIBLE || faded(c))
+ 				return false;
+ 		return v.getWidth() > 0 && v.getHeight() > 0;
+ 	}
+@@ -1084,7 +1133,7 @@ public final class DpadFocus {
+ 	}
+ 
+ 	private static void collect(View v, ArrayList<View> out) {
+-		if (v.getVisibility() != View.VISIBLE || v.getAlpha() < 0.01f || !v.isAttachedToWindow())
++		if (v.getVisibility() != View.VISIBLE || faded(v) || !v.isAttachedToWindow())
+ 			return;
+ 		if (VIA_ADD_FOCUSABLES) {
+ 			ArrayList<View> all = new ArrayList<>();
+@@ -1127,7 +1176,7 @@ public final class DpadFocus {
+ 	}
+ 
+ 	private static void collectTree(View v, ArrayList<View> out) {
+-		if (v.getVisibility() != View.VISIBLE || v.getAlpha() < 0.01f || !v.isAttachedToWindow())
++		if (v.getVisibility() != View.VISIBLE || faded(v) || !v.isAttachedToWindow())
+ 			return;
+ 		if (candidate(v) && v.getWidth() > 0 && v.getHeight() > 0 && onScreen(v))
+ 			out.add(v);
+@@ -1145,7 +1194,7 @@ public final class DpadFocus {
+ 	 * (see focusFirst above). Same visibility/valid/on-screen filters as
+ 	 * collectTree, minus the SurfaceView exclusion in candidate(). */
+ 	private static void collectSurfaces(View v, ArrayList<View> out) {
+-		if (v.getVisibility() != View.VISIBLE || v.getAlpha() < 0.01f || !v.isAttachedToWindow())
++		if (v.getVisibility() != View.VISIBLE || faded(v) || !v.isAttachedToWindow())
+ 			return;
+ 		if ((v instanceof android.view.SurfaceView || v instanceof android.view.TextureView)
+ 				&& v.isEnabled() && v.isFocusable() && valid(v) && onScreen(v))
+@@ -1308,7 +1357,7 @@ public final class DpadFocus {
+ 	}
+ 
+ 	private static void findScrollable(View v, int d, View[] best) {
+-		if (v.getVisibility() != View.VISIBLE || v.getAlpha() < 0.01f || !v.isAttachedToWindow())
++		if (v.getVisibility() != View.VISIBLE || faded(v) || !v.isAttachedToWindow())
+ 			return;
+ 		boolean vert = d == View.FOCUS_UP || d == View.FOCUS_DOWN;
+ 		int sign = (d == View.FOCUS_DOWN || d == View.FOCUS_RIGHT) ? 1 : -1;
+-- 
+2.43.0
+

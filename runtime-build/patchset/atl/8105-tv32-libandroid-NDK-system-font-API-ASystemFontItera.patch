@@ -1,0 +1,328 @@
+From 139389db00a0d3ede0f988f82998ca2014b0b10a Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 05:46:03 +0000
+Subject: [PATCH 8105/8105] libandroid NDK system font API (ASystemFontIterator, AFont, AFontMatcher) on fontconfig
+
+---
+ meson.build                   |   3 +-
+ src/libandroid/system_fonts.c | 288 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 290 insertions(+), 1 deletion(-)
+ create mode 100644 src/libandroid/system_fonts.c
+
+diff --git a/meson.build b/meson.build
+index 2875b78..c94f925 100644
+--- a/meson.build
++++ b/meson.build
+@@ -66,13 +66,14 @@ libandroid_so = shared_library('android', [
+                                           	'src/libandroid/media.c',
+                                           	'src/libandroid/native_window.c',
+                                           	'src/libandroid/sensor.c',
++                                          	'src/libandroid/system_fonts.c',
+                                           	'src/libandroid/trace.c',
+                                           ],
+                                           install: true,
+                                           soversion: 0,
+                                           dependencies: [
+                                           	dependency('gtk4'), dependency('jni'), dependency('vulkan'), dependency('openxr').partial_dependency(includes: true),
+-                                          	art_incdir_dep
++                                          	dependency('fontconfig'), art_incdir_dep
+                                           ],
+                                           c_args: [
+                                           	'-D_LARGEFILE64_SOURCE',
+diff --git a/src/libandroid/system_fonts.c b/src/libandroid/system_fonts.c
+new file mode 100644
+index 0000000..183fcf5
+--- /dev/null
++++ b/src/libandroid/system_fonts.c
+@@ -0,0 +1,288 @@
++/* NDK system font API (android/system_fonts.h, android/font.h,
++ * android/font_matcher.h, API 29) on top of fontconfig. Chromium's libchrome.so (Cromite, Vivaldi)
++ * links ASystemFontIterator_open and fails to load without it. */
++
++#include <fontconfig/fontconfig.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++typedef struct AFont {
++	char *path;
++	char *locale;
++	uint16_t weight;
++	bool italic;
++	size_t index;
++} AFont;
++
++typedef struct ASystemFontIterator {
++	FcFontSet *set;
++	int pos;
++} ASystemFontIterator;
++
++typedef struct AFontMatcher {
++	uint16_t weight;
++	bool italic;
++	char *locales;
++	uint32_t family_variant;
++} AFontMatcher;
++
++static uint16_t fc_weight_to_ot(int fc_weight)
++{
++	int w = FcWeightToOpenType(fc_weight);
++	if (w <= 0)
++		w = 400;
++	if (w > 1000)
++		w = 1000;
++	return (uint16_t)w;
++}
++
++static AFont *afont_from_pattern(FcPattern *pat)
++{
++	FcChar8 *file = NULL;
++	if (FcPatternGetString(pat, FC_FILE, 0, &file) != FcResultMatch || !file)
++		return NULL;
++	AFont *font = calloc(1, sizeof(AFont));
++	if (!font)
++		return NULL;
++	font->path = strdup((const char *)file);
++	int weight = FC_WEIGHT_REGULAR;
++	FcPatternGetInteger(pat, FC_WEIGHT, 0, &weight);
++	font->weight = fc_weight_to_ot(weight);
++	int slant = FC_SLANT_ROMAN;
++	FcPatternGetInteger(pat, FC_SLANT, 0, &slant);
++	font->italic = slant != FC_SLANT_ROMAN;
++	int index = 0;
++	FcPatternGetInteger(pat, FC_INDEX, 0, &index);
++	font->index = index > 0 ? (size_t)index : 0;
++	FcLangSet *langs = NULL;
++	if (FcPatternGetLangSet(pat, FC_LANG, 0, &langs) == FcResultMatch && langs) {
++		FcStrSet *set = FcLangSetGetLangs(langs);
++		if (set) {
++			FcStrList *list = FcStrListCreate(set);
++			FcChar8 *lang = list ? FcStrListNext(list) : NULL;
++			if (lang)
++				font->locale = strdup((const char *)lang);
++			if (list)
++				FcStrListDone(list);
++			FcStrSetDestroy(set);
++		}
++	}
++	return font;
++}
++
++ASystemFontIterator *ASystemFontIterator_open(void)
++{
++	if (!FcInit())
++		return NULL;
++	FcPattern *pat = FcPatternCreate();
++	FcObjectSet *os = FcObjectSetBuild(FC_FILE, FC_WEIGHT, FC_SLANT, FC_INDEX, FC_LANG, (char *)NULL);
++	FcFontSet *set = FcFontList(NULL, pat, os);
++	FcObjectSetDestroy(os);
++	FcPatternDestroy(pat);
++	if (!set)
++		return NULL;
++	ASystemFontIterator *it = calloc(1, sizeof(ASystemFontIterator));
++	if (!it) {
++		FcFontSetDestroy(set);
++		return NULL;
++	}
++	it->set = set;
++	return it;
++}
++
++void ASystemFontIterator_close(ASystemFontIterator *it)
++{
++	if (!it)
++		return;
++	FcFontSetDestroy(it->set);
++	free(it);
++}
++
++AFont *ASystemFontIterator_next(ASystemFontIterator *it)
++{
++	if (!it)
++		return NULL;
++	while (it->pos < it->set->nfont) {
++		AFont *font = afont_from_pattern(it->set->fonts[it->pos++]);
++		if (font)
++			return font;
++	}
++	return NULL;
++}
++
++void AFont_close(AFont *font)
++{
++	if (!font)
++		return;
++	free(font->path);
++	free(font->locale);
++	free(font);
++}
++
++const char *AFont_getFontFilePath(const AFont *font)
++{
++	return font->path;
++}
++
++uint16_t AFont_getWeight(const AFont *font)
++{
++	return font->weight;
++}
++
++bool AFont_isItalic(const AFont *font)
++{
++	return font->italic;
++}
++
++const char *AFont_getLocale(const AFont *font)
++{
++	return font->locale;
++}
++
++size_t AFont_getCollectionIndex(const AFont *font)
++{
++	return font->index;
++}
++
++/* variation axes are not reported */
++size_t AFont_getAxisCount(const AFont *font)
++{
++	return 0;
++}
++
++uint32_t AFont_getAxisTag(const AFont *font, uint32_t axisIndex)
++{
++	return 0;
++}
++
++float AFont_getAxisValue(const AFont *font, uint32_t axisIndex)
++{
++	return 0.0f;
++}
++
++AFontMatcher *AFontMatcher_create(void)
++{
++	AFontMatcher *matcher = calloc(1, sizeof(AFontMatcher));
++	if (matcher)
++		matcher->weight = 400;
++	return matcher;
++}
++
++void AFontMatcher_destroy(AFontMatcher *matcher)
++{
++	if (!matcher)
++		return;
++	free(matcher->locales);
++	free(matcher);
++}
++
++void AFontMatcher_setStyle(AFontMatcher *matcher, uint16_t weight, bool italic)
++{
++	matcher->weight = weight;
++	matcher->italic = italic;
++}
++
++void AFontMatcher_setLocales(AFontMatcher *matcher, const char *languageTags)
++{
++	free(matcher->locales);
++	matcher->locales = languageTags ? strdup(languageTags) : NULL;
++}
++
++void AFontMatcher_setFamilyVariant(AFontMatcher *matcher, uint32_t familyVariant)
++{
++	matcher->family_variant = familyVariant;
++}
++
++static uint32_t utf16_char_at(const uint16_t *text, uint32_t len, uint32_t i, uint32_t *units)
++{
++	uint32_t c = text[i];
++	*units = 1;
++	if (c >= 0xD800 && c < 0xDC00 && i + 1 < len && text[i + 1] >= 0xDC00 && text[i + 1] < 0xE000) {
++		c = 0x10000 + ((c - 0xD800) << 10) + (text[i + 1] - 0xDC00);
++		*units = 2;
++	}
++	return c;
++}
++
++/* The best font for the start of text; the run covers the following characters that font also has. */
++AFont *AFontMatcher_match(const AFontMatcher *matcher, const char *familyName, const uint16_t *text,
++                          const uint32_t textLength, uint32_t *runLengthOut)
++{
++	if (!FcInit())
++		return NULL;
++	FcPattern *pat = FcPatternCreate();
++	if (familyName && *familyName) {
++		/* familyName is a CSS-style comma separated list */
++		char *names = strdup(familyName);
++		for (char *save = NULL, *name = strtok_r(names, ",", &save); name; name = strtok_r(NULL, ",", &save)) {
++			while (*name == ' ' || *name == '"' || *name == '\'')
++				name++;
++			size_t n = strlen(name);
++			while (n && (name[n - 1] == ' ' || name[n - 1] == '"' || name[n - 1] == '\''))
++				name[--n] = '\0';
++			if (n)
++				FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)name);
++		}
++		free(names);
++	}
++	FcPatternAddInteger(pat, FC_WEIGHT, FcWeightFromOpenType(matcher->weight));
++	FcPatternAddInteger(pat, FC_SLANT, matcher->italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
++	if (matcher->locales && *matcher->locales) {
++		char *lang = strdup(matcher->locales);
++		char *comma = strchr(lang, ',');
++		if (comma)
++			*comma = '\0';
++		FcPatternAddString(pat, FC_LANG, (const FcChar8 *)lang);
++		free(lang);
++	}
++	uint32_t first_units = 1;
++	FcCharSet *cs = NULL;
++	if (text && textLength) {
++		cs = FcCharSetCreate();
++		FcCharSetAddChar(cs, utf16_char_at(text, textLength, 0, &first_units));
++		FcPatternAddCharSet(pat, FC_CHARSET, cs);
++	}
++	FcConfigSubstitute(NULL, pat, FcMatchPattern);
++	FcDefaultSubstitute(pat);
++	FcResult result;
++	FcPattern *match = FcFontMatch(NULL, pat, &result);
++	AFont *font = match ? afont_from_pattern(match) : NULL;
++
++	uint32_t run = textLength;
++	if (font && text && textLength) {
++		FcCharSet *have = NULL;
++		if (FcPatternGetCharSet(match, FC_CHARSET, 0, &have) == FcResultMatch && have) {
++			uint32_t i = 0;
++			while (i < textLength) {
++				uint32_t units;
++				uint32_t c = utf16_char_at(text, textLength, i, &units);
++				if (i > 0 && !FcCharSetHasChar(have, c))
++					break;
++				i += units;
++			}
++			run = i;
++		}
++	}
++	if (run == 0)
++		run = textLength ? first_units : 0;
++	if (runLengthOut)
++		*runLengthOut = run;
++
++	if (match)
++		FcPatternDestroy(match);
++	if (cs)
++		FcCharSetDestroy(cs);
++	FcPatternDestroy(pat);
++	if (!font) {
++		/* AFontMatcher_match never returns NULL on Android */
++		font = calloc(1, sizeof(AFont));
++		if (font) {
++			font->path = strdup("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
++			font->weight = 400;
++		}
++	}
++	return font;
++}
+-- 
+2.50.1
+

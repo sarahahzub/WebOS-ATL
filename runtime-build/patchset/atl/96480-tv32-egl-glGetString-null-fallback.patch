@@ -1,0 +1,169 @@
+From 329d55308bc6510adbc0c48647233db32b632c55 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 21:03:04 +0530
+Subject: [PATCH] egl glGetString fallback + OES framebuffer entry points
+
+GameMaker YoYo runner (1059 Fish Paradise) resolves GL functions with
+dlsym/eglGetProcAddress. Two defects killed it:
+
+1. ATL's host EGL returns NULL for glGetString(VERSION/VENDOR), and
+   RunnerJNILib.Startup strlen()s the results -> SIGSEGV in libc
+   (fault addr nil) on the first draw. Return plausible fallback
+   strings for the well-known names; anything else passes through.
+2. The runner uses the OpenGL ES 1 renderer, which binds framebuffers
+   through the OES_framebuffer_object entry points (glBindFramebufferOES
+   etc.). On ATL's desktop-GL 4.5 context those names do not exist, so
+   the import leaves FuncPtr_glBindFramebufferOES NULL and bindFBO()
+   jumps to address 0 (pc=0, TexturesM.cpp:440). Provide the OES/EXT
+   names as thin aliases to the core GL functions (and glDiscard-
+   FramebufferEXT to glInvalidateFramebuffer, same signature).
+
+NOTE: the wrappers must NOT be static: the bionic dlsym wrap mechanism
+finds ATL overrides by looking up "bionic_<name>" in RTLD_DEFAULT, so
+a static function is invisible to dlsym users and the app silently
+gets Mesa's NULL-returning version (that is why iteration 1 failed).
+---
+ src/libandroid/egl.c | 121 +++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 121 insertions(+)
+
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 56755237..8ddf445b 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -121,6 +121,114 @@ static EGLBoolean bionic_eglSetDamageRegionKHR(EGLDisplay display, EGLSurface su
+ 	return real ? real(display, surface, rects, n_rects) : EGL_FALSE;
+ }
+ 
++/* GameMaker's YoYo runner resolves GL
++ * functions with dlsym/eglGetProcAddress and strlen()s the strings
++ * glGetString returns; ATL's host EGL returns NULL for VERSION/VENDOR
++ * (no current context in the library the app resolved, or a surfaceless
++ * one), so RunnerJNILib.Startup SEGVs in libc (fault addr nil) on the
++ * first draw. Return plausible fallback strings instead of NULL for the
++ * well-known names; anything else passes through untouched (a NULL there
++ * is spec-correct: unknown enum). NOTE: this must NOT be static: the
++ * bionic linker/dlsym wrap mechanism finds ATL overrides by looking up
++ * "bionic_<name>" in RTLD_DEFAULT, so a static function is invisible to
++ * dlsym users and the app silently gets Mesa's NULL-returning version. */
++const GLubyte *bionic_glGetString(GLenum name)
++{
++	const GLubyte *s = glGetString(name);
++	if (s)
++		return s;
++	static int logged = 0;
++	if (!logged) {
++		logged = 1;
++		printf("bionic_glGetString: host EGL returned NULL, using ATL fallback strings\n");
++	}
++	switch (name) {
++	case GL_VENDOR:
++		return (const GLubyte *)"ATL";
++	case GL_RENDERER:
++		return (const GLubyte *)"ATL Software Renderer";
++	case GL_VERSION:
++		return (const GLubyte *)"OpenGL ES 2.0";
++	case GL_SHADING_LANGUAGE_VERSION:
++		return (const GLubyte *)"OpenGL ES GLSL ES 1.00";
++	case GL_EXTENSIONS:
++		return (const GLubyte *)"";
++	default:
++		return NULL;
++	}
++}
++
++/* the runner's OpenGL ES 1
++ * renderer binds framebuffers through the OES_framebuffer_object entry
++ * points, which do not exist on ATL's desktop-GL 4.5 context, so the
++ * import leaves them NULL and bindFBO() jumps to address 0 (pc=0,
++ * TexturesM.cpp:440). Provide them as thin aliases to the core GL
++ * functions, which are identical in signature and semantics (the OES
++ * extension was promoted to core in GL 3.0 / ES 2.0). glDiscardFrame-
++ * bufferEXT maps to glInvalidateFramebuffer (GL 4.3 core, same
++ * signature). Non-static for the same dlsym-wrap reason as above. */
++void bionic_glGenFramebuffersOES(GLsizei n, GLuint *framebuffers)
++{
++	glGenFramebuffers(n, framebuffers);
++}
++
++void bionic_glBindFramebufferOES(GLenum target, GLuint framebuffer)
++{
++	bionic_glBindFramebuffer(target, framebuffer);
++}
++
++void bionic_glFramebufferTexture2DOES(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level)
++{
++	glFramebufferTexture2D(target, attachment, textarget, texture, level);
++}
++
++void bionic_glDeleteFramebuffersOES(GLsizei n, const GLuint *framebuffers)
++{
++	glDeleteFramebuffers(n, framebuffers);
++}
++
++GLenum bionic_glCheckFramebufferStatusOES(GLenum target)
++{
++	return glCheckFramebufferStatus(target);
++}
++
++void bionic_glGenRenderbuffersOES(GLsizei n, GLuint *renderbuffers)
++{
++	glGenRenderbuffers(n, renderbuffers);
++}
++
++void bionic_glBindRenderbufferOES(GLenum target, GLuint renderbuffer)
++{
++	glBindRenderbuffer(target, renderbuffer);
++}
++
++void bionic_glRenderbufferStorageOES(GLenum target, GLenum internalformat, GLsizei width, GLsizei height)
++{
++	glRenderbufferStorage(target, internalformat, width, height);
++}
++
++void bionic_glDeleteRenderbuffersOES(GLsizei n, const GLuint *renderbuffers)
++{
++	glDeleteRenderbuffers(n, renderbuffers);
++}
++
++void bionic_glFramebufferRenderbufferOES(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer)
++{
++	glFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer);
++}
++
++void bionic_glGetFramebufferAttachmentParameterivOES(GLenum target, GLenum attachment, GLenum pname, GLint *params)
++{
++	glGetFramebufferAttachmentParameteriv(target, attachment, pname, params);
++}
++
++extern void glInvalidateFramebuffer(GLenum target, GLsizei numAttachments, const GLenum *attachments);
++
++void bionic_glDiscardFramebufferEXT(GLenum target, GLsizei numAttachments, const GLenum *attachments)
++{
++	glInvalidateFramebuffer(target, numAttachments, attachments);
++}
++
+ void (*bionic_eglGetProcAddress(char const *procname))(void)
+ {
+ 	if (__unlikely__(!strcmp(procname, "eglPresentationTimeANDROID")))
+@@ -136,6 +244,19 @@ void (*bionic_eglGetProcAddress(char const *procname))(void)
+ 		void (*func)(void);
+ 	} overrides[] = {
+ 		{"glBindFramebuffer", (void (*)(void))bionic_glBindFramebuffer},
++		{"glGetString", (void (*)(void))bionic_glGetString},
++		{"glGenFramebuffersOES", (void (*)(void))bionic_glGenFramebuffersOES},
++		{"glBindFramebufferOES", (void (*)(void))bionic_glBindFramebufferOES},
++		{"glFramebufferTexture2DOES", (void (*)(void))bionic_glFramebufferTexture2DOES},
++		{"glDeleteFramebuffersOES", (void (*)(void))bionic_glDeleteFramebuffersOES},
++		{"glCheckFramebufferStatusOES", (void (*)(void))bionic_glCheckFramebufferStatusOES},
++		{"glGenRenderbuffersOES", (void (*)(void))bionic_glGenRenderbuffersOES},
++		{"glBindRenderbufferOES", (void (*)(void))bionic_glBindRenderbufferOES},
++		{"glRenderbufferStorageOES", (void (*)(void))bionic_glRenderbufferStorageOES},
++		{"glDeleteRenderbuffersOES", (void (*)(void))bionic_glDeleteRenderbuffersOES},
++		{"glFramebufferRenderbufferOES", (void (*)(void))bionic_glFramebufferRenderbufferOES},
++		{"glGetFramebufferAttachmentParameterivOES", (void (*)(void))bionic_glGetFramebufferAttachmentParameterivOES},
++		{"glDiscardFramebufferEXT", (void (*)(void))bionic_glDiscardFramebufferEXT},
+ 		{"eglGetDisplay", (void (*)(void))bionic_eglGetDisplay},
+ 		{"eglChooseConfig", (void (*)(void))bionic_eglChooseConfig},
+ 		{"eglCreatePbufferSurface", (void (*)(void))bionic_eglCreatePbufferSurface},
+-- 
+2.43.0

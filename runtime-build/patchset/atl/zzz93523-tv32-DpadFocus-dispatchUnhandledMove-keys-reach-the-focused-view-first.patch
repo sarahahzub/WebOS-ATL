@@ -1,0 +1,237 @@
+From 024d4a13a798d18da99df4468173b19eaba3ffc4 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:32:07 +0530
+Subject: [PATCH 2/4] DpadFocus: dispatchUnhandledMove, and keys reach the focused view first
+
+AOSP's ViewRootImpl calls dispatchUnhandledMove down the focus chain when a focus search moved nothing; ATL never
+did. NewPipe's lists return no next view from focusSearch on purpose and move the focus (or scroll 100 px) only
+there, so DOWN in its grid skipped rows and UP never reached the tabs. View and ViewGroup now have
+dispatchUnhandledMove (ViewGroup passes it to the child toward the focus) and DpadFocus calls it on the window
+root when the chain returns no view.
+
+A view that holds the GTK focus while the D-pad focus is on a view inside it (NewPipe: its RecyclerView and
+ViewPager requested the focus) took each key in its own GTK key controller, before the focused card and twice
+with the window's dispatch. Its controller now leaves the key to the window, which passes it down from the root
+in Android's order (DpadFocus.gtkKeySkip). The window also hands such a key to DpadFocus directly instead of to
+GTK's arrow navigation, which moved the GTK focus to the next widget and lost the key (the first DOWN after
+NewPipe's page container requested the focus did nothing).
+---
+ src/api-impl-jni/app/android_app_Activity.c |  6 +++
+ src/api-impl-jni/widgets/WrapperWidget.c    | 42 ++++++++++++++++++
+ src/api-impl-jni/widgets/WrapperWidget.h    |  1 +
+ src/api-impl/android/atl/DpadFocus.java     | 47 +++++++++++++++++++--
+ src/api-impl/android/view/View.java         |  7 +++
+ src/api-impl/android/view/ViewGroup.java    |  9 ++++
+ 6 files changed, 109 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index d3225aaf..c7dc585f 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -813,6 +813,12 @@ static gboolean dpad_later_cb(gpointer data)
+  * leanback grids), GtkText (EditText cursor) and WebKit keep the arrows as before. */
+ static gboolean gtk_focus_takes_arrows(GtkWidget *gf)
+ {
++	/* nor does a view while the D-pad focus is on a view inside it: its key controller leaves the key to the window's
++	 * dispatch (WrapperWidget.c dpad_focus_inside). The arrow went to GTK's navigation, which moved the GTK focus to
++	 * the next view, and was lost: NewPipe's requestFocus() on its page container after the video page closed gave
++	 * the container the GTK focus and the first DOWN did nothing. */
++	if (atl_wrapper_dpad_focus_inside(gf))
++		return FALSE;
+ 	return !(GTK_IS_BUTTON(gf) || GTK_IS_SCROLLED_WINDOW(gf) || GTK_IS_VIEWPORT(gf));
+ }
+ 
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 6cc6dfff..8b7df12e 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -639,11 +639,51 @@ void atl_key_event_set_hw(JNIEnv *env, jobject key_event, guint keycode)
+ 		(*env)->ExceptionClear(env);
+ }
+ 
++/* android.atl.DpadFocus.gtkKeySkip: the view holds the GTK focus, but the D-pad focus is on a view inside it. The
++ * window's dispatch passes the key down from the root to that view, through this one in Android's order; taken here
++ * too, the key reached this view and its parents twice, and before the focused view. */
++static gboolean dpad_focus_inside(JNIEnv *env, jobject view)
++{
++	static jclass cls;
++	static jmethodID skip;
++	static int tried;
++	if (!tried) {
++		tried = 1;
++		jclass c = (*env)->FindClass(env, "android/atl/DpadFocus");
++		if (c && !(*env)->ExceptionCheck(env)) {
++			cls = _REF(c);
++			skip = (*env)->GetStaticMethodID(env, cls, "gtkKeySkip", "(Landroid/view/View;)Z");
++		}
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionClear(env);
++			skip = NULL;
++		}
++	}
++	if (!skip)
++		return FALSE;
++	jboolean r = (*env)->CallStaticBooleanMethod(env, cls, skip, view);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		return FALSE;
++	}
++	return r;
++}
++
++/* android_app_Activity.c: the GTK focus is on this view, but the D-pad focus is on a view inside it */
++gboolean atl_wrapper_dpad_focus_inside(GtkWidget *widget)
++{
++	if (!widget || !WRAPPER_IS_WIDGET(widget) || !WRAPPER_WIDGET(widget)->jobj)
++		return FALSE;
++	return dpad_focus_inside(get_jni_env(), WRAPPER_WIDGET(widget)->jobj);
++}
++
+ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, WrapperWidget *wrapper)
+ {
+ 	JNIEnv *env = get_jni_env();
+ 	if (atl_inline_dialog_blocks(GTK_WIDGET(wrapper))) /* behind a shown dialog; the window passes the key to the dialog */
+ 		return FALSE;
++	if (dpad_focus_inside(env, wrapper->jobj)) /* the window's dispatch brings it here in order */
++		return FALSE;
+ 
+ 	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0, ACTION_DOWN, atl_map_key_code(keyval, keycode), 0, map_meta_state(state));
+ 	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
+@@ -664,6 +704,8 @@ static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval,
+ 	JNIEnv *env = get_jni_env();
+ 	if (atl_inline_dialog_blocks(GTK_WIDGET(wrapper))) /* behind a shown dialog; the window passes the key to the dialog */
+ 		return FALSE;
++	if (dpad_focus_inside(env, wrapper->jobj))
++		return FALSE;
+ 
+ 	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0, ACTION_UP, atl_map_key_code(keyval, keycode), 0, map_meta_state(state));
+ 	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 91d377d0..6d63d68c 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -47,6 +47,7 @@ void wrapper_widget_set_layout_params(WrapperWidget *wrapper, int width, int hei
+ void wrapper_widget_set_background(WrapperWidget *wrapper, GdkPaintable *paintable);
+ /* TRUE if widget is a WrapperWidget; otherwise logs (first few times) what it is instead */
+ gboolean atl_is_wrapper_widget(gpointer widget, const char *where);
++gboolean atl_wrapper_dpad_focus_inside(GtkWidget *widget);
+ void wrapper_widget_consume_touch_events(WrapperWidget *wrapper);
+ void wrapper_widget_register_invalidation_listener(WrapperWidget *wrapper);
+ 
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index 755e3589..4650cfd6 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -46,6 +46,21 @@ public final class DpadFocus {
+ 		return null;
+ 	}
+ 
++	/* native (the GTK key controller of a view with its own key handling): v holds the GTK focus, but the D-pad focus
++	 * is on a view inside it. The window's dispatch passes the key down from the root to the focused view, through v and
++	 * its parents in Android's order, so v's controller leaves it alone. NewPipe's RecyclerView took the GTK focus with
++	 * a requestFocus() while its focused item was recycled; its controller then handed RIGHT to the ViewPager before
++	 * the item saw it, and the ViewPager paged. */
++	public static boolean gtkKeySkip(View v) {
++		if (!CHAIN || v == null || current == null || current == v)
++			return false;
++		try {
++			return hasFocus(v) && keyable(current) && !current.atlGtkFocused();
++		} catch (RuntimeException e) {
++			return false;
++		}
++	}
++
+ 	/* while dispatchToFocused passes a key down the focus chain (ViewGroup.dispatchKeyEvent) */
+ 	private static int keyChainDepth;
+ 	private static boolean chainRan;
+@@ -451,6 +466,26 @@ public final class DpadFocus {
+ 		}
+ 	}
+ 
++	private static boolean unhandledMove(View from, int d) {
++		View top = from;
++		while (top.getParent() instanceof View)
++			top = (View)top.getParent();
++		boolean h;
++		View before = current;
++		try {
++			h = top.dispatchUnhandledMove(from, d);
++		} catch (RuntimeException ex) {
++			Log.w(TAG, "dispatchUnhandledMove threw: " + ex, ex);
++			h = false;
++		}
++		cacheClear();
++		if (traceLeft > 0)
++			trace("unhandled-move " + d + " from " + name(from) + " -> " + h + (current != before ? " focus " + name(current) : ""));
++		if (h && current != before && current != null)
++			reveal(current);
++		return h;
++	}
++
+ 	/* the focus to the view a focus search chose: as View.requestFocus on Android, a container gives it to a child */
+ 	private static void moveTo(View n, int d, int code) {
+ 		View before = current;
+@@ -527,13 +562,19 @@ public final class DpadFocus {
+ 			return true;
+ 		if (CHAIN) {
+ 			View n = chainNext(current, d);
+-			if (n == current)
+-				return true; /* a container kept the focus (it scrolled, or the focus may not leave it) */
+-			if (n != null && n.isAttachedToWindow() && within(n, root)) {
++			if (n != null && n != current && n.isAttachedToWindow() && within(n, root)) {
+ 				moveTo(n, d, code);
+ 				return true;
+ 			}
+ 			cacheClear(); /* the parents may have laid out or scrolled */
++			/* AOSP ViewRootImpl: when the search moved nothing, the parents get a last chance through
++			 * dispatchUnhandledMove, from the window root down the focus chain. NewPipe's lists answer no next view
++			 * from focusSearch on purpose and do the move here: the next item, the tab bar above the first row, or a
++			 * scroll of 100 px. Without it the list scrolled by half a screen and UP never left it. */
++			if (unhandledMove(current, d))
++				return true;
++			if (n == current)
++				return true; /* a container kept the focus (it scrolled, or the focus may not leave it) */
+ 		} else {
+ 			View user = userNext(root, current, d);
+ 			if (user != null) {
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 3c89e837..fa154652 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -2530,6 +2530,13 @@ public class View implements Drawable.Callback {
+ 
+ 	public float getTransitionAlpha() { return transitionAlpha; }
+ 
++	/* AOSP: the last chance of the focused view's parents to handle an arrow key that moved no focus (ViewRootImpl
++	 * calls it on the window's root view, ViewGroup passes it down the focus chain). NewPipe's lists return no next
++	 * view from focusSearch on purpose and move the focus, or scroll, only here. */
++	public boolean dispatchUnhandledMove(View focused, int direction) {
++		return false;
++	}
++
+ 	/* AOSP: this view when it has the focus, else null (it was always this view) */
+ 	public View findFocus() {
+ 		if (!android.atl.DpadFocus.CHAIN)
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 11ef5f55..d84f2925 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -514,6 +514,15 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		}
+ 	}
+ 
++	/* AOSP: passed down to the child that holds the focus */
++	@Override
++	public boolean dispatchUnhandledMove(View focused, int direction) {
++		if (!android.atl.DpadFocus.CHAIN)
++			return false;
++		View c = android.atl.DpadFocus.childToward(this);
++		return c != null && c.dispatchUnhandledMove(focused, direction);
++	}
++
+ 	/* AOSP: whether this view or a view in it can take the focus */
+ 	@Override
+ 	public boolean hasFocusable() {
+-- 
+2.43.0
+

@@ -1,0 +1,326 @@
+From 618d873037776a9c0ead3866d9c7c76f205292a0 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 20:08:26 +0530
+Subject: [PATCH] missing fields/methods - Display.getName, MemoryInfo, AudioTimestamp.nanoTime, RenderScript, findVolumeByUuid, AndroidCAStore, AConfiguration dp
+
+---
+ .../android/media/AudioTimestamp.java         |   4 +
+ src/api-impl/android/media/AudioTrack.java    |  10 +-
+ src/api-impl/android/os/Debug.java            |  20 ++++
+ .../android/os/storage/StorageManager.java    |   8 ++
+ .../android/renderscript/RenderScript.java    |  34 ++++++
+ .../security/keystore/AndroidCAStore.java     | 101 ++++++++++++++++++
+ .../keystore/AndroidKeyStoreProvider.java     |   4 +
+ src/api-impl/android/view/Display.java        |   6 ++
+ src/api-impl/meson.build                      |   2 +
+ src/libandroid/configuration.c                |  27 +++++
+ 10 files changed, 215 insertions(+), 1 deletion(-)
+ create mode 100644 src/api-impl/android/renderscript/RenderScript.java
+ create mode 100644 src/api-impl/android/security/keystore/AndroidCAStore.java
+
+diff --git a/src/api-impl/android/media/AudioTrack.java b/src/api-impl/android/media/AudioTrack.java
+index 615e65ea..80ae3269 100644
+--- a/src/api-impl/android/media/AudioTrack.java
++++ b/src/api-impl/android/media/AudioTrack.java
+@@ -168,7 +168,15 @@ public class AudioTrack {
+ 	}
+ 
+ 	public boolean getTimestamp(AudioTimestamp timestamp) {
+-		return false;
++		// fill the timestamp instead of
++		// always returning false; the Cobalt media layer reads nanoTime.
++		try {
++			timestamp.framePosition = native_getPlaybackHeadPosition();
++		} catch (Throwable t) {
++			timestamp.framePosition = 0;
++		}
++		timestamp.nanoTime = System.nanoTime();
++		return true;
+ 	}
+ 
+ 	private native int native_getPlaybackHeadPosition();
+diff --git a/src/api-impl/android/os/Debug.java b/src/api-impl/android/os/Debug.java
+index ba649410..e4044576 100644
+--- a/src/api-impl/android/os/Debug.java
++++ b/src/api-impl/android/os/Debug.java
+@@ -5,6 +5,26 @@ import java.io.IOException;
+ 
+ public final class Debug {
+ 	public static class MemoryInfo {
++		// AOSP MemoryInfo exposes these as public
++		// int fields; apps read them directly (e.g. nativePss) and die with
++		// NoSuchFieldError when they are absent. ATL reports no real values yet.
++		public int nativePss;
++		public int nativePrivateDirty;
++		public int nativeSharedDirty;
++		public int otherPss;
++		public int otherPrivateDirty;
++		public int otherSharedDirty;
++		public int dalvikPss;
++		public int dalvikPrivateDirty;
++		public int dalvikSharedDirty;
++		public int totalPss;
++		public int totalPrivateDirty;
++		public int totalSharedDirty;
++		public int nativeSwappedOutPss;
++		public int dalvikSwappedOutPss;
++		public int otherSwappedOutPss;
++		public int totalSwappedOutPss;
++
+ 		public int getTotalPss() {
+ 			return 0;
+ 		}
+diff --git a/src/api-impl/android/os/storage/StorageManager.java b/src/api-impl/android/os/storage/StorageManager.java
+index fa74251d..76815bd0 100644
+--- a/src/api-impl/android/os/storage/StorageManager.java
++++ b/src/api-impl/android/os/storage/StorageManager.java
+@@ -16,6 +16,14 @@ public class StorageManager {
+ 
+ 	public StorageVolume getStorageVolume(File file) { return null; }
+ 
++	// AOSP StorageManager.findVolumeByUuid returns
++	// the volume for a UUID, or null. ATL has a single volume (UUID_DEFAULT).
++	public StorageVolume findVolumeByUuid(String uuid) {
++		if (uuid == null) return null;
++		if (uuid.equals(UUID_DEFAULT.toString())) return getVolumeList()[0];
++		return null;
++	}
++
+ 	// there is a single storage volume, so every path is hosted by internal storage
+ 	public UUID getUuidForPath(File path) throws IOException {
+ 		return UUID_DEFAULT;
+diff --git a/src/api-impl/android/renderscript/RenderScript.java b/src/api-impl/android/renderscript/RenderScript.java
+new file mode 100644
+index 00000000..e23d7fc3
+--- /dev/null
++++ b/src/api-impl/android/renderscript/RenderScript.java
+@@ -0,0 +1,34 @@
++package android.renderscript;
++
++import android.content.Context;
++
++/**
++ * minimal RenderScript. ATL has no real
++ * RenderScript runtime; the generated stub returned a null application
++ * context, which NPEs apps that call getApplicationContext(). This keeps the
++ * creating Context and hands back its application context.
++ */
++public class RenderScript {
++	private final Context mContext;
++
++	private RenderScript(Context context) {
++		mContext = context;
++	}
++
++	public static RenderScript create(Context context) {
++		return new RenderScript(context);
++	}
++
++	public static RenderScript create(Context context, int sdkVersion) {
++		return new RenderScript(context);
++	}
++
++	public Context getApplicationContext() {
++		if (mContext == null) return null;
++		Context app = mContext.getApplicationContext();
++		return app != null ? app : mContext;
++	}
++
++	public void destroy() {
++	}
++}
+diff --git a/src/api-impl/android/security/keystore/AndroidCAStore.java b/src/api-impl/android/security/keystore/AndroidCAStore.java
+new file mode 100644
+index 00000000..edd83177
+--- /dev/null
++++ b/src/api-impl/android/security/keystore/AndroidCAStore.java
+@@ -0,0 +1,101 @@
++package android.security.keystore;
++
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.security.Key;
++import java.security.KeyStoreException;
++import java.security.KeyStoreSpi;
++import java.security.NoSuchAlgorithmException;
++import java.security.UnrecoverableKeyException;
++import java.security.cert.Certificate;
++import java.security.cert.CertificateException;
++import java.util.Collections;
++import java.util.Date;
++import java.util.Enumeration;
++
++/**
++ * minimal AndroidCAStore KeyStore. AOSP backs
++ * this with the system trusted-CA store; ATL has no CA store, so this is an
++ * empty keystore that at least lets KeyStore.getInstance("AndroidCAStore")
++ * succeed instead of throwing KeyStoreException at startup.
++ */
++public class AndroidCAStore extends KeyStoreSpi {
++	@Override
++	public Key engineGetKey(String alias, char[] password) throws NoSuchAlgorithmException, UnrecoverableKeyException {
++		return null;
++	}
++
++	@Override
++	public Certificate[] engineGetCertificateChain(String alias) {
++		return null;
++	}
++
++	@Override
++	public Certificate engineGetCertificate(String alias) {
++		return null;
++	}
++
++	@Override
++	public Date engineGetCreationDate(String alias) {
++		return null;
++	}
++
++	@Override
++	public void engineSetKeyEntry(String alias, Key key, char[] password, Certificate[] chain) throws KeyStoreException {
++		throw new KeyStoreException("AndroidCAStore is read-only");
++	}
++
++	@Override
++	public void engineSetKeyEntry(String alias, byte[] key, Certificate[] chain) throws KeyStoreException {
++		throw new KeyStoreException("AndroidCAStore is read-only");
++	}
++
++	@Override
++	public void engineSetCertificateEntry(String alias, Certificate cert) throws KeyStoreException {
++		throw new KeyStoreException("AndroidCAStore is read-only");
++	}
++
++	@Override
++	public void engineDeleteEntry(String alias) throws KeyStoreException {
++		throw new KeyStoreException("AndroidCAStore is read-only");
++	}
++
++	@Override
++	public Enumeration<String> engineAliases() {
++		return Collections.emptyEnumeration();
++	}
++
++	@Override
++	public boolean engineContainsAlias(String alias) {
++		return false;
++	}
++
++	@Override
++	public int engineSize() {
++		return 0;
++	}
++
++	@Override
++	public boolean engineIsKeyEntry(String alias) {
++		return false;
++	}
++
++	@Override
++	public boolean engineIsCertificateEntry(String alias) {
++		return false;
++	}
++
++	@Override
++	public String engineGetCertificateAlias(Certificate cert) {
++		return null;
++	}
++
++	@Override
++	public void engineStore(OutputStream stream, char[] password) throws IOException, NoSuchAlgorithmException, CertificateException {
++	}
++
++	@Override
++	public void engineLoad(InputStream stream, char[] password) throws IOException, NoSuchAlgorithmException, CertificateException {
++	}
++}
+diff --git a/src/api-impl/android/security/keystore/AndroidKeyStoreProvider.java b/src/api-impl/android/security/keystore/AndroidKeyStoreProvider.java
+index 8fc415fd..c95d17b4 100644
+--- a/src/api-impl/android/security/keystore/AndroidKeyStoreProvider.java
++++ b/src/api-impl/android/security/keystore/AndroidKeyStoreProvider.java
+@@ -12,6 +12,10 @@ public class AndroidKeyStoreProvider extends Provider {
+ 	public AndroidKeyStoreProvider() {
+ 		super(PROVIDER_NAME, 1.0, "Android KeyStore security provider (ATL software keystore)");
+ 		put("KeyStore.AndroidKeyStore", P + "AndroidKeyStore");
++		// AndroidCAStore KeyStore (empty keystore;
++		// ATL has no system CA store). KeyStore.getInstance("AndroidCAStore")
++		// threw KeyStoreException at startup without it.
++		put("KeyStore.AndroidCAStore", P + "AndroidCAStore");
+ 		put("KeyGenerator.AES", P + "KeyGenerator$AES");
+ 		put("KeyGenerator.DESede", P + "KeyGenerator$DESede");
+ 		put("KeyGenerator.HmacSHA1", P + "KeyGenerator$HmacSHA1");
+diff --git a/src/api-impl/android/view/Display.java b/src/api-impl/android/view/Display.java
+index 26dac0f5..ef456d4e 100644
+--- a/src/api-impl/android/view/Display.java
++++ b/src/api-impl/android/view/Display.java
+@@ -52,6 +52,12 @@ public final class Display {
+ 		return 0;
+ 	}
+ 
++	public String getName() {
++		// Chromium PhysicalDisplayAndroid calls
++		// Display.getName() and String.equals() on the result; a null return NPEs.
++		return "Built-in Display";
++	}
++
+ 	public long getPresentationDeadlineNanos() {
+ 		return 0; // what else...
+ 	}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 6b4d7f2e..f7576402 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -550,8 +550,10 @@ srcs = [
+ 	'android/provider/Settings.java',
+ 	'android/provider/Telephony.java',
+ 	'android/provider/UserDictionary.java',
++	'android/renderscript/RenderScript.java',
+ 	'android/security/KeyPairGeneratorSpec.java',
+ 	'android/security/NetworkSecurityPolicy.java',
++	'android/security/keystore/AndroidCAStore.java',
+ 	'android/security/keystore/AndroidKeyStore.java',
+ 	'android/security/keystore/AndroidKeyStoreBCWorkaroundProvider.java',
+ 	'android/security/keystore/AndroidKeyStoreGcmProvider.java',
+diff --git a/src/libandroid/configuration.c b/src/libandroid/configuration.c
+index b59de6e1..e3385259 100644
+--- a/src/libandroid/configuration.c
++++ b/src/libandroid/configuration.c
+@@ -389,6 +389,33 @@ void AConfiguration_setLayoutDirection(AConfiguration *config, int32_t value)
+ {
+ 	return;
+ }
++
++/**
++ * Return the width of the screen in dp.  ATL reports a fixed 960x540
++ * display at 160 dpi (see Display.window_width/window_height).
++ * the symbol was missing entirely, so
++ * libroblox.so failed to link (cannot locate symbol).
++ */
++int32_t AConfiguration_getScreenWidthDp(AConfiguration *config)
++{
++	return 960;
++}
++
++/**
++ * Return the height of the screen in dp.
++ */
++int32_t AConfiguration_getScreenHeightDp(AConfiguration *config)
++{
++	return 540;
++}
++
++/**
++ * Return the screen density in dpi.
++ */
++int32_t AConfiguration_getDensity(AConfiguration *config)
++{
++	return 160;
++}
+ #endif /* __ANDROID_API__ >= 17 */
+ 
+ /**
+-- 
+2.43.0
+

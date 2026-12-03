@@ -1,0 +1,101 @@
+From d3765cd8f0bfd1599368c486a562956a33d6a9f5 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 19:27:17 +0000
+Subject: [PATCH] getpwuid/getpwnam(_r)/getpwent convert glibc's struct passwd to bionic's LP32 layout
+
+---
+ libc/libc.c | 78 +++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 78 insertions(+)
+
+diff --git a/libc/libc.c b/libc/libc.c
+index c7ab096..2a949bf 100644
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -417,6 +417,84 @@ int bionic_fstatfs64(int fd, void *buf)
+ }
+ #endif
+ 
++#if defined(__GLIBC__) && !defined(__LP64__)
++#include <pwd.h>
++
++/* getpwuid/getpwnam(_r) had no wrappers and bound to glibc's. bionic's LP32 struct passwd has no
++ * pw_gecos (24 bytes: name, passwd, uid, gid, dir, shell), glibc's has it (28 bytes, gecos before dir): glibc wrote
++ * 4 bytes past the app's struct and the app read pw_gecos as pw_dir. 651 Material Files
++ * (Syscall.getpwuid -> getpwuid_r into a stack struct) aborted with "stack corruption detected". */
++struct bionic_passwd {
++	char *pw_name;
++	char *pw_passwd;
++	uid_t pw_uid;
++	gid_t pw_gid;
++	char *pw_dir;
++	char *pw_shell;
++};
++_Static_assert(sizeof(struct bionic_passwd) == 24, "bionic LP32 struct passwd is 24 bytes");
++
++static void passwd_to_bionic(const struct passwd *p, struct bionic_passwd *b)
++{
++	*b = (struct bionic_passwd) {
++		.pw_name = p->pw_name,
++		.pw_passwd = p->pw_passwd,
++		.pw_uid = p->pw_uid,
++		.pw_gid = p->pw_gid,
++		.pw_dir = p->pw_dir,
++		.pw_shell = p->pw_shell,
++	};
++}
++
++static __thread struct bionic_passwd bionic_passwd_tls;
++
++static struct bionic_passwd *passwd_ptr_to_bionic(struct passwd *p)
++{
++	if (!p)
++		return NULL;
++	passwd_to_bionic(p, &bionic_passwd_tls);
++	return &bionic_passwd_tls;
++}
++
++struct bionic_passwd *bionic_getpwuid(uid_t uid)
++{
++	return passwd_ptr_to_bionic(getpwuid(uid));
++}
++
++struct bionic_passwd *bionic_getpwnam(const char *name)
++{
++	return passwd_ptr_to_bionic(getpwnam(name));
++}
++
++struct bionic_passwd *bionic_getpwent(void)
++{
++	return passwd_ptr_to_bionic(getpwent());
++}
++
++static int passwd_r_to_bionic(int ret, struct passwd *native, struct passwd *res, struct bionic_passwd *pwd, struct bionic_passwd **result)
++{
++	if (ret == 0 && res) {
++		passwd_to_bionic(native, pwd);
++		*result = pwd;
++	} else {
++		*result = NULL;
++	}
++	return ret;
++}
++
++int bionic_getpwuid_r(uid_t uid, struct bionic_passwd *pwd, char *buf, size_t buflen, struct bionic_passwd **result)
++{
++	struct passwd native, *res = NULL;
++	return passwd_r_to_bionic(getpwuid_r(uid, &native, buf, buflen, &res), &native, res, pwd, result);
++}
++
++int bionic_getpwnam_r(const char *name, struct bionic_passwd *pwd, char *buf, size_t buflen, struct bionic_passwd **result)
++{
++	struct passwd native, *res = NULL;
++	return passwd_r_to_bionic(getpwnam_r(name, &native, buf, buflen, &res), &native, res, pwd, result);
++}
++#endif
++
+ static void
+ glibc_dirent_to_bionic_dirent(const struct dirent *de, struct bionic_dirent *bde)
+ {
+-- 
+2.50.1
+

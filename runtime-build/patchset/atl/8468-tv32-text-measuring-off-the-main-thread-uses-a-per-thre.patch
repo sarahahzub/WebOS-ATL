@@ -1,0 +1,113 @@
+From edba6cf3c6d3c98cbc79cead4bb916ca9d3a80e2 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 07:43:33 +0000
+Subject: [PATCH] text measuring off the main thread uses a per-thread PangoContext
+
+---
+ .../graphics/android_graphics_Paint.c         |  6 ++---
+ src/api-impl-jni/text/android_text_Layout.c   |  2 +-
+ src/api-impl-jni/util.c                       | 23 +++++++++++++++++++
+ src/api-impl-jni/util.h                       |  5 ++++
+ 4 files changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index 5c8c5e4..298c43f 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -159,7 +159,7 @@ extern GtkWidget *window;
+ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1get_1text_1bounds(JNIEnv *env, jclass clazz, jlong paint_ptr, jstring text_ptr, jobject bounds)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+-	PangoLayout *layout = pango_layout_new(gtk_widget_get_pango_context(window));
++	PangoLayout *layout = pango_layout_new(atl_pango_context());
+ 	pango_layout_set_font_description(layout, paint->font);
+ 	atl_pango_layout_set_jstring(env, layout, text_ptr);
+ 	PangoRectangle rect;
+@@ -185,7 +185,7 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1text_1align(JNIE
+ JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1get_1font_1metrics(JNIEnv *env, jclass clazz, jlong paint_ptr, jobject metrics)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+-	PangoContext *context = gtk_widget_get_pango_context(window);
++	PangoContext *context = atl_pango_context();
+ 	PangoFontMetrics *font_metrics = pango_context_get_metrics(context, paint->font, NULL);
+ 	float height = (float)pango_font_metrics_get_height(font_metrics) / PANGO_SCALE;
+ 	if (metrics) {
+@@ -204,7 +204,7 @@ JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1get_1font_1metrics(
+ JNIEXPORT jint JNICALL Java_android_graphics_Paint_native_1get_1font_1metrics_1int(JNIEnv *env, jclass clazz, jlong paint_ptr, jobject metrics)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+-	PangoContext *context = gtk_widget_get_pango_context(window);
++	PangoContext *context = atl_pango_context();
+ 	PangoFontMetrics *font_metrics = pango_context_get_metrics(context, paint->font, NULL);
+ 	int height = ceil((float)pango_font_metrics_get_height(font_metrics) / PANGO_SCALE);
+ 	if (metrics) {
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index 9a60153..ab31bda 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -11,7 +11,7 @@ extern GtkWidget *window;
+ JNIEXPORT jlong JNICALL Java_android_text_Layout_native_1constructor(JNIEnv *env, jobject object, jstring text, jlong paint, jint width)
+ {
+ 	struct AndroidPaint *android_paint = _PTR(paint);
+-	PangoLayout *layout = pango_layout_new(gtk_widget_get_pango_context(window));
++	PangoLayout *layout = pango_layout_new(atl_pango_context());
+ 	pango_layout_set_font_description(layout, android_paint->font);
+ 	atl_pango_layout_set_jstring(env, layout, text);
+ 	pango_layout_set_width(layout, width == -1 ? -1 : width * PANGO_SCALE);
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index 20e760e..3366e0b 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -4,6 +4,7 @@
+ #include <stdint.h>
+ 
+ #include <gtk/gtk.h>
++#include <pango/pangocairo.h>
+ 
+ #include "src/api-impl-jni/defines.h"
+ #include "util.h"
+@@ -448,3 +449,25 @@ void atl_describe_exception(JNIEnv *env, const char *where)
+ 	fflush(stderr);
+ 	(*env)->Throw(env, t);
+ }
++
++extern GtkWidget *window;
++extern GThread *main_thread_id;
++static double atl_pango_main_resolution = -1;
++static GPrivate atl_pango_thread_context = G_PRIVATE_INIT(g_object_unref);
++
++PangoContext *atl_pango_context(void)
++{
++	if (!main_thread_id || g_thread_self() == main_thread_id) {
++		PangoContext *context = gtk_widget_get_pango_context(window);
++		atl_pango_main_resolution = pango_cairo_context_get_resolution(context);
++		return context;
++	}
++	PangoContext *context = g_private_get(&atl_pango_thread_context);
++	if (!context) {
++		context = pango_font_map_create_context(pango_cairo_font_map_get_default());
++		g_private_set(&atl_pango_thread_context, context);
++	}
++	if (atl_pango_main_resolution > 0 && pango_cairo_context_get_resolution(context) != atl_pango_main_resolution)
++		pango_cairo_context_set_resolution(context, atl_pango_main_resolution);
++	return context;
++}
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index 1f51f8b..2209c68 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -64,6 +64,11 @@ void atl_safe_gtk_widget_queue_resize(GtkWidget *widget);
+  * surrogate (e.g. text cut in the middle of an emoji) is neither, and Pango rewrites invalid bytes into sequences
+  * that make CheckJNI abort ("input is not valid Modified UTF-8: illegal start byte 0xf8"). */
+ void atl_pango_layout_set_jstring(JNIEnv *env, PangoLayout *layout, jstring text);
++
++/* the PangoContext for text measuring: the main window's on the main thread; on any other thread (Compose measures
++ * text on DefaultDispatcher threads) a context of its own, because GTK's widget context is not thread-safe and
++ * using it there crashed (SIGSEGV after 'pango_context_get_matrix: assertion PANGO_IS_CONTEXT failed') */
++PangoContext *atl_pango_context(void);
+ jstring atl_jstring_from_utf8(JNIEnv *env, const char *str);
+ 
+ /* gsk_transform_rotate asserts 0 <= angle < 360 after its own normalization (Gsk:ERROR normalize_angle), which a
+-- 
+2.50.1
+

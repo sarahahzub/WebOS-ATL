@@ -1,0 +1,199 @@
+From 6444ebe7ce22e7a6e124db17863a9d1c433ba63c Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 15 Nov 2026 13:43:18 +0530
+Subject: [PATCH] PackageManager launcher query enumerates installed apps
+
+834 MX3 launcher / 833 Couchy: launcher enumeration. A launcher asks for
+ACTION_MAIN + CATEGORY_LAUNCHER (or LEANBACK_LAUNCHER) and expects one
+ResolveInfo per installed app's launcher activity. ATL only searched the
+primary app, so every launcher saw an empty grid.
+
+Regenerated for merged-everything (2026-11-16, 1st regen): ATLLoadedAppManager import hunk dropped (already added ArrayList/List); PackageManager launcher block re-anchored after the VIEW early return, before 98000's enumeration (replaced the FIXME tail this patch anchored on). The launcher block itself is verbatim; it runs first for MAIN+LAUNCHER intents, otherwise falls through to 98000's enumeration.
+
+Regenerated again (2026-11-16, 2nd regen, merge-fix): 98020's copies of getInstalledPackages() and findInstalledApk() duplicated 98000's (build 43806401934 failed, javac "already defined" x2). The bodies DIFFER in substance, so this regen MERGES them into 98000's single definitions instead of just dropping 98020's copies: 98000 scans the registry + atld apks dir by manifest (finds label-named APKs) but never adds the primary explicitly; 98020 adds the primary explicitly and scans the primary's sourceDir parent, but only by filename (misses label-named APKs). Merged getInstalledPackages() keeps 98000's manifest-based scans and adds the explicit primary inclusion + a manifest-based primary-dir scan; merged findInstalledApk() adds a primary-dir filename check between the registry check and the atld-dir scan. 98020's loadInstalledPackage() helper is dropped (only caller was its own getInstalledPackages; 98000's loadPackageUnchecked() covers the same ground incl. the GMS-stub fallback). PackageManager launcher block and ActivityInfo loadLabel/loadIcon hunks unchanged.
+---
+ 3 files changed, 131 insertions(+), 0 deletions(-)
+
+diff --git a/src/api-impl/android/atl/ATLLoadedAppManager.java b/src/api-impl/android/atl/ATLLoadedAppManager.java
+index 38ade5dc..db04fc9f 100644
+--- a/src/api-impl/android/atl/ATLLoadedAppManager.java
++++ b/src/api-impl/android/atl/ATLLoadedAppManager.java
+@@ -223,6 +223,11 @@ public final class ATLLoadedAppManager {
+ 	public static List<PackageParser.Package> getInstalledPackages() {
+ 		ArrayList<PackageParser.Package> out = new ArrayList<>();
+ 		HashSet<String> seen = new HashSet<>();
++		/* the primary app itself, even when its APK
++		 * lives in neither scanned directory (direct launch, desktop ATL). */
++		ATLLoadedApp primary = ATLLoadedApp.getPrimaryApplication();
++		if (primary != null && primary.pkg != null && seen.add(primary.pkg.packageName))
++			out.add(primary.pkg);
+ 		File[] regFiles = ATLPaths.installed_apks_dir.listFiles();
+ 		if (regFiles != null) {
+ 			for (File f : regFiles) {
+@@ -246,6 +251,28 @@ public final class ATLLoadedAppManager {
+ 					out.add(p);
+ 			}
+ 		}
++		/* also scan the directory holding the primary
++		 * app's APK. On the twin/TV this is the atld install dir scanned above,
++		 * but a direct/desktop launch can put the primary elsewhere. Parsed by
++		 * manifest (parseApkFile), so label-named APKs are found too; the seen
++		 * set and the parse cache make a re-scan of the same dir a no-op. */
++		if (primary != null && primary.pkg != null
++		    && primary.pkg.applicationInfo != null
++		    && primary.pkg.applicationInfo.sourceDir != null) {
++			File primaryDir = new File(primary.pkg.applicationInfo.sourceDir).getParentFile();
++			if (primaryDir != null) {
++				File[] primaryFiles = primaryDir.listFiles();
++				if (primaryFiles != null) {
++					for (File f : primaryFiles) {
++						if (!f.isFile() || !f.getName().endsWith(".apk"))
++							continue;
++						PackageParser.Package p = parseApkFile(f);
++						if (p != null && seen.add(p.packageName))
++							out.add(p);
++					}
++				}
++			}
++		}
+ 		Slog.i(TAG, "fixer201 getInstalledPackages returning " + out.size());
+ 		return out;
+ 	}
+@@ -256,6 +283,18 @@ public final class ATLLoadedAppManager {
+ 		File direct = new File(ATLPaths.installed_apks_dir, packageName + ".apk");
+ 		if (direct.isFile())
+ 			return direct;
++		/* the directory holding the primary app's APK
++		 * (the twin launches every app directly from that directory). */
++		ATLLoadedApp primary = ATLLoadedApp.getPrimaryApplication();
++		if (primary != null && primary.pkg != null
++		    && primary.pkg.applicationInfo != null
++		    && primary.pkg.applicationInfo.sourceDir != null) {
++			File dir = new File(primary.pkg.applicationInfo.sourceDir).getParentFile();
++			if (dir != null) {
++				File f = new File(dir, packageName + ".apk");
++				if (f.isFile()) return f;
++			}
++		}
+ 		File apksDir = atldApksDir();
+ 		File[] files = apksDir.listFiles();
+ 		if (files == null)
+diff --git a/src/api-impl/android/content/pm/ActivityInfo.java b/src/api-impl/android/content/pm/ActivityInfo.java
+index 6a7bfb5d..a5970855 100644
+--- a/src/api-impl/android/content/pm/ActivityInfo.java
++++ b/src/api-impl/android/content/pm/ActivityInfo.java
+@@ -17,6 +17,7 @@
+ package android.content.pm;
+ 
+ // import android.content.res.Configuration;
++import android.graphics.drawable.Drawable;
+ import android.util.Printer;
+ 
+ /**
+@@ -584,4 +585,53 @@ public class ActivityInfo extends ComponentInfo {
+ 	public int describeContents() {
+ 		return 0;
+ 	}
++
++	/* AOSP fallback to the
++	 * application label/icon. Most apps declare android:label/icon only on
++	 * <application>, not on the launcher <activity>; AOSP's ActivityInfo
++	 * falls back to the application label/icon, but ATL inherited
++	 * PackageItemInfo's fallback to the class name (and the generic default
++	 * icon), so launchers showed e.g. 'com.kableone.tveverywh' with blank
++	 * tiles instead of the app name and icon. */
++	@Override
++	public CharSequence loadLabel(PackageManager pm) {
++		if (nonLocalizedLabel != null) {
++			return nonLocalizedLabel;
++		}
++		if (labelRes != 0) {
++			CharSequence label = pm.getText(packageName, labelRes, getApplicationInfo());
++			if (label != null) {
++				return label.toString().trim();
++			}
++		}
++		ApplicationInfo ai = getApplicationInfo();
++		if (ai != null) {
++			CharSequence label = ai.loadLabel(pm);
++			if (label != null) {
++				return label.toString().trim();
++			}
++		}
++		if (name != null) {
++			return name;
++		}
++		return packageName;
++	}
++
++	@Override
++	public Drawable loadIcon(PackageManager pm) {
++		if (icon != 0) {
++			Drawable dr = pm.getDrawable(packageName, icon, getApplicationInfo());
++			if (dr != null) {
++				return dr;
++			}
++		}
++		ApplicationInfo ai = getApplicationInfo();
++		if (ai != null && ai.icon != 0) {
++			Drawable dr = pm.getDrawable(packageName, ai.icon, ai);
++			if (dr != null) {
++				return dr;
++			}
++		}
++		return loadDefaultIcon(pm);
++	}
+ }
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 5b753f74..702c3771 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2452,6 +2452,48 @@ public class PackageManager {
+ 			ri.filter.addDataScheme("https");
+ 			return Arrays.asList(ri);
+ 		}
++		/* launcher
++		 * enumeration. A launcher asks for ACTION_MAIN + CATEGORY_LAUNCHER (or
++		 * LEANBACK_LAUNCHER) and expects one ResolveInfo per installed app's
++		 * launcher activity. ATL only searched the primary app, so every
++		 * launcher saw an empty grid. AOSP grants this query to apps that
++		 * declare the matching <queries> intent (MX3 does: MAIN+LAUNCHER and
++		 * MAIN+LEANBACK_LAUNCHER); ATL's PackageParser does not parse <queries>,
++		 * so launcher-intent queries enumerate all installed packages -- the
++		 * standard home-screen case -- rather than applying the (unparseable)
++		 * declaration check. Revisit when PackageParser gains <queries>. */
++		if (Intent.ACTION_MAIN.equals(intent.getAction())
++			&& (intent.hasCategory(Intent.CATEGORY_LAUNCHER)
++			|| intent.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER))) {
++			List<ResolveInfo> list = new ArrayList<ResolveInfo>();
++			try {
++				for (PackageParser.Package pkg : ATLLoadedAppManager.getInstalledPackages()) {
++					if (pkg == null || pkg.activities == null) continue;
++					for (PackageParser.Activity activity : pkg.activities) {
++						boolean match = false;
++						PackageParser.ActivityIntentInfo matched = null;
++						for (PackageParser.ActivityIntentInfo ii : activity.intents) {
++							if (ii.matchAction(Intent.ACTION_MAIN)
++								&& (ii.hasCategory(Intent.CATEGORY_LAUNCHER)
++								|| ii.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER))) {
++								match = true;
++								matched = ii;
++								break;
++							}
++						}
++						if (match) {
++							ResolveInfo ri = new ResolveInfo();
++							ri.activityInfo = activity.info;
++							ri.filter = matched;
++							list.add(ri);
++						}
++					}
++				}
++			} catch (RuntimeException e) {
++				Slog.w("PackageManager", "queryIntentActivities launcher: " + e);
++			}
++			return list;
++		}
+ 		/* AOSP returns every visible app with a matching
+ 		 * activity, not just the caller's own. Launchers enumerate apps this way
+ 		 * (queryIntentActivities MAIN + LAUNCHER/LEANBACK_LAUNCHER); returning only

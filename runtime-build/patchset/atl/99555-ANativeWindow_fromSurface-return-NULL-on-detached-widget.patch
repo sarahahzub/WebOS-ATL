@@ -1,0 +1,85 @@
+From 42b83eb64eb0d9857e0f1a608eafa48f1a55eb4b Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 13:54:20 +0530
+Subject: [PATCH] ANativeWindow_fromSurface returns NULL on detached SurfaceView widget (UNNUMBERED, for 528 Ani)
+
+---
+ .../egl/com_google_android_gles_jni_EGLImpl.c |  8 ++++++
+ src/libandroid/native_window.c                | 26 +++++++++++++++++--
+ 2 files changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c b/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c
+index b2890b4..8ba9b44 100644
+--- a/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c
++++ b/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c
+@@ -131,6 +131,14 @@ JNIEXPORT jboolean JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1egl
+ JNIEXPORT jlong JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglCreateWindowSurface(JNIEnv *env, jobject this, jlong display, jlong config, jobject surface, jintArray _attrib_list)
+ {
+ 	struct ANativeWindow *native_window = ANativeWindow_fromSurface(env, surface);
++	/* fromSurface returns NULL when the SurfaceView widget is
++	 * detached (no native) - e.g. the app's render thread racing navigation
++	 * teardown. Report EGL_NO_SURFACE instead of passing NULL down (bionic would
++	 * also return NULL, but say so once here so the log names the entry point). */
++	if (!native_window) {
++		fprintf(stderr, "fixer102: eglCreateWindowSurface: no native window (surface detached), returning EGL_NO_SURFACE\n");
++		return 0;
++	}
+ 	EGLint *attrib_list = get_int_array_crit(env, _attrib_list);
+ 	EGLSurface ret = bionic_eglCreateWindowSurface(_PTR(display), _PTR(config), native_window, attrib_list);
+ 	release_int_array_crit(env, _attrib_list, attrib_list);
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index 914d7a4..5fade30 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -116,6 +116,10 @@ void ANativeWindow_acquire(struct ANativeWindow *native_window)
+ 
+ void ANativeWindow_release(struct ANativeWindow *native_window)
+ {
++	/* ANativeWindow_fromSurface can now return NULL (detached
++	 * surface); the EGLImpl caller releases unconditionally, so guard here. */
++	if (!native_window)
++		return;
+ 	native_window->refcount--;
+ 	if (native_window->refcount == 0) {
+ 		g_clear_signal_handler(&native_window->resize_handler, native_window->surface_view_widget);
+@@ -283,7 +287,6 @@ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
+ 	};
+ 
+ 	GtkWidget *surface_view_widget = gtk_widget_get_first_child(_PTR(_GET_LONG_FIELD(surface, "widget")));
+-	GtkWidget *window = GTK_WIDGET(gtk_widget_get_native(surface_view_widget));
+ 	while ((width = gtk_widget_get_width(surface_view_widget)) == 0) {
+ 		// FIXME: UGLY: this loop waits until the SurfaceView widget gets mapped
+ 		if (g_thread_self() == main_thread_id)
+@@ -291,9 +294,28 @@ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
+ 	}
+ 	height = gtk_widget_get_height(surface_view_widget);
+ 
++	/* the widget's native must be read AFTER the wait above,
++	 * not before it - a SurfaceView that attaches during the wait used to keep the
++	 * stale NULL native captured at entry. And a widget that was laid out and then
++	 * detached again (navigation/teardown racing the app's render thread - the
++	 * AssTexRenderThr SIGABRT at d05: width was 1240 but get_native() was NULL)
++	 * has no native at all. Real Android returns an error for a dead surface;
++	 * ATL used to assert() here (native_window.c:296) and kill the whole process.
++	 * Return NULL instead so eglCreateWindowSurface reports EGL_NO_SURFACE. */
++	GtkWidget *window = GTK_WIDGET(gtk_widget_get_native(surface_view_widget));
++	if (!window) {
++		fprintf(stderr, "fixer102: ANativeWindow_fromSurface: SurfaceView widget %p has no native (detached, %dx%d), returning NULL\n",
++		        (void *)surface_view_widget, width, height);
++		return NULL;
++	}
++
+ 	// get position of the SurfaceView widget wrt the toplevel window
+ 	ret = gtk_widget_compute_point(surface_view_widget, window, &GRAPHENE_POINT_INIT(0, 0), &pos);
+-	assert(ret);
++	if (!ret) {
++		fprintf(stderr, "fixer102: ANativeWindow_fromSurface: gtk_widget_compute_point failed for widget %p, returning NULL\n",
++		        (void *)surface_view_widget);
++		return NULL;
++	}
+ 	// compensate for offset between the widget coordinates and the surface coordinates
+ 	gtk_native_get_surface_transform(GTK_NATIVE(window), &off_x, &off_y);
+ 	pos.x += off_x;
+-- 
+2.43.0
+

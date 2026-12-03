@@ -1,0 +1,96 @@
+From 9f63f4e74d4162d65901dd5162352fe734d5fa1a Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 17:02:49 +0000
+Subject: [PATCH] MediaStore queries return an empty library instead of opening a GTK file chooser
+
+Every query on content://media (a music or video player listing its library at
+start) opened a modal GTK file chooser over the app and blocked the querying
+thread until a file was picked. A TV remote cannot drive that dialog, so the app's
+own UI never appeared.
+Without a picked file the query now returns an empty cursor (null projection gets
+default columns), getType returns null and openFile throws FileNotFoundException.
+ATL_MEDIA_FILE_CHOOSER=1 brings the chooser back.
+---
+ .../android/atl/ATLMediaContentProvider.java  | 29 +++++++++++++++----
+ 1 file changed, 24 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl/android/atl/ATLMediaContentProvider.java b/src/api-impl/android/atl/ATLMediaContentProvider.java
+index 704d700..09fc785 100644
+--- a/src/api-impl/android/atl/ATLMediaContentProvider.java
++++ b/src/api-impl/android/atl/ATLMediaContentProvider.java
+@@ -15,6 +15,13 @@ import java.nio.file.Files;
+ 
+ public class ATLMediaContentProvider extends ContentProvider {
+ 
++	/* every MediaStore query (a music or video player listing its library at start) opened a GTK file
++	 * chooser over the app and blocked the querying thread until a file was picked. The remote cannot drive that
++	 * dialog, so the app's own UI never appeared (Metro, Booming, PlusPlay, XPlayer, Retro Music, Fossify).
++	 * Without a picked file a query now returns an empty cursor, as on a device without media files.
++	 * ATL_MEDIA_FILE_CHOOSER=1 brings the chooser back. */
++	private static final boolean FILE_CHOOSER = "1".equals(System.getenv("ATL_MEDIA_FILE_CHOOSER"));
++
+ 	boolean waitingForFileChooser = false;
+ 	File selectedFile = null;
+ 	long timestamp = 0;
+@@ -57,10 +64,14 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 			timestamp = System.currentTimeMillis();
+ 		}
+ 		// if we haven't selected a file, open the file chooser
+-		if (!"0".equals(uri.getLastPathSegment()) && timestamp + 1000 < System.currentTimeMillis()) {
++		if (FILE_CHOOSER && !"0".equals(uri.getLastPathSegment()) && timestamp + 1000 < System.currentTimeMillis()) {
+ 			openFileChooser();
+ 		}
++		if (projection == null)
++			projection = new String[] {"_id", "_data", "title", "mime_type", "_size", "date_modified"};
+ 		MatrixCursor cursor = new MatrixCursor(projection);
++		if (selectedFile == null)
++			return cursor; // no media on this device: an empty library
+ 		Object[] row = new Object[projection.length];
+ 		if (uri.getQueryParameter("distinct") != null) {
+ 			for (int i = 0; i < projection.length; i++) {
+@@ -86,16 +97,20 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 					case "mime_type":
+ 						row[i] = getType(uri);
+ 						break;
+-					case "media_type":
+-						if (getType(uri).startsWith("image/"))
++					case "media_type": {
++						String type = getType(uri);
++						if (type == null)
++							row[i] = 0;
++						else if (type.startsWith("image/"))
+ 							row[i] = 1;
+-						else if (getType(uri).startsWith("audio/"))
++						else if (type.startsWith("audio/"))
+ 							row[i] = 2;
+-						else if (getType(uri).startsWith("video/"))
++						else if (type.startsWith("video/"))
+ 							row[i] = 3;
+ 						else
+ 							row[i] = 0;
+ 						break;
++					}
+ 					case "date_modified":
+ 					case "datetaken":
+ 						row[i] = selectedFile.lastModified();
+@@ -115,6 +130,8 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 
+ 	@Override
+ 	public String getType(Uri uri) {
++		if (selectedFile == null)
++			return null;
+ 		try {
+ 			return Files.probeContentType(selectedFile.toPath());
+ 		} catch (IOException e) {
+@@ -125,6 +142,8 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 
+ 	@Override
+ 	public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
++		if (selectedFile == null)
++			throw new FileNotFoundException("no media file for " + uri);
+ 		return ParcelFileDescriptor.open(selectedFile, ParcelFileDescriptor.parseMode(mode));
+ 	}
+ 
+-- 
+2.50.1
+

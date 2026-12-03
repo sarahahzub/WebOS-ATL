@@ -1,0 +1,152 @@
+From b1beb1eca973dffe7c48f22b7ee62c14803a4365 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 16:57:42 +0530
+Subject: [PATCH] z98740 637 XPlayer - an activity-alias resolves to its targetActivity instead of dying with ClassNotFoundException
+
+An <activity-alias> is never a class: on Android the system resolves it to
+its android:targetActivity and instantiates the target. ATL parses the alias
+into pkg.activities with the alias name as className, so an implicit VIEW
+intent matching the alias (or an explicit component naming it) reached
+loadClass with the alias name and died: ClassNotFoundException
+com.inshot.xplayer.activities.PlayerActivity$WebDelegate (no such class;
+the alias targets PlayerActivity). Reproduced on the r2 base image: tapping
+the browser ad banner fires ACTION_VIEW for a Play Store URL, which
+resolveOwnActivity matches to the alias by scheme, and the app process dies.
+
+Resolve alias -> target wherever a resolved activity name is turned into a
+class: resolveOwnActivity returns the target, startActivity resolves the
+determined className (covers 99881s shouldResumeExisting loadClass, which
+uses className_), startActivityForResult resolves the explicit component
+before its shouldResumeExisting loadClass, and createActivity resolves at
+the funnel (covers Instrumentation.startActivitySync).
+
+z-numbered: sorts after 99881 (whose shouldResumeExisting blocks this
+resolves for) and after 99501.
+Regenerated for merged-everything (2026-11-16): Activity.java re-anchored after 99887's main-thread re-dispatch block; ContextImpl resolveOwnActivity hunk re-anchored after 99718's comment change and fixer331's braced host/path block (the atlMatchesHost return is now under atlMatchesPath). All five changes are z98740's original logic, unchanged. v2 fixes a v1 regen bug that inserted the 3 replacement lines as well as the alias line, breaking Activity.java compilation (build 43804706060).
+---
+ src/api-impl/android/app/Activity.java | 12 +++++++++
+ src/api-impl/android/app/ContextImpl.java | 26 +++++++++
+ src/api-impl/android/atl/ATLLoadedApp.java | 9 +++++++++
+ 3 files changed, 40 insertions(+), 7 deletions(-)
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -593,6 +593,10 @@
+ 	public void startActivityForResult(Intent intent, int requestCode, Bundle options) {
+ 		Slog.i(TAG, "startActivityForResult(" + intent + ", " + requestCode + "," + options + ") called");
+ 		if (intent.getComponent() != null) {
++			/* z98740 - an explicit component naming an <activity-alias> is not a class;
++			 * resolve it to its android:targetActivity first, or the shouldResumeExisting loadClass below
++			 * dies with ClassNotFoundException (637 XPlayer: PlayerActivity$WebDelegate). */
++			String className = ContextImpl.resolveAliasTarget(ATLLoadedApp.getPrimaryApplication().pkg, intent.getComponent().getClassName());
+ 			// create the activity on the main
+ 			// thread. startActivityForResult used to create it synchronously
+ 			// on the caller thread; a WebView JS-bridge start runs on a
+@@ -619,9 +623,9 @@
+ 				// that is already running gets the intent via onNewIntent
+ 				// instead of a new instance (a singleTask activity that
+ 				// fires a VIEW intent resolving to itself loops forever).
+-				if (shouldResumeExisting(intent.getComponent().getClassName(), intent)) {
++				if (shouldResumeExisting(className, intent)) {
+ 					boolean found = nativeResumeActivity(
+-					    ATLLoadedApp.getPrimaryApplication().loadClass(intent.getComponent().getClassName())
++					    ATLLoadedApp.getPrimaryApplication().loadClass(className)
+ 					        .asSubclass(Activity.class),
+ 					    intent);
+ 					if (found)
+@@ -629,10 +633,10 @@
+ 					// SINGLE_TOP target created
+ 					// but not yet started — absorb into the pending instance.
+ 					if ((intent.getFlags() & Intent.FLAG_ACTIVITY_SINGLE_TOP) != 0
+-					    && absorbIntoPending(intent.getComponent().getClassName(), intent))
++					    && absorbIntoPending(className, intent))
+ 						return;
+ 				}
+-				final Activity activity = internalCreateActivity(intent.getComponent().getClassName(), getWindow().native_window, intent);
++				final Activity activity = internalCreateActivity(className, getWindow().native_window, intent);
+ 				activity.resultRequestCode = requestCode;
+ 				activity.resultActivity = this;
+ 				runOnUiThread(new Runnable() {
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -485,6 +485,25 @@
+ 
+ 	/* the app's own activity whose intent filter matches the action and, for an intent with data, the data scheme,
+ 	 * host and path (deep links into the app itself, e.g. a splash screen starting myapp://home); null if there is none */
++	/* z98740 637 XPlayer - an <activity-alias> is never a class: on Android the system
++	 * resolves it to its android:targetActivity and instantiates the target. ATL parses the alias into
++	 * pkg.activities with the alias name as className, so an implicit VIEW intent matching the alias (or an
++	 * explicit component naming it) reached loadClass with the alias name and died with
++	 * ClassNotFoundException (com.inshot.xplayer.activities.PlayerActivity$WebDelegate has no such class).
++	 * Reproduced on the r2 base image: tapping the browser ad banner fires ACTION_VIEW for a Play Store
++	 * URL, which resolveOwnActivity matches to the alias by scheme, and the app process dies.
++	 * z-numbered: sorts after 99881 (whose shouldResumeExisting blocks this resolves for) and after 99501. */
++	static String resolveAliasTarget(PackageParser.Package pkg, String className) {
++		if (pkg == null || className == null)
++			return className;
++		for (PackageParser.Activity activity : pkg.activities) {
++			if (className.equals(activity.className) && activity.info.targetActivity != null)
++				return activity.info.targetActivity;
++		}
++		return className;
++	}
++
++
+ 	static String resolveOwnActivity(PackageParser.Package pkg, Intent intent) {
+ 		if (pkg == null || intent.getAction() == null)
+ 			return null;
+@@ -498,14 +517,14 @@
+ 					continue;
+ 				if (scheme == null) {
+ 					if (intentInfo.countDataSchemes() == 0)
+-						return activity.className;
++						return activity.info.targetActivity != null ? activity.info.targetActivity : activity.className;
+ 					continue;
+ 				}
+ 				if (!intentInfo.hasDataScheme(scheme))
+ 					continue;
+ 				if (intentInfo.atlMatchesHost(host)) {
+ 					if (intentInfo.atlMatchesPath(path))
+-						return activity.className;
++						return activity.info.targetActivity != null ? activity.info.targetActivity : activity.className;
+ 					/* the filter claims this host but the path matches none of its
+ 					 * declared paths (e.g. an OAuth authorize URL against a filter that only covers
+ 					 * /anime/.*): not a match, and not a scheme-only candidate either -- that fallback
+@@ -513,7 +532,7 @@
+ 					continue;
+ 				}
+ 				if (schemeOnly == null)
+-					schemeOnly = activity.className;
++					schemeOnly = activity.info.targetActivity != null ? activity.info.targetActivity : activity.className;
+ 			}
+ 		}
+ 		return schemeOnly;
+@@ -603,6 +622,7 @@
+ 			Slog.w(TAG, "startActivity: intent could not be handled.");
+ 			return;
+ 		}
++		className = resolveAliasTarget(this.atl_loaded_app.pkg, className);
+ 		final String className_ = className;
+ 		final Intent intent_ = intent;
+ 		new Handler(Looper.getMainLooper()).post(new Runnable() {
+diff --git a/src/api-impl/android/atl/ATLLoadedApp.java b/src/api-impl/android/atl/ATLLoadedApp.java
+--- a/src/api-impl/android/atl/ATLLoadedApp.java
++++ b/src/api-impl/android/atl/ATLLoadedApp.java
+@@ -302,6 +302,15 @@
+ 
+ 	public Activity createActivity(String className, Intent intent)
+ 	    throws ReflectiveOperationException {
++		/* z98740 637 XPlayer - an <activity-alias> name is not a class; instantiate its
++		 * android:targetActivity (AOSP resolves an alias to its target). Covers every internalCreateActivity
++		 * caller (ContextImpl.startActivity, Activity.startActivityForResult, Instrumentation.startActivitySync). */
++		for (PackageParser.Activity activity : pkg.activities) {
++			if (className.equals(activity.className) && activity.info.targetActivity != null) {
++				className = activity.info.targetActivity;
++				break;
++			}
++		}
+ 		int theme_res = 0;
+ 		int label_res = 0;
+ 		for (PackageParser.Activity activity : pkg.activities) {

@@ -1,0 +1,524 @@
+diff --git a/meson.build b/meson.build
+index 82a3e831..46ac1a52 100644
+--- a/meson.build
++++ b/meson.build
+@@ -150,6 +150,7 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/graphics/NinePatchPaintable.c',
+                                                                   	'src/api-impl-jni/graphics/android_atl_GskCanvas.c',
+                                                                   	'src/api-impl-jni/graphics/android_graphics_Bitmap.c',
++	'src/api-impl-jni/graphics/android_graphics_SurfaceTexture.c',
+                                                                   	'src/api-impl-jni/graphics/android_graphics_BitmapFactory.c',
+                                                                   	'src/api-impl-jni/graphics/android_graphics_Matrix.c',
+                                                                   	'src/api-impl-jni/graphics/android_graphics_Paint.c',
+diff --git a/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.c b/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.c
+new file mode 100644
+index 00000000..6043ebfd
+--- /dev/null
++++ b/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.c
+@@ -0,0 +1,194 @@
++/* SurfaceTexture as a GL consumer for software-decoded video (see SurfaceTexture.java).
++ * MediaCodec (codec thread) converts a rendered frame to RGBA into the slot; updateTexImage (the app's GL thread,
++ * its context current) uploads the newest frame into a 2D texture whose EGLImage backs the app's
++ * GL_TEXTURE_EXTERNAL_OES texture name. */
++
++#include <pthread.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdio.h>
++
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES2/gl2.h>
++#include <GLES2/gl2ext.h>
++
++#include "../defines.h"
++#include "android_graphics_SurfaceTexture.h"
++
++struct atl_surface_texture {
++	pthread_mutex_t lock;
++	uint8_t *buf;
++	int width, height, stride;
++	int64_t ts_ns;
++	int fresh, released;
++	/* GL state, only touched with the app's context current */
++	EGLContext ctx;
++	GLuint tex2d, ext;
++	int tex_w, tex_h;
++	EGLImage image;
++	unsigned long frames;
++};
++
++uint8_t *atl_surface_texture_lock(jlong ptr, int width, int height, int *stride)
++{
++	struct atl_surface_texture *s = _PTR(ptr);
++	if (!s || width <= 0 || height <= 0)
++		return NULL;
++	pthread_mutex_lock(&s->lock);
++	if (s->released) {
++		pthread_mutex_unlock(&s->lock);
++		return NULL;
++	}
++	if (!s->buf || s->width != width || s->height != height) {
++		free(s->buf);
++		s->buf = NULL;
++		if (posix_memalign((void **)&s->buf, 64, (size_t)width * height * 4)) {
++			s->buf = NULL;
++			pthread_mutex_unlock(&s->lock);
++			return NULL;
++		}
++		s->width = width;
++		s->height = height;
++		s->stride = width * 4;
++	}
++	*stride = s->stride;
++	return s->buf;
++}
++
++void atl_surface_texture_unlock(jlong ptr, int64_t ts_ns)
++{
++	struct atl_surface_texture *s = _PTR(ptr);
++	s->ts_ns = ts_ns;
++	s->fresh = 1;
++	pthread_mutex_unlock(&s->lock);
++}
++
++static void gl_reset(struct atl_surface_texture *s)
++{
++	if (s->ctx != EGL_NO_CONTEXT && s->ctx == eglGetCurrentContext()) {
++		if (s->image != EGL_NO_IMAGE)
++			eglDestroyImage(eglGetCurrentDisplay(), s->image);
++		if (s->tex2d)
++			glDeleteTextures(1, &s->tex2d);
++	}
++	s->image = EGL_NO_IMAGE;
++	s->tex2d = 0;
++	s->ext = 0;
++	s->tex_w = s->tex_h = 0;
++	s->ctx = EGL_NO_CONTEXT;
++}
++
++JNIEXPORT jlong JNICALL Java_android_graphics_SurfaceTexture_native_1init(JNIEnv *env, jclass class)
++{
++	struct atl_surface_texture *s = calloc(1, sizeof(*s));
++	pthread_mutex_init(&s->lock, NULL);
++	s->ctx = EGL_NO_CONTEXT;
++	s->image = EGL_NO_IMAGE;
++	return _INTPTR(s);
++}
++
++/* returns the frame timestamp (ns) if a new frame was latched, -1 otherwise */
++JNIEXPORT jlong JNICALL Java_android_graphics_SurfaceTexture_native_1update(JNIEnv *env, jclass class, jlong ptr, jint tex_name)
++{
++	static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target = NULL;
++	struct atl_surface_texture *s = _PTR(ptr);
++	EGLContext ctx = eglGetCurrentContext();
++	jlong ret = -1;
++
++	if (ctx == EGL_NO_CONTEXT || tex_name == 0)
++		return -1;
++	if (!image_target)
++		image_target = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
++	if (!image_target)
++		return -1;
++
++	pthread_mutex_lock(&s->lock);
++	if (!s->fresh || !s->buf)
++		goto out;
++	s->fresh = 0;
++
++	GLint prev_2d = 0, prev_ext = 0, prev_align = 4;
++	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_2d);
++	glGetIntegerv(GL_TEXTURE_BINDING_EXTERNAL_OES, &prev_ext);
++	glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_align);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++
++	if (s->ctx != ctx || s->ext != (GLuint)tex_name || s->tex_w != s->width || s->tex_h != s->height ||
++	    s->image == EGL_NO_IMAGE) {
++		gl_reset(s);
++		s->ctx = ctx;
++		s->ext = tex_name;
++		glGenTextures(1, &s->tex2d);
++		glBindTexture(GL_TEXTURE_2D, s->tex2d);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, s->width, s->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, s->buf);
++		static const EGLAttrib attrs[] = {EGL_GL_TEXTURE_LEVEL, 0, EGL_NONE};
++		s->image = eglCreateImage(eglGetCurrentDisplay(), ctx, EGL_GL_TEXTURE_2D,
++		                          (EGLClientBuffer)(uintptr_t)s->tex2d, attrs);
++		if (s->image == EGL_NO_IMAGE) {
++			fprintf(stderr, "SurfaceTexture: eglCreateImage failed (0x%x)\n", eglGetError());
++			glBindTexture(GL_TEXTURE_2D, prev_2d);
++			glDeleteTextures(1, &s->tex2d);
++			s->tex2d = 0;
++			s->ctx = EGL_NO_CONTEXT;
++			glPixelStorei(GL_UNPACK_ALIGNMENT, prev_align);
++			goto out;
++		}
++		s->tex_w = s->width;
++		s->tex_h = s->height;
++		glBindTexture(GL_TEXTURE_EXTERNAL_OES, tex_name);
++		image_target(GL_TEXTURE_EXTERNAL_OES, (GLeglImageOES)s->image);
++		glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++		glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++		glBindTexture(GL_TEXTURE_EXTERNAL_OES, prev_ext);
++		fprintf(stderr, "SurfaceTexture: %dx%d frames -> external texture %d (GL error 0x%x)\n", s->width,
++		        s->height, tex_name, glGetError());
++	} else {
++		glBindTexture(GL_TEXTURE_2D, s->tex2d);
++		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, s->width, s->height, GL_RGBA, GL_UNSIGNED_BYTE, s->buf);
++	}
++	glBindTexture(GL_TEXTURE_2D, prev_2d);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, prev_align);
++	if (++s->frames == 1 || s->frames % 300 == 0)
++		fprintf(stderr, "SurfaceTexture: %lu frames latched\n", s->frames);
++	ret = s->ts_ns;
++out:
++	pthread_mutex_unlock(&s->lock);
++	return ret;
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_SurfaceTexture_native_1attach(JNIEnv *env, jclass class, jlong ptr)
++{
++	struct atl_surface_texture *s = _PTR(ptr);
++	pthread_mutex_lock(&s->lock);
++	gl_reset(s);
++	if (s->buf)
++		s->fresh = 1; /* the new texture gets the current frame */
++	pthread_mutex_unlock(&s->lock);
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_SurfaceTexture_native_1detach(JNIEnv *env, jclass class, jlong ptr)
++{
++	struct atl_surface_texture *s = _PTR(ptr);
++	pthread_mutex_lock(&s->lock);
++	gl_reset(s);
++	pthread_mutex_unlock(&s->lock);
++}
++
++/* the struct stays allocated (a codec may still hold the SurfaceTexture); the pixels go */
++JNIEXPORT void JNICALL Java_android_graphics_SurfaceTexture_native_1release(JNIEnv *env, jclass class, jlong ptr)
++{
++	struct atl_surface_texture *s = _PTR(ptr);
++	pthread_mutex_lock(&s->lock);
++	gl_reset(s);
++	s->released = 1;
++	s->fresh = 0;
++	free(s->buf);
++	s->buf = NULL;
++	pthread_mutex_unlock(&s->lock);
++}
+diff --git a/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.h b/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.h
+new file mode 100644
+index 00000000..52689a8e
+--- /dev/null
++++ b/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.h
+@@ -0,0 +1,12 @@
++#ifndef ANDROID_GRAPHICS_SURFACETEXTURE_H
++#define ANDROID_GRAPHICS_SURFACETEXTURE_H
++
++#include <stdint.h>
++#include <jni.h>
++
++/* MediaCodec -> SurfaceTexture frame slot (android_graphics_SurfaceTexture.c). lock returns the RGBA buffer
++ * (stride bytes per row) with the slot locked, or NULL (not locked) if the SurfaceTexture is released. */
++uint8_t *atl_surface_texture_lock(jlong ptr, int width, int height, int *stride);
++void atl_surface_texture_unlock(jlong ptr, int64_t ts_ns);
++
++#endif
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index bde095ff..c4d70b56 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -31,6 +31,7 @@
+ #include "../defines.h"
+ #include "../util.h"
+ #include "../generated_headers/android_media_MediaCodec.h"
++#include "../graphics/android_graphics_SurfaceTexture.h"
+ #include "../../libandroid/native_window.h"
+ #include "../widgets/android_view_SurfaceView.h"
+ #include "jni.h"
+@@ -51,6 +52,7 @@ struct ATL_codec_context {
+ 			gboolean discard, discard_eos;
+ 			int64_t discard_pts[32];
+ 			int discard_n;
++			jobject surface_texture; /* global ref: app GL SurfaceTexture consumer (no SurfaceView) */
+ 		} video;
+ 	};
+ 	struct hwdec *hw; /* ATL_HWDEC: video goes to the atlvdec helper */
+@@ -581,8 +583,18 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1set_1video_1info(JN
+ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1set_1output_1surface(JNIEnv *env, jobject this, jlong codec, jobject surface_obj)
+ {
+ 	struct ATL_codec_context *ctx = _PTR(codec);
+-	if (!ctx->hw)
+-		return; /* FFmpeg path: unchanged (no-op) */
++	if (!ctx->hw) {
++		/* FFmpeg path: only a SurfaceTexture consumer follows the new Surface (SurfaceView retarget: no-op) */
++		if (ctx->codec->codec_type != AVMEDIA_TYPE_VIDEO || ctx->video.discard)
++			return;
++		jobject st = surface_obj ? _GET_OBJ_FIELD(surface_obj, "surfaceTexture", "Landroid/graphics/SurfaceTexture;") : NULL;
++		if (st && (_GET_LONG_FIELD(surface_obj, "widget") || !_GET_LONG_FIELD(st, "nativePtr")))
++			st = NULL;
++		if (ctx->video.surface_texture)
++			(*env)->DeleteGlobalRef(env, ctx->video.surface_texture);
++		ctx->video.surface_texture = st ? _REF(st) : NULL;
++		return;
++	}
+ 	jlong wp = surface_obj ? _GET_LONG_FIELD(surface_obj, "widget") : 0;
+ 	GtkWidget *child = wp ? gtk_widget_get_first_child(_PTR(wp)) : NULL;
+ 	struct hw_retarget *rt = calloc(1, sizeof(*rt));
+@@ -883,8 +895,15 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1video(JN
+ 		surface_view_widget = child && SURFACE_VIEW_IS_WIDGET(child) ? SURFACE_VIEW_WIDGET(child) : NULL;
+ 	}
+ 	ctx->video.surface_view_widget = surface_view_widget;
++	if (!surface_view_widget && surface_obj) {
++		jobject st = _GET_OBJ_FIELD(surface_obj, "surfaceTexture", "Landroid/graphics/SurfaceTexture;");
++		if (st && _GET_LONG_FIELD(st, "nativePtr")) {
++			ctx->video.surface_texture = _REF(st);
++			fprintf(stderr, "MediaCodec: %s renders into an app SurfaceTexture\n", codec_ctx->codec->name);
++		}
++	}
+ 	const char *nd = getenv("ATL_SWDEC_NOSURFACE");
+-	if (!surface_view_widget && !(nd && !strcmp(nd, "decode"))) {
++	if (!surface_view_widget && !ctx->video.surface_texture && !(nd && !strcmp(nd, "decode"))) {
+ 		ctx->video.discard = TRUE;
+ 		fprintf(stderr, "MediaCodec: %s without a SurfaceView: frames are not decoded (nothing can show them)\n",
+ 		        codec_ctx->codec->name);
+@@ -1081,6 +1100,37 @@ static gboolean render_texture(void *data)
+ 	return G_SOURCE_REMOVE;
+ }
+ 
++/* a frame for an app SurfaceTexture: RGBA into its slot, then onFrameAvailable */
++static void surface_texture_render(JNIEnv *env, struct ATL_codec_context *ctx, AVFrame *frame, jlong release_ns)
++{
++	AVFrame *sw = frame, *tmp = NULL;
++	if (frame->hw_frames_ctx) {
++		tmp = av_frame_alloc();
++		if (av_hwframe_transfer_data(tmp, frame, 0) < 0) {
++			av_frame_free(&tmp);
++			return;
++		}
++		sw = tmp;
++	}
++	jobject st = ctx->video.surface_texture;
++	jlong ptr = _GET_LONG_FIELD(st, "nativePtr");
++	int stride;
++	uint8_t *dst = atl_surface_texture_lock(ptr, sw->width, sw->height, &stride);
++	if (dst) {
++		ctx->video.sws = sws_getCachedContext(ctx->video.sws, sw->width, sw->height, sw->format, sw->width, sw->height,
++		                                      AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
++		if (ctx->video.sws)
++			sws_scale(ctx->video.sws, (const uint8_t *const *)sw->data, sw->linesize, 0, sw->height,
++			          (uint8_t *[1]){dst}, (int[1]){stride});
++		atl_surface_texture_unlock(ptr, release_ns);
++		(*env)->CallVoidMethod(env, st, _METHOD(_CLASS(st), "frameAvailable", "()V"));
++		if ((*env)->ExceptionCheck(env))
++			(*env)->ExceptionDescribe(env);
++	}
++	if (tmp)
++		av_frame_free(&tmp);
++}
++
+ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1releaseOutputBuffer(JNIEnv *env, jobject this, jlong codec, jobject buffer, jboolean render, jlong presentationTimeNs)
+ {
+ 	struct ATL_codec_context *ctx = _PTR(codec);
+@@ -1107,6 +1157,12 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1releaseOutputBuffer
+ 			return;
+ 		}
+ 
++		if (!ctx->video.surface_view_widget && ctx->video.surface_texture) {
++			surface_texture_render(env, ctx, frame, presentationTimeNs);
++			av_frame_free(&frame);
++			return;
++		}
++
+ 		if (!frame->hw_frames_ctx) {
+ 			const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frame->format);
+ 			enum AVPixelFormat gdk_pix_fmt;
+@@ -1188,6 +1244,8 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1release(JNIEnv *env
+ 	if (ctx->codec->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.sws) {
+ 		sws_freeContext(ctx->video.sws);
+ 	}
++	if (ctx->codec->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.surface_texture)
++		(*env)->DeleteGlobalRef(env, ctx->video.surface_texture);
+ 
+ 	avcodec_free_context(&ctx->codec);
+ 	free(ctx);
+diff --git a/src/api-impl/android/graphics/SurfaceTexture.java b/src/api-impl/android/graphics/SurfaceTexture.java
+index af3d912a..2072ecdb 100644
+--- a/src/api-impl/android/graphics/SurfaceTexture.java
++++ b/src/api-impl/android/graphics/SurfaceTexture.java
+@@ -1,63 +1,135 @@
+ package android.graphics;
+ 
+ import android.os.Handler;
++import android.os.Looper;
+ 
+ /* ATL has no GL consumer queue. A SurfaceTexture handed out by a TextureView carries that view's native
+- * widget (`widget`), so `new Surface(surfaceTexture)` draws into the view like a SurfaceView's Surface. One the app
+- * creates for its own GL texture has widget 0 (Surface.isValid() false, as before). */
++ * widget (`widget`), so `new Surface(surfaceTexture)` draws into the view like a SurfaceView's Surface.
++ * one the app creates for its own GL texture (Flutter's TextureRegistry, GL video renderers) is now a
++ * real consumer for software-decoded video: MediaCodec writes each rendered frame as RGBA into `nativePtr` and calls
++ * frameAvailable(); the OnFrameAvailableListener runs on its Handler (or the creating thread's Looper, as AOSP);
++ * updateTexImage() uploads the latest frame into the GL_TEXTURE_EXTERNAL_OES texture given to the constructor or
++ * attachToGLContext(), through an EGLImage of a 2D texture, in the caller's current GL context. */
+ public class SurfaceTexture {
+ 
+ 	/* ATL: GtkGraphicsOffload of the owning TextureView (see android.view.Surface.widget), 0 if none */
+ 	public long widget;
++	/* ATL: native frame slot (android_graphics_SurfaceTexture.c), written by MediaCodec */
++	public long nativePtr;
+ 
+ 	private OnFrameAvailableListener onFrameAvailableListener;
++	private Handler handler;
+ 	private boolean released;
++	private int texName;
++	private boolean attached;
++	private boolean glFrames; /* a frame was uploaded: transform is the AOSP y-flip */
++	private long timestamp;
+ 
+ 	public static interface OnFrameAvailableListener {
+ 		void onFrameAvailable(SurfaceTexture surfaceTexture);
+ 	}
+ 
+-	public SurfaceTexture(int texName) {}
++	public SurfaceTexture(int texName) {
++		this(texName, false);
++	}
+ 
+-	public SurfaceTexture(int texName, boolean singleBufferMode) {}
++	public SurfaceTexture(int texName, boolean singleBufferMode) {
++		this.texName = texName;
++		attached = true;
++		nativePtr = native_init();
++	}
+ 
+-	public SurfaceTexture(boolean singleBufferMode) {}
++	public SurfaceTexture(boolean singleBufferMode) {
++		nativePtr = native_init();
++	}
+ 
+ 	public void setOnFrameAvailableListener(OnFrameAvailableListener listener) {
+-		onFrameAvailableListener = listener;
++		setOnFrameAvailableListener(listener, null);
+ 	}
+ 
+ 	public void setOnFrameAvailableListener(OnFrameAvailableListener listener, Handler handler) {
+ 		onFrameAvailableListener = listener;
++		if (handler == null && listener != null) {
++			Looper looper = Looper.myLooper();
++			handler = new Handler(looper != null ? looper : Looper.getMainLooper());
++		}
++		this.handler = handler;
++	}
++
++	/* called by MediaCodec (codec thread) after a new frame went into nativePtr */
++	private void frameAvailable() {
++		final OnFrameAvailableListener listener = onFrameAvailableListener;
++		Handler h = handler;
++		if (listener == null || h == null || released)
++			return;
++		h.post(new Runnable() {
++			@Override
++			public void run() {
++				if (!released)
++					listener.onFrameAvailable(SurfaceTexture.this);
++			}
++		});
+ 	}
+ 
+ 	public void setDefaultBufferSize(int width, int height) {}
+ 
+-	public void updateTexImage() {}
++	public void updateTexImage() {
++		if (released)
++			throw new IllegalStateException("SurfaceTexture released");
++		if (!attached || nativePtr == 0)
++			return;
++		long ts = native_update(nativePtr, texName);
++		if (ts >= 0) {
++			timestamp = ts;
++			glFrames = true;
++		}
++	}
+ 
+ 	public void releaseTexImage() {}
+ 
+-	public void attachToGLContext(int texName) {}
++	public void attachToGLContext(int texName) {
++		this.texName = texName;
++		attached = true;
++		if (nativePtr != 0)
++			native_attach(nativePtr);
++	}
+ 
+-	public void detachFromGLContext() {}
++	public void detachFromGLContext() {
++		attached = false;
++		if (nativePtr != 0)
++			native_detach(nativePtr);
++	}
+ 
+-	/* identity: frames are not transformed */
++	/* identity for TextureView frames (no GL); the AOSP y-flip once frames come through updateTexImage (row 0 of the
++	 * uploaded frame is the image top, at t=0) */
+ 	public void getTransformMatrix(float[] mtx) {
+ 		if (mtx.length != 16)
+ 			throw new IllegalArgumentException();
+ 		for (int i = 0; i < 16; i++)
+ 			mtx[i] = (i % 5 == 0) ? 1f : 0f;
++		if (glFrames) {
++			mtx[5] = -1f;
++			mtx[13] = 1f;
++		}
+ 	}
+ 
+ 	public long getTimestamp() {
+-		return 0;
++		return timestamp;
+ 	}
+ 
+ 	public void release() {
+ 		released = true;
++		if (nativePtr != 0)
++			native_release(nativePtr);
+ 	}
+ 
+ 	public boolean isReleased() {
+ 		return released;
+ 	}
++
++	private static native long native_init();
++	private static native long native_update(long ptr, int texName);
++	private static native void native_attach(long ptr);
++	private static native void native_detach(long ptr);
++	private static native void native_release(long ptr);
+ }
+diff --git a/src/api-impl/android/view/Surface.java b/src/api-impl/android/view/Surface.java
+index 306d7f07..4c365f73 100644
+--- a/src/api-impl/android/view/Surface.java
++++ b/src/api-impl/android/view/Surface.java
+@@ -7,16 +7,19 @@ import android.graphics.SurfaceTexture;
+ 
+ public class Surface {
+ 	public long widget;
++	/* an app GL SurfaceTexture (widget 0): MediaCodec renders into it */
++	public SurfaceTexture surfaceTexture;
+ 
+ 	public Surface() {}
+ 
+ 	/* a TextureView's SurfaceTexture carries the view's widget (0 for an app GL texture) */
+ 	public Surface(SurfaceTexture surfaceTexture) {
+ 		widget = surfaceTexture != null ? surfaceTexture.widget : 0;
++		this.surfaceTexture = surfaceTexture;
+ 	}
+ 
+ 	public boolean isValid() {
+-		return widget != 0;
++		return widget != 0 || (surfaceTexture != null && !surfaceTexture.isReleased());
+ 	}
+ 
+ 	public void release() {}

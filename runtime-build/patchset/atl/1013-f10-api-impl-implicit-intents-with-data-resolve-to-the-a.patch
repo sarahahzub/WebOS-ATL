@@ -1,0 +1,98 @@
+From 6c57e97ae5e82947b3b24d886195cd372cd0d2a8 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 09:45:35 +0000
+Subject: [PATCH 46/57] api-impl: implicit intents with data resolve to the app's own activities
+
+ContextImpl.startActivity sent every implicit intent with data to the host
+(nativeOpenURI), and Activity.startActivityForResult cancelled every implicit
+intent, even when the app's own manifest declares an activity whose filter
+matches the action and data scheme (deep links into the app itself). 625-run
+101 com.planetmarathi.tv starts VIEW planet_marathi_tv://splash/ from its
+launcher activity, gets RESULT_CANCELED, finishes and exits. Both paths now
+look for an own activity matching the action and, for data, the scheme
+(filters without schemes for intents without data) before falling back.
+
+Files: src/api-impl/android/app/ContextImpl.java (resolveOwnActivity,
+startActivity), src/api-impl/android/app/Activity.java (startActivityForResult
+implicit-intent branch only).
+Check: single-file javac against Oracle hax.jar + core-all_classes.jar. Untested.
+---
+ src/api-impl/android/app/Activity.java    |  5 ++++
+ src/api-impl/android/app/ContextImpl.java | 31 +++++++++++++++++++----
+ 2 files changed, 31 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 3718c01..016e4a1 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -414,6 +414,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 				e.printStackTrace();
+ 				onActivityResult(requestCode, 0 /*RESULT_CANCELED*/, new Intent());
+ 			}
++		} else if (ContextImpl.resolveOwnActivity(ATLLoadedApp.getPrimaryApplication().pkg, intent) != null) {
++			// an implicit intent for one of the app's own activities (action, and data scheme if any)
++			Intent explicit = new Intent(intent);
++			explicit.setComponent(new ComponentName(getPackageName(), ContextImpl.resolveOwnActivity(ATLLoadedApp.getPrimaryApplication().pkg, intent)));
++			startActivityForResult(explicit, requestCode, options);
+ 		} else {
+ 			Slog.i(TAG, "startActivityForResult: intent was not handled. Calling onActivityResult(RESULT_CANCELED).");
+ 			onActivityResult(requestCode, 0 /*RESULT_CANCELED*/, new Intent());
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index 00f08e4..d03304f 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -326,6 +326,23 @@ public final class ContextImpl extends Context {
+ 		return targetApp.startOrBindService(intent, serviceConnection) != null;
+ 	}
+ 
++	/* the app's own activity whose intent filter matches the action and, for an intent with data, the data scheme
++	 * (deep links into the app itself, e.g. a splash screen starting myapp://home); null if there is none */
++	static String resolveOwnActivity(PackageParser.Package pkg, Intent intent) {
++		if (pkg == null || intent.getAction() == null)
++			return null;
++		String scheme = intent.getData() != null ? intent.getData().getScheme() : null;
++		for (PackageParser.Activity activity : pkg.activities) {
++			for (PackageParser.IntentInfo intentInfo : activity.intents) {
++				if (!intentInfo.matchAction(intent.getAction()))
++					continue;
++				if (scheme != null ? intentInfo.hasDataScheme(scheme) : intentInfo.countDataSchemes() == 0)
++					return activity.className;
++			}
++		}
++		return null;
++	}
++
+ 	@Override
+ 	public void startActivity(Intent intent) {
+ 		Slog.i(TAG, "startActivity(" + intent + ") called");
+@@ -368,6 +385,8 @@ public final class ContextImpl extends Context {
+ 					new Handler(Looper.getMainLooper()).post(runnable);
+ 				}
+ 				return;
++			} else if (intent.getData() != null && (className = resolveOwnActivity(this.atl_loaded_app.pkg, intent)) != null) {
++				Slog.i(TAG, "intent with data resolved to own activity " + className);
+ 			} else if (intent.getData() != null) {
+ 				Slog.i(TAG, "starting extern activity with intent: " + intent);
+ 				if (intent.getData().getScheme().equals("content")) {
+@@ -383,11 +402,13 @@ public final class ContextImpl extends Context {
+ 				Activity.nativeOpenURI(String.valueOf(intent.getData()));
+ 				return;
+ 			}
+-			for (PackageParser.Activity activity : this.atl_loaded_app.pkg.activities) {
+-				for (PackageParser.IntentInfo intentInfo : activity.intents) {
+-					if (intentInfo.matchAction(intent.getAction())) {
+-						className = activity.className;
+-						break;
++			if (className == null) {
++				for (PackageParser.Activity activity : this.atl_loaded_app.pkg.activities) {
++					for (PackageParser.IntentInfo intentInfo : activity.intents) {
++						if (intentInfo.matchAction(intent.getAction())) {
++							className = activity.className;
++							break;
++						}
+ 					}
+ 				}
+ 			}
+-- 
+2.50.1
+

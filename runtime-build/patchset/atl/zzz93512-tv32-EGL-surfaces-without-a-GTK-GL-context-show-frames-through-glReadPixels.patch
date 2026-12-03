@@ -1,0 +1,55 @@
+From 4e7831551320844a7b408122b0073b5b54974365 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 05:31:32 +0530
+Subject: [PATCH 3/4] EGL surfaces without a GL context for GTK show their frames through glReadPixels
+
+queue_texture() made a GdkGLContext for the SurfaceView widget's surface and called GL on it without checking it.
+When GDK has no GL (GSK cairo, a display without GL) or the driver refuses a context ("Could not realize the GL
+context", "gdk_gl_context_make_current() failed": seen on the TV's PowerVR), no context was current and libepoxy
+aborted the app at the first GL call:
+
+  epoxy_get_proc_address: Assertion `0 && "Couldn't find current GLX or EGL context."' failed.
+  Fatal signal 6 (SIGABRT)
+
+(Obtainium, a Flutter app, on the headless harness at its first frame.) The context is realized and checked now;
+without one the surface takes the existing glReadPixels download path, as when the EGLImage import fails,
+and the app's frames are shown as memory textures.
+---
+ src/libandroid/egl.c | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 02384a88..6c63d0d0 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -772,10 +772,25 @@ static gboolean queue_texture(gpointer data)
+ 		return G_SOURCE_REMOVE;
+ 	}
+ 	struct atl_surface_buffer *buffer = atl_surface->front_buffer;
++	GdkGLContext *gtk_gl_context = NULL;
+ 	if (!g_atomic_int_get(&atl_surface->import_failed) && !buffer->texture_builder) {
++		GtkNative *native = gtk_widget_get_native(GTK_WIDGET(atl_surface->surface_view_widget));
++		GdkSurface *gdk_surface = native ? gtk_native_get_surface(native) : NULL;
++		gtk_gl_context = gdk_surface ? gdk_surface_create_gl_context(gdk_surface, NULL) : NULL;
++		if (gtk_gl_context && gdk_gl_context_realize(gtk_gl_context, NULL))
++			gdk_gl_context_make_current(gtk_gl_context);
++		if (!gtk_gl_context || gdk_gl_context_get_current() != gtk_gl_context) {
++			/* GTK has no GL context to import the frame into (no GL for GDK: Xvfb, cairo; or the driver refused
++			 * one: "gdk_gl_context_make_current() failed" on the TV's PowerVR). The GL calls below then aborted the
++			 * app in libepoxy ("Couldn't find current GLX or EGL context", SIGABRT). Show the frames through the
++			 * glReadPixels download instead, as when the EGLImage import fails. */
++			g_atomic_int_set(&atl_surface->import_failed, 1);
++			fprintf(stderr, "queue_texture: no GL context for GTK, falling back to glReadPixels download\n");
++			g_clear_object(&gtk_gl_context);
++		}
++	}
++	if (gtk_gl_context) {
+ 		GLuint texture_id;
+-		GdkGLContext *gtk_gl_context = gdk_surface_create_gl_context(gtk_native_get_surface(gtk_widget_get_native(GTK_WIDGET(atl_surface->surface_view_widget))), NULL);
+-		gdk_gl_context_make_current(gtk_gl_context);
+ 		glGenTextures(1, &texture_id);
+ 		glBindTexture(GL_TEXTURE_2D, texture_id);
+ 		if (!glEGLImageTargetTexture2DOES)
+-- 
+2.43.0
+

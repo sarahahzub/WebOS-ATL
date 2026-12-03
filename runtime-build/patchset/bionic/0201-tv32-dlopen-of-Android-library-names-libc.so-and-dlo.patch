@@ -1,0 +1,131 @@
+From d168d72c7d5fc4bae7c2dcf03fd9bf81d30c3f06 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:55:09 +0000
+Subject: [PATCH 201/207] dlopen of Android library names, libc.so and dlopen(NULL); dlsym(RTLD_DEFAULT) falls back to glibc
+
+Port of webosATL fix64 g3 (DIAGNOSIS.md cause 3, a086 FLauncher "Check failed: libandroid", SmartTube Cronet
+dlopen("libc.so", RTLD_NOLOAD), xg02 Moonfin Dart FFI "Couldn't resolve native function 'calloc'").
+bionic_dlopen retries a failed dlopen of libandroid.so, libEGL.so, libGLESv2/v3.so, libOpenSLES.so,
+libopenxr_loader.so, libc.so, libm.so with the cfg.d name (RTLD_NOLOAD dropped for the retry); dlopen(NULL)
+returns glibc's main-program handle; dlsym(RTLD_DEFAULT/RTLD_NEXT) falls back to glibc's global scope; a failed
+dlsym names the symbol. Arch-independent; on 32-bit the retry only runs when the cfg.d lookup failed.
+File: linker/dlfcn.c. Untested.
+---
+ linker/dlfcn.c | 76 ++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 73 insertions(+), 3 deletions(-)
+
+diff --git a/linker/dlfcn.c b/linker/dlfcn.c
+index bdbdef0..acf5a87 100644
+--- a/linker/dlfcn.c
++++ b/linker/dlfcn.c
+@@ -66,13 +66,68 @@ static void set_dlerror(int err)
+ 	dl_err_str = (const char *)&dl_err_buf[0];
+ }
+ 
++/* webosATL fix64 g3 round 6: a failed dlsym names the symbol, not the linker's last (stale) load error */
++static void set_dlerror_symbol(int err, const char *symbol)
++{
++	format_buffer(dl_err_buf, sizeof(dl_err_buf), "%s: %s", dl_errors[err], symbol ? symbol : "(null)");
++	dl_err_str = (const char *)&dl_err_buf[0];
++}
++
++/* round 6: the glibc handle of the main program, returned for dlopen(NULL) (it was NULL: apkenv_somain is never
++ * set). dlsym on it searches the bionic_ overrides, glibc's global scope (libc, libm, ...) and then the bionic libs. */
++static void *glibc_main_handle;
++
++/* webosATL fix64 g3: the names of cfg.d/bionic_translation.cfg, for dlopen() only. The runtime image does not ship
++ * share/bionic_translation/cfg.d, so lib_override_map is empty there and dlopen("libandroid.so") failed (only
++ * libandroid.so.0 exists; Flutter's engine FML_CHECKs that handle: FLauncher). DT_NEEDED is not affected: a missing
++ * needed library falls back to libdl's soinfo and its symbols resolve from the global scope. */
++/* Round 3: "libc.so" -> libc_bio.so.0 as in the cfg file (Chromium/Cronet's HackySystemPropertyGet does
++ * dlsym(dlopen("libc.so", RTLD_NOLOAD), "__system_property_get") and CHECKs the result: SmartTube SIGTRAP in playback),
++ * "libm.so" -> glibc's libm. "libvulkan.so" is left out on purpose: without ATL_DIRECT_EGL the ANativeWindow has no
++ * wayland surface, so vkCreateAndroidSurfaceKHR cannot work, and apps that probe libvulkan.so must fall back to GLES
++ * as they did before (baseline: the dlopen failed). */
++static const char *const builtin_dlopen_fallback[][2] = {
++	{"libc.so", "libc_bio.so.0"},
++	{"libm.so", "libm.so.6"},
++	{"libandroid.so", "libandroid.so.0"},
++	{"libopenxr_loader.so", "libopenxr_loader.so.1"},
++	{"libOpenSLES.so", "libOpenSLES.so.1"},
++	{"libEGL.so", "libEGL.so.1"},
++	{"libGLESv2.so", "libGLESv2.so.2"},
++	{"libGLESv3.so", "libGLESv2.so.2"},
++};
++
++static const char *dlopen_fallback_name(const char *filename)
++{
++	if (!filename)
++		return NULL;
++	const char *bname = strrchr(filename, '/');
++	bname = bname ? bname + 1 : filename;
++	for (size_t i = 0; i < sizeof(builtin_dlopen_fallback) / sizeof(builtin_dlopen_fallback[0]); i++)
++		if (!strcmp(bname, builtin_dlopen_fallback[i][0]))
++			return builtin_dlopen_fallback[i][1];
++	return NULL;
++}
++
+ void *bionic_dlopen(const char *filename, int flag)
+ {
+ //	verbose("%s (%d)", filename, flag);
+ 	soinfo *ret;
+ 	pthread_mutex_lock(&apkenv_dl_lock);
+ 	void *glibc_handle = NULL;
++	if (!filename) {
++		if (!glibc_main_handle)
++			glibc_main_handle = dlopen(NULL, RTLD_NOW);
++		pthread_mutex_unlock(&apkenv_dl_lock);
++		return glibc_main_handle;
++	}
+ 	ret = apkenv_find_library(filename, true, flag, &glibc_handle); // flag only used for glibc dlopen
++	if (!ret && !glibc_handle) {
++		const char *fallback = dlopen_fallback_name(filename);
++		/* these are always loaded in an Android process, so RTLD_NOLOAD must not make the lookup fail */
++		if (fallback)
++			ret = apkenv_find_library(fallback, true, flag & ~RTLD_NOLOAD, &glibc_handle);
++	}
+ 
+ 	if (ret) {
+ 		apkenv_call_constructors_recursive(ret);
+@@ -149,10 +204,16 @@ void *bionic_dlsym(void *handle, const char *symbol)
+ 			pthread_mutex_unlock(&apkenv_dl_lock);
+ 			verbose("system dlopen handle: found system version");
+ 			return wrapper_create(symbol, sym);
++		} else if (handle == glibc_main_handle && (sym = apkenv_lookup(symbol, &found, NULL)) &&
++		           ELF32_ST_BIND(sym->st_info) == STB_GLOBAL && sym->st_shndx != 0) {
++			intptr_t ret = sym->st_value + found->base;
++			pthread_mutex_unlock(&apkenv_dl_lock);
++			return wrapper_create((char *)symbol, (void *)ret);
+ 		}
+ 
+ 		/* it's not our handle, so unless it's a special value might as well bail now */
+-		set_dlerror(DL_ERR_SYMBOL_NOT_FOUND);
++		set_dlerror_symbol(DL_ERR_SYMBOL_NOT_FOUND, symbol);
++		goto err;
+ 	}
+ 
+ 	/* allow overriding stuff even when the app specifies a particular .so; TODO: we should probably not do this */
+@@ -190,9 +251,18 @@ void *bionic_dlsym(void *handle, const char *symbol)
+ 			return wrapper_create((char *)symbol, (void *)ret);
+ 		}
+ 
+-		set_dlerror(DL_ERR_SYMBOL_NOT_GLOBAL);
++		set_dlerror_symbol(DL_ERR_SYMBOL_NOT_GLOBAL, symbol);
++	} else if ((handle == RTLD_DEFAULT || handle == RTLD_NEXT) && (sym = dlsym(RTLD_DEFAULT, symbol))) {
++		/* webosATL fix64 g3 round 6 (Moonfin: Dart FFI `Couldn't resolve native function 'calloc'`): a process
++		 * wide lookup must also find libc/libm, which come from glibc here, as the relocation code does */
++		pthread_mutex_unlock(&apkenv_dl_lock);
++		static int logged;
++		if (logged++ < 4)
++			fprintf(stderr, "bionic_dlsym(%s, %s): resolved from glibc's global scope\n",
++			        handle == RTLD_DEFAULT ? "RTLD_DEFAULT" : "RTLD_NEXT", symbol);
++		return wrapper_create(symbol, sym);
+ 	} else
+-		set_dlerror(DL_ERR_SYMBOL_NOT_FOUND);
++		set_dlerror_symbol(DL_ERR_SYMBOL_NOT_FOUND, symbol);
+ 
+ err:
+ 	verbose("symbol %s has not been hooked\n", symbol);
+-- 
+2.50.1
+

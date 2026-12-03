@@ -1,0 +1,54 @@
+From e3827da334e01cfb10e30af959f1734a07b7e666 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 09:03:39 +0530
+Subject: [PATCH] linker resolves libdl symbols (dl_unwind_find_exidx) from the fake libdl.so
+
+Dependency-scoped symbol lookup never saw the fake libdl.so, so
+dl_unwind_find_exidx fell through to glibc ld.so, which only searches
+its own link map. APK native libraries are loaded by this linker, not
+glibc, so the ARM unwinder found no .ARM.exidx for them and every C++
+exception thrown from APK native code was uncatchable (terminate ->
+SIGABRT). Searching apkenv_libdl_info in apkenv__do_lookup binds the
+reference to bionic_dl_unwind_find_exidx, which walks apkenv_solist.
+Fixes 857 FreeDoom, 553 DandanPlay, 559 AceStream (all uncaught C++
+exception -> SIGABRT on the wave-5 image).
+---
+ linker/linker.c | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/linker/linker.c b/linker/linker.c
+index c6422c7..d381708 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -590,6 +590,28 @@ static ElfW(Sym) *
+ 			goto done;
+ 	}
+ 
++	/* also look in the fake libdl.so. apkenv_libdl_info
++	 * is the first entry of apkenv_solist, but it is not a DT_NEEDED of
++	 * APK libraries, so this dependency-scoped lookup never sees it and
++	 * its symbols fall through to glibc dlsym(RTLD_DEFAULT). For most of
++	 * them that is merely slow; for dl_unwind_find_exidx it is fatal:
++	 * every NDK library with a statically linked libgcc_eh holds a weak
++	 * reference to dl_unwind_find_exidx, and glibc ld.so only searches
++	 * its own link map, in which APK libraries loaded by this linker do
++	 * not appear. The ARM unwinder then finds no .ARM.exidx for the
++	 * throwing library, no landing pad is found, and every C++ exception
++	 * thrown from APK native code is uncatchable (terminate -> SIGABRT;
++	 * e.g. 857 FreeDoom, 553 DandanPlay, 559 AceStream). Searching the
++	 * fake libdl here binds the reference to bionic_dl_unwind_find_exidx,
++	 * which walks apkenv_solist and returns the throwing library
++	 * PT_ARM_EXIDX. The fake libdl only defines dlopen/dlclose/dlsym/
++	 * dlerror/dladdr/dl_unwind_find_exidx, so no other symbol can be
++	 * shadowed by this. */
++	lsi = &apkenv_libdl_info;
++	s = apkenv__elf_lookup(lsi, &symbol_name);
++	if (s != NULL)
++		goto done;
++
+ 	for (ElfW(Dyn) *d = si->dynamic; d->d_tag != DT_NULL; d++) {
+ 		if (d->d_tag == DT_NEEDED) {
+ 			lsi = (soinfo *)d->d_un.d_val;
+-- 
+2.43.0
+

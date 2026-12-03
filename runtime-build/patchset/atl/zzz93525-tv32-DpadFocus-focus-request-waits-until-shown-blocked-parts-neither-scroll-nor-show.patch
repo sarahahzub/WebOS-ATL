@@ -1,0 +1,204 @@
+From bf32a8eb8e74b88caf36b77593dcf21a0e483aee Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:32:07 +0530
+Subject: [PATCH 4/4] DpadFocus: a focus request waits until its view is shown, blocked parts neither scroll nor show
+
+A requestFocus() for a view that was not laid out yet or still off screen was dropped by DpadFocus, while View
+still moved the GTK focus there. The app's hasFocus() then saw that part focused and never asked again: NewPipe's
+video page asks for its thumbnail in initViews, before its bottom sheet has slid in, and the D-pad kept moving
+through the video grid hidden under the page. The request is now kept for up to 5 s and the view gets the focus
+once it is shown, unless the focus moved or another view was requested meanwhile (ATL_PENDING_REQUEST=0: off).
+
+The scroll fallback (no view in the key's direction) no longer scrolls lists inside a FOCUS_BLOCK_DESCENDANTS
+group, where the focus cannot go (UP on the video page's first button scrolled the hidden grid and focused a card
+of it), nor a list that does not reach past the focused view in the key's direction (UP on NewPipe's menu button
+scrolled the grid below it and moved the focus down into it).
+
+A nested-scrolling parent (CoordinatorLayout) no longer hides, for the focus search, what its children scrolled out
+of it: an AppBarLayout moves up as the page scrolls and the parent brings a focused row of it back. The rows of
+NewPipe's video page that had scrolled out were no targets, and UP stopped on the first visible button
+(ATL_FOCUS_NESTED=0: off).
+---
+ src/api-impl/android/atl/DpadFocus.java | 122 +++++++++++++++++++++++-
+ 1 file changed, 120 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index 4650cfd6..fa87cc83 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -241,6 +241,62 @@ public final class DpadFocus {
+ 			return;
+ 		if (direction != View.FOCUS_UP && direction != View.FOCUS_DOWN && direction != View.FOCUS_LEFT && direction != View.FOCUS_RIGHT)
+ 			direction = View.FOCUS_DOWN;
++		View was = current;
++		requested0(v, direction);
++		if (CHAIN && PENDING_REQUEST && current == was && v.isAttachedToWindow() && v.atlTakesFocus() && !onScreen(v))
++			deferRequest(v, direction);
++	}
++
++	/* Android focuses a requested view at once, laid out or not. ATL only moves the D-pad focus to a view that is
++	 * shown, so a request for a view that was not laid out or still off screen was lost, while View.requestFocus still
++	 * moved the GTK focus there. The app's hasFocus() check then saw that part focused and never asked again, and the
++	 * D-pad kept moving through the views under it: NewPipe's video page asks for the focus on its thumbnail in
++	 * initViews, before the page's bottom sheet is laid out and slides in, and again only when the page has no focus.
++	 * The request is kept for a few seconds and the view gets the D-pad focus once it is shown, unless the focus moved
++	 * or another view was requested meanwhile. ATL_PENDING_REQUEST=0: the old behaviour. */
++	static final boolean PENDING_REQUEST = !"0".equals(System.getenv("ATL_PENDING_REQUEST"));
++	private static View pendingView, pendingFrom;
++	private static int pendingDir;
++	private static long pendingAt;
++
++	private static void deferRequest(View v, int d) {
++		boolean idle = pendingView == null;
++		if (pendingView != v)
++			pendingAt = SystemClock.uptimeMillis();
++		pendingView = v;
++		pendingFrom = current;
++		pendingDir = d;
++		trace("request deferred " + name(v) + " Rect" + rect(v).toShortString() + " focus=" + name(current));
++		if (idle)
++			handler.postDelayed(pendingTick, 60);
++	}
++
++	private static final Runnable pendingTick = new Runnable() {
++		public void run() {
++			View v = pendingView;
++			if (v == null)
++				return;
++			if (requested != v || current != pendingFrom || current == null || !v.isAttachedToWindow()
++			    || SystemClock.uptimeMillis() - pendingAt > 5000) {
++				trace("request dropped " + name(v) + " requested=" + name(requested) + " focus=" + name(current));
++				pendingView = null;
++				return;
++			}
++			if (valid(v) && candidate(v) && onScreen(v)) {
++				pendingView = null;
++				trace("request done " + name(v) + " Rect" + rect(v).toShortString());
++				try {
++					set(v, pendingDir);
++				} catch (RuntimeException e) {
++					Log.w(TAG, "deferred focus on " + v + " threw: " + e);
++				}
++				return;
++			}
++			handler.postDelayed(this, 60);
++		}
++	};
++
++	private static void requested0(View v, int direction) {
+ 		if (candidate(v) && onScreen(v)) {
+ 			set(v, direction); /* an explicit request moves the focus, as on Android */
+ 			return;
+@@ -1501,13 +1557,24 @@ public final class DpadFocus {
+ 			return false;
+ 		int l = r.left, t = r.top, rt = r.right, b = r.bottom;
+ 		boolean vert = false;
++		View below = null, on = v;
+ 		for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) {
+ 			View pv = (View)p;
++			below = on;
++			on = pv;
+ 			Rect pr = rect(pv);
+ 			if (pr.width() <= 0 || pr.height() <= 0)
+ 				continue; /* an empty view does not clip (WrapperWidget only clips with a size) */
+ 			if (!vert && scrollsVertically(pv))
+ 				vert = true;
++			/* a nested-scrolling parent (CoordinatorLayout) scrolls a child partly out of its top through the child's
++			 * behavior (an AppBarLayout moves up as the page scrolls) and brings a focused row of it back: what that
++			 * child has outside the parent is a scroll away, as in a scroller. NewPipe's video page: the rows of its
++			 * app bar that had scrolled out were no targets, UP stopped on the first visible button. A child that
++			 * starts below the parent's top (a peeking bottom sheet) stays clipped: DOWN in Auxio went to a button of
++			 * its playback sheet below the screen. */
++			if (!vert && NESTED_SHOWN && nestedScrollParent(pv) && rect(below).top < pr.top && Rect.intersects(rect(below), pr))
++				vert = true;
+ 			l = Math.max(l, pr.left);
+ 			rt = Math.min(rt, pr.right);
+ 			if (!vert) {
+@@ -1520,6 +1587,30 @@ public final class DpadFocus {
+ 		return true;
+ 	}
+ 
++	static final boolean NESTED_SHOWN = CHAIN && !"0".equals(System.getenv("ATL_FOCUS_NESTED"));
++	private static final java.util.HashMap<Class<?>, Boolean> nestedParents = new java.util.HashMap<>();
++
++	/* the class implements androidx (or support library) NestedScrollingParent, 2 or 3; by name: those libraries are
++	 * the app's, not on ATL's classpath */
++	private static boolean nestedScrollParent(View v) {
++		Class<?> k = v.getClass();
++		Boolean b = nestedParents.get(k);
++		if (b == null) {
++			boolean r = false;
++			for (Class<?> c = k; c != null && !r; c = c.getSuperclass())
++				for (Class<?> i : c.getInterfaces()) {
++					String n = i.getName();
++					if (n.startsWith("androidx.core.view.NestedScrollingParent") || n.startsWith("android.support.v4.view.NestedScrollingParent")) {
++						r = true;
++						break;
++					}
++				}
++			b = r;
++			nestedParents.put(k, b);
++		}
++		return b;
++	}
++
+ 	/* at least half of v is visible right now (getGlobalVisibleRect: clipped by the parents and the window), the vertical
+ 	 * scroller exception of shown() aside: the first focus goes to a view the user can see. An app's requestFocus on a
+ 	 * row below the fold put the first focus on a strip at the bottom edge of the screen or out of sight. */
+@@ -1947,7 +2038,12 @@ public final class DpadFocus {
+ 		if (d != View.FOCUS_UP && d != View.FOCUS_DOWN)
+ 			return false;
+ 		View[] best = {null};
+-		findScrollable(root, d, best);
++		scrollFrom = CHAIN && current != null ? rect(current) : null;
++		try {
++			findScrollable(root, d, best);
++		} finally {
++			scrollFrom = null;
++		}
+ 		if (best[0] == null)
+ 			return false;
+ 		int sign = (d == View.FOCUS_DOWN || d == View.FOCUS_RIGHT) ? 1 : -1;
+@@ -1963,16 +2059,38 @@ public final class DpadFocus {
+ 		return true;
+ 	}
+ 
++	/* scrollAny: the focused view's rect. Only a container that reaches past the focus in the key's direction scrolls:
++	 * UP on NewPipe's menu button, with nothing above it, scrolled the video grid below it, and the focus then went
++	 * down into the grid. Android scrolls nothing there. */
++	private static Rect scrollFrom;
++
++	private static boolean toward(View v, int d) {
++		if (scrollFrom == null)
++			return true;
++		Rect r = rect(v);
++		if (d == View.FOCUS_UP)
++			return r.top < scrollFrom.top;
++		if (d == View.FOCUS_DOWN)
++			return r.bottom > scrollFrom.bottom;
++		return true;
++	}
++
+ 	private static void findScrollable(View v, int d, View[] best) {
+ 		if (v.getVisibility() != View.VISIBLE || faded(v) || !v.isAttachedToWindow())
+ 			return;
+ 		boolean vert = d == View.FOCUS_UP || d == View.FOCUS_DOWN;
+ 		int sign = (d == View.FOCUS_DOWN || d == View.FOCUS_RIGHT) ? 1 : -1;
+-		if (v.getWidth() > 0 && v.getHeight() > 0 && (vert ? canV(v, sign) : v.canScrollHorizontally(sign)) && onScreen(v)) {
++		if (v.getWidth() > 0 && v.getHeight() > 0 && (vert ? canV(v, sign) : v.canScrollHorizontally(sign)) && onScreen(v) && toward(v, d)) {
+ 			Rect r = rect(v);
+ 			if (best[0] == null || (long)r.width() * r.height() > (long)rect(best[0]).width() * rect(best[0]).height())
+ 				best[0] = v;
+ 		}
++		/* FOCUS_BLOCK_DESCENDANTS: no view in it can take the focus, so the D-pad does not scroll the lists in it either
++		 * (Android scrolls a list only through the focus in it). NewPipe blocks its main page while the video page
++		 * covers it: UP on the video page's first button scrolled the hidden video grid under it, and the focus went
++		 * to a card of that grid. */
++		if (CHAIN && v instanceof ViewGroup && ((ViewGroup)v).getDescendantFocusability() == ViewGroup.FOCUS_BLOCK_DESCENDANTS)
++			return;
+ 		if (v instanceof ViewGroup) {
+ 			ViewGroup g = (ViewGroup)v;
+ 			for (int i = 0; i < g.getChildCount(); i++) {
+-- 
+2.43.0
+

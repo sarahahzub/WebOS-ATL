@@ -1,0 +1,1406 @@
+From 323692cc13c2908e6900ecacade82fc6f429fc33 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 21:14:01 +0530
+Subject: [PATCH 3/3] D-pad focus follows Android's focus model: parents choose and scroll, keys from the root, visible rects
+
+The D-pad focus was ATL's own engine (DpadFocus) next to an Android focus API that was mostly stubs, so the
+containers that decide where the focus goes on Android never had a say. RecyclerView, leanback grids and app
+containers override exactly these methods, and their overrides never ran or got wrong answers:
+
+- View.focusSearch(int) asks the parents (ViewParent/ViewGroup.focusSearch, up to the root, whose FocusFinder is
+  the D-pad search) instead of searching the whole window directly. A RecyclerView now lays out and returns the
+  next item itself, a leanback grid moves within its rows and hands the focus to the selected item of the next
+  row. The FocusFinder takes nextFocus*Id first, as AOSP's does.
+- ViewGroup.requestChildFocus tells the parents when the focus moves (it was empty): RecyclerView, NestedScrollView
+  and leanback grids scroll the focused child into view and remember the selection. DpadFocus no longer scrolls
+  such a container a second time (reveal leaves containers that implement requestChildFocus alone).
+  clearChildFocus when the focus goes away.
+- getFocusedChild (was null), hasFocusable (was false: RecyclerView refused every next item, leanback added
+  none), findFocus of a plain view (was always the view itself), isShown (was always true).
+- ViewGroup.requestFocus offers the focus to an app container's onRequestFocusInDescendants (leanback: the selected
+  item instead of the nearest one); a container that adds itself to the focusables and picks a child that way is a
+  target.
+- The candidates come from addFocusables in the direction of the move (it was always FOCUS_DOWN). A container that
+  chooses its own focusables (an app class overriding addFocusables: leanback rows offer their selected item,
+  ViewPager its current page, DrawerLayout the open drawer) keeps its choice when it gave a usable view; the tree
+  walk that was merged in added every item of every row and the views of the other pages.
+- Keys go from the window's root down the focus chain (ViewGroup.dispatchKeyEvent passes them to the child holding
+  the focus while DpadFocus dispatches), so a parent's dispatchKeyEvent sees a key before the focused view, as on
+  Android: leanback's key intercept, a player's controller, ScrollView/ViewPager after their child. ATL's lists and
+  app classes that only override onKeyDown/onKeyUp still get the key afterwards, as before. ViewGroup's own
+  dispatchKeyEvent does not count as key handling of the view (no GTK key controller for every ViewGroup).
+- The search weighs candidates as AOSP's FocusFinder.isBetterCandidate: for UP and DOWN a view in the beam only beats
+  one beside it up to a point (the old score put every view in the beam first, however far, so DOWN skipped the
+  next row when it was shifted sideways).
+- View.getGlobalVisibleRect is the part of the view its parents and the window show, false when nothing is visible
+  (each WrapperWidget clips what it draws to its own size); getLocalVisibleRect is real (was always false). The
+  D-pad candidates are views their parents show; a vertically scrolling parent only clips sideways, so the next
+  view below the fold is still a target and is scrolled into view (the focus stopped at the last visible row of a
+  ScrollView). The D-pad frame only covers the visible part of the focused view. getLocationOnScreen keeps the
+  whole rect.
+- The first focus goes to a view that is at least half visible: an app's requestFocus on a row below the fold put
+  it out of sight. A focus search result that is a container nobody in it can take the focus from (a ViewPager2 page
+  that is not shown) leaves the focus where it is; focusing the page itself put the focus 4 screens to the right and
+  its RecyclerView scrolled half way to it.
+- AbsListView.getFocusedChild only reports a row that can hold the focus on Android: DpadFocus focuses the rows of a
+  list with an item click handler, and ListView.layoutChildren took the focus back to the list on every layout once
+  it saw a focused child (UP stopped working in a ListView). hasFocusable is Android's focusable flag, not "a row of
+  such a list" (AbsListView does not click a focusable row on a tap).
+- OK clicks once: when the view hierarchy took the OK DOWN (ListView clicks its item on the DOWN), the UP nobody
+  handles no longer clicks the focused row again.
+- One key press measured the same views many times (candidate() -> hasMarkedDescendant -> rect() of every ancestor,
+  a JNI call each): rects, candidate() and the scroll test are cached for the duration of one search.
+
+ATL_FOCUS_AOSP=0 turns the Android model off (the D-pad engine alone, as before); ATL_VISIBLE_RECT_CLIP=0 keeps
+getGlobalVisibleRect and the frame unclipped.
+---
+ .../generated_headers/android_view_View.h     |   8 +
+ src/api-impl-jni/views/android_view_View.c    |  98 +++
+ src/api-impl-jni/widgets/WrapperWidget.c      |   8 +-
+ src/api-impl/android/atl/DpadFocus.java       | 587 +++++++++++++++++-
+ src/api-impl/android/view/FocusFinder.java    |   5 +
+ src/api-impl/android/view/View.java           |  70 ++-
+ src/api-impl/android/view/ViewGroup.java      | 106 +++-
+ src/api-impl/android/view/ViewParent.java     |  13 +
+ src/api-impl/android/widget/AbsListView.java  |   9 +
+ 9 files changed, 865 insertions(+), 39 deletions(-)
+
+diff --git a/src/api-impl-jni/generated_headers/android_view_View.h b/src/api-impl-jni/generated_headers/android_view_View.h
+index 7576f04f..1d83dc75 100644
+--- a/src/api-impl-jni/generated_headers/android_view_View.h
++++ b/src/api-impl-jni/generated_headers/android_view_View.h
+@@ -459,6 +459,14 @@ JNIEXPORT jboolean JNICALL Java_android_view_View_native_1getGlobalVisibleRect
+ JNIEXPORT void JNICALL Java_android_view_View_getWindowVisibleDisplayFrame
+   (JNIEnv *, jobject, jobject);
+ 
++/*
++ * Class:     android_view_View
++ * Method:    native_getGlobalVisibleRectClipped
++ * Signature: (JLandroid/graphics/Rect;Landroid/graphics/Point;)Z
++ */
++JNIEXPORT jboolean JNICALL Java_android_view_View_native_1getGlobalVisibleRectClipped
++  (JNIEnv *, jobject, jlong, jobject, jobject);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index ae8fc94f..0d338b5a 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1,3 +1,4 @@
++#include <math.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <assert.h>
+@@ -1326,6 +1327,84 @@ JNIEXPORT jboolean JNICALL Java_android_view_View_native_1getGlobalVisibleRect(J
+ 	return true;
+ }
+ 
++/* what its ancestors show of a rect: every WrapperWidget clips what it draws, its children included, to its own size
++ * (wrapper_widget_snapshot pushes a clip of real_width x real_height when both are > 0), so the drawn part of a view
++ * is its rect intersected with the rect of each such wrapper on the way up. r is in the coordinates of `to`; the
++ * walk starts at `from` itself and stops below `to`. FALSE when nothing of r is left. */
++gboolean atl_clip_rect_by_wrappers(GtkWidget *from, GtkWidget *to, graphene_rect_t *r)
++{
++	for (GtkWidget *p = from; p && p != to; p = gtk_widget_get_parent(p)) {
++		if (!WRAPPER_IS_WIDGET(p))
++			continue;
++		WrapperWidget *pw = WRAPPER_WIDGET(p);
++		if (pw->real_width <= 0 || pw->real_height <= 0)
++			continue;
++		graphene_matrix_t m;
++		graphene_rect_t clip;
++		if (!gtk_widget_compute_transform(p, to, &m))
++			continue;
++		graphene_matrix_transform_bounds(&m, &GRAPHENE_RECT_INIT(0, 0, pw->real_width, pw->real_height), &clip);
++		if (!graphene_rect_intersection(r, &clip, r))
++			return FALSE;
++		if (r->size.width <= 0 || r->size.height <= 0)
++			return FALSE;
++	}
++	return TRUE;
++}
++
++static int visible_rect_clip = -1;
++
++/* View.getGlobalVisibleRect as on Android: the part of the view that is visible on screen, in window coordinates,
++ * clipped by its parents (FALSE when nothing of it is visible); `offset` gets the view's unclipped top-left. The
++ * native_getGlobalVisibleRect above returns the whole rect, clipped by nothing, and TRUE even for a view scrolled
++ * out of its list or hidden in a clipped parent: the D-pad focus went to such views and its frame showed over empty
++ * space or another element. ATL_VISIBLE_RECT_CLIP=0: the unclipped rect, as before. */
++JNIEXPORT jboolean JNICALL Java_android_view_View_native_1getGlobalVisibleRectClipped(JNIEnv *env, jobject this, jlong widget_ptr, jobject rect, jobject offset)
++{
++	if (visible_rect_clip < 0) {
++		const char *e = getenv("ATL_VISIBLE_RECT_CLIP");
++		visible_rect_clip = !(e && strcmp(e, "0") == 0);
++	}
++	GtkWidget *widget = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	graphene_point_t tl, br;
++	double off_x;
++	double off_y;
++	GtkWidget *window = GTK_WIDGET(gtk_widget_get_native(widget));
++	if (!window)
++		return false;
++	gtk_native_get_surface_transform(GTK_NATIVE(window), &off_x, &off_y);
++	if (!gtk_widget_compute_point(widget, window, &GRAPHENE_POINT_INIT(0, 0), &tl))
++		return false;
++	if (!gtk_widget_compute_point(widget, window, &GRAPHENE_POINT_INIT(Java_android_view_View_getWidth(env, this), Java_android_view_View_getHeight(env, this)), &br))
++		return false;
++	if (offset) {
++		_SET_INT_FIELD(offset, "x", tl.x + off_x);
++		_SET_INT_FIELD(offset, "y", tl.y + off_y);
++	}
++	graphene_rect_t r = GRAPHENE_RECT_INIT(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
++	gboolean visible = r.size.width > 0 && r.size.height > 0;
++	if (visible && visible_rect_clip) {
++		visible = atl_clip_rect_by_wrappers(gtk_widget_get_parent(widget), window, &r);
++		/* and the window itself */
++		if (visible)
++			visible = graphene_rect_intersection(&r, &GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(window), gtk_widget_get_height(window)), &r)
++			          && r.size.width > 0 && r.size.height > 0;
++	}
++	if (!visible) {
++		_SET_INT_FIELD(rect, "left", 0);
++		_SET_INT_FIELD(rect, "top", 0);
++		_SET_INT_FIELD(rect, "right", 0);
++		_SET_INT_FIELD(rect, "bottom", 0);
++		return false;
++	}
++	/* round outwards only where the rect was not clipped: integer edges of the clip stay as they are */
++	_SET_INT_FIELD(rect, "left", (int)floor(r.origin.x + off_x + 0.001));
++	_SET_INT_FIELD(rect, "top", (int)floor(r.origin.y + off_y + 0.001));
++	_SET_INT_FIELD(rect, "right", (int)ceil(r.origin.x + r.size.width + off_x - 0.001));
++	_SET_INT_FIELD(rect, "bottom", (int)ceil(r.origin.y + r.size.height + off_y - 0.001));
++	return true;
++}
++
+ static void on_long_click(GtkGestureLongPress *gesture, double x, double y, gpointer user_data)
+ {
+ 	JNIEnv *env = get_jni_env();
+@@ -1766,6 +1845,25 @@ static gboolean dpad_tick(GtkWidget *frame, GdkFrameClock *clock, gpointer data)
+ 			return G_SOURCE_CONTINUE;
+ 		}
+ 	}
++	/* only the part of the view its parents show (and, for an inner focus rect, the view itself): a focused item half
++	 * scrolled out of its list got a frame over the list's neighbours, a fully hidden one a frame over empty space.
++	 * ATL_VISIBLE_RECT_CLIP=0: the whole rect, as before. */
++	if (visible_rect_clip < 0) {
++		const char *e = getenv("ATL_VISIBLE_RECT_CLIP");
++		visible_rect_clip = !(e && strcmp(e, "0") == 0);
++	}
++	if (visible_rect_clip && !hidden) {
++		graphene_rect_t c = GRAPHENE_RECT_INIT(x, y, w, h);
++		if (!atl_clip_rect_by_wrappers(dpad_sub_on ? dpad_target : gtk_widget_get_parent(dpad_target), ov, &c) || c.size.width < 2 || c.size.height < 2) {
++			if (gtk_widget_get_opacity(frame) != 0)
++				gtk_widget_set_opacity(frame, 0);
++			return G_SOURCE_CONTINUE;
++		}
++		x = c.origin.x;
++		y = c.origin.y;
++		w = c.size.width;
++		h = c.size.height;
++	}
+ 	if (gtk_widget_get_margin_start(frame) != x)
+ 		gtk_widget_set_margin_start(frame, x);
+ 	if (gtk_widget_get_margin_top(frame) != y)
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 345c22e4..6cc6dfff 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -770,7 +770,13 @@ void wrapper_widget_set_jobject(WrapperWidget *wrapper, JNIEnv *env, jobject job
+ 
+ 	jmethodID dispatch_key_event_method = _METHOD(_CLASS(jobj), "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
+ 	jmethodID on_key_down_method = _METHOD(_CLASS(jobj), "onKeyDown", "(ILandroid/view/KeyEvent;)Z");
+-	if (dispatch_key_event_method != handle_cache.view.dispatchKeyEvent || on_key_down_method != handle_cache.view.onKeyDown) {
++	/* ViewGroup.dispatchKeyEvent only passes keys down the D-pad focus chain: a class that has no other gets no key
++	 * controller (every ViewGroup would have become GTK-focusable) */
++	static jmethodID view_group_dispatch_key_event;
++	if (!view_group_dispatch_key_event)
++		view_group_dispatch_key_event = _METHOD(handle_cache.view_group.class, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
++	if ((dispatch_key_event_method != handle_cache.view.dispatchKeyEvent && dispatch_key_event_method != view_group_dispatch_key_event)
++	    || on_key_down_method != handle_cache.view.onKeyDown) {
+ 		GtkEventController *controller = GTK_EVENT_CONTROLLER(gtk_event_controller_key_new());
+ 		g_signal_connect(controller, "key-pressed", G_CALLBACK(on_key_pressed), wrapper);
+ 		g_signal_connect(controller, "key-released", G_CALLBACK(on_key_released), wrapper);
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index 1ae19f8d..755e3589 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -25,8 +25,152 @@ public final class DpadFocus {
+ 	public static final boolean DEBUG = !"0".equals(System.getenv("ATL_DPAD_DEBUG")); /* on by default (diagnosis of no-input apps) */
+ 	/* a frame around the focused view, for views without their own focus look (ATL_DPAD_OUTLINE=0: off) */
+ 	public static final boolean OUTLINE = ENABLED && !"0".equals(System.getenv("ATL_DPAD_OUTLINE"));
++	/* Android's focus model on top of the D-pad search (ATL_FOCUS_AOSP=0: the D-pad engine alone, as before). A move
++	 * asks the focused view's parents first (View.focusSearch -> ViewParent.focusSearch up to the root, whose FocusFinder
++	 * is this search), so RecyclerView, leanback grids and app containers choose the next view and lay it out and scroll
++	 * to it themselves; the parents learn where the focus went (requestChildFocus, getFocusedChild, hasFocusable);
++	 * keys go from the window root down to the focused view, each parent's dispatchKeyEvent first; candidates are
++	 * views their parents actually show, and the search weighs them as FocusFinder does. */
++	public static final boolean CHAIN = ENABLED && !"0".equals(System.getenv("ATL_FOCUS_AOSP"));
+ 	public static View current;
+ 	private static View requested;
++
++	/* the child of g on the way to the D-pad focused view (ViewGroup.getFocusedChild), null when the focus is not in g */
++	public static View childToward(ViewGroup g) {
++		for (View c = current; c != null;) {
++			ViewParent p = c.getParent();
++			if (p == g)
++				return c;
++			c = p instanceof View ? (View)p : null;
++		}
++		return null;
++	}
++
++	/* while dispatchToFocused passes a key down the focus chain (ViewGroup.dispatchKeyEvent) */
++	private static int keyChainDepth;
++	private static boolean chainRan;
++	public static boolean inKeyChain() {
++		return keyChainDepth > 0;
++	}
++
++	public static boolean dispatchDown(View c, KeyEvent e) {
++		return c.dispatchKeyEvent(e);
++	}
++
++	private static final java.util.HashMap<Class, Boolean> declaresKeyDispatch = new java.util.HashMap<>();
++	/* the class (or a superclass below ViewGroup) has a dispatchKeyEvent of its own: it saw the key in the chain */
++	private static boolean declaresDispatchKey(Class c) {
++		Boolean b = declaresKeyDispatch.get(c);
++		if (b == null) {
++			b = declares(c, "dispatchKeyEvent", KeyEvent.class);
++			declaresKeyDispatch.put(c, b);
++		}
++		return b;
++	}
++
++	private static boolean declares(Class c, String name, Class... args) {
++		for (Class k = c; k != null && k != ViewGroup.class && k != View.class; k = k.getSuperclass()) {
++			try {
++				k.getDeclaredMethod(name, args);
++				return true;
++			} catch (NoSuchMethodException e) {
++			} catch (RuntimeException | LinkageError e) {
++				return false;
++			}
++		}
++		return false;
++	}
++
++	/* an app or library class (not ATL's own) that declares the method below ViewGroup */
++	private static boolean appDeclares(Class c, String name, Class... args) {
++		for (Class k = c; k != null && !k.getName().startsWith("android."); k = k.getSuperclass()) {
++			try {
++				k.getDeclaredMethod(name, args);
++				return true;
++			} catch (NoSuchMethodException e) {
++			} catch (RuntimeException | LinkageError e) {
++				return false;
++			}
++		}
++		return false;
++	}
++
++	private static final java.util.HashMap<Class, Boolean> focusInDescendants = new java.util.HashMap<>();
++	public static boolean implementsFocusInDescendants(Class c) {
++		Boolean b = focusInDescendants.get(c);
++		if (b == null) {
++			b = appDeclares(c, "onRequestFocusInDescendants", int.class, Rect.class);
++			focusInDescendants.put(c, b);
++		}
++		return b;
++	}
++
++	private static final java.util.HashMap<Class, Boolean> ownFocusables = new java.util.HashMap<>();
++	/* a container that chooses which of its views can take the focus (RecyclerView through its LayoutManager, leanback
++	 * grids: the selected item; ViewPager: the current page; DrawerLayout: the open drawer) */
++	private static boolean choosesFocusables(View v) {
++		if (!(v instanceof ViewGroup))
++			return false;
++		Class c = v.getClass();
++		Boolean b = ownFocusables.get(c);
++		if (b == null) {
++			b = appDeclares(c, "addFocusables", ArrayList.class, int.class, int.class) || appDeclares(c, "addFocusables", ArrayList.class, int.class);
++			ownFocusables.put(c, b);
++		}
++		return b;
++	}
++
++	private static final java.util.HashMap<Class, Boolean> revealsItself = new java.util.HashMap<>();
++	/* a container that scrolls a newly focused child into view itself (requestChildFocus: RecyclerView, NestedScrollView,
++	 * leanback grids): reveal() leaves it alone, or the two scrolls added up */
++	private static boolean selfReveals(View v) {
++		Class c = v.getClass();
++		Boolean b = revealsItself.get(c);
++		if (b == null) {
++			b = appDeclares(c, "requestChildFocus", View.class, View.class) || appDeclares(c, "requestChildRectangleOnScreen", View.class, Rect.class, boolean.class);
++			revealsItself.put(c, b);
++		}
++		return b;
++	}
++
++	/* View.hasFocusable(): the view can take the focus itself, as Android's focusable flag has it (focusable or
++	 * clickable as the app made it, a standard interactive widget). Not a list row the D-pad focuses only because the
++	 * list has an item click handler: AbsListView does not click a row that is focusable on a tap. */
++	public static boolean focusableFlag(View v) {
++		return marked(v);
++	}
++
++	/* ---- per-search caches: one key press measured the same views many times (candidate() -> hasMarkedDescendant
++	 * -> rect() for every ancestor of every view, a JNI call each). Valid while one search runs; anything that scrolls or
++	 * moves the focus ends it. */
++	private static int cacheDepth;
++	private static java.util.IdentityHashMap<View, Rect> rectCache;
++	private static java.util.IdentityHashMap<View, Boolean> candCache;
++	private static java.util.IdentityHashMap<View, Boolean> vScrollCache;
++
++	private static void cacheBegin() {
++		if (cacheDepth++ == 0) {
++			rectCache = new java.util.IdentityHashMap<>();
++			candCache = new java.util.IdentityHashMap<>();
++			vScrollCache = new java.util.IdentityHashMap<>();
++		}
++	}
++
++	private static void cacheEnd() {
++		if (--cacheDepth == 0) {
++			rectCache = null;
++			candCache = null;
++			vScrollCache = null;
++		}
++	}
++
++	private static void cacheClear() {
++		if (rectCache != null) {
++			rectCache.clear();
++			candCache.clear();
++			vScrollCache.clear();
++		}
++	}
+ 	private static KeyEvent lastDispatched;
+ 	private static final Handler handler = new Handler(Looper.getMainLooper());
+ 
+@@ -71,13 +215,25 @@ public final class DpadFocus {
+ 
+ 	/* View.requestFocus(): the app's choice for the first focus */
+ 	public static void requested(View v) {
++		requested(v, View.FOCUS_DOWN);
++	}
++
++	public static void requested(View v, int direction) {
+ 		if (!ENABLED)
+ 			return;
+ 		requested = v;
+ 		if (current == null || current == v || !valid(current))
+ 			return;
++		if (direction != View.FOCUS_UP && direction != View.FOCUS_DOWN && direction != View.FOCUS_LEFT && direction != View.FOCUS_RIGHT)
++			direction = View.FOCUS_DOWN;
+ 		if (candidate(v) && onScreen(v)) {
+-			set(v, View.FOCUS_DOWN); /* an explicit request moves the focus, as on Android */
++			set(v, direction); /* an explicit request moves the focus, as on Android */
++			return;
++		}
++		/* during a D-pad move, a view a container chose (leanback: the item it lays out and scrolls to next) can still
++		 * be off screen or not yet allocated; Android focuses it all the same and the container scrolls to it */
++		if (CHAIN && cacheDepth > 0 && marked(v) && valid(v) && !(v instanceof ViewGroup && hasMarkedDescendant((ViewGroup)v))) {
++			set(v, direction);
+ 			return;
+ 		}
+ 		/* requestFocus() on a container that is not a target itself gives the focus to its
+@@ -103,7 +259,7 @@ public final class DpadFocus {
+ 					}
+ 				}
+ 			if (t != null && t != current) {
+-				set(t, View.FOCUS_DOWN);
++				set(t, direction);
+ 				reveal(t);
+ 			}
+ 		}
+@@ -128,8 +284,11 @@ public final class DpadFocus {
+ 	 * Dialog.dispatchKeyEvent does, then the window's root view (PopupLayout: BACK dismisses) */
+ 	public static boolean dispatchInWindow(View root, KeyEvent e) {
+ 		try {
++			chainRan = false;
+ 			if (dispatchToFocused(e, root))
+ 				return true;
++			if (CHAIN && chainRan)
++				return false; /* the root had the key on its way down */
+ 			return root.dispatchKeyEvent(e);
+ 		} catch (RuntimeException ex) {
+ 			Log.w(TAG, "window key " + e.getKeyCode() + ": " + ex);
+@@ -138,9 +297,21 @@ public final class DpadFocus {
+ 	}
+ 
+ 	/* Activity.dispatchKeyEvent / Window.superDispatchKeyEvent: the focused view gets the key first */
++	/* the view hierarchy took the last OK DOWN (a ListView clicks its item on the DOWN): the UP that nobody handles
++	 * then clicks nothing, as on Android, where only a view that saw the DOWN (pressed) clicks on the UP. The list's
++	 * item click ran twice for one OK. */
++	private static boolean confirmDownTaken;
++
+ 	public static boolean dispatchToFocused(KeyEvent e) {
+ 		if (!ENABLED || e == lastDispatched)
+ 			return false;
++		boolean r = dispatchToFocused1(e);
++		if (CHAIN && e.getAction() == KeyEvent.ACTION_DOWN && isConfirm(e.getKeyCode()))
++			confirmDownTaken = r;
++		return r;
++	}
++
++	private static boolean dispatchToFocused1(KeyEvent e) {
+ 		lastDispatched = e;
+ 		if (DEBUG && e.getAction() == KeyEvent.ACTION_DOWN)
+ 			Log.i(TAG, "activity key " + e.getKeyCode() + " current " + current);
+@@ -148,7 +319,24 @@ public final class DpadFocus {
+ 		if (v == null || !keyable(v) || v.atlGtkFocused())
+ 			return false; /* a GTK-focused view had the key already through its own controller */
+ 		try {
+-			boolean h = v.dispatchKeyEvent(e); /* OnKeyListener, onKeyDown/onKeyUp (OK clicks) */
++			boolean h;
++			if (CHAIN) {
++				/* AOSP order: from the window's root view down the focus chain (ViewGroup.dispatchKeyEvent passes it
++				 * to the child holding the focus), so every parent that overrides dispatchKeyEvent sees the key before
++				 * the focused view: leanback's key intercept, a player's controller, NestedScrollView and ViewPager
++				 * after their child. It went to the focused view first and to such parents only afterwards. */
++				View top = v;
++				while (top.getParent() instanceof View)
++					top = (View)top.getParent();
++				chainRan = true;
++				keyChainDepth++;
++				try {
++					h = top == v ? v.dispatchKeyEvent(e) : top.dispatchKeyEvent(e);
++				} finally {
++					keyChainDepth--;
++				}
++			} else
++				h = v.dispatchKeyEvent(e); /* OnKeyListener, onKeyDown/onKeyUp (OK clicks) */
+ 			if (v.atlInnerFocus())
+ 				handler.post(innerTick); /* Compose moved its own focus: the frame follows */
+ 			if (DEBUG)
+@@ -160,6 +348,15 @@ public final class DpadFocus {
+ 			/* then parents with their own key handling (players, leanback rows), deepest first: ATL's ViewGroup does not
+ 			 * pass keys down to a focused child, so the Android order (outermost first) would never reach the child */
+ 			for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) {
++				if (CHAIN) {
++					/* parents with a dispatchKeyEvent of their own had the key in the chain. ATL's lists (GridView) and
++					 * app classes that only override onKeyDown/onKeyUp get it here, deepest first, as before: ATL's
++					 * focus can sit on a child where Android's sits on such a container */
++					View pv = (View)p;
++					if (!declaresDispatchKey(pv.getClass()) && (pv instanceof AbsListView || pv.atlCustomKeys()) && pv.atlDispatchKeySelf(e))
++						return true;
++					continue;
++				}
+ 				if (p instanceof AbsListView) {
+ 					/* AOSP delivers a key the focused child did not handle to the enclosing
+ 					 * ListView/GridView (arrowScroll moves the selection, CENTER fires the item click). This walk
+@@ -233,6 +430,53 @@ public final class DpadFocus {
+ 	}
+ 
+ 	private static boolean unhandled0(Object target, KeyEvent e) {
++		cacheBegin();
++		try {
++			return unhandled1(target, e);
++		} finally {
++			cacheEnd();
++		}
++	}
++
++	/* View.focusSearch from the focused view, up through its parents */
++	private static View chainNext(View from, int d) {
++		try {
++			View n = from.focusSearch(d);
++			if (traceLeft > 0)
++				trace("chain " + d + " from " + name(from) + " -> " + name(n));
++			return n;
++		} catch (RuntimeException ex) {
++			Log.w(TAG, "focusSearch from " + from + " threw: " + ex, ex);
++			return null;
++		}
++	}
++
++	/* the focus to the view a focus search chose: as View.requestFocus on Android, a container gives it to a child */
++	private static void moveTo(View n, int d, int code) {
++		View before = current;
++		if (n instanceof ViewGroup && !candidate(n)) {
++			/* an app container's onRequestFocusInDescendants (ViewGroup.requestFocus), else the D-pad choice of a child;
++			 * requested() directly: View.requestFocus would also move the GTK focus to the container */
++			if (implementsFocusInDescendants(n.getClass()))
++				((ViewGroup)n).atlRequestFocusInDescendants(d);
++			if (current == before)
++				requested(n, d);
++			if (current != before && current != null) {
++				reveal(current);
++				enter(current, code);
++				return;
++			}
++			/* nothing in it can take the focus now (a ViewPager2 page that is not shown, a row that is not laid out
++			 * yet): the focus stays. Focusing the container itself put the focus on a page 4 screens to the right, and
++			 * its RecyclerView scrolled half way to it (Auxio). */
++			return;
++		}
++		set(n, d);
++		reveal(n);
++		enter(n, code);
++	}
++
++	private static boolean unhandled1(Object target, KeyEvent e) {
+ 		int code = e.getKeyCode(), d = dir(code);
+ 		boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+ 		if (DEBUG)
+@@ -254,6 +498,10 @@ public final class DpadFocus {
+ 				current.setPressed(true);
+ 			} else {
+ 				current.setPressed(false);
++				if (CHAIN && confirmDownTaken) {
++					confirmDownTaken = false;
++					return true;
++				}
+ 				click(current);
+ 			}
+ 			return true;
+@@ -277,19 +525,30 @@ public final class DpadFocus {
+ 			return focusFirst(root);
+ 		if (waitForReveal(target, e))
+ 			return true;
+-		View user = userNext(root, current, d);
+-		if (user != null) {
+-			set(user, d);
+-			reveal(user);
+-			enter(user, code);
+-			return true;
+-		}
+-		View next = search(root, current, d);
+-		if (next != null) {
+-			set(next, d);
+-			reveal(next);
+-			enter(next, code);
+-			return true;
++		if (CHAIN) {
++			View n = chainNext(current, d);
++			if (n == current)
++				return true; /* a container kept the focus (it scrolled, or the focus may not leave it) */
++			if (n != null && n.isAttachedToWindow() && within(n, root)) {
++				moveTo(n, d, code);
++				return true;
++			}
++			cacheClear(); /* the parents may have laid out or scrolled */
++		} else {
++			View user = userNext(root, current, d);
++			if (user != null) {
++				set(user, d);
++				reveal(user);
++				enter(user, code);
++				return true;
++			}
++			View next = search(root, current, d);
++			if (next != null) {
++				set(next, d);
++				reveal(next);
++				enter(next, code);
++				return true;
++			}
+ 		}
+ 		ArrayList<View> inner = inside(root, current);
+ 		if (!inner.isEmpty()) { /* the focused view covers others (a full-screen Compose layer over a list): go in */
+@@ -314,7 +573,15 @@ public final class DpadFocus {
+ 						return;
+ 					}
+ 					View src = valid(from) ? from : null;
+-					View n = src != null ? search(fr, src, fd) : searchFrom(fr, old, fd, null);
++					View n;
++					cacheBegin();
++					try {
++						n = src != null ? (CHAIN ? chainNext(src, fd) : search(fr, src, fd)) : searchFrom(fr, old, fd, null);
++						if (n == src || (n != null && !within(n, fr)))
++							n = null;
++					} finally {
++						cacheEnd();
++					}
+ 					if (n == null && sc != null && valid(sc)) { /* scrollAny: the first focusable view now shown in it */
+ 						ArrayList<View> in = new ArrayList<>();
+ 						collect(sc, in);
+@@ -424,21 +691,39 @@ public final class DpadFocus {
+ 	}
+ 
+ 	private static boolean focusFirst(View root) {
++		cacheBegin();
++		try {
++			return focusFirst0(root);
++		} finally {
++			cacheEnd();
++		}
++	}
++
++	private static boolean focusFirst0(View root) {
+ 		if (DEBUG)
+ 			dumpTree(root); /* one hierarchy dump per root when focus is (re-)acquired, so a
+ 			 * later run can tell whether an unreachable control (YourTV toolbar buttons) measures 0
+ 			 * or merely fails candidate() — width/height/focusable/takes are in the dump. */
+-		View v = requested != null && valid(requested) && within(requested, root) && candidate(requested) && onScreen(requested) ? requested : null;
++		View v = requested != null && valid(requested) && within(requested, root) && candidate(requested)
++		         && (CHAIN ? onScreenNow(requested) : onScreen(requested)) ? requested : null;
+ 		if (v == null && requested != null && valid(requested) && within(requested, root)) {
+ 			/* <requestFocus /> or requestFocus() on a container: Android gives the focus to its first focusable descendant */
+ 			ArrayList<View> in = new ArrayList<>();
+ 			collect(requested, in);
++			if (CHAIN) { /* only one that is visible now; else the whole window decides below */
++				ArrayList<View> now = new ArrayList<>();
++				for (View c : in)
++					if (onScreenNow(c))
++						now.add(c);
++				in = now;
++			}
+ 			if (!in.isEmpty())
+ 				v = firstOf(in);
+ 		}
+ 		if (v == null || !inside(root, v).isEmpty()) {
+ 			ArrayList<View> all = new ArrayList<>();
+ 			collect(root, all);
++			all = visibleFirst(all);
+ 			if (!all.isEmpty())
+ 				v = firstOf(all);
+ 		}
+@@ -682,6 +967,13 @@ public final class DpadFocus {
+ 			      + " outline=" + (OUTLINE && !v.atlCustomKeys()) + " inner=" + v.atlInnerFocus() : ""));
+ 		if (old != null)
+ 			old.atlSetDpadFocused(false, d);
++		if (CHAIN && v == null && old != null && old.getParent() != null) {
++			try {
++				old.getParent().clearChildFocus(old); /* AOSP clearFocus */
++			} catch (RuntimeException e) {
++				Log.w(TAG, "clearChildFocus for " + old + " threw: " + e, e);
++			}
++		}
+ 		if (v != null) {
+ 			/* views with their own key handling (Compose) only activate their internal focus
+ 			 * in requestFocus() — AndroidComposeView.requestFocus routes into its FocusOwner; the ATL-only
+@@ -697,6 +989,21 @@ public final class DpadFocus {
+ 					Log.w(TAG, "requestFocus on " + v + " threw: " + e);
+ 				}
+ 			}
++			if (CHAIN) {
++				/* AOSP (handleFocusGainInternal): the parents learn which child holds the focus before the view itself
++				 * (onFocusChanged). RecyclerView, ScrollView and leanback grids scroll it into view here. */
++				cacheClear();
++				ViewParent p = v.getParent();
++				if (p != null) {
++					try {
++						p.requestChildFocus(v, v);
++					} catch (RuntimeException e) {
++						Log.w(TAG, "requestChildFocus for " + v + " threw: " + e, e);
++					}
++				}
++				if (current != v)
++					return; /* a parent moved the focus on (to the item it selects) */
++			}
+ 			v.atlSetDpadFocused(true, d);
+ 			if (v.atlInnerFocus())
+ 				handler.post(innerTick);
+@@ -824,6 +1131,18 @@ public final class DpadFocus {
+ 	}
+ 
+ 	public static boolean candidate(View v) {
++		if (candCache != null) {
++			Boolean b = candCache.get(v);
++			if (b != null)
++				return b;
++			boolean r = candidate0(v);
++			candCache.put(v, r);
++			return r;
++		}
++		return candidate0(v);
++	}
++
++	private static boolean candidate0(View v) {
+ 		if (!v.isEnabled())
+ 			return false;
+ 		if (v instanceof ViewGroup && coversWindow(v) && hasUsableDescendant((ViewGroup) v))
+@@ -1123,11 +1442,79 @@ public final class DpadFocus {
+ 
+ 	private static boolean onScreen(View v) {
+ 		Rect r = rect(v);
++		if (CHAIN)
++			return shown(v, r);
+ 		View root = v.getRootView();
+ 		Rect w = rect(root);
+ 		return r.width() > 0 && r.height() > 0 && Rect.intersects(r, w);
+ 	}
+ 
++	/* whether the parents show some of v (r: its whole rect). Each view clips what it draws, its children included, to
++	 * its own rect (WrapperWidget), so a view scrolled out of a horizontal row, a page of a pager beside the current one
++	 * or a view in a collapsed parent is not shown, even inside the window: the focus went to such views, with its frame
++	 * over empty space or another element. A parent that scrolls vertically, and every one above it, only clips
++	 * sideways: what it hides above or below is a scroll away and stays a target (Android's FocusFinder takes views
++	 * outside the screen too, and the container scrolls the focused one into view). */
++	private static boolean shown(View v, Rect r) {
++		if (r.width() <= 0 || r.height() <= 0)
++			return false;
++		int l = r.left, t = r.top, rt = r.right, b = r.bottom;
++		boolean vert = false;
++		for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) {
++			View pv = (View)p;
++			Rect pr = rect(pv);
++			if (pr.width() <= 0 || pr.height() <= 0)
++				continue; /* an empty view does not clip (WrapperWidget only clips with a size) */
++			if (!vert && scrollsVertically(pv))
++				vert = true;
++			l = Math.max(l, pr.left);
++			rt = Math.min(rt, pr.right);
++			if (!vert) {
++				t = Math.max(t, pr.top);
++				b = Math.min(b, pr.bottom);
++			}
++			if (l >= rt || t >= b)
++				return false;
++		}
++		return true;
++	}
++
++	/* at least half of v is visible right now (getGlobalVisibleRect: clipped by the parents and the window), the vertical
++	 * scroller exception of shown() aside: the first focus goes to a view the user can see. An app's requestFocus on a
++	 * row below the fold put the first focus on a strip at the bottom edge of the screen or out of sight. */
++	private static boolean onScreenNow(View v) {
++		Rect r = rect(v), vis = new Rect();
++		if (r.width() <= 0 || r.height() <= 0 || !v.getGlobalVisibleRect(vis))
++			return false;
++		return 2L * vis.width() * vis.height() >= (long)r.width() * r.height();
++	}
++
++	private static ArrayList<View> visibleFirst(ArrayList<View> l) {
++		if (!CHAIN)
++			return l;
++		ArrayList<View> now = new ArrayList<>();
++		for (View c : l)
++			if (onScreenNow(c))
++				now.add(c);
++		return now.isEmpty() ? l : now;
++	}
++
++	private static boolean scrollsVertically(View v) {
++		Boolean b = vScrollCache != null ? vScrollCache.get(v) : null;
++		if (b == null) {
++			boolean r;
++			try {
++				r = canV(v, 1) || canV(v, -1);
++			} catch (RuntimeException e) {
++				r = false;
++			}
++			b = r;
++			if (vScrollCache != null)
++				vScrollCache.put(v, b);
++		}
++		return b;
++	}
++
+ 	/* candidates through addFocusables (app overrides: DrawerLayout, FOCUS_BLOCK_DESCENDANTS); ATL_DPAD_ADDFOCUSABLES=0:
+ 	 * the plain tree walk as before. Both keep only views that are shown, on screen and candidates. */
+ 	private static final boolean VIA_ADD_FOCUSABLES = !"0".equals(System.getenv("ATL_DPAD_ADDFOCUSABLES"));
+@@ -1149,12 +1536,26 @@ public final class DpadFocus {
+ 	}
+ 
+ 	private static void collect(View v, ArrayList<View> out) {
++		collect(v, out, View.FOCUS_DOWN);
++	}
++
++	/* dir: the direction of the move (addFocusables: leanback grids add the views in that direction only) */
++	private static void collect(View v, ArrayList<View> out, int dir) {
++		cacheBegin();
++		try {
++			collect0(v, out, dir);
++		} finally {
++			cacheEnd();
++		}
++	}
++
++	private static void collect0(View v, ArrayList<View> out, int dir) {
+ 		if (v.getVisibility() != View.VISIBLE || faded(v) || !v.isAttachedToWindow())
+ 			return;
+ 		if (VIA_ADD_FOCUSABLES) {
+ 			ArrayList<View> all = new ArrayList<>();
+ 			try {
+-				v.addFocusables(all, View.FOCUS_DOWN, View.FOCUSABLES_ALL);
++				v.addFocusables(all, CHAIN ? dir : View.FOCUS_DOWN, View.FOCUSABLES_ALL);
+ 			} catch (RuntimeException e) {
+ 				Log.w(TAG, "addFocusables threw, walking the tree: " + e);
+ 				all.clear();
+@@ -1162,7 +1563,7 @@ public final class DpadFocus {
+ 			}
+ 			int before = out.size();
+ 			for (View c : all)
+-				if (c != null && !out.contains(c) && candidate(c) && valid(c) && onScreen(c))
++				if (c != null && !out.contains(c) && (candidate(c) || offersItself(c)) && valid(c) && onScreen(c))
+ 					out.add(c);
+ 			if (out.size() == before) {
+ 				/* a pure-Compose tree yields nothing here: AndroidComposeView.addFocusables
+@@ -1180,9 +1581,26 @@ public final class DpadFocus {
+ 			 * grid container, which cannot navigate). Merge the tree walk so every focusable descendant is a
+ 			 * candidate; the same candidate()/valid()/onScreen() filters apply. */
+ 			ArrayList<View> tree = new ArrayList<>();
+-			collectTree(v, tree);
++			java.util.IdentityHashMap<View, Boolean> chose = null;
++			if (CHAIN) {
++				/* a container that chooses its own focusables keeps its choice when it gave a usable view: the tree
++				 * walk added every item of a leanback row (the focus entered a row at the nearest item instead of
++				 * the selected one) and the views of a pager's other pages */
++				chose = new java.util.IdentityHashMap<>();
++				for (int i = before; i < out.size(); i++)
++					for (View c = out.get(i); c != null; c = c.getParent() instanceof View ? (View)c.getParent() : null) {
++						if (choosesFocusables(c))
++							chose.put(c, Boolean.TRUE);
++						if (c == v)
++							break;
++					}
++			}
++			collectTree(v, tree, chose);
++			java.util.IdentityHashMap<View, Boolean> have = new java.util.IdentityHashMap<>();
++			for (View c : out)
++				have.put(c, Boolean.TRUE);
+ 			for (View c : tree)
+-				if (c != null && !out.contains(c))
++				if (c != null && have.put(c, Boolean.TRUE) == null)
+ 					out.add(c);
+ 			dropDegenerate(out);
+ 			return;
+@@ -1192,16 +1610,27 @@ public final class DpadFocus {
+ 	}
+ 
+ 	private static void collectTree(View v, ArrayList<View> out) {
++		collectTree(v, out, null);
++	}
++
++	/* a container that added itself to the focusables and gives the focus to a child of its choice
++	 * (onRequestFocusInDescendants): a leanback grid without a selected item. It is no D-pad target itself (it has
++	 * targets inside), but Android focuses it, and it passes the focus on (moveTo). */
++	private static boolean offersItself(View c) {
++		return CHAIN && c instanceof ViewGroup && c.isEnabled() && c.isFocusable() && choosesFocusables(c) && implementsFocusInDescendants(c.getClass());
++	}
++
++	private static void collectTree(View v, ArrayList<View> out, java.util.IdentityHashMap<View, Boolean> skip) {
+ 		if (v.getVisibility() != View.VISIBLE || faded(v) || !v.isAttachedToWindow())
+ 			return;
+ 		if (candidate(v) && v.getWidth() > 0 && v.getHeight() > 0 && onScreen(v))
+ 			out.add(v);
+-		if (v instanceof ViewGroup) {
++		if (v instanceof ViewGroup && (skip == null || !skip.containsKey(v))) {
+ 			ViewGroup g = (ViewGroup)v;
+ 			for (int i = 0; i < g.getChildCount(); i++) {
+ 				View c = g.getChildAt(i);
+ 				if (c != null)
+-					collectTree(c, out);
++					collectTree(c, out, skip);
+ 			}
+ 		}
+ 	}
+@@ -1225,9 +1654,21 @@ public final class DpadFocus {
+ 		}
+ 	}
+ 
++	/* the view's whole rect in window coordinates (getGlobalVisibleRect is clipped by the parents now; onScreen
++	 * decides what is shown) */
+ 	static Rect rect(View v) {
++		if (rectCache != null) {
++			Rect c = rectCache.get(v);
++			if (c == null) {
++				c = new Rect();
++				if (!v.atlGlobalRect(c))
++					c.set(0, 0, 0, 0);
++				rectCache.put(v, c);
++			}
++			return new Rect(c);
++		}
+ 		Rect r = new Rect();
+-		if (!v.getGlobalVisibleRect(r))
++		if (!v.atlGlobalRect(r))
+ 			r.set(0, 0, 0, 0);
+ 		return r;
+ 	}
+@@ -1272,6 +1713,11 @@ public final class DpadFocus {
+ 		if (src == null || !within(src, root))
+ 			return null;
+ 		try {
++			if (CHAIN) {
++				View user = userNext(root, src, direction); /* AOSP findNextUserSpecifiedFocus comes first */
++				if (user != null)
++					return user;
++			}
+ 			View n = search(root, src, direction);
+ 			if (traceLeft > 0)
+ 				trace("findNext " + direction + " in " + name(root) + " from " + name(src) + " -> " + name(n));
+@@ -1282,14 +1728,40 @@ public final class DpadFocus {
+ 		}
+ 	}
+ 
++	/* FocusFinder.findNextFocusFromRect: r in root's coordinates */
++	public static View findNextFromRect(ViewGroup root, Rect r, int direction) {
++		if (!ENABLED || root == null || r == null)
++			return null;
++		if (direction != View.FOCUS_LEFT && direction != View.FOCUS_RIGHT && direction != View.FOCUS_UP && direction != View.FOCUS_DOWN)
++			return null;
++		Rect rr = rect(root), s = new Rect(r);
++		s.offset(rr.left, rr.top);
++		try {
++			return searchFrom(root, s, direction, null);
++		} catch (RuntimeException e) {
++			Log.w(TAG, "findNextFromRect threw: " + e);
++			return null;
++		}
++	}
++
+ 	private static View search(View root, View src, int d) {
+ 		return searchFrom(root, rect(src), d, src);
+ 	}
+ 
+ 	private static View searchFrom(View root, Rect s, int d, View src) {
++		cacheBegin();
++		try {
++			return searchFrom0(root, s, d, src);
++		} finally {
++			cacheEnd();
++		}
++	}
++
++	private static View searchFrom0(View root, Rect s, int d, View src) {
+ 		ArrayList<View> all = new ArrayList<>();
+-		collect(root, all);
++		collect(root, all, d);
+ 		View best = null;
++		Rect bestRect = null;
+ 		long bestScore = Long.MAX_VALUE;
+ 		for (View c : all) {
+ 			if (c == src)
+@@ -1299,6 +1771,13 @@ public final class DpadFocus {
+ 				continue; /* a clickable container and its child: never jump between them */
+ 			if (!isCandidate(s, r, d))
+ 				continue;
++			if (CHAIN) {
++				if (best == null || isBetterCandidate(d, s, r, bestRect)) {
++					best = c;
++					bestRect = r;
++				}
++				continue;
++			}
+ 			long major = Math.max(0, majorAxisDistance(s, r, d));
+ 			long minor = minorAxisDistance(s, r, d);
+ 			long score = 13 * major * major + minor * minor;
+@@ -1312,6 +1791,56 @@ public final class DpadFocus {
+ 		return best;
+ 	}
+ 
++	/* AOSP FocusFinder.isBetterCandidate: r1 beats the best so far. In the beam first, as before, but for UP and
++	 * DOWN only up to a point: a view beside the beam that is entirely closer wins (the old score put every view in
++	 * the beam ahead, however far: DOWN skipped the next row when it was shifted sideways). */
++	private static boolean isBetterCandidate(int d, Rect s, Rect r1, Rect r2) {
++		if (!isCandidate(s, r1, d))
++			return false;
++		if (!isCandidate(s, r2, d))
++			return true;
++		if (beamBeats(d, s, r1, r2))
++			return true;
++		if (beamBeats(d, s, r2, r1))
++			return false;
++		return weighted(d, s, r1) < weighted(d, s, r2);
++	}
++
++	private static boolean beamBeats(int d, Rect s, Rect r1, Rect r2) {
++		boolean in1 = beamsOverlap(s, r1, d), in2 = beamsOverlap(s, r2, d);
++		if (in2 || !in1)
++			return false;
++		if (!isToDirectionOf(d, s, r2))
++			return true;
++		if (d == View.FOCUS_LEFT || d == View.FOCUS_RIGHT)
++			return true;
++		return Math.max(0, majorAxisDistance(s, r1, d)) < Math.max(1, majorAxisDistanceToFarEdge(s, r2, d));
++	}
++
++	private static long weighted(int d, Rect s, Rect r) {
++		long major = Math.max(0, majorAxisDistance(s, r, d));
++		long minor = minorAxisDistance(s, r, d);
++		return 13 * major * major + minor * minor;
++	}
++
++	private static boolean isToDirectionOf(int d, Rect s, Rect r) {
++		switch (d) {
++			case View.FOCUS_LEFT: return s.left >= r.right;
++			case View.FOCUS_RIGHT: return s.right <= r.left;
++			case View.FOCUS_UP: return s.top >= r.bottom;
++		}
++		return s.bottom <= r.top;
++	}
++
++	private static int majorAxisDistanceToFarEdge(Rect s, Rect r, int d) {
++		switch (d) {
++			case View.FOCUS_LEFT: return s.left - r.left;
++			case View.FOCUS_RIGHT: return r.right - s.right;
++			case View.FOCUS_UP: return s.top - r.top;
++		}
++		return r.bottom - s.bottom;
++	}
++
+ 	private static boolean isCandidate(Rect s, Rect d, int dir) {
+ 		switch (dir) {
+ 			case View.FOCUS_LEFT: return (s.right > d.right || s.left >= d.right) && s.left > d.left;
+@@ -1383,6 +1912,7 @@ public final class DpadFocus {
+ 		int sign = (d == View.FOCUS_DOWN || d == View.FOCUS_RIGHT) ? 1 : -1;
+ 		View p = best[0];
+ 		lastScrolled = p;
++		cacheClear();
+ 		if (DEBUG)
+ 			Log.i(TAG, "scroll container " + p + " dir " + d);
+ 		if (d == View.FOCUS_UP || d == View.FOCUS_DOWN)
+@@ -1416,6 +1946,7 @@ public final class DpadFocus {
+ 		View p = scrollParent(v, d);
+ 		if (p == null)
+ 			return false;
++		cacheClear();
+ 		lastScrolled = p;
+ 		int sign = (d == View.FOCUS_DOWN || d == View.FOCUS_RIGHT) ? 1 : -1;
+ 		if (d == View.FOCUS_UP || d == View.FOCUS_DOWN)
+@@ -1454,10 +1985,13 @@ public final class DpadFocus {
+ 
+ 	/* scroll the focused view into its scrollable parents */
+ 	private static void reveal(View v) {
++		cacheClear();
+ 		Rect before = rect(v);
+ 		boolean scrolled = false;
+ 		for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) {
+ 			View pv = (View)p;
++			if (CHAIN && selfReveals(pv))
++				continue; /* it scrolled the focused view into view in requestChildFocus */
+ 			boolean cv = canV(pv, 1) || canV(pv, -1);
+ 			boolean ch = pv.canScrollHorizontally(1) || pv.canScrollHorizontally(-1);
+ 			if (!cv && !ch)
+@@ -1483,6 +2017,7 @@ public final class DpadFocus {
+ 			scrolled |= dy != 0 || dx != 0;
+ 		}
+ 		if (scrolled) {
++			cacheClear();
+ 			revealView = v;
+ 			revealRect = before;
+ 			revealAt = SystemClock.uptimeMillis();
+diff --git a/src/api-impl/android/view/FocusFinder.java b/src/api-impl/android/view/FocusFinder.java
+index 6a8a10eb..205f532d 100644
+--- a/src/api-impl/android/view/FocusFinder.java
++++ b/src/api-impl/android/view/FocusFinder.java
+@@ -12,4 +12,9 @@ public class FocusFinder {
+ 	public View findNextFocus(ViewGroup root, View focused, int direction) {
+ 		return android.atl.DpadFocus.findNext(root, focused, direction);
+ 	}
++
++	/* AOSP: the next view in a direction from a rect in root's coordinates (was missing: an ATLSTUB returning null) */
++	public View findNextFocusFromRect(ViewGroup root, android.graphics.Rect focusedRect, int direction) {
++		return android.atl.DpadFocus.findNextFromRect(root, focusedRect, direction);
++	}
+ }
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index b798e293..3c89e837 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1419,6 +1419,10 @@ public class View implements Drawable.Callback {
+ 	 * grid/list that asks for the next item in a direction could never find one. Delegate to DpadFocus, which
+ 	 * already implements the directional search over D-pad candidates. */
+ 	public View focusSearch(int direction) {
++		/* AOSP: the parents decide, up to the root, whose FocusFinder searches; RecyclerView and leanback grids override
++		 * ViewGroup.focusSearch to pick (and lay out, and scroll to) the next item themselves */
++		if (android.atl.DpadFocus.CHAIN)
++			return parent != null ? parent.focusSearch(this, direction) : null;
+ 		return android.atl.DpadFocus.findNext(this, direction);
+ 	}
+ 
+@@ -1438,7 +1442,7 @@ public class View implements Drawable.Callback {
+ 				if (!(c instanceof android.content.ContextWrapper))
+ 					break;
+ 			}
+-			android.atl.DpadFocus.requested(this);
++			android.atl.DpadFocus.requested(this, direction);
+ 			nativeRequestFocus(widget, direction);
+ 			return true;
+ 		}
+@@ -1587,7 +1591,15 @@ public class View implements Drawable.Callback {
+ 	public void getHitRect(Rect outRect) {
+ 		outRect.set(left, top, right, bottom);
+ 	}
+-	public final boolean getLocalVisibleRect(Rect r) { return false; }
++	/* AOSP: the visible part of the view in its own coordinates (was always false) */
++	public final boolean getLocalVisibleRect(Rect r) {
++		Point offset = new Point();
++		if (getGlobalVisibleRect(r, offset)) {
++			r.offset(-offset.x, -offset.y);
++			return true;
++		}
++		return false;
++	}
+ 
+ 	public final int getScrollX() {
+ 		return scrollX;
+@@ -1610,7 +1622,7 @@ public class View implements Drawable.Callback {
+ 
+ 	public void getLocationOnScreen(int[] location) {
+ 		Rect rect = new Rect();
+-		getGlobalVisibleRect(rect);
++		native_getGlobalVisibleRect(widget, rect); /* the whole rect: getGlobalVisibleRect is clipped by the parents */
+ 		location[0] = rect.left;
+ 		location[1] = rect.top;
+ 	}
+@@ -2206,7 +2218,13 @@ public class View implements Drawable.Callback {
+ 	}
+ 	public boolean isLayoutRequested() { return layoutRequested; }
+ 	public int getBaseline() { return -1; }
+-	public boolean hasFocusable() { return false; }
++	/* AOSP: whether this view can take the focus (visible, enabled, focusable). RecyclerView only moves the focus to an
++	 * item that has a focusable view, leanback adds only such items: always false, nothing was ever focusable to them. */
++	public boolean hasFocusable() {
++		if (!android.atl.DpadFocus.CHAIN)
++			return false;
++		return visibility == VISIBLE && atl_enabled && android.atl.DpadFocus.focusableFlag(this);
++	}
+ 	private static native boolean nativeIsFocused(long widget);
+ 	public boolean isFocused() {
+ 		return atl_dpad_focused || nativeIsFocused(widget);
+@@ -2479,7 +2497,21 @@ public class View implements Drawable.Callback {
+ 		return view;
+ 	}
+ 
+-	public boolean isShown() { return true; }
++	/* AOSP: visible, and so are all its parents, up to an attached window (was always true) */
++	public boolean isShown() {
++		if (!android.atl.DpadFocus.CHAIN)
++			return true;
++		for (View v = this;;) {
++			if (v.visibility != VISIBLE)
++				return false;
++			ViewParent p = v.parent;
++			if (p == null)
++				return v.isAttachedToWindow();
++			if (!(p instanceof View))
++				return true;
++			v = (View)p;
++		}
++	}
+ 
+ 	public int getWindowVisibility() { return VISIBLE; }
+ 
+@@ -2498,7 +2530,12 @@ public class View implements Drawable.Callback {
+ 
+ 	public float getTransitionAlpha() { return transitionAlpha; }
+ 
+-	public View findFocus() { return this; }
++	/* AOSP: this view when it has the focus, else null (it was always this view) */
++	public View findFocus() {
++		if (!android.atl.DpadFocus.CHAIN)
++			return this;
++		return isFocused() ? this : null;
++	}
+ 
+ 	public int getMinimumHeight() { return minHeight; }
+ 	public int getMinimumWidth() { return minWidth; }
+@@ -2743,8 +2780,17 @@ public class View implements Drawable.Callback {
+ 
+ 	protected native boolean native_getGlobalVisibleRect(long widget, Rect visibleRect);
+ 
++	/* AOSP: the part of the view its parents and the window show, FALSE when nothing of it is visible. It was the whole
++	 * rect and always TRUE, also for a view scrolled out of its list or hidden in a clipped parent (ATL_VISIBLE_RECT_CLIP=0:
++	 * as before). atlGlobalRect is the whole rect. */
+ 	public boolean getGlobalVisibleRect(Rect visibleRect) {
+-		return native_getGlobalVisibleRect(widget, visibleRect);
++		return native_getGlobalVisibleRectClipped(widget, visibleRect, null);
++	}
++	protected native boolean native_getGlobalVisibleRectClipped(long widget, Rect visibleRect, Point globalOffset);
++	/* the view's rect in window coordinates, not clipped by its parents (android.atl.DpadFocus: Android's FocusFinder
++	 * measures views by their layout rect too) */
++	public boolean atlGlobalRect(Rect r) {
++		return native_getGlobalVisibleRect(widget, r);
+ 	}
+ 
+ 	public boolean onCheckIsTextEditor() { return false; }
+@@ -2926,6 +2972,12 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public boolean dispatchKeyEvent(KeyEvent event) {
++		return atlDispatchKeySelf(event);
++	}
++
++	/* the view's own key handling (OnKeyListener, onKeyDown/onKeyUp; a decor view passes the key to its window): what
++	 * View.dispatchKeyEvent does, also for a ViewGroup, whose dispatchKeyEvent passes the key down the focus chain */
++	public final boolean atlDispatchKeySelf(KeyEvent event) {
+ 		if (on_key_listener != null && atl_enabled && on_key_listener.onKey(this, event.getKeyCode(), event))
+ 			return true;
+ 		boolean r;
+@@ -3051,9 +3103,7 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public boolean getGlobalVisibleRect(Rect visibleRect, Point globalOffset) {
+-		boolean result = native_getGlobalVisibleRect(widget, visibleRect);
+-		globalOffset.set(visibleRect.left, visibleRect.top);
+-		return result;
++		return native_getGlobalVisibleRectClipped(widget, visibleRect, globalOffset);
+ 	}
+ 
+ 	public void restoreHierarchyState(SparseArray<Parcelable> container) {}
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index a22cf27a..11ef5f55 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -458,7 +458,93 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 
+ 	public void setAddStatesFromChildren(boolean addsStates) {}
+ 
+-	public View getFocusedChild() { return null; }
++	/* AOSP: the child that has the focus or contains the focused view (was always null) */
++	public View getFocusedChild() {
++		if (!android.atl.DpadFocus.CHAIN)
++			return null;
++		return android.atl.DpadFocus.childToward(this);
++	}
++
++	/* AOSP: the root asks the FocusFinder; the others ask their parent. RecyclerView, leanback grids and app containers
++	 * override this to choose the next view themselves and call it (super) when they have none. */
++	public View focusSearch(View focused, int direction) {
++		if (!android.atl.DpadFocus.CHAIN)
++			return null;
++		ViewParent p = getParent();
++		if (!(p instanceof ViewGroup))
++			return FocusFinder.getInstance().findNextFocus(this, focused, direction);
++		return p.focusSearch(focused, direction);
++	}
++
++	/* AOSP: a container offers the focus to its children in requestFocus. ATL's D-pad focus picks the child itself for
++	 * ATL's containers; app containers that implement onRequestFocusInDescendants choose (leanback grids: the selected
++	 * item, not the nearest one). Before the container itself with FOCUS_AFTER_DESCENDANTS, or when it is no D-pad
++	 * target itself. */
++	@Override
++	public boolean requestFocus(int direction, Rect previouslyFocusedRect) {
++		if (android.atl.DpadFocus.CHAIN && android.atl.DpadFocus.current != null && isEnabled() && getVisibility() == VISIBLE
++				&& android.atl.DpadFocus.implementsFocusInDescendants(getClass()) && !android.atl.DpadFocus.hasFocus(this)) {
++			int fd = getDescendantFocusability();
++			if (fd == FOCUS_AFTER_DESCENDANTS || (fd == FOCUS_BEFORE_DESCENDANTS && !android.atl.DpadFocus.candidate(this))) {
++				View before = android.atl.DpadFocus.current;
++				try {
++					if (onRequestFocusInDescendants(direction, previouslyFocusedRect) && android.atl.DpadFocus.current != before)
++						return true;
++				} catch (RuntimeException e) {
++					Log.w("DpadFocus", "onRequestFocusInDescendants of " + this + " threw " + e, e);
++				}
++			}
++		}
++		return super.requestFocus(direction, previouslyFocusedRect);
++	}
++
++	/* AOSP gives the focus to the first child that takes it; ATL's View.requestFocus takes it for any view, so the D-pad
++	 * focus chooses instead (super.requestFocus). App classes override this. */
++	protected boolean onRequestFocusInDescendants(int direction, Rect previouslyFocusedRect) {
++		return false;
++	}
++
++	/* android.atl.DpadFocus: the app container's choice of a child for the focus */
++	public final boolean atlRequestFocusInDescendants(int direction) {
++		try {
++			return onRequestFocusInDescendants(direction, null);
++		} catch (RuntimeException e) {
++			Log.w("DpadFocus", "onRequestFocusInDescendants of " + this + " threw " + e, e);
++			return false;
++		}
++	}
++
++	/* AOSP: whether this view or a view in it can take the focus */
++	@Override
++	public boolean hasFocusable() {
++		if (!android.atl.DpadFocus.CHAIN)
++			return false;
++		if (getVisibility() != VISIBLE)
++			return false;
++		if (isEnabled() && android.atl.DpadFocus.focusableFlag(this))
++			return true;
++		if (getDescendantFocusability() == FOCUS_BLOCK_DESCENDANTS)
++			return false;
++		for (int i = 0; i < children.size(); i++) {
++			View c = children.get(i);
++			if (c != null && c.hasFocusable())
++				return true;
++		}
++		return false;
++	}
++
++	/* AOSP order (android.atl.DpadFocus.dispatchToFocused, from the window root): the key goes down to the child that
++	 * holds the focus, so each parent's dispatchKeyEvent sees it before the focused view. Outside that dispatch (keys
++	 * from a GTK key controller) a ViewGroup handles keys itself, as before. */
++	@Override
++	public boolean dispatchKeyEvent(android.view.KeyEvent event) {
++		if (android.atl.DpadFocus.inKeyChain()) {
++			View c = android.atl.DpadFocus.childToward(this);
++			if (c != null)
++				return android.atl.DpadFocus.dispatchDown(c, event);
++		}
++		return super.dispatchKeyEvent(event);
++	}
+ 
+ 	/* as in AOSP, this view if it is focused, else the focused descendant, else null. View.findFocus
+ 	 * always answered `this`; Compose's AndroidComposeView.getFocusedRect, when not focused itself, measures
+@@ -815,7 +901,23 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		throw new UnsupportedOperationException("Unimplemented method 'onStopNestedScroll'");
+ 	}
+ 
+-	public void requestChildFocus(View child, View focused) {}
++	/* AOSP: tell the parents up to the root; RecyclerView, ScrollView and leanback grids override this and scroll the
++	 * newly focused child into view (it was empty, so they never knew where the focus was) */
++	public void requestChildFocus(View child, View focused) {
++		if (!android.atl.DpadFocus.CHAIN || getDescendantFocusability() == FOCUS_BLOCK_DESCENDANTS)
++			return;
++		ViewParent p = getParent();
++		if (p != null)
++			p.requestChildFocus(this, focused);
++	}
++
++	public void clearChildFocus(View child) {
++		if (!android.atl.DpadFocus.CHAIN)
++			return;
++		ViewParent p = getParent();
++		if (p != null)
++			p.clearChildFocus(this);
++	}
+ 
+ 	public boolean getClipChildren() {
+ 		return false;
+diff --git a/src/api-impl/android/view/ViewParent.java b/src/api-impl/android/view/ViewParent.java
+index 6f427536..01d03e7c 100644
+--- a/src/api-impl/android/view/ViewParent.java
++++ b/src/api-impl/android/view/ViewParent.java
+@@ -24,4 +24,17 @@ public interface ViewParent {
+ 	public void onDescendantInvalidated(View child, View target);
+ 
+ 	public void requestLayout();
++
++	/* AOSP: the next view to focus in a direction from `v`, decided by the parents up to the root (ViewGroup implements
++	 * it; RecyclerView and leanback grids override it). A parent that is not a ViewGroup (a WindowManager window) has
++	 * no search of its own. */
++	public default View focusSearch(View v, int direction) {
++		return null;
++	}
++
++	/* AOSP: a child of this parent (or a view inside it) took the focus */
++	public default void requestChildFocus(View child, View focused) {}
++
++	/* AOSP: the child of this parent that held the focus gave it up */
++	public default void clearChildFocus(View child) {}
+ }
+diff --git a/src/api-impl/android/widget/AbsListView.java b/src/api-impl/android/widget/AbsListView.java
+index 94af447a..f5b702df 100644
+--- a/src/api-impl/android/widget/AbsListView.java
++++ b/src/api-impl/android/widget/AbsListView.java
+@@ -2351,6 +2351,15 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Te
+ 		return handled;
+ 	}
+ 
++	/* the D-pad focus can sit on a row that cannot hold the focus on Android (DpadFocus focuses the rows of a list with
++	 * an item click handler; Android focuses the list itself). The list's own focus handling only sees a row that can:
++	 * ListView.layoutChildren takes the focus back to the list during every layout when it has a focused child. */
++	@Override
++	public View getFocusedChild() {
++		View c = super.getFocusedChild();
++		return c != null && c.hasFocusable() ? c : null;
++	}
++
+ 	public boolean onKeyDown(int keyCode, KeyEvent event) {
+ 		return false;
+ 	}
+-- 
+2.43.0
+

@@ -1,0 +1,133 @@
+From f43f5bc9e06665344dcb478f15263957cf4a6255 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 07:45:25 +0000
+Subject: [PATCH 5803/5805] a translucent/floating activity started on top only pauses the activity below
+
+---
+ src/api-impl-jni/app/android_app_Activity.c | 49 ++++++++++++++-------
+ src/api-impl/android/app/Activity.java      | 17 +++++++
+ 2 files changed, 51 insertions(+), 15 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 67256cd..6b1c020 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -59,7 +59,8 @@ static void activity_close(JNIEnv *env, jobject activity)
+ 	lifecycle_pre_post(env, activity, LC_DESTROY, JNI_TRUE);
+ }
+ 
+-static void activity_unfocus(JNIEnv *env, jobject activity)
++/* stop = FALSE when a translucent/floating activity is started on top (AOSP only pauses then) */
++static void activity_unfocus_full(JNIEnv *env, jobject activity, gboolean stop)
+ {
+ 	if (!_GET_BOOL_FIELD(activity, "paused")) {
+ 		lifecycle_pre_post(env, activity, LC_PAUSE, JNI_FALSE);
+@@ -69,29 +70,40 @@ static void activity_unfocus(JNIEnv *env, jobject activity)
+ 		lifecycle_pre_post(env, activity, LC_PAUSE, JNI_TRUE);
+ 	}
+ 
+-	lifecycle_pre_post(env, activity, LC_STOP, JNI_FALSE);
+-	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onStop);
+-	if ((*env)->ExceptionCheck(env))
+-		atl_describe_exception(env, __func__);
+-	lifecycle_pre_post(env, activity, LC_STOP, JNI_TRUE);
++	if (stop && !_GET_BOOL_FIELD(activity, "stopped")) {
++		lifecycle_pre_post(env, activity, LC_STOP, JNI_FALSE);
++		(*env)->CallVoidMethod(env, activity, handle_cache.activity.onStop);
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_exception(env, __func__);
++		lifecycle_pre_post(env, activity, LC_STOP, JNI_TRUE);
++		_SET_BOOL_FIELD(activity, "stopped", JNI_TRUE);
++	}
+ 
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onWindowFocusChanged, false);
+ 	if ((*env)->ExceptionCheck(env))
+ 		atl_describe_exception(env, __func__);
+ }
+ 
++static void activity_unfocus(JNIEnv *env, jobject activity)
++{
++	activity_unfocus_full(env, activity, TRUE);
++}
++
+ static void activity_focus(JNIEnv *env, jobject activity)
+ {
+ 	if (_GET_BOOL_FIELD(activity, "finishing"))
+ 		return;
+ 
+-	lifecycle_pre_post(env, activity, LC_START, JNI_FALSE);
+-	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onStart);
+-	if ((*env)->ExceptionCheck(env))
+-		atl_describe_exception(env, __func__);
+-	lifecycle_pre_post(env, activity, LC_START, JNI_TRUE);
+-	if (_GET_BOOL_FIELD(activity, "finishing"))
+-		return;
++	if (_GET_BOOL_FIELD(activity, "stopped")) {
++		lifecycle_pre_post(env, activity, LC_START, JNI_FALSE);
++		(*env)->CallVoidMethod(env, activity, handle_cache.activity.onStart);
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_exception(env, __func__);
++		lifecycle_pre_post(env, activity, LC_START, JNI_TRUE);
++		_SET_BOOL_FIELD(activity, "stopped", JNI_FALSE);
++		if (_GET_BOOL_FIELD(activity, "finishing"))
++			return;
++	}
+ 
+ 	GtkWidget *decor_view = get_decor_view(env, activity);
+ 	GtkStack *stack = atl_main_stack();
+@@ -203,8 +215,15 @@ static gboolean delayed_close_window(gpointer window)
+ 
+ void activity_start(JNIEnv *env, jobject activity_object)
+ {
+-	if (activity_current)
+-		activity_unfocus(env, activity_current);
++	if (activity_current) {
++		jboolean translucent = JNI_FALSE;
++		jmethodID is_translucent = (*env)->GetMethodID(env, handle_cache.activity.class, "atlIsTranslucent", "()Z");
++		if (is_translucent)
++			translucent = (*env)->CallBooleanMethod(env, activity_object, is_translucent);
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_exception(env, __func__);
++		activity_unfocus_full(env, activity_current, !translucent);
++	}
+ 	activity_current = NULL;
+ 	/* -- run the activity's onCreate -- */
+ 	lifecycle_pre_post(env, activity_object, LC_CREATE, JNI_FALSE);
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 018422a..fdf75c0 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -50,6 +50,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	private Activity resultActivity;
+ 	private int resultRequestCode;
+ 	private boolean paused = false;
++	/* onStop ran and onStart did not yet (a translucent/floating activity on top only pauses) */
++	private boolean stopped = true;
+ 	private CharSequence title = null;
+ 	List<Fragment> fragments = new ArrayList<>();
+ 	boolean destroyed = false;
+@@ -778,6 +780,21 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		}
+ 	}
+ 
++	/* called from C when this activity is started on top of another: as AOSP, an activity whose theme is
++	 * windowIsTranslucent or windowIsFloating (consent/notice dialogs such as Didomi's TVNoticeDialogActivity) only
++	 * pauses the one below; stopping it made its FragmentManager refuse later commits ("Can not perform this action
++	 * after onSaveInstanceState", 148 ORF TVthek) */
++	final boolean atlIsTranslucent() {
++		try {
++			android.content.res.TypedArray a = getTheme().obtainStyledAttributes(new int[] {android.R.attr.windowIsFloating, android.R.attr.windowIsTranslucent});
++			boolean r = a.getBoolean(0, false) || a.getBoolean(1, false);
++			a.recycle();
++			return r;
++		} catch (Exception e) {
++			return false;
++		}
++	}
++
+ 	public void setDisablePreviewScreenshots(boolean disable) {}
+ 	public final View requireViewById(int id) {
+ 		View view = findViewById(id);
+-- 
+2.50.1
+

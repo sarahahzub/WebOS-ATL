@@ -1,0 +1,87 @@
+From 82b7c55d519ee3320c3ab0f0af32603619cb0c5d Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:55:00 +0000
+Subject: [PATCH 302/302] lambdas of libcore: constructor method handles look up from their own class, default methods through a trusted lookup ("illegal lookupClass")
+
+Errors (625-app run, 32-bit):
+1. BootstrapMethodError: Exception from call site #204/#130/#227 bootstrap method, Caused by
+   IllegalArgumentException: illegal lookupClass: class java.util.stream.Collectors (or java.util.stream.FindOps)
+   at MethodHandles$Lookup.checkUnprivilegedlookupClass <- Lookup.<init> <- MethodHandles.lookup.
+   Cause: art/runtime/class_linker.cc ResolveMethodHandleForMethod() resolved a constructor method-handle constant
+   (ArrayList::new in Collectors.toList, FindSink::new in FindOps) through MethodHandlesLookup::GetDefault(), i.e.
+   MethodHandles.lookup() for the Java frame on top, a java.* class, which lookup() refuses. Fix: a lookup on the
+   referrer's class made natively (MethodHandlesLookup::Create, as InvokeBootstrapMethod does).
+   Apps: 294 com.gotv.nflgamecenter.us.lite, 396 com.eddyizm.degoogled.tempus, 521 com.fongmi.android.tv,
+   544 org.proninyaroslav.libretorrent, 586 com.nextcloud.client, 593 de.yaacc, 626 com.watea.radio_upnp.
+2. IllegalArgumentException: illegal lookupClass: interface java.util.Comparator at Lookup.<init> <-
+   LambdaMetafactory$Handler.invoke(:152) <- $Proxy1.thenComparing. Cause: the handler called default methods
+   through new MethodHandles.Lookup(decl), which refuses java.* classes. Fix: package-private
+   MethodHandles.Lookup.trustedLookupFor(decl) (full access), used for unreflectSpecial.
+   App: 791 com.rollerbush.games.
+Files: art/runtime/class_linker.cc, libcore/ojluni/src/main/java/java/lang/invoke/MethodHandles.java,
+libcore/ojluni/src/lambda/java/java/lang/invoke/LambdaMetafactory.java. Untested.
+---
+ art/runtime/class_linker.cc                          | 12 +++++++++++-
+ .../java/java/lang/invoke/LambdaMetafactory.java     |  3 ++-
+ .../main/java/java/lang/invoke/MethodHandles.java    |  7 +++++++
+ 3 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/art/runtime/class_linker.cc b/art/runtime/class_linker.cc
+index 62a28948..c2c53f46 100644
+--- a/art/runtime/class_linker.cc
++++ b/art/runtime/class_linker.cc
+@@ -9194,8 +9194,18 @@ ObjPtr<mirror::MethodHandle> ClassLinker::ResolveMethodHandleForMethod(
+ 
+   if (UNLIKELY(handle_type == DexFile::MethodHandleType::kInvokeConstructor)) {
+     Handle<mirror::Class> constructor_class = hs.NewHandle(target_method->GetDeclaringClass());
++    // a lookup on the class that holds the constant, as for invoke-custom.
++    // GetDefault() calls MethodHandles.lookup() from whatever Java frame is on top; for libcore's own lambdas
++    // (ArrayList::new in Collectors.toList, FindOps) that is a java.* class, which lookup() refuses with
++    // "illegal lookupClass: class java.util.stream.Collectors" (BootstrapMethodError call site #204).
++    StackHandleScope<2> hs2(self);
++    Handle<mirror::Class> lookup_class = hs2.NewHandle(referrer->GetDeclaringClass());
+     Handle<mirror::MethodHandlesLookup> lookup =
+-        hs.NewHandle(mirror::MethodHandlesLookup::GetDefault(self));
++        hs2.NewHandle(mirror::MethodHandlesLookup::Create(self, lookup_class));
++    if (UNLIKELY(lookup.IsNull())) {
++      DCHECK(self->IsExceptionPending());
++      return nullptr;
++    }
+     return lookup->FindConstructor(self, constructor_class, method_type);
+   }
+ 
+diff --git a/libcore/ojluni/src/lambda/java/java/lang/invoke/LambdaMetafactory.java b/libcore/ojluni/src/lambda/java/java/lang/invoke/LambdaMetafactory.java
+index a28ebcb9..434d1e45 100644
+--- a/libcore/ojluni/src/lambda/java/java/lang/invoke/LambdaMetafactory.java
++++ b/libcore/ojluni/src/lambda/java/java/lang/invoke/LambdaMetafactory.java
+@@ -149,7 +149,8 @@ public class LambdaMetafactory {
+ 					return f.iface.getName() + "$$Lambda@" + Integer.toHexString(System.identityHashCode(proxy));
+ 			}
+ 			if (method.isDefault()) {
+-				MethodHandle special = new MethodHandles.Lookup(decl).unreflectSpecial(method, decl).bindTo(proxy);
++				// trusted lookup, new Lookup(decl) refuses java.* interfaces (Comparator.thenComparing)
++				MethodHandle special = MethodHandles.Lookup.trustedLookupFor(decl).unreflectSpecial(method, decl).bindTo(proxy);
+ 				return special.invokeWithArguments(args == null ? NO_ARGS : args);
+ 			}
+ 			if (!name.equals(f.samName))
+diff --git a/libcore/ojluni/src/main/java/java/lang/invoke/MethodHandles.java b/libcore/ojluni/src/main/java/java/lang/invoke/MethodHandles.java
+index 9c35f7b2..8cc8e5d1 100644
+--- a/libcore/ojluni/src/main/java/java/lang/invoke/MethodHandles.java
++++ b/libcore/ojluni/src/main/java/java/lang/invoke/MethodHandles.java
+@@ -602,6 +602,13 @@ public class MethodHandles {
+             this.allowedModes = allowedModes;
+         }
+ 
++        // a full-access lookup on any class, for LambdaMetafactory's calls of default
++        // methods. The 1-argument constructor refuses java.* classes ("illegal lookupClass: interface
++        // java.util.Comparator" from a Comparator.thenComparing lambda).
++        static Lookup trustedLookupFor(Class<?> lookupClass) {
++            return new Lookup(lookupClass, ALL_MODES);
++        }
++
+         /**
+          * Creates a lookup on the specified new lookup class.
+          * The resulting object will report the specified
+-- 
+2.50.1
+

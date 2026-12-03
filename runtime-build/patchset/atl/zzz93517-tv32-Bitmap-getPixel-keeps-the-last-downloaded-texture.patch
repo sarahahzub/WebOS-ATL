@@ -1,0 +1,78 @@
+From 4e43a808945c4d694bc2b6b36618dec8bc8b001c Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 06:45:49 +0530
+Subject: [PATCH] Bitmap.getPixel: the last downloaded texture is kept instead of being downloaded on every call
+
+A partial read (getPixel, getPixels of a rectangle) downloaded and converted the whole texture each time. A loop
+over getPixel therefore downloaded the bitmap once per pixel: 1.8 MB per call for a 950x484 bitmap. The CTS
+uirendering verifiers ran for many minutes on their first capture (three threads at 100% CPU), and colour
+pickers, image scanners and games that read pixels one by one were as slow.
+
+A GdkTexture never changes (a Bitmap gets a new texture when it is drawn into or its pixels are set), so the last
+downloaded texture is kept with a reference (no other texture can then have its address) and read from until
+another texture is read or two seconds have passed. One cache for the process, under a mutex (bitmaps are read on
+any thread).
+
+compatprobe "getpixel-loop": 40000 getPixel calls on a 200x200 bitmap.
+---
+ .../graphics/android_graphics_Bitmap.c        | 36 ++++++++++++++++---
+ 1 file changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_Bitmap.c b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+index f4b14edb..0649511f 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Bitmap.c
++++ b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+@@ -28,6 +28,26 @@ static void download_int_argb(GdkTexture *texture, guint32 *dst, gsize stride)
+ 	gdk_texture_downloader_free(downloader);
+ }
+ 
++/* Partial reads (getPixel, getPixels of a rectangle) download the whole texture. A loop over getPixel downloaded
++ * it once per pixel: a 950x484 bitmap is 1.8 MB per call, so CTS verifiers, colour pickers and image scanners ran
++ * for many minutes. A GdkTexture never changes (a Bitmap gets a new one when it is drawn into), so the last
++ * downloaded texture is kept, with a reference (no other texture can then have its address), and dropped two
++ * seconds later or when another texture is read. */
++static GMutex pixel_cache_lock;
++static GdkTexture *pixel_cache_texture;
++static guint32 *pixel_cache;
++static guint pixel_cache_timeout;
++
++static gboolean pixel_cache_expire(gpointer data)
++{
++	g_mutex_lock(&pixel_cache_lock);
++	g_clear_pointer(&pixel_cache, g_free);
++	g_clear_object(&pixel_cache_texture);
++	pixel_cache_timeout = 0;
++	g_mutex_unlock(&pixel_cache_lock);
++	return G_SOURCE_REMOVE;
++}
++
+ JNIEXPORT jlong JNICALL Java_android_graphics_Bitmap_native_1create_1snapshot(JNIEnv *env, jclass class, jlong texture_ptr)
+ {
+ 	GtkSnapshot *snapshot = gtk_snapshot_new();
+@@ -154,11 +174,19 @@ JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1get_1pixels(JNIEnv *
+ 			(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/ArrayIndexOutOfBoundsException"), "pixels array too small");
+ 			return;
+ 		}
+-		guint32 *full = g_malloc((gsize)tex_width * tex_height * 4);
+-		download_int_argb(texture, full, tex_width);
++		g_mutex_lock(&pixel_cache_lock);
++		if (pixel_cache_texture != texture) {
++			g_clear_pointer(&pixel_cache, g_free);
++			g_clear_object(&pixel_cache_texture);
++			pixel_cache = g_malloc((gsize)tex_width * tex_height * 4);
++			download_int_argb(texture, pixel_cache, tex_width);
++			pixel_cache_texture = g_object_ref(texture);
++		}
+ 		for (int row = 0; row < height; row++)
+-			(*env)->SetIntArrayRegion(env, pixels, offset + row * stride, width, (const jint *)(full + (gsize)(y + row) * tex_width + x));
+-		g_free(full);
++			(*env)->SetIntArrayRegion(env, pixels, offset + row * stride, width, (const jint *)(pixel_cache + (gsize)(y + row) * tex_width + x));
++		if (!pixel_cache_timeout)
++			pixel_cache_timeout = g_timeout_add(2000, pixel_cache_expire, NULL);
++		g_mutex_unlock(&pixel_cache_lock);
+ 		return;
+ 	}
+ 	jsize len = (*env)->GetArrayLength(env, pixels);
+-- 
+2.43.0
+

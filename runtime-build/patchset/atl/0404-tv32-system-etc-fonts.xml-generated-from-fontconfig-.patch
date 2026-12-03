@@ -1,0 +1,181 @@
+From 9ef6401405aa0779bd64a966bd7f5e34685595f1 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 09:07:33 +0000
+Subject: [PATCH 19/57] /system/etc/fonts.xml generated from fontconfig (Flutter/Skia SIGSEGV on flutter-worker with no usable font)
+
+Applied from f2's CROSS.md note (64-bit g3, ATL 0047 part in libc_bio_path_overrides.c, owned by f4).
+Native code using Skia's Android font manager (Flutter) parses /system/etc/fonts.xml and opens each font as
+/system/fonts/<file>; ATL's own fonts.xml is not found in the runtime image (INSTALL_DATADIR is the build prefix)
+and names Roboto/Noto files a webOS TV lacks, so Skia got no typeface and crashed at address 0 on flutter-worker
+right after "apply_path_overrides: !!! app trying to access >/system/etc/fonts.xml<". The first open now gets a
+fonts.xml written from fontconfig's font list (sans-serif family first, every other font a fallback).
+Apps: a086 FLauncher, xg13 HTV (64-bit); xg13/xg30 flutter-worker SIGSEGV on 32-bit (COMPARISON.md).
+File: src/main-executable/libc_bio_path_overrides.c. Local check: gcc -fsyntax-only OK.
+
+untested (compile proven by the twinci atl-build32 run named in .agents/tasks/atl32-fixes/f4.md)
+---
+ src/main-executable/libc_bio_path_overrides.c | 137 +++++++++++++++++-
+ 1 file changed, 136 insertions(+), 1 deletion(-)
+
+diff --git a/src/main-executable/libc_bio_path_overrides.c b/src/main-executable/libc_bio_path_overrides.c
+index dfdcd9f..3402048 100644
+--- a/src/main-executable/libc_bio_path_overrides.c
++++ b/src/main-executable/libc_bio_path_overrides.c
+@@ -1,3 +1,4 @@
++#include <errno.h>
+ #include <stdbool.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -84,6 +85,137 @@ static char *fonts_overrides[] = {
+ 	NULL,
+ };
+ 
++static bool is_font_file(const char *file)
++{
++	return ends_with(file, ".ttf") || ends_with(file, ".otf") || ends_with(file, ".ttc") ||
++	       ends_with(file, ".TTF") || ends_with(file, ".OTF") || ends_with(file, ".TTC");
++}
++
++static void append_font(GString *xml, FcPattern *font, const char *basename)
++{
++	int weight = FC_WEIGHT_REGULAR;
++	int slant = FC_SLANT_ROMAN;
++	FcPatternGetInteger(font, FC_WEIGHT, 0, &weight);
++	FcPatternGetInteger(font, FC_SLANT, 0, &slant);
++	weight = FcWeightToOpenType(weight);
++	if (weight < 100 || weight > 1000)
++		weight = 400;
++	char *escaped = g_markup_escape_text(basename, -1);
++	g_string_append_printf(xml, "        <font weight=\"%d\" style=\"%s\">%s</font>\n",
++	                       weight, slant > FC_SLANT_ROMAN ? "italic" : "normal", escaped);
++	g_free(escaped);
++}
++
++/* Native code that uses Skia's Android font manager (Flutter: a086 FLauncher, xg13 HTV) parses /system/etc/fonts.xml and
++ * opens every font as /system/fonts/<file>; when no font is left it crashes on a NULL typeface. ATL's own fonts.xml is
++ * not found in the runtime image (INSTALL_DATADIR is the build prefix) and names Roboto/Noto files that a webOS TV does
++ * not have. So write a fonts.xml from the fonts fontconfig knows: the family fontconfig picks for "sans-serif" first
++ * (the default), then each other font as a fallback family. The /system/fonts/ override below resolves the files. */
++static char *get_generated_fonts_xml(void)
++{
++	static char *xml_path = NULL;
++	static bool tried = false;
++
++	if (tried)
++		return xml_path;
++	tried = true;
++
++	if (!FcInit())
++		return NULL;
++
++	FcPattern *all = FcPatternCreate();
++	FcObjectSet *object_set = FcObjectSetBuild(FC_FILE, FC_FAMILY, FC_WEIGHT, FC_SLANT, NULL);
++	FcFontSet *font_set = FcFontList(NULL, all, object_set);
++	FcObjectSetDestroy(object_set);
++	FcPatternDestroy(all);
++	if (!font_set)
++		return NULL;
++
++	FcChar8 *default_family = NULL;
++	FcPattern *wanted = FcNameParse((const FcChar8 *)"sans-serif");
++	FcPattern *match = NULL;
++	if (wanted) {
++		FcResult result;
++		FcConfigSubstitute(NULL, wanted, FcMatchPattern);
++		FcDefaultSubstitute(wanted);
++		match = FcFontMatch(NULL, wanted, &result);
++		if (match)
++			FcPatternGetString(match, FC_FAMILY, 0, &default_family);
++	}
++
++	GString *xml = g_string_new("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
++	                            "<!-- written by android_translation_layer from the fontconfig font list -->\n"
++	                            "<familyset version=\"22\">\n    <family name=\"sans-serif\">\n");
++	GHashTable *seen = g_hash_table_new(g_str_hash, g_str_equal);
++	int n_default = 0, n_fallback = 0;
++
++	/* pass 0: the default family; pass 1: every other font, one fallback family each */
++	for (int pass = 0; pass < 2; pass++) {
++		for (int i = 0; i < font_set->nfont; i++) {
++			FcPattern *font = font_set->fonts[i];
++			FcChar8 *file = NULL, *family = NULL;
++			if (FcPatternGetString(font, FC_FILE, 0, &file) != FcResultMatch || !file || !is_font_file((char *)file))
++				continue;
++			FcPatternGetString(font, FC_FAMILY, 0, &family);
++			bool is_default = default_family && family && !strcmp((char *)family, (char *)default_family);
++			/* if fontconfig named no usable default family, the first font's family is the default */
++			if (pass == 0 && !n_default && !default_family && family)
++				default_family = family, is_default = true;
++			if ((pass == 0) != is_default)
++				continue;
++			const char *basename = strrchr((char *)file, '/');
++			basename = basename ? basename + 1 : (char *)file;
++			if (g_hash_table_contains(seen, basename))
++				continue;
++			g_hash_table_add(seen, (gpointer)basename);
++			if (pass == 0) {
++				append_font(xml, font, basename);
++				n_default++;
++			} else {
++				g_string_append(xml, "    <family>\n");
++				append_font(xml, font, basename);
++				g_string_append(xml, "    </family>\n");
++				n_fallback++;
++			}
++		}
++		if (pass == 0 && !n_default && default_family) {
++			/* fontconfig's "sans-serif" family has no TrueType/OpenType file: use the first font's family */
++			default_family = NULL;
++			pass = -1;
++			continue;
++		}
++		if (pass == 0)
++			g_string_append(xml, "    </family>\n");
++	}
++	g_string_append(xml, "</familyset>\n");
++	g_hash_table_destroy(seen);
++
++	const char *base_dirs[] = {g_get_user_cache_dir(), g_get_tmp_dir()};
++	for (int i = 0; n_default && !xml_path && i < 2; i++) {
++		char *dir = g_build_filename(base_dirs[i], "android_translation_layer", NULL);
++		char *file = g_build_filename(dir, "fonts.xml", NULL);
++		GError *error = NULL;
++		if (g_mkdir_with_parents(dir, 0700) == 0 && g_file_set_contents(file, xml->str, xml->len, &error)) {
++			xml_path = file;
++			fprintf(stderr, "%s: /system/etc/fonts.xml -> %s (default family \"%s\": %d fonts, %d fallback fonts)\n",
++			        __func__, file, (char *)default_family, n_default, n_fallback);
++		} else {
++			fprintf(stderr, "%s: cannot write %s: %s\n", __func__, file, error ? error->message : g_strerror(errno));
++			g_clear_error(&error);
++			g_free(file);
++		}
++		g_free(dir);
++	}
++
++	g_string_free(xml, TRUE);
++	if (match)
++		FcPatternDestroy(match);
++	if (wanted)
++		FcPatternDestroy(wanted);
++	FcFontSetDestroy(font_set);
++	return xml_path;
++}
++
+ extern char *get_app_data_dir(void);
+ extern char *atl_cmdline_override;     /* main.c set_cmdline() */
+ extern char *atl_cmdline_override_pid;
+@@ -101,7 +233,10 @@ bool apply_path_overrides(char **path)
+ 	/* TODO: read the overrides from a config file */
+ 	/* TODO: compare with canonicalized path */
+ 	if (!strcmp(*path, "/system/etc/fonts.xml")) {
+-		for (char **override = fonts_overrides; *override; override++) {
++		char *generated = get_generated_fonts_xml();
++		if (generated)
++			*path = generated;
++		else for (char **override = fonts_overrides; *override; override++) {
+ 			if (file_exists(*override)) {
+ 				*path = *override;
+ 				break;
+-- 
+2.50.1
+

@@ -1,0 +1,71 @@
+From f37f37f37f37f37f37f37f37f37f37f37f37f37f37 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 09:00:00 +0530
+Subject: [PATCH] startActivity: own-provider content: intent falls through to action match (Readify)
+
+A content: URI served by the app's own provider (e.g. INSERT into its own FeedData provider) is an in-app target, not an external file to open: the extern branch tried openFileDescriptor on it (and, before 99820, died with AbstractMethodError when the provider does not override openFile). Now such intents fall through to the action-matching loop so the app's own activity launches (207: EditFeedActivity, INSERT + vnd.android.cursor.dir/vnd.spaRSS.feeds). Non-own content: URIs keep the old extern behaviour.
+---
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index 9c2dc85..b60255a 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -367,6 +367,19 @@ public final class ContextImpl extends Context {
+ 		return targetApp.startOrBindService(intent, serviceConnection) != null;
+ 	}
+ 
++	/* 99822 - does this app declare a content provider for the
++	 * given authority? (manifest-parsed; ContentProvider.atl_get_content_provider
++	 * is package-private to android.content and not callable from here.) */
++	static boolean declaresOwnProvider(PackageParser.Package pkg, String authority) {
++		if (pkg == null || authority == null)
++			return false;
++		for (PackageParser.Provider provider : pkg.providers) {
++			if (authority.equals(provider.info.authority))
++				return true;
++		}
++		return false;
++	}
++
+ 	/* the app's own activity whose intent filter matches the action and, for an intent with data, the data scheme
+ 	 * (deep links into the app itself, e.g. a splash screen starting myapp://home); null if there is none */
+ 	static String resolveOwnActivity(PackageParser.Package pkg, Intent intent) {
+@@ -440,19 +453,29 @@ public final class ContextImpl extends Context {
+ 			} else if (intent.getData() != null && (className = resolveOwnActivity(this.atl_loaded_app.pkg, intent)) != null) {
+ 				Slog.i(TAG, "intent with data resolved to own activity " + className);
+ 			} else if (intent.getData() != null) {
+-				Slog.i(TAG, "starting extern activity with intent: " + intent);
+-				if (intent.getData().getScheme().equals("content")) {
+-					try (ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(intent.getData(), "r")) {
+-						if (fd != null) {
+-							nativeOpenFile(fd.getFd());
+-							return;
++				/* Readify - a content: URI served by this app's
++				 * own provider (e.g. INSERT into its own FeedData provider) is an in-app
++				 * target, not an external file to open: the extern branch below would try
++				 * openFileDescriptor on it (and, before 99820, die with AbstractMethodError
++				 * when the provider does not override openFile). Fall through to the
++				 * action-matching loop below so the app's own activity launches. */
++				boolean ownProvider = "content".equals(intent.getData().getScheme())
++						&& declaresOwnProvider(this.atl_loaded_app.pkg, intent.getData().getAuthority());
++				if (!ownProvider) {
++					Slog.i(TAG, "starting extern activity with intent: " + intent);
++					if (intent.getData().getScheme().equals("content")) {
++						try (ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(intent.getData(), "r")) {
++							if (fd != null) {
++								nativeOpenFile(fd.getFd());
++								return;
++							}
++						} catch (IOException e) {
++							e.printStackTrace();
+ 						}
+-					} catch (IOException e) {
+-						e.printStackTrace();
+ 					}
++					Activity.nativeOpenURI(String.valueOf(intent.getData()));
++					return;
+ 				}
+-				Activity.nativeOpenURI(String.valueOf(intent.getData()));
+-				return;
+ 			}
+ 			if (className == null) {
+ 				for (PackageParser.Activity activity : this.atl_loaded_app.pkg.activities) {

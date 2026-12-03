@@ -1,0 +1,75 @@
+From 1f42fddb33faacd9a257dc922b869f4cd83bb732 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 05:17:28 +0000
+Subject: [PATCH] ConnectivityManager callbacks without a Handler arrive on a ConnectivityThread before registration returns
+
+184 cAfrica (com.muvi.tvod) registers a default network callback in Application.onCreate; its onAvailable sets
+NetworkUtils.isNetworkConnected, which SplashScreenFragment.onViewCreated reads. ATL posted onAvailable to the main
+looper, which runs only after the first Activity is created, so the splash saw 'not connected' and showed
+'No Internet Connection'. Android delivers such callbacks on ConnectivityThread right after registration; do the
+same and wait for it (at most 500 ms).
+---
+ .../android/net/ConnectivityManager.java      | 40 ++++++++++++++++++-
+ 1 file changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/net/ConnectivityManager.java b/src/api-impl/android/net/ConnectivityManager.java
+index 335bc4e..b8217cd 100644
+--- a/src/api-impl/android/net/ConnectivityManager.java
++++ b/src/api-impl/android/net/ConnectivityManager.java
+@@ -138,7 +138,7 @@ public class ConnectivityManager {
+ 			return;
+ 		final Network network = getActiveNetwork();
+ 		final boolean online = hostOnline();
+-		(handler != null ? handler : new Handler(Looper.getMainLooper())).post(new Runnable() {
++		final Runnable deliver = new Runnable() {
+ 			@Override
+ 			public void run() {
+ 				if (online) {
+@@ -151,6 +151,44 @@ public class ConnectivityManager {
+ 					callback.onUnavailable();
+ 				}
+ 			}
++		};
++		if (handler != null) {
++			handler.post(deliver);
++			return;
++		}
++		/* a callback registered without a Handler runs on Android's ConnectivityThread, and the first
++		   onAvailable comes right after registration, long before the first Activity is drawn. ATL creates the first
++		   Activity on the main thread before its looper runs, so a post to the main looper arrived after the app's
++		   splash screen had already read the "connected" flag its callback sets (184 cAfrica: "Not Connected to
++		   Internet"). Deliver on a ConnectivityThread and wait for it (bounded, in case the callback blocks). */
++		final java.util.concurrent.CountDownLatch delivered = new java.util.concurrent.CountDownLatch(1);
++		connectivityHandler().post(new Runnable() {
++			@Override
++			public void run() {
++				try {
++					deliver.run();
++				} finally {
++					delivered.countDown();
++				}
++			}
+ 		});
++		if (Looper.myLooper() != connectivityHandler().getLooper()) {
++			try {
++				delivered.await(500, java.util.concurrent.TimeUnit.MILLISECONDS);
++			} catch (InterruptedException e) {
++			}
++		}
++	}
++
++	private static Handler connectivityHandler;
++
++	private static synchronized Handler connectivityHandler() {
++		if (connectivityHandler == null) {
++			android.os.HandlerThread thread = new android.os.HandlerThread("ConnectivityThread");
++			thread.setDaemon(true);
++			thread.start();
++			connectivityHandler = new Handler(thread.getLooper());
++		}
++		return connectivityHandler;
+ 	}
+ }
+-- 
+2.50.1
+

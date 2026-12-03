@@ -1,0 +1,184 @@
+diff -ruN a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c	2026-10-31 00:21:57.293744596 +0530
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c	2026-10-31 00:21:57.517779667 +0530
+@@ -28,6 +28,130 @@
+ 	return ret;
+ }
+ 
++/* the "null" PCM takes samples at once and reports no delay, so the playback position
++ * (frames written - delay) ran ahead of real time: ExoPlayer's audio clock raced, SmartTube stable reached the end of a 3:33
++ * video within a 150 s test and then sat on a black "next video" screen. For the null PCM, keep a wall clock per PCM:
++ * a write waits while more than one buffer of frames is ahead of the clock, the delay is the frames written but not
++ * yet "played", and the clock stops while paused and after an underrun. */
++struct null_clock {
++	gint64 t0; /* us: the clock is at frame 0 at t0 */
++	gint64 paused_at; /* us, 0 = running */
++	gint64 frames; /* frames written */
++	unsigned int rate;
++	snd_pcm_uframes_t buffer;
++};
++static GHashTable *null_clocks;
++static GMutex null_clocks_lock;
++
++static gint64 null_played(struct null_clock *c, gint64 now)
++{
++	gint64 t = c->paused_at ? c->paused_at : now;
++	gint64 played = (t - c->t0) * c->rate / G_USEC_PER_SEC;
++	if (played >= c->frames) { /* underrun: hold the clock at the last frame written */
++		played = c->frames;
++		c->t0 = t - c->frames * G_USEC_PER_SEC / c->rate;
++	}
++	return played;
++}
++
++static struct null_clock *null_clock_get(snd_pcm_t *pcm_handle)
++{
++	if (!pcm_handle || snd_pcm_type(pcm_handle) != SND_PCM_TYPE_NULL)
++		return NULL;
++	if (!null_clocks)
++		null_clocks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
++	struct null_clock *c = g_hash_table_lookup(null_clocks, pcm_handle);
++	if (!c) {
++		snd_pcm_hw_params_t *params;
++		snd_pcm_uframes_t buffer = 0, period = 0;
++		unsigned int rate = 0;
++		snd_pcm_hw_params_alloca(&params);
++		if (snd_pcm_hw_params_current(pcm_handle, params) == 0)
++			snd_pcm_hw_params_get_rate(params, &rate, NULL);
++		snd_pcm_get_params(pcm_handle, &buffer, &period);
++		c = g_new0(struct null_clock, 1);
++		c->rate = rate ? rate : 44100;
++		c->buffer = buffer ? buffer : c->rate / 5;
++		c->t0 = g_get_monotonic_time();
++		g_hash_table_insert(null_clocks, pcm_handle, c);
++	}
++	return c;
++}
++
++/* before a write of n frames to the null PCM: wait until it fits in the buffer; returns FALSE (write nothing) while paused and full */
++static gboolean null_clock_wait(snd_pcm_t *pcm_handle, int n)
++{
++	for (;;) {
++		g_mutex_lock(&null_clocks_lock);
++		struct null_clock *c = null_clock_get(pcm_handle);
++		if (!c) {
++			g_mutex_unlock(&null_clocks_lock);
++			return TRUE;
++		}
++		gint64 now = g_get_monotonic_time();
++		gint64 ahead = c->frames + n - null_played(c, now) - (gint64)c->buffer;
++		gboolean paused = c->paused_at != 0;
++		unsigned int rate = c->rate;
++		g_mutex_unlock(&null_clocks_lock);
++		if (ahead <= 0)
++			return TRUE;
++		if (paused)
++			return FALSE;
++		g_usleep(MIN(ahead * G_USEC_PER_SEC / rate + 1000, 100000));
++	}
++}
++
++static void null_clock_add(snd_pcm_t *pcm_handle, snd_pcm_sframes_t n)
++{
++	g_mutex_lock(&null_clocks_lock);
++	struct null_clock *c = null_clock_get(pcm_handle);
++	if (c && n > 0) {
++		gint64 now = g_get_monotonic_time();
++		null_played(c, now);
++		if (c->frames == 0 && !c->paused_at)
++			c->t0 = now;
++		c->frames += n;
++	}
++	g_mutex_unlock(&null_clocks_lock);
++}
++
++static void null_clock_pause(snd_pcm_t *pcm_handle, gboolean pause)
++{
++	g_mutex_lock(&null_clocks_lock);
++	struct null_clock *c = null_clock_get(pcm_handle);
++	if (c) {
++		gint64 now = g_get_monotonic_time();
++		if (pause && !c->paused_at) {
++			null_played(c, now);
++			c->paused_at = now;
++		} else if (!pause && c->paused_at) {
++			c->t0 += now - c->paused_at;
++			c->paused_at = 0;
++		}
++	}
++	g_mutex_unlock(&null_clocks_lock);
++}
++
++/* frames written to the null PCM and not yet played, or -1 if it is not the null PCM */
++static snd_pcm_sframes_t null_clock_delay(snd_pcm_t *pcm_handle)
++{
++	snd_pcm_sframes_t delay = -1;
++	g_mutex_lock(&null_clocks_lock);
++	struct null_clock *c = null_clock_get(pcm_handle);
++	if (c)
++		delay = c->frames - null_played(c, g_get_monotonic_time());
++	g_mutex_unlock(&null_clocks_lock);
++	return delay;
++}
++
++static void null_clock_release(snd_pcm_t *pcm_handle)
++{
++	g_mutex_lock(&null_clocks_lock);
++	if (null_clocks)
++		g_hash_table_remove(null_clocks, pcm_handle);
++	g_mutex_unlock(&null_clocks_lock);
++}
++
+ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv *env, jobject this, jint streamType, jint rate, jint channel_config, jint audioFormat, jint buffer_size, jint mode)
+ {
+ 
+@@ -211,6 +335,7 @@
+ 	snd_async_add_pcm_handler(&pcm_callback, pcm_handle, periodic_update_callback, callback_data);
+ 	snd_pcm_start(pcm_handle);
+ 	snd_pcm_pause(pcm_handle, FALSE);
++	null_clock_pause(pcm_handle, FALSE);
+ 	/*--↑*/
+ }
+ 
+@@ -220,6 +345,8 @@
+ 		for (int i = 0; i < frames_to_write * 2; i++)
+ 			((jshort *)(buffer))[i] *= volume;
+ 	}
++	if (!null_clock_wait(pcm_handle, frames_to_write))
++		return 0;
+ 	snd_pcm_sframes_t frames_written = snd_pcm_writei(pcm_handle, buffer, frames_to_write);
+ 	if (frames_written == -EPIPE) {
+ 		printf("XRUN.\n");
+@@ -231,6 +358,7 @@
+ 		printf("ERROR. Can't write to PCM device. %s\n", snd_strerror(frames_written));
+ 		frames_written = 0;
+ 	}
++	null_clock_add(pcm_handle, frames_written);
+ 	return frames_written;
+ }
+ 
+@@ -260,19 +388,22 @@
+ {
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
+ 	snd_pcm_pause(pcm_handle, TRUE);
++	null_clock_pause(pcm_handle, TRUE);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1release(JNIEnv *env, jobject this)
+ {
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	null_clock_release(pcm_handle);
+ 	snd_pcm_close(pcm_handle);
+ }
+ 
+ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1getPlaybackHeadPosition(JNIEnv *env, jobject this)
+ {
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
+-	snd_pcm_sframes_t delay;
+-	snd_pcm_delay(pcm_handle, &delay);
++	snd_pcm_sframes_t delay = null_clock_delay(pcm_handle);
++	if (delay < 0)
++		snd_pcm_delay(pcm_handle, &delay);
+ 
+ 	return delay;
+ }

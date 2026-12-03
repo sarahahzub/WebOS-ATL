@@ -1,0 +1,181 @@
+From 216b57b0119aa1b31e292a9aa8ee3c155fab1942 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 13:40:11 +0530
+Subject: [PATCH] SDL mixer resamples and expands mono instead of refusing
+
+The SDL output runs at one fixed rate (44.1 kHz, or SLES_SDL_FREQ) and the
+OutputMixExt mixer copied raw 16-bit stereo frames, so
+IOutputMixExt_checkAudioPlayerSourceSink refused every PCM buffer-queue
+player with another rate (CONTENT_UNSUPPORTED: 22.05/32/48 kHz native-audio
+apps were silent, e.g. 793 PewPew Live at 22.05 kHz), and mono sources
+played at double speed. Accept any 16-bit PCM rate: the track keeps a 16.16
+step (source frames per output frame) and phase, the mixer resamples
+(zero-order hold) and expands mono to stereo; frames mixed now count
+source frames. Also clear the rest of the buffer on underflow (the memset
+used a length that is always 0 there).
+---
+ libopensles/IOutputMixExt.c | 96 ++++++++++++++++++++++++++++---------
+ libopensles/OutputMixExt.h  |  5 ++
+ 2 files changed, 79 insertions(+), 22 deletions(-)
+
+diff --git a/libopensles/IOutputMixExt.c b/libopensles/IOutputMixExt.c
+index 2e0ecdb..9f98790 100644
+--- a/libopensles/IOutputMixExt.c
++++ b/libopensles/IOutputMixExt.c
+@@ -236,7 +236,49 @@ void IOutputMixExt_FillBuffer(SLOutputMixExtItf self, void *pBuffer, SLuint32 si
+                 stereo *mixBuffer = (stereo *) dstWriter;
+                 const stereo *source = (const stereo *) track->mReader;
+                 unsigned j;
+-                if (GAIN_MUTE != summaries[0] || GAIN_MUTE != summaries[1]) {
++                unsigned inBytes = actual, outBytes = actual, framesIn = actual >> 2;
++                if (track->mConvert) {
++                    /* the SDL output runs at one fixed rate (44.1 kHz) and
++                     * was fed raw 16-bit stereo, so players with any other rate were refused
++                     * with CONTENT_UNSUPPORTED (and mono ones played at double speed).
++                     * Resample (zero-order hold, 16.16 phase) and expand mono to stereo. */
++                    const short *src = (const short *) track->mReader;
++                    unsigned ch = track->mSrcChannels;
++                    unsigned frameBytes = ch * sizeof(short);
++                    unsigned srcFrames = track->mAvail / frameBytes;
++                    unsigned maxOut = desired / sizeof(stereo), outFrames = 0;
++                    SLboolean audible = GAIN_MUTE != summaries[0] || GAIN_MUTE != summaries[1];
++                    SLboolean unity = GAIN_UNITY == summaries[0] && GAIN_UNITY == summaries[1];
++                    while (outFrames < maxOut && (track->mPhase >> 16) < srcFrames) {
++                        const short *in = src + (track->mPhase >> 16) * ch;
++                        if (audible) {
++                            short l = in[0], r = ch > 1 ? in[1] : in[0];
++                            if (!unity) {
++                                l = (short) (l * track->mGains[0]);
++                                r = (short) (r * track->mGains[1]);
++                            }
++                            if (mixBufferHasData) {
++                                mixBuffer->left += l;
++                                mixBuffer->right += r;
++                            } else {
++                                mixBuffer->left = l;
++                                mixBuffer->right = r;
++                            }
++                        }
++                        ++mixBuffer;
++                        ++outFrames;
++                        track->mPhase += track->mStep;
++                    }
++                    unsigned consumed = track->mPhase >> 16;
++                    if (consumed > srcFrames)
++                        consumed = srcFrames;
++                    track->mPhase -= consumed << 16;
++                    inBytes = consumed == srcFrames ? track->mAvail : consumed * frameBytes;
++                    outBytes = outFrames * sizeof(stereo);
++                    framesIn = consumed;
++                    if (audible && outFrames)
++                        trackContributedToMix = SL_BOOLEAN_TRUE;
++                } else if (GAIN_MUTE != summaries[0] || GAIN_MUTE != summaries[1]) {
+                     if (mixBufferHasData) {
+                         // apply gain during add
+                         if (GAIN_UNITY != summaries[0] || GAIN_UNITY != summaries[1]) {
+@@ -265,10 +307,10 @@ void IOutputMixExt_FillBuffer(SLOutputMixExtItf self, void *pBuffer, SLuint32 si
+                     }
+                     trackContributedToMix = SL_BOOLEAN_TRUE;
+                 }
+-                dstWriter = (char *) dstWriter + actual;
+-                desired -= actual;
+-                track->mReader = (char *) track->mReader + actual;
+-                track->mAvail -= actual;
++                dstWriter = (char *) dstWriter + outBytes;
++                desired -= outBytes;
++                track->mReader = (char *) track->mReader + inBytes;
++                track->mAvail -= inBytes;
+                 if (track->mAvail == 0) {
+                     IBufferQueue *bufferQueue = &track->mAudioPlayer->mBufferQueue;
+                     interface_lock_exclusive(bufferQueue);
+@@ -305,7 +347,7 @@ void IOutputMixExt_FillBuffer(SLOutputMixExtItf self, void *pBuffer, SLuint32 si
+                     }
+                 }
+                 // no lock, but safe because noone else updates this field
+-                track->mFramesMixed += actual >> 2;    // sizeof(short) * STEREO_CHANNELS
++                track->mFramesMixed += framesIn;    // source frames
+                 continue;
+             }
+             // we need more data: desired > 0 but actual == 0
+@@ -314,7 +356,7 @@ void IOutputMixExt_FillBuffer(SLOutputMixExtItf self, void *pBuffer, SLuint32 si
+             }
+             // underflow: clear out rest of partial buffer (NTH synthesize comfort noise)
+             if (!mixBufferHasData && trackContributedToMix) {
+-                memset(dstWriter, 0, actual);
++                memset(dstWriter, 0, desired); /* was `actual`, always 0 here */
+             }
+             break;
+         }
+@@ -364,21 +406,7 @@ SLresult IOutputMixExt_checkAudioPlayerSourceSink(CAudioPlayer *this)
+ #endif
+         switch (this->mDataSource.mFormat.mFormatType) {
+         case SL_DATAFORMAT_PCM:
+-#ifdef USE_SDL
+-            // SDL is hard-coded to 44.1 kHz (or SLES_SDL_FREQ) at startup, and there is no sample rate converter
+-            char *freq_override = getenv("SLES_SDL_FREQ");
+-            SLuint32 freq;
+-            if(freq_override)
+-                freq = atoi(freq_override) * 1000; // kHz to Hz
+-			else
+-                freq = SL_SAMPLINGRATE_44_1;
+-
+-            if (freq != this->mDataSource.mFormat.mPCM.samplesPerSec) {
+-                SL_LOGE("OpenSLES SDL backend in use, so can't convert content with sample rate of %d to sample rate %d\n"
+-                        "if this is the only sample rate used by this app, you can set SLES_SDL_FREQ to the required sample rate in kHz to work around this limitation\n", this->mDataSource.mFormat.mPCM.samplesPerSec, freq);
+-                return SL_RESULT_CONTENT_UNSUPPORTED;
+-            }
+-#endif
++            /* any rate / mono is converted by the mixer, see FillBuffer */
+             break;
+         default:
+             break;
+@@ -429,6 +457,30 @@ SLresult IOutputMixExt_checkAudioPlayerSourceSink(CAudioPlayer *this)
+     track->mGains[0] = 1.0f;
+     track->mGains[1] = 1.0f;
+     track->mFramesMixed = 0;
++    /* conversion parameters (16-bit PCM buffer queue sources) */
++    track->mSrcChannels = 2;
++    track->mStep = 0x10000;
++    track->mPhase = 0;
++    track->mConvert = SL_BOOLEAN_FALSE;
++#ifdef USE_SDL
++    if (SL_DATAFORMAT_PCM == this->mDataSource.mFormat.mFormatType &&
++            16 == this->mDataSource.mFormat.mPCM.bitsPerSample) {
++        SLuint32 srcRate = this->mDataSource.mFormat.mPCM.samplesPerSec; // milliHz
++        SLuint32 numChannels = this->mDataSource.mFormat.mPCM.numChannels;
++        char *freq_override = getenv("SLES_SDL_FREQ");
++        SLuint32 outRate = freq_override ? (SLuint32) atoi(freq_override) * 1000 : SL_SAMPLINGRATE_44_1;
++        if (srcRate > 0 && outRate > 0 && srcRate != outRate)
++            track->mStep = (SLuint32) (((unsigned long long) srcRate << 16) / outRate);
++        if (1 == numChannels)
++            track->mSrcChannels = 1;
++        if (0 == track->mStep)
++            track->mStep = 1;
++        track->mConvert = track->mStep != 0x10000 || track->mSrcChannels != 2;
++        if (track->mConvert)
++            SL_LOGI("OpenSLES SDL backend: converting %u mHz %u ch to %u mHz stereo\n",
++                    srcRate, numChannels, outRate);
++    }
++#endif
+     return SL_RESULT_SUCCESS;
+ }
+ 
+diff --git a/libopensles/OutputMixExt.h b/libopensles/OutputMixExt.h
+index a47ab53..fd19432 100644
+--- a/libopensles/OutputMixExt.h
++++ b/libopensles/OutputMixExt.h
+@@ -41,6 +41,11 @@ typedef struct {
+     SLuint32 mAvail;        ///< Number of available bytes in the current buffer
+     float mGains[STEREO_CHANNELS]; ///< Copied from CAudioPlayer::mGains
+     SLuint32 mFramesMixed;  ///< Number of sample frames mixed from track; reset periodically
++    /* rate / channel conversion in the SDL mixer */
++    SLuint32 mStep;         ///< source frames per output frame, 16.16 fixed point
++    SLuint32 mPhase;        ///< position in the current buffer, 16.16 source frames
++    SLuint8 mSrcChannels;   ///< 1 (mono, expanded) or 2
++    SLboolean mConvert;     ///< mixer must resample/expand this track
+ } Track;
+ 
+ #ifndef this
+-- 
+2.43.0
+

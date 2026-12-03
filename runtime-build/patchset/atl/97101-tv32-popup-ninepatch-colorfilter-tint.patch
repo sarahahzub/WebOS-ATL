@@ -1,0 +1,117 @@
+From e9c2b9e7d59ac1178d09d4165bc6c5fe43cc43a9 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 20:07:46 +0530
+Subject: [PATCH] dark popup menus: NinePatch colorFilter tint + no white box behind an own popup background
+
+628 Eleven (and any AppCompat dark-theme overflow/popup menu): the popup opens as a
+blank white box. AppCompat tints the white abc_popup_background_mtrl_mult 9-patch with
+setColorFilter(colorBackground, MULTIPLY), which Drawable ignored, and the inline popup
+holder painted #fafafa around the content. NinePatchDrawable now maps PorterDuff
+SRC_IN/SRC_ATOP/MULTIPLY filters onto its native tint, and the holder is transparent
+(content vexpanded) when the app set its own popup background.
+---
+ .../widgets/android_widget_PopupWindow.c      | 12 ++++++-
+ .../graphics/drawable/NinePatchDrawable.java  | 31 ++++++++++++++++++-
+ src/api-impl/android/widget/PopupWindow.java  |  3 ++
+ 3 files changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_widget_PopupWindow.c b/src/api-impl-jni/widgets/android_widget_PopupWindow.c
+index 7faf010a..ca6bb76f 100644
+--- a/src/api-impl-jni/widgets/android_widget_PopupWindow.c
++++ b/src/api-impl-jni/widgets/android_widget_PopupWindow.c
+@@ -27,7 +27,7 @@ gboolean atl_popup_inline_enabled(void)
+ 		on = e ? strcmp(e, "0") != 0 : getenv("ATL_IS_TELEVISION") != NULL;
+ 		if (on) {
+ 			GtkCssProvider *css = gtk_css_provider_new();
+-			gtk_css_provider_load_from_string(css, ".atl-popup { background-color: #fafafa; box-shadow: 0 2px 8px rgba(0,0,0,0.5); }");
++			gtk_css_provider_load_from_string(css, ".atl-popup { background-color: #fafafa; box-shadow: 0 2px 8px rgba(0,0,0,0.5); } .atl-popup.atl-popup-ownbg { background-color: transparent; }");
+ 			gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+ 		}
+ 	}
+@@ -213,6 +213,16 @@ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1showAsDropDown(JN
+ 			gtk_widget_set_halign(holder, GTK_ALIGN_FILL);
+ 		if (holder && _GET_INT_FIELD(this, "atlHeight") == -1)
+ 			gtk_widget_set_valign(holder, GTK_ALIGN_FILL);
++		if (holder) { /* the app set a popup background (on the content view): no #fafafa box around it */
++			GtkWidget *child = gtk_widget_get_first_child(holder);
++			if (_GET_BOOL_FIELD(this, "atlOwnBackground")) {
++				gtk_widget_add_css_class(holder, "atl-popup-ownbg");
++				if (child)
++					gtk_widget_set_vexpand(child, TRUE);
++			} else {
++				gtk_widget_remove_css_class(holder, "atl-popup-ownbg");
++			}
++		}
+ 		return;
+ 	}
+ 	gtk_widget_insert_before(GTK_WIDGET(popover), GTK_WIDGET(anchor), NULL);
+diff --git a/src/api-impl/android/graphics/drawable/NinePatchDrawable.java b/src/api-impl/android/graphics/drawable/NinePatchDrawable.java
+index 3d3f345e..bb9891f2 100644
+--- a/src/api-impl/android/graphics/drawable/NinePatchDrawable.java
++++ b/src/api-impl/android/graphics/drawable/NinePatchDrawable.java
+@@ -2,6 +2,9 @@ package android.graphics.drawable;
+ 
+ import android.content.res.Resources;
+ import android.graphics.Bitmap;
++import android.graphics.ColorFilter;
++import android.graphics.PorterDuff;
++import android.graphics.PorterDuffColorFilter;
+ import android.graphics.Rect;
+ 
+ public class NinePatchDrawable extends Drawable {
+@@ -15,9 +18,35 @@ public class NinePatchDrawable extends Drawable {
+ 		setPaintable(nativeCreate(path));
+ 	}
+ 
++	private int atlTint;
++	private ColorFilter atlColorFilter;
++
+ 	@Override
+ 	public void setTint(int tint) {
+-		nativeSetTint(paintable, tint);
++		atlTint = tint;
++		if (paintable != 0)
++			nativeSetTint(paintable, tint);
++	}
++
++	/* AppCompat tints its white *_mtrl_mult 9-patches (popup/overflow menu background) with
++	 * setColorFilter(colorBackground, MULTIPLY); the base Drawable ignored it, so dark-theme popups stayed white and
++	 * their white text was invisible. On a white 9-patch MULTIPLY == SRC_IN, which is what the native tint does. */
++	@Override
++	public void setColorFilter(ColorFilter filter) {
++		atlColorFilter = filter;
++		int c = atlTint;
++		if (filter instanceof PorterDuffColorFilter) {
++			PorterDuff.Mode m = ((PorterDuffColorFilter)filter).getMode();
++			if (m == PorterDuff.Mode.SRC_IN || m == PorterDuff.Mode.SRC_ATOP || m == PorterDuff.Mode.MULTIPLY)
++				c = ((PorterDuffColorFilter)filter).getColor();
++		}
++		if (paintable != 0)
++			nativeSetTint(paintable, c);
++	}
++
++	@Override
++	public ColorFilter getColorFilter() {
++		return atlColorFilter;
+ 	}
+ 
+ 	private native long nativeCreate(byte[] data, long texture);
+diff --git a/src/api-impl/android/widget/PopupWindow.java b/src/api-impl/android/widget/PopupWindow.java
+index a704a3ee..51e0501b 100644
+--- a/src/api-impl/android/widget/PopupWindow.java
++++ b/src/api-impl/android/widget/PopupWindow.java
+@@ -50,8 +50,11 @@ public class PopupWindow {
+ 		public void onDismiss();
+ 	}
+ 
++	boolean atlOwnBackground; /* read by native showAsDropDown: the content view paints the popup background */
++
+ 	public void setBackgroundDrawable(Drawable background) {
+ 		this.background = background;
++		atlOwnBackground = background != null;
+ 		/* FIXME: use a decorview? */
+ 		if (contentView != null) {
+ 			contentView.setBackgroundDrawable(background);
+-- 
+2.43.0
+

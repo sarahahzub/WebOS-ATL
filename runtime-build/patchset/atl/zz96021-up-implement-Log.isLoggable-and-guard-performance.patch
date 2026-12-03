@@ -1,0 +1,307 @@
+From 66e0655e62ad00b78d4e964f3161f10eeedb0adb Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 20:00:47 +0530
+Subject: [PATCH 21/23] implement Log.isLoggable() and guard performance
+
+upstream ATL fe0dba90fbce, conflicts with the tv32 series resolved by hand: kept the tv32 context threading and NO_ID check, guarded the same logs
+---
+ src/api-impl-jni/android_util_Log.c           | 26 ++++++++++++++++
+ .../generated_headers/android_util_Log.h      |  8 +++++
+ .../android/app/SharedPreferencesImpl.java    |  7 +++--
+ src/api-impl/android/content/Context.java     | 13 +++++---
+ src/api-impl/android/util/Log.java            |  5 +++-
+ src/api-impl/android/view/LayoutInflater.java | 30 ++++++++++++-------
+ src/api-impl/android/view/ViewGroup.java      |  9 ++++--
+ 7 files changed, 78 insertions(+), 20 deletions(-)
+
+diff --git a/src/api-impl-jni/android_util_Log.c b/src/api-impl-jni/android_util_Log.c
+index 735b139c..f9ce4dac 100644
+--- a/src/api-impl-jni/android_util_Log.c
++++ b/src/api-impl-jni/android_util_Log.c
+@@ -1,8 +1,11 @@
++#include <dlfcn.h>
+ #include <stdio.h>
+ 
+ #include "defines.h"
+ #include "util.h"
+ 
++#include "generated_headers/android_util_Log.h"
++
+ /* copied from AOSP:
+ **
+ ** Copyright 2006, The Android Open Source Project
+@@ -49,3 +52,26 @@ JNIEXPORT jint JNICALL Java_android_util_Log_println_1native(JNIEnv *env, jobjec
+ 
+ 	return res;
+ }
++
++static int fallback_is_loggable(int prio, const char *tag, int default_prio)
++{
++	return default_prio <= prio;
++}
++
++JNIEXPORT jboolean JNICALL Java_android_util_Log_native_1is_1loggable(JNIEnv *env, jclass this, jint priority, jstring tag_jstr)
++{
++	static int (*_android_log_is_loggable)(int prio, const char *tag, int default_prio);
++	if (!_android_log_is_loggable) {
++		_android_log_is_loggable = dlsym(RTLD_DEFAULT, "__android_log_is_loggable");
++		if (!_android_log_is_loggable)
++			_android_log_is_loggable = fallback_is_loggable;
++	}
++
++	const char *tag = NULL;
++	if (tag_jstr)
++		tag = (*env)->GetStringUTFChars(env, tag_jstr, NULL);
++	jboolean res = _android_log_is_loggable(priority, tag, ANDROID_LOG_DEFAULT);
++	if (tag_jstr)
++		(*env)->ReleaseStringUTFChars(env, tag_jstr, tag);
++	return res;
++}
+diff --git a/src/api-impl-jni/generated_headers/android_util_Log.h b/src/api-impl-jni/generated_headers/android_util_Log.h
+index ae98c844..0091a01a 100644
+--- a/src/api-impl-jni/generated_headers/android_util_Log.h
++++ b/src/api-impl-jni/generated_headers/android_util_Log.h
+@@ -35,6 +35,14 @@ extern "C" {
+ JNIEXPORT jint JNICALL Java_android_util_Log_println_1native
+   (JNIEnv *, jclass, jint, jint, jstring, jstring);
+ 
++/*
++ * Class:     android_util_Log
++ * Method:    native_is_loggable
++ * Signature: (ILjava/lang/String;)Z
++ */
++JNIEXPORT jboolean JNICALL Java_android_util_Log_native_1is_1loggable
++  (JNIEnv *, jclass, jint, jstring);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/api-impl/android/app/SharedPreferencesImpl.java b/src/api-impl/android/app/SharedPreferencesImpl.java
+index 14d66d1d..d2f55bf1 100644
+--- a/src/api-impl/android/app/SharedPreferencesImpl.java
++++ b/src/api-impl/android/app/SharedPreferencesImpl.java
+@@ -22,6 +22,7 @@ import android.system.ErrnoException;
+ // import android.os.Looper;
+ import android.system.Os;
+ import android.system.StructStat;
++import android.util.Log;
+ import android.util.Slog;
+ // import com.google.android.collect.Maps;
+ import com.android.internal.util.XmlUtils;
+@@ -203,7 +204,8 @@ public final class SharedPreferencesImpl implements SharedPreferences {
+ 	}
+ 
+ 	public Map<String, ?> getAll() {
+-		Slog.v(TAG, "\n\n...> getAll()\n\n");
++		if (Log.isLoggable(TAG, Log.VERBOSE))
++			Slog.v(TAG, "\n\n...> getAll()\n\n");
+ 		synchronized (this) {
+ 			awaitLoadedLocked();
+ 			// noinspection unchecked
+@@ -250,7 +252,8 @@ public final class SharedPreferencesImpl implements SharedPreferences {
+ 	}
+ 	public boolean getBoolean(String key, boolean defValue) {
+ 		synchronized (this) {
+-			Slog.v(TAG, "android.app.SharedPreferencesImpl.getBoolean(" + key + ", " + defValue + ")");
++			if (Log.isLoggable(TAG, Log.VERBOSE))
++				Slog.v(TAG, "android.app.SharedPreferencesImpl.getBoolean(" + key + ", " + defValue + ")");
+ 			awaitLoadedLocked();
+ 			Boolean v = (Boolean)mMap.get(key);
+ 			return v != null ? v : defValue;
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 19c78f6f..71b8b3b6 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -54,6 +54,7 @@ import android.os.Vibrator;
+ import android.telephony.TelephonyManager;
+ import android.util.AttributeSet;
+ import android.util.DisplayMetrics;
++import android.util.Log;
+ import android.util.Slog;
+ import android.view.Display;
+ import android.view.LayoutInflater;
+@@ -174,7 +175,8 @@ public abstract class Context {
+ 	public Context() {
+ 		/* not "+ this": a subclass's toString() runs before its constructor (mParticle
+ 		 * ApplicationContextWrapper.toString() delegates to a field that is still null -> NPE in Application.<init>) */
+-		Slog.v(TAG, "new Context! this one is: " + getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(this)));
++		if (Log.isLoggable(TAG, Log.VERBOSE))
++			Slog.v(TAG, "new Context! this one is: " + getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(this)));
+ 	}
+ 
+ 	public int checkPermission(String permission, int pid, int uid) {
+@@ -500,7 +502,8 @@ public abstract class Context {
+ 	private static Map<String, SharedPreferences> sharedPrefs = new HashMap<String, SharedPreferences>();
+ 
+ 	public SharedPreferences getSharedPreferences(String name, int mode) {
+-		Slog.v(TAG, "\n\n...> getSharedPreferences(" + name + ")\n\n");
++		if (Log.isLoggable(TAG, Log.VERBOSE))
++			Slog.v(TAG, "\n\n...> getSharedPreferences(" + name + ")\n\n");
+ 		if (sharedPrefs.containsKey(name)) {
+ 			return sharedPrefs.get(name);
+ 		} else {
+@@ -522,14 +525,16 @@ public abstract class Context {
+ 
+ 	// TODO: do these both work? make them look more alike
+ 	public FileInputStream openFileInput(String name) throws FileNotFoundException {
+-		Slog.v(TAG, "openFileInput called for: '" + name + "'");
++		if (Log.isLoggable(TAG, Log.VERBOSE))
++			Slog.v(TAG, "openFileInput called for: '" + name + "'");
+ 		File file = new File(getFilesDir(), name);
+ 
+ 		return new FileInputStream(file);
+ 	}
+ 
+ 	public FileOutputStream openFileOutput(String name, int mode) throws java.io.FileNotFoundException {
+-		Slog.v(TAG, "openFileOutput called for: '" + name + "'");
++		if (Log.isLoggable(TAG, Log.VERBOSE))
++			Slog.v(TAG, "openFileOutput called for: '" + name + "'");
+ 		return new FileOutputStream(android.os.Environment.getExternalStorageDirectory().getPath() + "/files/" + name);
+ 	}
+ 
+diff --git a/src/api-impl/android/util/Log.java b/src/api-impl/android/util/Log.java
+index 4a83d98c..c22540c4 100644
+--- a/src/api-impl/android/util/Log.java
++++ b/src/api-impl/android/util/Log.java
+@@ -207,7 +207,9 @@ public final class Log {
+ 	 * @return Whether or not that this is allowed to be logged.
+ 	 * @throws IllegalArgumentException is thrown if the tag.length() > 23.
+ 	 */
+-	public static /*native*/ boolean isLoggable(String tag, int level) { return true; } // should be fiiiine?
++	public static boolean isLoggable(String tag, int level) {
++		return native_is_loggable(level, tag);
++	}
+ 
+ 	/*
+ 	 * Send a {@link #WARN} log message and log the exception.
+@@ -365,4 +367,5 @@ public final class Log {
+ 	 * @hide
+ 	 */
+ 	public static native int println_native(int bufID, int priority, String tag, String msg);
++	private static native boolean native_is_loggable(int priority, String tag);
+ }
+diff --git a/src/api-impl/android/view/LayoutInflater.java b/src/api-impl/android/view/LayoutInflater.java
+index 83036d58..3c752c18 100644
+--- a/src/api-impl/android/view/LayoutInflater.java
++++ b/src/api-impl/android/view/LayoutInflater.java
+@@ -20,6 +20,7 @@ import android.content.Context;
+ import android.content.res.TypedArray;
+ import android.content.res.XmlResourceParser;
+ import android.util.AttributeSet;
++import android.util.Log;
+ import android.util.Slog;
+ import android.util.Xml;
+ import java.io.FileReader;
+@@ -119,7 +120,8 @@ public class LayoutInflater {
+ 	 * A view created under a theme-wrapped parent must itself be built with that
+ 	 * wrapped context, so android:theme on a container wraps its whole subtree. */
+ 	public final View createView(String name, String prefix, Context context, AttributeSet attrs) throws Exception {
+-		Slog.v(TAG, tabs(indent) + "createView(" + name + ", " + prefix + ", " + attrs + ");");
++		if (Log.isLoggable(TAG, Log.VERBOSE))
++			Slog.v(TAG, tabs(indent) + "createView(" + name + ", " + prefix + ", " + attrs + ");");
+ 
+ 		Constructor<? extends View> constructor = constructorCache.get(name);
+ 		if (constructor == null) {
+@@ -184,7 +186,8 @@ public class LayoutInflater {
+ 			name = attrs.getAttributeValue(null, "class");
+ 		}
+ 
+-		Slog.v(TAG, tabs(indent) + "createViewFromTag called: parent: " + parent + ", name: " + name);
++		if (Log.isLoggable(TAG, Log.VERBOSE))
++			Slog.v(TAG, tabs(indent) + "createViewFromTag called: parent: " + parent + ", name: " + name);
+ 
+ 		View view = null;
+ 
+@@ -207,7 +210,8 @@ public class LayoutInflater {
+ 			view = createView(name, null, attrs);
+ 		}
+ 
+-		Slog.v(TAG, tabs(indent) + "createViewFromTag: Created view is: " + view + " | id: " + String.format("%x", view.getId()) + ", id_str: " + view.getIdName());
++		if (Log.isLoggable(TAG, Log.VERBOSE))
++			Slog.v(TAG, tabs(indent) + "createViewFromTag: Created view is: " + view + " | id: " + String.format("%x", view.getId()) + ", id_str: " + view.getIdName());
+ 		return view;
+ 	}
+ 
+@@ -217,7 +221,8 @@ public class LayoutInflater {
+ 
+ 	public View inflate(int layoutResID, ViewGroup root, boolean attachToRoot) {
+ 
+-		Slog.v(TAG, "inflating view from layout id: " + String.format("%x", layoutResID) + ", id_str: " + this.context.getResources().getResourceName(layoutResID));
++		if (Log.isLoggable(TAG, Log.VERBOSE))
++			Slog.v(TAG, "inflating view from layout id: " + String.format("%x", layoutResID) + ", id_str: " + this.context.getResources().getResourceName(layoutResID));
+ 		XmlResourceParser xpp = this.context.getResources().getLayout(layoutResID);
+ 
+ 		try {
+@@ -246,9 +251,11 @@ public class LayoutInflater {
+ 
+ 		final String name = parser.getName();
+ 
+-		Slog.v(TAG, tabs(indent) + "**************************");
+-		Slog.v(TAG, tabs(indent) + "Creating root view: " + name);
+-		Slog.v(TAG, tabs(indent) + "**************************");
++		if (Log.isLoggable(TAG, Log.VERBOSE)) {
++			Slog.v(TAG, tabs(indent) + "**************************");
++			Slog.v(TAG, tabs(indent) + "Creating root view: " + name);
++			Slog.v(TAG, tabs(indent) + "**************************");
++		}
+ 
+ 		if (name.equals("merge")) {
+ 			if (root == null || !attachToRoot) {
+@@ -269,7 +276,8 @@ public class LayoutInflater {
+ 			ViewGroup.LayoutParams params = null;
+ 
+ 			if (root != null) {
+-				Slog.v(TAG, tabs(indent) + "Creating params from root: " + root);
++				if (Log.isLoggable(TAG, Log.VERBOSE))
++					Slog.v(TAG, tabs(indent) + "Creating params from root: " + root);
+ 
+ 				// Create layout params that match root, if supplied
+ 				try {
+@@ -284,12 +292,14 @@ public class LayoutInflater {
+ 				}
+ 			}
+ 
+-			Slog.v(TAG, tabs(indent) + "-----> start inflating children");
++			if (Log.isLoggable(TAG, Log.VERBOSE))
++				Slog.v(TAG, tabs(indent) + "-----> start inflating children");
+ 
+ 			// Inflate all children under temp
+ 			rInflate(parser, temp, attrs, true);
+ 
+-			Slog.v(TAG, tabs(indent) + "-----> done inflating children");
++			if (Log.isLoggable(TAG, Log.VERBOSE))
++				Slog.v(TAG, tabs(indent) + "-----> done inflating children");
+ 
+ 			// We are supposed to attach all the views we found (int temp)
+ 			// to root. Do that now.
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index c0ad44fd..85f3245f 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -9,6 +9,7 @@ import android.content.res.TypedArray;
+ import android.graphics.Canvas;
+ import android.graphics.Rect;
+ import android.util.AttributeSet;
++import android.util.Log;
+ import android.util.Slog;
+ import java.util.ArrayList;
+ import java.util.Comparator;
+@@ -530,10 +531,12 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 	public View findViewById(int id) {
+ 		if (id == NO_ID) /* as on AOSP: views without an id are never found */
+ 			return null;
+-		Slog.v(TAG, "findViewById: looking for id: " + String.format("%x", id) + "(" + getResources().getAssets().getResourceName(id) + ")"
+-		            + " | checking: " + this + ",id: " + String.format("%x", this.getId()) + ", id_str: " + this.getIdName());
++		if (Log.isLoggable(TAG, Log.VERBOSE))
++			Slog.v(TAG, "findViewById: looking for id: " + String.format("%x", id) + "(" + getResources().getAssets().getResourceName(id) + ")"
++			            + " | checking: " + this + ",id: " + String.format("%x", this.getId()) + ", id_str: " + this.getIdName());
+ 		if (this.id == id) {
+-			Slog.v(TAG, "findViewById: found: " + this + " | id: " + String.format("%x", this.getId()) + ", id_str: " + this.getIdName());
++			if (Log.isLoggable(TAG, Log.VERBOSE))
++				Slog.v(TAG, "findViewById: found: " + this + " | id: " + String.format("%x", this.getId()) + ", id_str: " + this.getIdName());
+ 			return this;
+ 		}
+ 		for (View child : children) {
+-- 
+2.43.0
+

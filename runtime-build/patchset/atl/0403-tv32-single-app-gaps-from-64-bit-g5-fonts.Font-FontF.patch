@@ -1,0 +1,426 @@
+From 8df2f6a088583842bfef2a1fea58653771ec882a Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 31 Oct 2026 08:55:21 +0000
+Subject: [PATCH 18/57] single-app gaps from 64-bit g5: fonts.Font/FontFamily/Typeface.CustomFallbackBuilder, LayerDrawable color items, Path.op approximation, Bitmap partial getPixels, Messenger local binder, getExternalFilesDir under Android/data/<pkg>, queryContentProviders
+
+Port of 64-bit fix group g5 (webosATL/fixes-64bit, ATL 0049) to the 32-bit runtime.
+
+- android.graphics.fonts.Font(+Builder), FontFamily(+Builder), Typeface.CustomFallbackBuilder are real classes
+  (p059 Just Player: Resources$NotFoundException Font resource ID; androidx TypefaceCompatApi29Impl got null).
+- LayerDrawable.inflate: an <item> with a color/theme drawable uses TypedArray.getDrawable, an empty item is
+  skipped (g063 Fermata Auto "<item> tag requires a 'drawable' attribute").
+- Path.op approximated and returns true (Aerial TV: Compose Path.combine IllegalArgumentException).
+- Bitmap.getPixels with a sub-rectangle and getPixel(x, y) copy the rectangle instead of
+  "Bitmap.readPixels: partial read not supported" + exit(1) (xg28 Aerial TV, a079 Parsec).
+- Messenger.getBinder() is a LocalBinder delivered directly (a075 GeForce NOW BadParcelableException,
+  System.exit(10)).
+- Context.getExternalFilesDir(): <data>/Android/data/<pkg>/files, a symlink to ../../../files (DuckStation:
+  NativeLibrary.initialize false -> EROFS -> SIGSEGV).
+- PackageManager.queryContentProviders returns the app's providers (Tray "Could not find the provider authority").
+
+untested (compile proven by the twinci atl-build32 run named in .agents/tasks/atl32-fixes/f4.md)
+---
+ src/api-impl/android/content/Context.java     | 19 ++++-
+ .../android/content/pm/PackageManager.java    |  6 +-
+ src/api-impl/android/graphics/Path.java       | 44 +++++++++--
+ src/api-impl/android/graphics/Typeface.java   | 25 +++++++
+ .../graphics/drawable/LayerDrawable.java      | 25 +++++--
+ src/api-impl/android/graphics/fonts/Font.java | 75 +++++++++++++++++++
+ .../android/graphics/fonts/FontFamily.java    | 31 ++++++++
+ src/api-impl/android/os/Messenger.java        | 48 +++++++-----
+ src/api-impl/meson.build                      |  2 +
+ 9 files changed, 245 insertions(+), 30 deletions(-)
+ create mode 100644 src/api-impl/android/graphics/fonts/Font.java
+ create mode 100644 src/api-impl/android/graphics/fonts/FontFamily.java
+
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index a2d58f5..cda4980 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -106,6 +106,7 @@ public abstract class Context {
+ 	File obb_dir = null;
+ 	File cache_dir = null;
+ 	File nobackup_dir = null;
++	File external_files_dir = null;
+ 
+ 	private static Map<IntentFilter, BroadcastReceiver> receiverMap = new ConcurrentHashMap<>();
+ 
+@@ -272,8 +273,24 @@ public abstract class Context {
+ 		return files_dir;
+ 	}
+ 
++	/* On Android this is /storage/emulated/0/Android/data/<package>/files. Some apps check that the path contains
++	 * "/<package>" (DuckStation's NativeLibrary.initialize returns false otherwise). The files stay in
++	 * getFilesDir(): <data>/Android/data/<package>/files is a symlink to ../../../files, so existing data is kept. */
+ 	public File getExternalFilesDir(String type) {
+-		return getFilesDir();
++		File files = getFilesDir();
++		if (external_files_dir == null) {
++			File link = new File(getDataDirFile(), "Android/data/" + getPackageName() + "/files");
++			try {
++				if (!link.exists()) {
++					link.getParentFile().mkdirs();
++					android.system.Os.symlink("../../../files", link.getPath());
++				}
++			} catch (Exception e) {
++				Slog.w(TAG, "getExternalFilesDir: cannot link " + link + ": " + e);
++			}
++			external_files_dir = link.isDirectory() ? link : files;
++		}
++		return external_files_dir;
+ 	}
+ 
+ 	public File[] getExternalFilesDirs(String type) {
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 5570d68..12b5ec3 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2602,7 +2602,11 @@ public class PackageManager {
+ 	 */
+ 	public List<ProviderInfo> queryContentProviders(
+ 	    String processName, int uid, int flags) {
+-		return null;
++		/* one app, one process: all providers of the app (the Tray library looks its authority up here) */
++		List<ProviderInfo> list = new java.util.ArrayList<ProviderInfo>();
++		for (PackageParser.Provider p : ATLLoadedApp.getPrimaryApplication().pkg.providers)
++			list.add(p.info);
++		return list;
+ 	}
+ 
+ 	/**
+diff --git a/src/api-impl/android/graphics/Path.java b/src/api-impl/android/graphics/Path.java
+index 81ea073..1d82fc4 100644
+--- a/src/api-impl/android/graphics/Path.java
++++ b/src/api-impl/android/graphics/Path.java
+@@ -200,13 +200,47 @@ public class Path {
+ 	}
+ 
+ 	public boolean op(Path path, Op op) {
+-		Log.w("Path", "STUB: op");
+-		return false;
++		return op(this, path, op);
+ 	}
+ 
+-	public boolean op(Path path, Path dst, Op op) {
+-		Log.w("Path", "STUB: op");
+-		return false;
++	private static boolean op_warned;
++
++	/* this = path1 op path2. GSK has no path boolean operations, so this is an approximation that is exact in the
++	 * common cases (disjoint shapes, one shape inside the other): UNION/XOR = both outlines, INTERSECT = the smaller
++	 * one (empty if the bounds do not meet), DIFFERENCE = path1, REVERSE_DIFFERENCE = path2. Returning false made
++	 * Compose's Path.combine() throw in every draw (Aerial TV) */
++	public boolean op(Path path1, Path path2, Op op) {
++		if (!op_warned) {
++			op_warned = true;
++			Log.w("Path", "op: approximated (no path boolean operations in GSK)");
++		}
++		Path a = path1.isEmpty() ? null : new Path(path1);
++		Path b = path2.isEmpty() ? null : new Path(path2);
++		reset();
++		switch (op) {
++			case UNION:
++			case XOR:
++				if (a != null) addPath(a);
++				if (b != null) addPath(b);
++				break;
++			case INTERSECT:
++				if (a == null || b == null)
++					break;
++				RectF ra = new RectF(), rb = new RectF();
++				a.computeBounds(ra, true);
++				b.computeBounds(rb, true);
++				if (!RectF.intersects(ra, rb))
++					break;
++				addPath(ra.width() * ra.height() <= rb.width() * rb.height() ? a : b);
++				break;
++			case DIFFERENCE:
++				if (a != null) addPath(a);
++				break;
++			case REVERSE_DIFFERENCE:
++				if (b != null) addPath(b);
++				break;
++		}
++		return true;
+ 	}
+ 
+ 	public boolean isEmpty() {
+diff --git a/src/api-impl/android/graphics/Typeface.java b/src/api-impl/android/graphics/Typeface.java
+index 567f9a4..4ab86ee 100644
+--- a/src/api-impl/android/graphics/Typeface.java
++++ b/src/api-impl/android/graphics/Typeface.java
+@@ -73,6 +73,31 @@ public class Typeface {
+ 		return createFromFamiliesWithDefault(families);
+ 	}
+ 
++	/* Typeface for android.graphics.fonts families (androidx TypefaceCompatApi29Impl); text uses the system font */
++	public static final class CustomFallbackBuilder {
++		public CustomFallbackBuilder(android.graphics.fonts.FontFamily family) {}
++
++		public CustomFallbackBuilder setStyle(android.graphics.fonts.FontStyle style) {
++			return this;
++		}
++
++		public CustomFallbackBuilder setSystemFallback(String familyName) {
++			return this;
++		}
++
++		public CustomFallbackBuilder addCustomFallback(android.graphics.fonts.FontFamily family) {
++			return this;
++		}
++
++		public static int getMaxCustomFallbackCount() {
++			return 64;
++		}
++
++		public Typeface build() {
++			return DEFAULT;
++		}
++	}
++
+ 	public static class Builder {
+ 		public Builder(AssetManager mgr, String path) {}
+ 
+diff --git a/src/api-impl/android/graphics/drawable/LayerDrawable.java b/src/api-impl/android/graphics/drawable/LayerDrawable.java
+index cb4d5c9..ca70546 100644
+--- a/src/api-impl/android/graphics/drawable/LayerDrawable.java
++++ b/src/api-impl/android/graphics/drawable/LayerDrawable.java
+@@ -153,19 +153,32 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 			int id = a.getResourceId(com.android.internal.R.styleable.LayerDrawableItem_id,
+ 			                         View.NO_ID);
+ 
++			Drawable dr = null;
++			if (drawableRes == 0 && a.hasValue(com.android.internal.R.styleable.LayerDrawableItem_drawable)) {
++				// a color (android:drawable="#ff000000") or a theme attribute, which getResourceId doesn't give
++				try {
++					dr = a.getDrawable(com.android.internal.R.styleable.LayerDrawableItem_drawable);
++				} catch (RuntimeException e) {
++					android.util.Slog.w("LayerDrawable", "can't load the <item> drawable: " + e);
++				}
++			}
++
+ 			a.recycle();
+ 
+-			Drawable dr;
+ 			if (drawableRes != 0) {
+ 				dr = r.getDrawable(drawableRes, theme);
+-			} else {
++			} else if (dr == null) {
+ 				while ((type = parser.next()) == XmlPullParser.TEXT) {
+ 				}
+-				if (type != XmlPullParser.START_TAG) {
+-					throw new XmlPullParserException(parser.getPositionDescription() + ": <item> tag requires a 'drawable' attribute or "
+-					                                 + "child tag defining a drawable");
++				if (type == XmlPullParser.START_TAG) {
++					dr = Drawable.createFromXmlInner(r, parser, attrs, theme);
++				} else {
++					// Android resolves a theme attribute here later (applyTheme); skip the layer instead of failing
++					// the whole drawable
++					android.util.Slog.w("LayerDrawable", parser.getPositionDescription() + ": <item> without a drawable, skipped");
++					if (type == XmlPullParser.END_TAG && parser.getDepth() < innerDepth)
++						break;
+ 				}
+-				dr = Drawable.createFromXmlInner(r, parser, attrs, theme);
+ 			}
+ 
+ 			if (dr != null)
+diff --git a/src/api-impl/android/graphics/fonts/Font.java b/src/api-impl/android/graphics/fonts/Font.java
+new file mode 100644
+index 0000000..cfd6a82
+--- /dev/null
++++ b/src/api-impl/android/graphics/fonts/Font.java
+@@ -0,0 +1,75 @@
++package android.graphics.fonts;
++
++import android.content.res.AssetManager;
++import android.content.res.Resources;
++import android.os.ParcelFileDescriptor;
++import java.io.File;
++import java.nio.ByteBuffer;
++
++/*
++ * ATL draws text with the system fonts (Typeface is a placeholder), so a Font only keeps its style. This lets
++ * androidx TypefaceCompatApi29Impl (ResourcesCompat.getFont for res/font files) get a Typeface instead of null.
++ */
++public final class Font {
++	private final FontStyle style;
++	private final int ttcIndex;
++	private final File file;
++	private final ByteBuffer buffer;
++
++	private Font(FontStyle style, int ttcIndex, File file, ByteBuffer buffer) {
++		this.style = style;
++		this.ttcIndex = ttcIndex;
++		this.file = file;
++		this.buffer = buffer;
++	}
++
++	public FontStyle getStyle() { return style; }
++	public int getTtcIndex() { return ttcIndex; }
++	public FontVariationAxis[] getAxes() { return null; }
++	public File getFile() { return file; }
++	public ByteBuffer getBuffer() { return buffer; }
++
++	public static final class Builder {
++		private int weight = FontStyle.FONT_WEIGHT_NORMAL;
++		private int slant = FontStyle.FONT_SLANT_UPRIGHT;
++		private int ttcIndex;
++		private File file;
++		private ByteBuffer buffer;
++
++		public Builder(ByteBuffer buffer) { this.buffer = buffer; }
++		public Builder(File file) { this.file = file; }
++		public Builder(ParcelFileDescriptor fd) {}
++		public Builder(ParcelFileDescriptor fd, long offset, long size) {}
++		public Builder(AssetManager am, String path) {}
++		public Builder(Resources res, int resId) {}
++		public Builder(Font font) {
++			weight = font.style.getWeight();
++			slant = font.style.getSlant();
++			ttcIndex = font.ttcIndex;
++			file = font.file;
++			buffer = font.buffer;
++		}
++
++		public Builder setWeight(int weight) {
++			this.weight = weight;
++			return this;
++		}
++
++		public Builder setSlant(int slant) {
++			this.slant = slant;
++			return this;
++		}
++
++		public Builder setTtcIndex(int ttcIndex) {
++			this.ttcIndex = ttcIndex;
++			return this;
++		}
++
++		public Builder setFontVariationSettings(String settings) { return this; }
++		public Builder setFontVariationSettings(FontVariationAxis[] axes) { return this; }
++
++		public Font build() {
++			return new Font(new FontStyle(weight, slant), ttcIndex, file, buffer);
++		}
++	}
++}
+diff --git a/src/api-impl/android/graphics/fonts/FontFamily.java b/src/api-impl/android/graphics/fonts/FontFamily.java
+new file mode 100644
+index 0000000..d14d0e6
+--- /dev/null
++++ b/src/api-impl/android/graphics/fonts/FontFamily.java
+@@ -0,0 +1,31 @@
++package android.graphics.fonts;
++
++import java.util.ArrayList;
++
++public final class FontFamily {
++	private final ArrayList<Font> fonts;
++
++	private FontFamily(ArrayList<Font> fonts) {
++		this.fonts = fonts;
++	}
++
++	public Font getFont(int index) { return fonts.get(index); }
++	public int getSize() { return fonts.size(); }
++
++	public static final class Builder {
++		private final ArrayList<Font> fonts = new ArrayList<Font>();
++
++		public Builder(Font font) {
++			fonts.add(font);
++		}
++
++		public Builder addFont(Font font) {
++			fonts.add(font);
++			return this;
++		}
++
++		public FontFamily build() {
++			return new FontFamily(fonts);
++		}
++	}
++}
+diff --git a/src/api-impl/android/os/Messenger.java b/src/api-impl/android/os/Messenger.java
+index f38fb36..9c0a7c7 100644
+--- a/src/api-impl/android/os/Messenger.java
++++ b/src/api-impl/android/os/Messenger.java
+@@ -58,23 +58,33 @@ public final class Messenger implements Parcelable {
+ 	 */
+ 	public IBinder getBinder() {
+ 		// return mTarget.asBinder();
+-		return new IBinder() {
+-			@Override
+-			public String getInterfaceDescriptor() {
+-				return "android.os.IMessenger";
+-			}
+-			@Override
+-			public IInterface queryLocalInterface(String descriptor) {
+-				return null;
+-			}
+-			@Override
+-			public boolean transact(int code, Parcel data, Parcel reply, int flags) {
+-				mTarget.send(Message.CREATOR.createFromParcel(data));
+-				reply.writeNoException();
+-				reply.setDataPosition(0);
+-				return true;
+-			}
+-		};
++		return new LocalBinder(mTarget);
++	}
++
++	/* The binder of a Messenger in this process. new Messenger(binder) sends to its target directly, as AOSP's
++	 * IMessenger.Stub.asInterface() does for a local binder: the Parcel round trip read the Message's Bundle with the
++	 * boot class loader, so an app Parcelable in it threw BadParcelableException (a075 GeForce NOW) */
++	private static final class LocalBinder implements IBinder {
++		final IMessenger target;
++
++		LocalBinder(IMessenger target) {
++			this.target = target;
++		}
++		@Override
++		public String getInterfaceDescriptor() {
++			return "android.os.IMessenger";
++		}
++		@Override
++		public IInterface queryLocalInterface(String descriptor) {
++			return null;
++		}
++		@Override
++		public boolean transact(int code, Parcel data, Parcel reply, int flags) {
++			target.send(Message.CREATOR.createFromParcel(data));
++			reply.writeNoException();
++			reply.setDataPosition(0);
++			return true;
++		}
+ 	}
+ 
+ 	/**
+@@ -108,6 +118,10 @@ public final class Messenger implements Parcelable {
+ 	 * @param target The IBinder this Messenger should communicate with.
+ 	 */
+ 	public Messenger(IBinder target) {
++		if (target instanceof LocalBinder) {
++			mTarget = ((LocalBinder)target).target;
++			return;
++		}
+ 		mTarget = new IMessenger() {
+ 			@Override
+ 			public void send(Message msg) {
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 6c17ed5..8a676db 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -315,6 +315,8 @@ srcs = [
+ 	'android/graphics/drawable/shapes/RectShape.java',
+ 	'android/graphics/drawable/shapes/RoundRectShape.java',
+ 	'android/graphics/drawable/shapes/Shape.java',
++	'android/graphics/fonts/Font.java',
++	'android/graphics/fonts/FontFamily.java',
+ 	'android/graphics/fonts/FontStyle.java',
+ 	'android/graphics/fonts/FontVariationAxis.java',
+ 	'android/hardware/Camera.java',
+-- 
+2.50.1
+

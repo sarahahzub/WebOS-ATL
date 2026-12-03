@@ -1,0 +1,268 @@
+From 224353d677222f35b5ec5680ee9eb509532ca13a Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 11:57:07 +0530
+Subject: [PATCH 99816] honor appComponentFactory when instantiating app components (1025 Bass Booster)
+
+---
+ .../android/app/AppComponentFactory.java      | 87 +++++++++++++++++++
+ src/api-impl/android/atl/ATLLoadedApp.java    | 73 ++++++++++++++--
+ .../android/content/pm/ApplicationInfo.java   |  7 ++
+ .../android/content/pm/PackageParser.java     | 11 +++
+ 4 files changed, 170 insertions(+), 8 deletions(-)
+ create mode 100644 src/api-impl/android/app/AppComponentFactory.java
+
+diff --git a/src/api-impl/android/app/AppComponentFactory.java b/src/api-impl/android/app/AppComponentFactory.java
+new file mode 100644
+index 0000000..c6fc886
+--- /dev/null
++++ b/src/api-impl/android/app/AppComponentFactory.java
+@@ -0,0 +1,87 @@
++package android.app;
++
++import android.content.BroadcastReceiver;
++import android.content.ContentProvider;
++import android.content.Intent;
++
++import java.lang.reflect.Constructor;
++
++/**
++ * Application component factory (API 28). An app may declare one in its
++ * manifest (android:appComponentFactory); stock Android instantiates the
++ * app's Application, Activities, Services, Receivers and Providers
++ * through it instead of calling their no-arg constructors directly.
++ * DI frameworks (Metro, Hilt) use this to construct components whose
++ * constructors take injected parameters.
++ *
++ * ATL had no such class and
++ * ignored the manifest attribute, so activities with injected
++ * constructors could never be created (NoSuchMethodException).
++ * The default implementations below mirror AOSP (load the class and call
++ * its no-arg constructor, via getDeclaredConstructor like ATL does
++ * elsewhere); subclasses override them.
++ */
++public class AppComponentFactory {
++	public AppComponentFactory() {
++	}
++
++	public Activity instantiateActivity(ClassLoader cl, String className, Intent intent)
++	    throws InstantiationException, IllegalAccessException, ClassNotFoundException {
++		try {
++			Class<? extends Activity> clazz = Class.forName(className, false, cl).asSubclass(Activity.class);
++			Constructor<? extends Activity> constructor = clazz.getDeclaredConstructor();
++			constructor.setAccessible(true);
++			return constructor.newInstance();
++		} catch (NoSuchMethodException | java.lang.reflect.InvocationTargetException e) {
++			throw new InstantiationException(e.getMessage());
++		}
++	}
++
++	public Application instantiateApplication(ClassLoader cl, String className)
++	    throws InstantiationException, IllegalAccessException, ClassNotFoundException {
++		try {
++			Class<? extends Application> clazz = Class.forName(className, false, cl).asSubclass(Application.class);
++			Constructor<? extends Application> constructor = clazz.getDeclaredConstructor();
++			constructor.setAccessible(true);
++			return constructor.newInstance();
++		} catch (NoSuchMethodException | java.lang.reflect.InvocationTargetException e) {
++			throw new InstantiationException(e.getMessage());
++		}
++	}
++
++	public Service instantiateService(ClassLoader cl, String className, Intent intent)
++	    throws InstantiationException, IllegalAccessException, ClassNotFoundException {
++		try {
++			Class<? extends Service> clazz = Class.forName(className, false, cl).asSubclass(Service.class);
++			Constructor<? extends Service> constructor = clazz.getDeclaredConstructor();
++			constructor.setAccessible(true);
++			return constructor.newInstance();
++		} catch (NoSuchMethodException | java.lang.reflect.InvocationTargetException e) {
++			throw new InstantiationException(e.getMessage());
++		}
++	}
++
++	public BroadcastReceiver instantiateReceiver(ClassLoader cl, String className, Intent intent)
++	    throws InstantiationException, IllegalAccessException, ClassNotFoundException {
++		try {
++			Class<? extends BroadcastReceiver> clazz = Class.forName(className, false, cl).asSubclass(BroadcastReceiver.class);
++			Constructor<? extends BroadcastReceiver> constructor = clazz.getDeclaredConstructor();
++			constructor.setAccessible(true);
++			return constructor.newInstance();
++		} catch (NoSuchMethodException | java.lang.reflect.InvocationTargetException e) {
++			throw new InstantiationException(e.getMessage());
++		}
++	}
++
++	public ContentProvider instantiateProvider(ClassLoader cl, String className)
++	    throws InstantiationException, IllegalAccessException, ClassNotFoundException {
++		try {
++			Class<? extends ContentProvider> clazz = Class.forName(className, false, cl).asSubclass(ContentProvider.class);
++			Constructor<? extends ContentProvider> constructor = clazz.getDeclaredConstructor();
++			constructor.setAccessible(true);
++			return constructor.newInstance();
++		} catch (NoSuchMethodException | java.lang.reflect.InvocationTargetException e) {
++			throw new InstantiationException(e.getMessage());
++		}
++	}
++}
+diff --git a/src/api-impl/android/atl/ATLLoadedApp.java b/src/api-impl/android/atl/ATLLoadedApp.java
+index 4fcda1b..13f91f0 100644
+--- a/src/api-impl/android/atl/ATLLoadedApp.java
++++ b/src/api-impl/android/atl/ATLLoadedApp.java
+@@ -2,6 +2,7 @@ package android.atl;
+ 
+ import android.annotation.NonNull;
+ import android.app.Activity;
++import android.app.AppComponentFactory;
+ import android.app.Application;
+ import android.app.ContextImpl;
+ import android.app.Service;
+@@ -42,6 +43,8 @@ public final class ATLLoadedApp {
+ 	private final Object init_lock;
+ 	private final HashMap<String, Service> running_services;
+ 	private Application application;
++	private AppComponentFactory app_component_factory;
++	private boolean app_component_factory_tried;
+ 	private Resources.Theme default_theme;
+ 
+ 	ATLLoadedApp(Resources resources, ClassLoader classLoader,
+@@ -170,11 +173,24 @@ public final class ATLLoadedApp {
+ 			if (application != null)
+ 				return application;
+ 			if (applicationClassName != null) {
+-				Class<? extends Application> cls =
+-				    this.loadClass(pkg.applicationInfo.className)
+-					.asSubclass(Application.class);
+-				Constructor<? extends Application> constructor = cls.getConstructor();
+-				application = constructor.newInstance();
++				Application app = null;
++				AppComponentFactory factory = this.getAppComponentFactory();
++				if (factory != null) {
++					try {
++						app = factory.instantiateApplication(this.class_loader, applicationClassName);
++					} catch (Exception e) {
++						Slog.w(TAG, "appComponentFactory failed for Application, falling back", e);
++					}
++				}
++				if (app != null) {
++					application = app;
++				} else {
++					Class<? extends Application> cls =
++					    this.loadClass(pkg.applicationInfo.className)
++						.asSubclass(Application.class);
++					Constructor<? extends Application> constructor = cls.getConstructor();
++					application = constructor.newInstance();
++				}
+ 			} else {
+ 				application = new Application();
+ 			}
+@@ -211,6 +227,35 @@ public final class ATLLoadedApp {
+ 		}
+ 	}
+ 
++	/* the app's MainActivity
++	 * has no no-arg ctor at all -- its only ctor takes a Metro DI
++	 * interface -- and the manifest declares appComponentFactory
++	 * dev.zacsweers.metrox.android.MetroAppComponentFactory, which stock
++	 * Android uses to instantiate such activities. ATL had no
++	 * AppComponentFactory and ignored the manifest attribute, so
++	 * createActivity threw NoSuchMethodException even with
++	 * getDeclaredConstructor. Route instantiation through the factory
++	 * when one is declared (same instance for Application + Activity,
++	 * like AOSP's LoadedApk); fall back to getDeclaredConstructor. */
++	private AppComponentFactory getAppComponentFactory() {
++		if (this.app_component_factory_tried)
++			return this.app_component_factory;
++		this.app_component_factory_tried = true;
++		String factoryClassName = this.pkg.applicationInfo.appComponentFactory;
++		if (factoryClassName == null)
++			return null;
++		try {
++			Class<? extends AppComponentFactory> cls =
++			    this.loadClass(factoryClassName).asSubclass(AppComponentFactory.class);
++			Constructor<? extends AppComponentFactory> constructor = cls.getDeclaredConstructor();
++			constructor.setAccessible(true);
++			this.app_component_factory = constructor.newInstance();
++		} catch (Exception e) {
++			Slog.w(TAG, "cannot instantiate appComponentFactory " + factoryClassName, e);
++		}
++		return this.app_component_factory;
++	}
++
+ 	public Activity createActivity(String className, Intent intent)
+ 	    throws ReflectiveOperationException {
+ 		int theme_res = 0;
+@@ -225,9 +270,21 @@ public final class ATLLoadedApp {
+ 
+ 		theme_res = Resources.selectDefaultTheme(theme_res, this.effective_sdk_compat);
+ 
+-		Class<? extends Activity> cls = this.loadClass(className).asSubclass(Activity.class);
+-		Constructor<? extends Activity> constructor = cls.getConstructor();
+-		Activity activity = constructor.newInstance();
++		Activity activity = null;
++		AppComponentFactory factory = this.getAppComponentFactory();
++		if (factory != null) {
++			try {
++				activity = factory.instantiateActivity(this.class_loader, className, intent);
++			} catch (Exception e) {
++				Slog.w(TAG, "appComponentFactory failed for " + className + ", falling back", e);
++			}
++		}
++		if (activity == null) {
++			Class<? extends Activity> cls = this.loadClass(className).asSubclass(Activity.class);
++			Constructor<? extends Activity> constructor = cls.getDeclaredConstructor();
++			constructor.setAccessible(true);
++			activity = constructor.newInstance();
++		}
+ 		intent.setComponent(new ComponentName(pkg.packageName, className));
+ 		activity.intent = intent;
+ 		Resources r = this.createDefaultResources();
+diff --git a/src/api-impl/android/content/pm/ApplicationInfo.java b/src/api-impl/android/content/pm/ApplicationInfo.java
+index 103aa20..ebe6d70 100644
+--- a/src/api-impl/android/content/pm/ApplicationInfo.java
++++ b/src/api-impl/android/content/pm/ApplicationInfo.java
+@@ -57,6 +57,12 @@ public class ApplicationInfo extends PackageItemInfo {
+ 	 */
+ 	public String className;
+ 
++	/**
++	 * Class implementing the AppComponentFactory object. From the
++	 * "appComponentFactory" attribute (API 28).
++	 */
++	public String appComponentFactory;
++
+ 	/**
+ 	 * A style resource identifier (in the package's resources) of the
+ 	 * description of an application.  From the "description" attribute
+@@ -610,6 +616,7 @@ public class ApplicationInfo extends PackageItemInfo {
+ 		permission = orig.permission;
+ 		processName = orig.processName;
+ 		className = orig.className;
++		appComponentFactory = orig.appComponentFactory;
+ 		theme = orig.theme;
+ 		flags = orig.flags;
+ 		requiresSmallestWidthDp = orig.requiresSmallestWidthDp;
+diff --git a/src/api-impl/android/content/pm/PackageParser.java b/src/api-impl/android/content/pm/PackageParser.java
+index 8f61752..931d348 100644
+--- a/src/api-impl/android/content/pm/PackageParser.java
++++ b/src/api-impl/android/content/pm/PackageParser.java
+@@ -1865,6 +1865,17 @@ public class PackageParser {
+ 			}
+ 		}
+ 
++		String appComponentFactory = sa.getNonConfigurationString(
++		    com.android.internal.R.styleable.AndroidManifestApplication_appComponentFactory, 0);
++		if (appComponentFactory != null) {
++			ai.appComponentFactory = buildClassName(pkgName, appComponentFactory, outError);
++			if (ai.appComponentFactory == null) {
++				sa.recycle();
++				mParseError = PackageManager.INSTALL_PARSE_FAILED_MANIFEST_MALFORMED;
++				return false;
++			}
++		}
++
+ 		String manageSpaceActivity = sa.getNonConfigurationString(
+ 		    com.android.internal.R.styleable.AndroidManifestApplication_manageSpaceActivity,
+ 		    Configuration.NATIVE_CONFIG_VERSION);
+-- 
+2.43.0
+
