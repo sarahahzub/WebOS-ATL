@@ -1,0 +1,124 @@
+From f9da61fd84ec90730b46c88760c622653fb9e8db Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 00:39:20 +0530
+Subject: [PATCH] wolfssljni: the PEM CA bundle parsed once per process, CA and
+ key store files read through a buffer
+
+---
+ .../provider/jsse/WolfSSLKeyManager.java      |  2 +-
+ .../provider/jsse/WolfSSLTrustManager.java    | 44 +++++++++++++++----
+ 2 files changed, 36 insertions(+), 10 deletions(-)
+
+diff --git a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLKeyManager.java b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLKeyManager.java
+index 43485186..ecc09f1b 100644
+--- a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLKeyManager.java
++++ b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLKeyManager.java
+@@ -122,7 +122,7 @@ public class WolfSSLKeyManager extends KeyManagerFactorySpi {
+ 
+                     WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                             "Loading certs from " + file);
+-                    stream = new FileInputStream(file);
++                    stream = new java.io.BufferedInputStream(new FileInputStream(file), 65536);
+                     certs.load(stream, this.pswd);
+                     stream.close();
+                 }
+diff --git a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLTrustManager.java b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLTrustManager.java
+index b3087a3d..4305619f 100644
+--- a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLTrustManager.java
++++ b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLTrustManager.java
+@@ -66,6 +66,35 @@ public class WolfSSLTrustManager extends TrustManagerFactorySpi {
+      *   7. Android: AndroidCAStore system KeyStore
+      *   8. Android: $ANDROID_ROOT/etc/security/cacerts
+      */
++    /* tv32: the PEM CA bundle parsed once per process (path, size and time unchanged). Every
++     * TrustManagerFactory.init (each OkHttp client, each SSLContext) parsed all ~150 certificates
++     * again, through an unbuffered FileInputStream (one read() per byte): 1.5 s on a TV, on
++     * whichever thread asked first (React Native: Fresco's setup, which lost the race against the
++     * first screen). The streams are buffered now too. */
++    private static final Object pemLock = new Object();
++    private static String pemKey;
++    private static java.util.List<Certificate> pemCerts;
++
++    private static java.util.Collection<? extends Certificate> pemBundle(File f)
++        throws Exception {
++        String key = f.getAbsolutePath() + ":" + f.length() + ":" + f.lastModified();
++        synchronized (pemLock) {
++            if (pemCerts != null && key.equals(pemKey)) {
++                return pemCerts;
++            }
++            CertificateFactory cf = CertificateFactory.getInstance("X.509");
++            InputStream fis = new java.io.BufferedInputStream(new FileInputStream(f), 65536);
++            try {
++                pemCerts = java.util.Collections.unmodifiableList(
++                    new java.util.ArrayList<Certificate>(cf.generateCertificates(fis)));
++                pemKey = key;
++            } finally {
++                fis.close();
++            }
++            return pemCerts;
++        }
++    }
++
+     @Override
+     protected void engineInit(KeyStore in) throws KeyStoreException {
+         KeyStore certs = in;
+@@ -152,7 +181,7 @@ public class WolfSSLTrustManager extends TrustManagerFactorySpi {
+                     if (f_sys.exists()) {
+                         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                                "Loading certs from " + f_sys.getAbsolutePath());
+-                        stream = new FileInputStream(f_sys);
++                        stream = new java.io.BufferedInputStream(new FileInputStream(f_sys), 65536);
+                         certs.load(stream, passAr);
+                         stream.close();
+                         systemCertsFound = true;
+@@ -169,7 +198,7 @@ public class WolfSSLTrustManager extends TrustManagerFactorySpi {
+                             if (f.exists()) {
+                                 WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                                        "Loading certs from " + f.getAbsolutePath());
+-                                stream = new FileInputStream(f);
++                                stream = new java.io.BufferedInputStream(new FileInputStream(f), 65536);
+                                 certs.load(stream, passAr);
+                                 stream.close();
+                                 systemCertsFound = true;
+@@ -193,10 +222,7 @@ public class WolfSSLTrustManager extends TrustManagerFactorySpi {
+                         }
+                         if (f_pem.exists()) {
+                             try {
+-                                CertificateFactory cf = CertificateFactory.getInstance("X.509");
+-                                FileInputStream fis = new FileInputStream(f_pem);
+-                                java.util.Collection<? extends Certificate> pemCerts = cf.generateCertificates(fis);
+-                                fis.close();
++                                java.util.Collection<? extends Certificate> pemCerts = pemBundle(f_pem);
+                                 for (Certificate pemCert : pemCerts) {
+                                     certs.setCertificateEntry("alias" + aliasCnt, pemCert);
+                                     aliasCnt++;
+@@ -237,7 +263,7 @@ public class WolfSSLTrustManager extends TrustManagerFactorySpi {
+                         if (f.exists()) {
+                             WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                                    "Loading certs from " + f.getAbsolutePath());
+-                            stream = new FileInputStream(f);
++                            stream = new java.io.BufferedInputStream(new FileInputStream(f), 65536);
+                             certs.load(stream, passAr);
+                             stream.close();
+                             systemCertsFound = true;
+@@ -256,7 +282,7 @@ public class WolfSSLTrustManager extends TrustManagerFactorySpi {
+                         if (f.exists()) {
+                             WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                                     "Loading certs from " + f.getAbsolutePath());
+-                            stream = new FileInputStream(f);
++                            stream = new java.io.BufferedInputStream(new FileInputStream(f), 65536);
+                             certs.load(stream, passAr);
+                             stream.close();
+                             systemCertsFound = true;
+@@ -382,7 +408,7 @@ public class WolfSSLTrustManager extends TrustManagerFactorySpi {
+                 else {
+                     WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                             "Loading certs from " + file);
+-                    stream = new FileInputStream(file);
++                    stream = new java.io.BufferedInputStream(new FileInputStream(file), 65536);
+                     certs.load(stream, passAr);
+                     stream.close();
+                 }
+-- 
+2.43.0
+

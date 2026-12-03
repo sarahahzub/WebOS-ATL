@@ -1,0 +1,77 @@
+From 7bc802dd9082e6c0de62cf66f3bcdd8b60155e58 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 01:13:54 +0530
+Subject: [PATCH] art: ATLPathClassLoader searched natively like a
+ PathClassLoader (no Java loadClass per app class)
+
+---
+ art/runtime/class_linker.cc | 39 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/art/runtime/class_linker.cc b/art/runtime/class_linker.cc
+index 28a28755..3b25290b 100644
+--- a/art/runtime/class_linker.cc
++++ b/art/runtime/class_linker.cc
+@@ -2692,6 +2692,13 @@ ClassPathEntry FindInClassPath(const char* descriptor,
+   return ClassPathEntry(nullptr, nullptr);
+ }
+ 
++// tv32 (ATL): the app's class loader android.atl.ATLPathClassLoader (a PathClassLoader subclass).
++static bool IsAtlPathClassLoader(ObjPtr<mirror::ClassLoader> class_loader)
++    REQUIRES_SHARED(Locks::mutator_lock_) {
++  return class_loader != nullptr &&
++         class_loader->GetClass()->DescriptorEquals("Landroid/atl/ATLPathClassLoader;");
++}
++
+ bool ClassLinker::FindClassInSharedLibraries(ScopedObjectAccessAlreadyRunnable& soa,
+                                              Thread* self,
+                                              const char* descriptor,
+@@ -2800,6 +2807,35 @@ bool ClassLinker::FindClassInBaseDexClassLoader(ScopedObjectAccessAlreadyRunnabl
+     return FindClassInBaseDexClassLoader(soa, self, descriptor, hash, h_parent, result);
+   }
+ 
++  // tv32 (ATL): android.atl.ATLPathClassLoader, the app's class loader, is a PathClassLoader that
++  // only changes resource lookup and lets a few app classes win over ghax.jar (its findClass).
++  // As an unsupported loader, every class an app resolved went up to Java ClassLoader.loadClass,
++  // and each miss in the parent built a ClassNotFoundException naming the whole DexPathList:
++  // seconds of an app's start on a TV. Search it like a PathClassLoader (parent, shared
++  // libraries, own dex files in order); the app-first names stay with the Java code.
++  if (IsAtlPathClassLoader(class_loader.Get())) {
++    StackHandleScope<1> hs(self);
++    Handle<mirror::ClassLoader> h_parent(hs.NewHandle(class_loader->GetParent()));
++    if (!FindClassInBaseDexClassLoader(soa, self, descriptor, hash, h_parent, result)) {
++      return false;
++    }
++    if (*result != nullptr) {
++      return true;
++    }
++    static constexpr const char kAppFirst[] = "Lcom/google/android/gms/ads/identifier/AdvertisingIdClient";
++    if (strncmp(descriptor, kAppFirst, sizeof(kAppFirst) - 1) == 0) {
++      return false;  // ATLPathClassLoader.findClass decides between the app's copy and ghax.jar's.
++    }
++    if (!FindClassInSharedLibraries(soa, self, descriptor, hash, class_loader, result)) {
++      return false;
++    }
++    if (*result != nullptr) {
++      return true;
++    }
++    *result = FindClassInBaseDexClassLoaderClassPath(soa, descriptor, hash, class_loader);
++    return !soa.Self()->IsExceptionPending();
++  }
++
+   // Unsupported class loader.
+   *result = nullptr;
+   return false;
+@@ -2864,7 +2900,8 @@ ObjPtr<mirror::Class> ClassLinker::FindClassInBaseDexClassLoaderClassPath(
+     Handle<mirror::ClassLoader> class_loader) {
+   DCHECK(IsPathOrDexClassLoader(soa, class_loader) ||
+          IsInMemoryDexClassLoader(soa, class_loader) ||
+-         IsDelegateLastClassLoader(soa, class_loader))
++         IsDelegateLastClassLoader(soa, class_loader) ||
++         IsAtlPathClassLoader(class_loader.Get()))
+       << "Unexpected class loader for descriptor " << descriptor;
+ 
+   ObjPtr<mirror::Class> ret;
+-- 
+2.43.0
+

@@ -2,6 +2,17 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.126
+
+Faster app starts, closer to Android.
+
+- App classes load in ART's native path, as on Android (each class used to go through Java and a slow
+  "class not found" message)
+- The TLS certificate store is read once and buffered: React Native apps such as NetMirror no longer stay on
+  a white screen
+- Debug logging is off unless asked for, as on Android; APK resources open without a second signature check
+- LG's USB files are downloaded from LG by the manager instead of being shipped
+
 ## 0.2.125
 
 First release without root. Runs in Developer Mode; each Android app becomes its own webOS app.
