@@ -16,6 +16,7 @@ Faster app starts, closer to Android (being tested on a TV).
 
 - The ATL WebOS window draws without the TV's GPU. On some TVs (a 2025 QNED on webOS 10.3.2) the GPU path closed
   the window at once with "Error flushing display: Invalid argument".
+- Problem reports name the TV's chip and GPU (what the GPU check found), to fix apps on other GPUs such as Mali
 - Same runtime as 0.2.125
 
 ## 0.2.126

@@ -1624,11 +1624,12 @@ def problem_report(appid):
         rtv = open(os.path.join(D, "rt", "IMAGE")).read().strip()
     except OSError:
         rtv = "?"
-    fields = [("Build", "ATL WebOS Non-Rooted, manager %s" % mv), ("Runtime", rtv)]
+    fields = [("Build", "ATL WebOS Non-Rooted, manager %s" % mv), ("Runtime", rtv)] + gpu_fields()
     if appid == "all":
         apps = [(a["id"], os.path.join(APPS, a["id"])) for a in installed()]
         files = [("manager/%s" % n, os.path.join(RUN, n))
                  for n in ("manager.log", "nrmgr.log", "nrmgr.out", "nrui.log", "shim.log")]
+        files.append(("manager/gpu.txt", gpu_check().get("_raw", "").encode()))
         return report.tv_report(apps, fields, files)
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         raise ValueError("unknown app")
@@ -1972,11 +1973,39 @@ def gpu_check():
                     k, sep, v = line.partition("=")
                     if sep and k.strip() and not k.startswith("stderr"):
                         res[k.strip()] = v.strip()
+                res["_raw"] = out
             except Exception as e:
                 res = {"result": "error", "error": repr(e)}
             _gpu = res
-            log("gpu check", json.dumps(res)[:600])
+            log("gpu check", json.dumps({k: v for k, v in res.items() if not k.startswith("_")})[:600])
         return _gpu
+
+
+def soc_name():
+    """the TV's chip as the kernel names it (/proc/cpuinfo Hardware, or the device tree model), or "" """
+    try:
+        for line in open("/proc/cpuinfo"):
+            if line.lower().startswith("hardware") and ":" in line:
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    for p in ("/proc/device-tree/model", "/sys/firmware/devicetree/base/model"):
+        try:
+            return open(p, "rb").read().decode("utf-8", "replace").strip("\x00 \n")
+        except OSError:
+            pass
+    return ""
+
+
+def gpu_fields():
+    """report lines about the TV's chip and GPU driver (what the GL check found), for GPU-specific problems"""
+    g = gpu_check()
+    gpu = ", ".join(x for x in (g.get("gl_renderer"), g.get("gl_version")) if x) or "not identified"
+    egl = "EGL %s %s, %s display, surfaceless/image/dmabuf %s/%s/%s" % (
+        g.get("egl_vendor", "?"), g.get("egl_version", "?"), g.get("platform", "?"), g.get("ext_surfaceless", "?"),
+        g.get("ext_image", "?"), g.get("ext_dmabuf", "?"))
+    return [("Chip", soc_name() or "?"), ("GPU", "%s (check: %s)" % (gpu, g.get("result", "?"))), ("GPU EGL", egl),
+            ("GPU decision", g.get("decision", "?"))]
 
 
 def gpu_problem():
@@ -2796,6 +2825,7 @@ def main():
     cleanup_helper_sync()  # uninstall cleanup: helper installed and armed with the current app list
     status("ready: %d apps installed" % len(installed()))
     threading.Thread(target=refresh_stale_caches, daemon=True).start()
+    threading.Thread(target=gpu_check, daemon=True).start()  # the TV's GPU in nrmgr.log and in every report
     log("listening on", PORT)
     srv.serve_forever()
 
