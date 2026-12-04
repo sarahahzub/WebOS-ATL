@@ -95,6 +95,13 @@ atl_lg_links() { # dir
 	done
 }
 ATL_GL_ASKED=${ATL_GL:-}
+# ATL_GPU_WL=0 (the launcher, run/gpu-off): this app ended within a minute on the GPU (e.g. LG C1, webOS 6.5.3:
+# "Error flushing display: Invalid argument"), so it draws on the CPU, whatever the check says
+if [ "${ATL_GPU_WL:-}" = 0 ] && [ "$ATL_GL_ASKED" != lg ]; then
+	ATL_GL=sw
+	export GDK_DISABLE=gl,vulkan,dmabuf
+	echo "AppRun: GPU off for this app (it ended within a minute on the GPU; adding the app again clears it) -> ATL_GL=sw" >&2
+fi
 if [ "${ATL_GL:-lg}" = lg ] && [ "${ATL_GL_PROBE:-1}" != 0 ] && [ -f "$R/bin/atlglprobe" ]; then
 	ATL_GL=lg
 	G=/tmp/atlnr-lg-gl-$(id -u)
@@ -122,11 +129,13 @@ if [ "${ATL_GL:-lg}" = lg ] && [ "${ATL_GL_PROBE:-1}" != 0 ] && [ -f "$R/bin/atl
 	   || { [ -z "$(pv egl_load)" ] && [ -n "$PRC" ]; }; then
 		ATL_GL=sw
 		W="not usable (${ATL_GL_RESULT:-load failed}${PRC:+, exit $PRC}): the app starts without it"
-	elif [ "$ATL_GL_RESULT" = ok ]; then
+	elif [ "$ATL_GL_RESULT" = ok ] && [ "$(pv platform)" != default ]; then
 		if [ "$(pv gles_major)" -ge 3 ] 2>/dev/null; then : "${ATL_GSK:=ngl}"; else : "${ATL_GSK:=cairo}"; fi
 		W="ok"
 	else
-		# The driver loads but has no display without a window: Mali (LG's EGL 1.4 drivers). Once per boot and
+		# The driver loads but has no display without a window, or only its default (Wayland) one: Mali, LG's EGL 1.4
+		# drivers (an LG C1, webOS 6.5.3, passed the old check on its default display, then every app ended at its
+		# first GL flush with "Error flushing display: Invalid argument", issue #9). Once per boot and
 		# driver, bin/atlglprobe checks the way apps draw (see atlglprobe.c): through a throwaway xdgshim (the bridge
 		# apps use) to LG's compositor, wl_egl_window from the TV's own libraries, eglGetDisplay when the driver lists
 		# no Wayland platform, a red pixel read back and one frame shown (wl_* lines in probe.txt).
@@ -168,7 +177,8 @@ if [ "${ATL_GL:-lg}" = lg ] && [ "${ATL_GL_PROBE:-1}" != 0 ] && [ -f "$R/bin/atl
 		else
 			ATL_GL=sw
 			export GDK_DISABLE=gl,vulkan,dmabuf
-			W="${ATL_GL_RESULT:-no result} in the check, Wayland window check: $(pv wl_result)$(case "${ATL_GPU_WL:-}" in 0) echo ", GPU off for this app after a crash";; 1) ;; *) echo ", launcher without the GPU fallback (add the app again)";; esac): GTK draws on the CPU"
+			CHK="${ATL_GL_RESULT:-no result} in the check"; [ "$ATL_GL_RESULT" = ok ] && CHK="only a default display in the check"
+			W="$CHK, Wayland window check: $(pv wl_result)$(case "${ATL_GPU_WL:-}" in 0) echo ", GPU off for this app after a crash";; 1) ;; *) echo ", launcher without the GPU fallback (add the app again)";; esac): GTK draws on the CPU"
 		fi
 	fi
 	[ -n "$(pv gl_version)" ] && W="$W; $(pv gl_renderer), $(pv gl_version), $(pv platform) display"

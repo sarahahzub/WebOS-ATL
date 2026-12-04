@@ -12,6 +12,15 @@ Faster app starts, closer to Android (being tested on a TV).
   a white screen
 - Debug logging is off unless asked for, as on Android; APK resources open without a second signature check
 
+## 0.2.131
+
+- LG C1 and other webOS 5/6 TVs with a Mali GPU (issue #9): apps no longer die at their first frame with "Error
+  flushing display: Invalid argument". A driver that only has a default display gets the same window check as
+  other Mali TVs, which uses the TV's own wayland-egl.
+- An app that fails on the GPU within a minute now starts again by itself without the GPU, and stays that way
+  (adding the app again turns the GPU back on). Before, you had to open it again yourself.
+- Same runtime as 0.2.125
+
 ## 0.2.130
 
 - TVs with a Mali GPU: Android apps no longer close at once. ATL checks the GPU the way an app draws, finding the

@@ -1896,12 +1896,16 @@ else
 fi
 kill $TRIM 2>/dev/null
 vstop
-# a crash or failure within a minute on the Wayland-window GPU path: the next start draws on the CPU (run/gpu-off; a reinstall clears it)
-if [ -n "${BADEND:-}" ] && [ ! -f "$R/gpu-off" ] && grep -a -q "GPU through the Wayland window" "$R/app.log" 2>/dev/null &&
+# a crash or failure within a minute on the GPU: the next start draws on the CPU (run/gpu-off; adding the app again
+# clears it). The Wayland-window GPU path (Mali), or any GPU start where GTK lost the display at its first
+# GL flush (LG C1, webOS 6.5.3: "Error flushing display: Invalid argument")
+if [ -n "${BADEND:-}" ] && [ ! -f "$R/gpu-off" ] && grep -a -q -E "GPU through the Wayland window|Error flushing display" "$R/app.log" 2>/dev/null &&
    awk -v a="$GT0" -v b="$(up)" 'BEGIN { exit !(b - a < 60) }'; then
 	: > "$R/gpu-off"
-	o "ended within a minute on the Wayland-window GPU path: GPU off for this app from the next start"
-	toast "ATL WebOS: $(title) closed on the TV's GPU. Open it again: it now draws without the GPU."
+	o "ended within a minute on the GPU: GPU off for this app, starting it again on the CPU"
+	toast "ATL WebOS: $(title) could not draw with the TV's GPU. Starting it again without the GPU."
+	fixperm
+	exec sh "$0" "$@"
 fi
 fixperm
 """
