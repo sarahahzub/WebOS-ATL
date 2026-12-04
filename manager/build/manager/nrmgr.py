@@ -1967,6 +1967,9 @@ def gpu_check():
                 env = dict(os.environ, ATL_GL_PROBE_ONLY="1")
                 for k in ("ATL_GL", "ATL_GL_PROBE", "WAYLAND_DISPLAY"):
                     env.pop(k, None)
+                # as apps get it: a driver without a surfaceless display (Mali) opens its default display, LG's
+                # compositor at $XDG_RUNTIME_DIR/wayland-0; without the variable it found none ("no-display")
+                env["XDG_RUNTIME_DIR"] = "/tmp/xdg"
                 out = subprocess.run(["sh", os.path.join(D, "rt", "AppRun")], env=env, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, timeout=30).stdout.decode("utf-8", "replace")
                 for line in out.splitlines():

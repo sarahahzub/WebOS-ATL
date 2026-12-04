@@ -17,6 +17,7 @@ Faster app starts, closer to Android (being tested on a TV).
 - When ATL WebOS can't open, its phone page stays up for 10 minutes, and the message on the TV gives its address
   and PIN, so you can get a problem report without the TV window
 - The message names what the TV's display did (for example "compositor closed") instead of only "code 0"
+- The GPU check in problem reports now finds Mali GPUs (it looked for the TV's display in the wrong place)
 - Same runtime as 0.2.125
 
 ## 0.2.128
