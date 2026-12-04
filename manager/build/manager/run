@@ -7,6 +7,8 @@
 #            apkinfo.py + atlicon.py + atlimg (app name and icon from the APK), report.py + qrcodegen.py (problem
 #            reports, the QR code of the page: run/qr.png)
 #   run/     writable (0777): logs, PIN, status, work/ (downloads, IPKs being built)
+# When the manager cannot open, a toast on the TV names the main error (also kept in run/last-error), so a user
+# whose window only flashes up has something to report.
 D=$(cd "$(dirname "$0")/.." && pwd)
 ID=$(basename "$D")
 R=$D/run
@@ -14,14 +16,70 @@ mkdir -p "$R/work" 2>/dev/null
 # shellcheck disable=SC3045  # BusyBox ash and dash have ulimit -c
 ulimit -c 0  # no core files: the TV writes them into this folder (core_pattern "core"), 100-400 MB each
 L=$R/manager.log
-o() { echo "$(cut -d' ' -f1 /proc/uptime) $*" >> "$L"; }
+up() { cut -d' ' -f1 /proc/uptime; }
+o() { echo "$(up) $*" >> "$L"; }
 : > "$L"
+rm -f "$R/last-error"
 o "start $ID uid $(id -u) $(awk '/MemAvailable/{printf "avail=%dMB", $2/1024}' /proc/meminfo)"
+T0=$(up)
+# a toast on the TV (luna-send-pub, as the Chromium launcher does; best effort)
+toast() {
+	for b in luna-send-pub luna-send; do
+		command -v $b >/dev/null 2>&1 || continue
+		$b -n 1 luna://com.webos.notification/createToast "{\"sourceId\":\"$ID\",\"message\":\"$1\"}" >/dev/null 2>&1 && { o "toast sent with $b"; return 0; }
+		o "toast with $b failed"
+	done
+	return 0
+}
+# the most telling line of the logs: the last one that names an error (colours, quotes and control characters
+# removed, so it fits in the toast's JSON)
+why() {
+	for f in "$@"; do
+		[ -s "$f" ] || continue
+		tr -d '\033\r' < "$f" | sed 's/\[[0-9;]*m//g' |
+			grep -a -i -E 'error|cannot|can.t|not found|no such|failed|denied|segmentation|abort|killed|fatal|unable|illegal' |
+			grep -a -v -i -E 'Gtk-WARNING|dbus|xdg-desktop-portal|xdp_portal' | tail -n 1
+	done | tail -n 1 | sed "s#$D/##g" | tr -d '"\\' | tr '\t' ' ' | cut -c1-150
+}
+# what an exit code says: a signal by name (a crash, out of memory, a CPU it was not built for)
+code() {
+	case "$1" in
+	132) echo "it crashed (illegal instruction: this TV's CPU may not be supported)" ;;
+	134) echo "it crashed (abort)" ;;
+	135) echo "it crashed (bus error)" ;;
+	137) echo "it was killed (out of memory?)" ;;
+	139) echo "it crashed (segmentation fault)" ;;
+	126 | 127) echo "it could not be run (code $1)" ;;
+	*) echo "code $1" ;;
+	esac
+}
+# fail MESSAGE: say it on the TV and in the logs, then end the app
+fail() {
+	o "cannot open: $1"
+	echo "$1" > "$R/last-error"
+	toast "ATL WebOS could not open: $(printf '%s' "$1" | cut -c1-200)"
+	kill $UI $WEB $SHIM 2>/dev/null
+	exit 1
+}
+uptime_s() { awk -v a="$T0" -v b="$(up)" 'BEGIN { printf "%d", b - a }'; }
+[ -x "$D/rt/AppRun" ] || fail "its runtime is missing. Reinstall ATL WebOS."
+# the shared runtime link /tmp/atlnr/atl (sticky /tmp): another user's folder there (left by an older install of
+# the manager, whose user had another uid) cannot be changed by this user, and AppRun would then start the
+# window on the wrong runtime or none
+mkdir -p /tmp/atlnr 2>/dev/null
+if [ "$(readlink /tmp/atlnr/atl 2>/dev/null)" != "$D/rt/atl" ]; then
+	[ -L /tmp/atlnr/atl ] || [ ! -e /tmp/atlnr/atl ] && ln -sfn "$D/rt/atl" /tmp/atlnr/atl 2>/dev/null
+	if [ "$(readlink /tmp/atlnr/atl 2>/dev/null)" != "$D/rt/atl" ]; then
+		o "/tmp/atlnr: $(ls -ld /tmp/atlnr 2>&1); atl -> $(readlink /tmp/atlnr/atl 2>&1) ($(ls -ld /tmp/atlnr/atl 2>&1))"
+		fail "/tmp/atlnr belongs to another install. Restart the TV, then open ATL WebOS again."
+	fi
+fi
 # bundled python3 first: the TV's may be missing or too old on webOS 4-6
 PY=$D/bin/py3/bin/python3
 [ -x "$PY" ] || PY=$(command -v python3 || echo /usr/bin/python3)
 o "python: $PY $($PY --version 2>&1)"
 # the web page (stops with this app)
+mv -f "$R/nrmgr.out" "$R/nrmgr.out.prev" 2>/dev/null
 $PY "$D/bin/nrmgr.py" >> "$R/nrmgr.out" 2>&1 &
 WEB=$!
 mkdir -p /tmp/xdg 2>/dev/null
@@ -31,6 +89,11 @@ env XDG_RUNTIME_DIR=/tmp/xdg XDGSHIM_APPID=$ID XDGSHIM_DPAD=keys "$D/bin/xdgshim
 SHIM=$!
 i=0; while [ ! -S "$S" ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done
 o "wayland socket $( [ -S "$S" ] && echo ok || echo missing) after $i polls"
+if [ ! -S "$S" ]; then
+	M=$(why "$R/shim.log")
+	fail "no TV window (display bridge${M:+: $M})"
+fi
+mv -f "$R/nrui.log" "$R/nrui.log.prev" 2>/dev/null
 env XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$R" GSK_RENDERER=cairo ATL_EXEC="$D/bin/nrui" \
 	sh "$D/rt/AppRun" "$D" > "$R/nrui.log" 2>&1 &
 UI=$!
@@ -39,6 +102,50 @@ stop() { o "$1"; kill $UI $WEB 2>/dev/null; sleep 1; kill -9 $UI $WEB 2>/dev/nul
 trap 'stop TERM' TERM
 trap 'stop INT' INT
 trap 'stop HUP' HUP
-wait $SHIM
-o "shim exited rc=$?"
-kill $UI $WEB 2>/dev/null
+# watch the window and the bridge (sleep in the background, so SAM's TERM is handled at once); the phone page is
+# checked once, a few seconds in
+WEBOK=
+while kill -0 $SHIM 2>/dev/null && kill -0 $UI 2>/dev/null; do
+	sleep 1 &
+	wait $!
+	if [ -z "$WEBOK" ] && [ "$(uptime_s)" -ge 5 ]; then
+		WEBOK=1
+		if ! kill -0 $WEB 2>/dev/null; then
+			M=$(why "$R/nrmgr.out")
+			o "the phone page stopped: ${M:-no error in nrmgr.out}"
+			echo "phone page: ${M:-it stopped}" > "$R/last-error"
+			toast "ATL WebOS: the phone page did not start${M:+: $M}"
+		fi
+	fi
+done
+# Which ended first decides: the bridge ending is a normal close (the window then loses its display and exits,
+# often with code 1); the window ending while the bridge still runs is a failure. Either one within 15 s of the
+# start (SAM's TERM did not ask for it) is a failure too: the window only flashed up.
+sleep 1  # let the other one follow, so both codes are known
+if kill -0 $SHIM 2>/dev/null; then
+	wait $UI
+	rc=$?
+	o "window exited rc=$rc after $(uptime_s) s (bridge still running)"
+	bad=$([ $rc -ne 0 ] && echo 1)
+	DEF="the window stopped: $(code $rc)"
+else
+	wait $SHIM
+	src=$?
+	kill -0 $UI 2>/dev/null && { kill $UI 2>/dev/null; sleep 1; }
+	wait $UI
+	rc=$?
+	o "shim exited rc=$src, window rc=$rc, after $(uptime_s) s"
+	bad=
+	DEF="the TV closed the window at once (display bridge: $(code $src))"
+fi
+[ "$(uptime_s)" -lt 15 ] && bad=1
+if [ -n "$bad" ]; then
+	# the window's own error first, unless it only says it lost the display: then the bridge's
+	M=$(why "$R/nrui.log")
+	case "$M" in
+	*[Ww]ayland* | *compositor* | *"Broken pipe"* | "") M=$(why "$R/shim.log")${M:+ / $M} ;;
+	esac
+	M=${M# / }
+	fail "${M:-$DEF}"
+fi
+kill $UI $WEB $SHIM 2>/dev/null
