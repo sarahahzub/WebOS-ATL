@@ -38,6 +38,9 @@ else:
 o3 = 'G=/tmp/atlnr/lg-gl'
 assert s.count(o3) == 1
 s = s.replace(o3, 'G=/tmp/atlnr-lg-gl-$(id -u)')
+lp0 = 'LP=$G:$LP:/usr/lib:/lib'
+assert s.count(lp0) == 1
+s = s.replace(lp0, 'LP=${ATL_GL_WLDIR:+$ATL_GL_WLDIR:}$G:$LP:/usr/lib:/lib')
 o4 = '\texport __EGL_VENDOR_LIBRARY_DIRS=/nonexistent\n'
 assert s.count(o4) == 1
 s = s.replace(o4, o4 + '\texport LD_PRELOAD="$G/libGLESv2.so.2${LD_PRELOAD:+:$LD_PRELOAD}"\n')
@@ -74,7 +77,8 @@ probe = """# The TV's GL driver (ATL_GL=lg). atl_lg_links links it under the nam
 #                                              CPU; an app that draws only with GL cannot start, as before)
 #   GLES 2 only                                GTK draws on the CPU (its GPU renderer needs GLES 3.0); the app's
 #                                              own GL still uses the driver
-# Anything else (no display or context in the check, a timeout) is only logged: GTK falls back to the CPU itself.
+#   loads, but no display without a window     ATL_GL=sw and GDK_DISABLE=gl,vulkan,dmabuf (Mali: the GPU path ended
+#   (Mali), or no config/context, a timeout    windows at once); a Wayland window check is recorded (wl_* lines)
 #   ATL_GL_PROBE=0       skip the check        ATL_GL_PROBE_ONLY=1  print the result and exit (the manager reads it)
 atl_gl_find() { for f in "$@"; do for d in /usr/lib /lib; do [ -e "$d/$f" ] && { echo "$d/$f"; return 0; }; done; done; return 1; }
 atl_lg_links() { # dir
@@ -90,6 +94,7 @@ atl_lg_links() { # dir
 		done
 	done
 }
+ATL_GL_ASKED=${ATL_GL:-}
 if [ "${ATL_GL:-lg}" = lg ] && [ "${ATL_GL_PROBE:-1}" != 0 ] && [ -f "$R/bin/atlglprobe" ]; then
 	ATL_GL=lg
 	G=/tmp/atlnr-lg-gl-$(id -u)
@@ -121,7 +126,50 @@ if [ "${ATL_GL:-lg}" = lg ] && [ "${ATL_GL_PROBE:-1}" != 0 ] && [ -f "$R/bin/atl
 		if [ "$(pv gles_major)" -ge 3 ] 2>/dev/null; then : "${ATL_GSK:=ngl}"; else : "${ATL_GSK:=cairo}"; fi
 		W="ok"
 	else
-		W="${ATL_GL_RESULT:-no result} in the check: using it anyway"
+		# The driver loads but has no display without a window: Mali (LG's EGL 1.4 drivers). Once per boot and
+		# driver, bin/atlglprobe checks the way apps draw (see atlglprobe.c): through a throwaway xdgshim (the bridge
+		# apps use) to LG's compositor, wl_egl_window from the TV's own libraries, eglGetDisplay when the driver lists
+		# no Wayland platform, a red pixel read back and one frame shown (wl_* lines in probe.txt).
+		#   both work   ATL_GL=lg through that window path: the TV's libwayland-egl first ($G/wl), GTK on the GPU
+		#               (ngl with GLES 3, else cairo). The launcher turns it off for an app that then ends within a
+		#               minute (it passes ATL_GPU_WL=1, or 0 with run/gpu-off), as the Chromium launcher does after a
+		#               GPU crash. Launchers without that fallback (apps added before 0.2.130) stay on the CPU.
+		#   otherwise   ATL_GL=sw, GDK_DISABLE=gl,vulkan,dmabuf: GTK on the CPU (on a 2025 QNED the GPU path ended
+		#               every window at once: "Error flushing display: Invalid argument"). Video stays on LG's decoder.
+		# ENV_ATL_GL=lg in an app's apk.conf keeps the driver for that app either way.
+		if ! grep -q '^wl_rc=' "$P" 2>/dev/null; then
+			mkdir -p "$G/wl"
+			ln -sfn "$G/libEGL.so.1" "$G/wl/libEGL.so.1"; ln -sfn "$G/libGLESv2.so.2" "$G/wl/libGLESv2.so.2"
+			TO=; timeout 5 true 2>/dev/null && TO="timeout 10"
+			XS="$A/../bin/xdgshim"; TS=/tmp/xdg/wayland-glprobe-$(id -u); XP=
+			if [ -x "$XS" ]; then
+				rm -f "$TS"
+				XDG_RUNTIME_DIR=/tmp/xdg XDGSHIM_APPID=atl.glprobe "$XS" "$TS" 2> "$G/probe-shim.err" &
+				XP=$!
+				i=0; while [ ! -S "$TS" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done
+				[ -S "$TS" ] || { kill $XP 2>/dev/null; XP=; }
+			fi
+			{ ( if [ -n "$XP" ]; then export WAYLAND_DISPLAY="$TS"; else unset WAYLAND_DISPLAY; fi
+			    PL="$G/libGLESv2.so.2${LD_PRELOAD:+:$LD_PRELOAD}"; unset LD_PRELOAD
+			    export __EGL_VENDOR_LIBRARY_DIRS=/nonexistent ATL_GL_PROBE_WAYLAND=1 XDG_RUNTIME_DIR=/tmp/xdg
+			    exec $TO "$R/sys/lib/ld-linux.so.3" --preload "$PL" --library-path "$G/wl:$G:$LP:/usr/lib:/lib" "$R/bin/atlglprobe" ) 2> "$G/probe-wl.err" | grep '^wl_'
+			  echo "wl_via=$([ -n "$XP" ] && echo xdgshim || echo compositor)"
+			  tail -n 3 "$G/probe-wl.err" | sed 's/^/wl_stderr: /'; } >> "$P"
+			[ -n "$XP" ] && { kill $XP 2>/dev/null; rm -f "$TS"; }
+			WE=$(pv wl_egl_from)
+			[ -n "$WE" ] && [ "$WE" != none ] && ln -sfn "$WE" "$G/wl/libwayland-egl.so.1"
+		fi
+		if [ "$ATL_GL_ASKED" = lg ]; then
+			W="${ATL_GL_RESULT:-no result} in the check: the app asks for it (ATL_GL=lg)"
+		elif [ "$(pv wl_result)" = ok ] && [ "$(pv wl_swap)" = ok ] && [ "${ATL_GPU_WL:-}" = 1 ]; then
+			ATL_GL_WLDIR="$G/wl"
+			if [ "$(pv wl_gles_major)" -ge 3 ] 2>/dev/null; then : "${ATL_GSK:=ngl}"; else : "${ATL_GSK:=cairo}"; fi
+			W="GPU through the Wayland window ($(pv wl_gl_renderer), $(pv wl_gl_version), $(pv wl_display) display, wl_egl from $(pv wl_egl_from))"
+		else
+			ATL_GL=sw
+			export GDK_DISABLE=gl,vulkan,dmabuf
+			W="${ATL_GL_RESULT:-no result} in the check, Wayland window check: $(pv wl_result)$(case "${ATL_GPU_WL:-}" in 0) echo ", GPU off for this app after a crash";; 1) ;; *) echo ", launcher without the GPU fallback (add the app again)";; esac): GTK draws on the CPU"
+		fi
 	fi
 	[ -n "$(pv gl_version)" ] && W="$W; $(pv gl_renderer), $(pv gl_version), $(pv platform) display"
 	echo "AppRun: TV GL driver $(readlink "$G/libEGL.so.1" 2>/dev/null || echo none): $W -> ATL_GL=$ATL_GL${ATL_GSK:+ GSK=$ATL_GSK}" >&2

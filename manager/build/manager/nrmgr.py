@@ -1614,6 +1614,21 @@ def storage_status():
             "apps": apps}
 
 
+def _log_tail(path, n):
+    """the last n bytes of a file (from a line start), or None"""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - n))
+            data = f.read()
+    except OSError:
+        return None
+    if size > n and b"\n" in data:
+        data = b"[... start left out ...]\n" + data.split(b"\n", 1)[1]
+    return data
+
+
 def problem_report(appid):
     """(zip, summary, file name) for one app, or for the manager and all apps (appid "all")"""
     try:
@@ -1630,6 +1645,13 @@ def problem_report(appid):
         files = [("manager/%s" % n, os.path.join(RUN, n))
                  for n in ("manager.log", "nrmgr.log", "nrmgr.out", "nrui.log", "shim.log")]
         files.append(("manager/gpu.txt", gpu_check().get("_raw", "").encode()))
+        # each app's last run too (the end of each log), so one report covers every app
+        for a in installed():
+            r = os.path.join(APPS, a["id"], "run")
+            for n in ("nr.log", "app.log", "shim.log", "vdec.log"):
+                data = _log_tail(os.path.join(r, n), 393216)
+                if data:
+                    files.append(("apps/%s/%s" % (report.safe_name(a["title"]), n), data))
         return report.tv_report(apps, fields, files)
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         raise ValueError("unknown app")
@@ -1832,7 +1854,11 @@ if [ -f "$M/bin/atlfix32.so" ] && LD_PRELOAD="$M/bin/atlfix32.so" /bin/true 2>/d
 else
 	o "atlfix32.so does not load under this TV's loader; starting without the preload (LG PulseAudio fix + crash backtrace off)"
 fi
-env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$R/home" ANDROID_APP_DATA_DIR="$R/data" \
+# the GPU through the Wayland window (Mali TVs, see AppRun): off for this app after it ended within a minute on it
+GPUENV=ATL_GPU_WL=1
+[ -f "$R/gpu-off" ] && GPUENV=ATL_GPU_WL=0
+GT0=$(up)
+env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$R/home" ANDROID_APP_DATA_DIR="$R/data" $GPUENV \
 	GSK_RENDERER=cairo PULSE_SERVER=unix:/var/run/pulse/native \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
 	ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
@@ -1857,17 +1883,26 @@ wait $SHIM
 o "shim exited rc=$?"
 if kill -0 $ATL 2>/dev/null; then
 	rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"the window helper (xdgshim) ended first\"}"
+	BADEND=1
 	kill $ATL 2>/dev/null
 	wait $ATL 2>/dev/null
 	o "ATL exited rc=$?"
 else
 	wait $ATL 2>/dev/null
 	RC=$?
+	[ $RC -ne 0 ] && BADEND=1
 	o "ATL exited rc=$RC"
 	rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"rc\": $RC}"
 fi
 kill $TRIM 2>/dev/null
 vstop
+# a crash or failure within a minute on the Wayland-window GPU path: the next start draws on the CPU (run/gpu-off; a reinstall clears it)
+if [ -n "${BADEND:-}" ] && [ ! -f "$R/gpu-off" ] && grep -a -q "GPU through the Wayland window" "$R/app.log" 2>/dev/null &&
+   awk -v a="$GT0" -v b="$(up)" 'BEGIN { exit !(b - a < 60) }'; then
+	: > "$R/gpu-off"
+	o "ended within a minute on the Wayland-window GPU path: GPU off for this app from the next start"
+	toast "ATL WebOS: $(title) closed on the TV's GPU. Open it again: it now draws without the GPU."
+fi
 fixperm
 """
 
@@ -1970,6 +2005,7 @@ def gpu_check():
                 # as apps get it: a driver without a surfaceless display (Mali) opens its default display, LG's
                 # compositor at $XDG_RUNTIME_DIR/wayland-0; without the variable it found none ("no-display")
                 env["XDG_RUNTIME_DIR"] = "/tmp/xdg"
+                env["ATL_GPU_WL"] = "1"  # the decision an app (a current launcher) gets
                 out = subprocess.run(["sh", os.path.join(D, "rt", "AppRun")], env=env, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, timeout=30).stdout.decode("utf-8", "replace")
                 for line in out.splitlines():
@@ -2007,8 +2043,13 @@ def gpu_fields():
     egl = "EGL %s %s, %s display, surfaceless/image/dmabuf %s/%s/%s" % (
         g.get("egl_vendor", "?"), g.get("egl_version", "?"), g.get("platform", "?"), g.get("ext_surfaceless", "?"),
         g.get("ext_image", "?"), g.get("ext_dmabuf", "?"))
-    return [("Chip", soc_name() or "?"), ("GPU", "%s (check: %s)" % (gpu, g.get("result", "?"))), ("GPU EGL", egl),
-            ("GPU decision", g.get("decision", "?"))]
+    out = [("Chip", soc_name() or "?"), ("GPU", "%s (check: %s)" % (gpu, g.get("result", "?"))), ("GPU EGL", egl)]
+    if "wl_result" in g:  # the window check (drivers without a surfaceless display, e.g. Mali)
+        out.append(("GPU window", "%s: %s, %s, EGL %s %s via %s display" % (
+            g.get("wl_result"), g.get("wl_gl_renderer", "?"), g.get("wl_gl_version", "?"), g.get("wl_egl_vendor", "?"),
+            g.get("wl_egl_version", "?"), g.get("wl_display", "?"))))
+    out.append(("GPU decision", g.get("decision", "?")))
+    return out
 
 
 def gpu_problem():

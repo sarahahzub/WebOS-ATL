@@ -12,6 +12,16 @@ Faster app starts, closer to Android (being tested on a TV).
   a white screen
 - Debug logging is off unless asked for, as on Android; APK resources open without a second signature check
 
+## 0.2.130
+
+- TVs with a Mali GPU: Android apps no longer close at once. ATL checks the GPU the way an app draws, finding the
+  TV's own driver libraries and display as WebOS Chromium does. It uses the GPU when that works and draws on the CPU
+  otherwise. An app that crashes on the GPU within a minute draws on the CPU from its next start. Apps added
+  before 0.2.130 draw on the CPU on these TVs until they are added again.
+- "Report for all apps" includes every app's last logs, so one report covers everything
+- Opening another app right after ATL WebOS is no longer reported as "could not open"
+- Same runtime as 0.2.125
+
 ## 0.2.129
 
 - When ATL WebOS can't open, its phone page stays up for 10 minutes, and the message on the TV gives its address

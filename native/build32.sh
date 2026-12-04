@@ -16,6 +16,6 @@ W=$(mktemp -d)
 cp "$S/atlimg/atlimg.c" "$S/atlglprobe/atlglprobe.c" "$W/"
 cd "$W"
 gcc -O2 -Wall -o "$O/atlimg" atlimg.c $(pkg-config --cflags --libs gdk-pixbuf-2.0 libwebp)
-gcc -O2 -Wall -s -o "$O/atlglprobe" atlglprobe.c -lEGL -lGLESv2
+gcc -O2 -Wall -s -o "$O/atlglprobe" atlglprobe.c -lEGL -lGLESv2 -lwayland-client -ldl
 cd / && rm -rf "$W"
 sha256sum "$O/atlimg" "$O/atlglprobe"
