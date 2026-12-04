@@ -131,6 +131,7 @@ enum {
 	T_DRM,      /* wl_drm (EGL buffers): create_prime_buffer carries a dma-buf fd */
 	T_DMABUF,   /* zwp_linux_dmabuf_v1 */
 	T_DMAPAR,   /* zwp_linux_buffer_params_v1: add carries a dma-buf fd */
+	T_DMAFB,    /* zwp_linux_dmabuf_feedback_v1 (v4): format_table carries an fd */
 	T_DSRC      /* a wl_data_source of the stub manager */
 };
 

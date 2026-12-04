@@ -12,6 +12,14 @@ Faster app starts, closer to Android (being tested on a TV).
   a white screen
 - Debug logging is off unless asked for, as on Android; APK resources open without a second signature check
 
+## 0.2.132
+
+- TVs with a Mali GPU (many LG models, webOS 5 to 11): apps can draw with the GPU. ARM's Mali driver hands its
+  frames to the TV as dma-buf buffers, and ATL's window bridge dropped the buffer's file descriptor on the way, so
+  LG's compositor closed the window at the first frame ("Error flushing display: Invalid argument", issues #9 and #10)
+- App reports include the TV web engine's logs (why a WebView did not start)
+- Same runtime as 0.2.125
+
 ## 0.2.131
 
 - LG C1 and other webOS 5/6 TVs with a Mali GPU (issue #9): apps no longer die at their first frame with "Error

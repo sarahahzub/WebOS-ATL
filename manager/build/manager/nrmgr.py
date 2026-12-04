@@ -1659,7 +1659,10 @@ def problem_report(appid):
     r = os.path.join(d, "run")
     logs = [("app.log", r + "/app.log"), ("shim.log", r + "/shim.log"), ("vdec.log", r + "/vdec.log"),
             ("launcher.log", r + "/nr.log")]
-    files = [("manager-activity.log", report.lines_about(LOG, appid))]
+    # the TV web engine of the app's WebViews (the helper's own log and the engine's): why it did not start
+    files_web = [("webview-helper.log", _log_tail(os.path.join(r, "cbe", "atlcbe.log"), 65536)),
+                 ("webview-engine.log", _log_tail(os.path.join(r, "cbe", "cbe.log"), 131072))]
+    files = [("manager-activity.log", report.lines_about(LOG, appid))] + [(n, b) for n, b in files_web if b]
     return report.app_report(appid, d, logs, fields, files, settings=read_settings(appid))
 
 

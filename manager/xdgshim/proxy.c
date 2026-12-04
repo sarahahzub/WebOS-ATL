@@ -108,6 +108,15 @@ static int on_request(const uint32_t *m, uint32_t size, const int *fds, int nfds
 		wl.reg_id = a[0];
 		return 1;
 	}
+	/* zwp_linux_dmabuf_v1 (ARM's Mali EGL sends its buffers this way, Mesa uses wl_drm): the objects it creates
+	   must be typed, or the dma-buf fd of params.add and the feedback's format table never got their fd, and LG's
+	   compositor ended the client ("invalid arguments for zwp_linux_buffer_params_v1.add"; GTK: "Error flushing
+	   display: Invalid argument" on Mali TVs: a 2025 QNED, an LG C1, webOS 11.2) */
+	if (t == T_DMABUF) {
+		if (op == 1) settype(a[0], T_DMAPAR);             /* create_params(params_id) */
+		if (op == 2 || op == 3) settype(a[0], T_DMAFB);   /* get_default_feedback(id), get_surface_feedback(id, s) */
+		return 1;
+	}
 	if (t == T_REG && op == WL_REGISTRY_BIND) {
 		uint32_t name = a[0], w;
 		const char *iface = str_arg(a + 1, &w);

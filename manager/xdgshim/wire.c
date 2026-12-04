@@ -62,6 +62,7 @@ int msg_nfds(uint32_t obj, uint32_t op, int is_client)
 	 * reached the compositor ("invalid arguments for wl_drm.create_prime_buffer") and GTK quit. */
 	if (is_client && t == T_DRM && op == 3) return 1;    /* wl_drm.create_prime_buffer(id, fd, ...) */
 	if (is_client && t == T_DMAPAR && op == 1) return 1; /* zwp_linux_buffer_params_v1.add(fd, ...) */
+	if (!is_client && t == T_DMAFB && op == 1) return 1; /* zwp_linux_dmabuf_feedback_v1.format_table(fd, size) */
 	return 0;
 }
 
