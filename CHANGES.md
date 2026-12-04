@@ -19,6 +19,9 @@ Faster app starts, closer to Android (being tested on a TV).
   other Mali TVs, which uses the TV's own wayland-egl.
 - An app that fails on the GPU within a minute now starts again by itself without the GPU, and stays that way
   (adding the app again turns the GPU back on). Before, you had to open it again yourself.
+- Apps added as a bundle (.apks, .xapk, .apkm) keep their META-INF/ files (only the old signature is dropped).
+  Apps that find their parts through Java's ServiceLoader no longer stop at start: GeForce NOW ended after 7 s
+  with "No GrpcSenderProvider found". Add such apps again to get the fix.
 - Same runtime as 0.2.125
 
 ## 0.2.130

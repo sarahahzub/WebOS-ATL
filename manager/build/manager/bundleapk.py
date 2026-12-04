@@ -28,8 +28,11 @@ What is NOT merged (kept from the base APK):
     contribute no resources in v1: the app runs on the base's default drawables
     and strings. That is correct, just not optimal (no xxhdpi drawables, no
     non-default language).
-  * META-INF/ and the v2/v3 signing block are NOT carried over: rebuilding the
-    ZIP invalidates the developer signature, so the merged APK is unsigned.
+  * The v1 signature files (META-INF/MANIFEST.MF, *.SF, *.RSA, *.DSA, *.EC, SIG-*) and the v2/v3 signing block
+    are NOT carried over: rebuilding the ZIP invalidates the developer signature, so the merged APK is unsigned.
+    The rest of the base's META-INF/ stays: META-INF/services/ is what java.util.ServiceLoader reads (GeForce NOW's
+    OpenTelemetry finds its OkHttp sender there; without it the app ended at start with "No GrpcSenderProvider
+    found"), and kotlin_module / version files are read at run time too.
     The ATL runtime does not enforce APK signatures (that is why the review
     flagged missing signature checks), so an unsigned merged APK installs and
     runs. If ATL ever enforces signatures, merged APKs would need re-signing.
@@ -80,6 +83,14 @@ DENSITIES = ("ldpi", "mdpi", "tvdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi",
 class BundleError(Exception):
     """the file is a bundle but cannot be used (wrong ABI, missing base, ...)"""
 
+
+
+def is_signature_file(name):
+    """a v1 (JAR) signature file: META-INF/MANIFEST.MF, META-INF/<name>.SF/.RSA/.DSA/.EC or SIG-*, directly in META-INF/"""
+    if not name.startswith("META-INF/") or "/" in name[9:]:
+        return False
+    base = name[9:].upper()
+    return base == "MANIFEST.MF" or base.startswith("SIG-") or base.rsplit(".", 1)[-1] in ("SF", "RSA", "DSA", "EC")
 
 def _is_zip(path):
     try:
@@ -364,7 +375,7 @@ def merge_to_apk(path, out_path, density=None, lang=None):
     # then the merged lib/asset entries. .so files are STORED + 4096-aligned.
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as out:
         for name, data, ctype in base_entries:
-            if name.startswith("META-INF/"):
+            if is_signature_file(name):
                 continue  # stale signature: the content changed, drop it
             if name.endswith(".so"):
                 info = zipfile.ZipInfo(name)
