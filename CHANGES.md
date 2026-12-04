@@ -12,6 +12,12 @@ Faster app starts, closer to Android (being tested on a TV).
   a white screen
 - Debug logging is off unless asked for, as on Android; APK resources open without a second signature check
 
+## 0.2.128
+
+- Some TVs start apps with a broken LD_PRELOAD setting: the manager now clears it. Its harmless "cannot be
+  preloaded" warning no longer hides the real error in the message ATL WebOS shows when it can't open.
+- Same runtime as 0.2.125
+
 ## 0.2.127
 
 - The ATL WebOS window draws without the TV's GPU. On some TVs (a 2025 QNED on webOS 10.3.2) the GPU path closed
