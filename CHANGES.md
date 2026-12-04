@@ -12,6 +12,12 @@ Faster app starts, closer to Android (being tested on a TV).
   a white screen
 - Debug logging is off unless asked for, as on Android; APK resources open without a second signature check
 
+## 0.2.127
+
+- The ATL WebOS window draws without the TV's GPU. On some TVs (a 2025 QNED on webOS 10.3.2) the GPU path closed
+  the window at once with "Error flushing display: Invalid argument".
+- Same runtime as 0.2.125
+
 ## 0.2.126
 
 - When ATL WebOS can't open, a message on the TV now says why (a crash, a missing file, the TV window not
