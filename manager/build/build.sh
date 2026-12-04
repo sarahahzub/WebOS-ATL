@@ -164,8 +164,14 @@ echo "== stage"
 mkdir -p "$S/bin" "$S/run"; chmod 777 "$S/run"
 cp "$Z/manager/nrmgr.py" "$Z/manager/bundleapk.py" "$B/nrui" "$B/xdgshim" "$B/atlfix32.so" "$B/atlimg" "$B/atlvdec" "$B/libatlcbe.so" "$S/bin/"
 cp "$Z/manager/run" "$S/bin/run.sh"   # the manager script; bin/run (the ELF above) execs it
-# USB storage: LG's signed jail config (jail_app.conf + .sig) is not shipped. The manager downloads it from
-# developer.lge.com for the TV's own webOS release and checks it (nrmgr.py jail_files()), as Kodi's jailer-fix add-on does.
+# USB jail config (rules 4-5): LG's signed dev-mode jail config for 10.3.x, so the manager's own
+# jail (and every wrapper app built from it) mounts the USB sticks webOS mounts itself at /tmp/usb.
+# Source: https://developer.lge.com/common/file/DownloadFile.dev?sdkVersion=10.3.2&fileType=conf
+# (and &fileType=sig); LG serves the same file for 10.3.0/10.3.1/10.3.2. md5 46922cc48f679ff69b49a34978279570.
+# Never edit these files: any change breaks LG's signature and jailer ignores them.
+[ "$(md5sum "$Z/jail_app.conf" | cut -d' ' -f1)" = "46922cc48f679ff69b49a34978279570" ] || { echo "jail_app.conf md5 mismatch" >&2; exit 1; }
+cp "$Z/jail_app.conf" "$Z/jail_app.conf.sig" "$S/"
+chmod 644 "$S/jail_app.conf" "$S/jail_app.conf.sig"
 cp "$B/runelf" "$S/bin/run"
 cp -a "$W/py3x/py3" "$S/bin/py3"   # bin/py3/bin/python3 with its own loader and libs
 cp "$Z/manager/apkinfo.py" "$Z/manager/atlicon.py" "$Z/manager/atlfont.dat" "$Z/manager/report.py" "$Z/manager/qrcodegen.py" "$S/bin/"   # atlfont.dat: splash text (tools/mkfont.py)

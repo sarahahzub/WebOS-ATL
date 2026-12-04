@@ -938,33 +938,21 @@ def _jail_pair_ok(conf_path, sig_path, release):
     return _jail_sig_ok(conf_path, sig_path) is not False
 
 
-def _jail_to_own_folder(conf, sig):
-    """the manager's own jail mounts USB sticks only with the pair in its own folder, read when webOS starts it:
-    copied there once verified (from the next manager start on, its page sees USB drives)"""
-    for src, name in ((sig, "jail_app.conf.sig"), (conf, "jail_app.conf")):  # the signature first
-        dst = os.path.join(D, name)
-        try:
-            if os.path.isfile(dst) and _file_md5(dst) == _file_md5(src):
-                continue
-            shutil.copyfile(src, dst + ".tmp")
-            os.chmod(dst + ".tmp", 0o644)
-            os.replace(dst + ".tmp", dst)
-            log("jail files: copied", name, "into the manager's folder (USB from the next manager start)")
-        except OSError as e:
-            log("jail files: cannot copy", name, "into the manager's folder:", repr(e))
-
-
 def jail_files():
     """(conf_path, sig_path) of LG's signed jail config for this TV's webOS release, or (None, reason).
-    Order: the cached pair in run/ (verified), else a fresh download from LG for this release (verified, throttled
-    to once an hour). The pair is not shipped in the IPK: LG serves it to each TV. A pair that cannot be verified is never used: the move
+    Order: the cached pair in run/ (verified), else the pair build.sh shipped in the manager's own
+    folder — but only when this release is a known one (10.3.x) — else a fresh download from LG
+    (verified, throttled to once an hour). A pair that cannot be verified is never used: the move
     feature stays off and the page says why."""
     release = webos_release()
     cached_conf = os.path.join(RUN, "jail_app.conf")
     cached_sig = os.path.join(RUN, "jail_app.conf.sig")
     if os.path.isfile(cached_conf) and os.path.isfile(cached_sig) and _jail_pair_ok(cached_conf, cached_sig, release):
-        _jail_to_own_folder(cached_conf, cached_sig)
         return cached_conf, cached_sig
+    bundled_conf = os.path.join(D, "jail_app.conf")
+    bundled_sig = os.path.join(D, "jail_app.conf.sig")
+    if release in KNOWN_JAIL_FILES and _jail_pair_ok(bundled_conf, bundled_sig, release):
+        return bundled_conf, bundled_sig
     if release and time.time() - _jail_cache["at"] > 3600:
         _jail_cache["at"] = time.time()
         try:
@@ -975,7 +963,6 @@ def jail_files():
                     shutil.copyfileobj(r, f)
                 os.replace(path + ".tmp", path)
             if _jail_pair_ok(cached_conf, cached_sig, release):
-                _jail_to_own_folder(cached_conf, cached_sig)
                 return cached_conf, cached_sig
             log("jail files: download for", release, "did not match the known file; ignoring it")
         except Exception as e:
@@ -2809,7 +2796,6 @@ def main():
     cleanup_helper_sync()  # uninstall cleanup: helper installed and armed with the current app list
     status("ready: %d apps installed" % len(installed()))
     threading.Thread(target=refresh_stale_caches, daemon=True).start()
-    threading.Thread(target=jail_files, daemon=True).start()  # LG's USB jail config, fetched from LG once
     log("listening on", PORT)
     srv.serve_forever()
 

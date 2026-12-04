@@ -11,7 +11,6 @@ Faster app starts, closer to Android.
 - The TLS certificate store is read once and buffered: React Native apps such as NetMirror no longer stay on
   a white screen
 - Debug logging is off unless asked for, as on Android; APK resources open without a second signature check
-- LG's USB files are downloaded from LG by the manager instead of being shipped
 - When the manager can't open, a toast on the TV names the main error (also in the report)
 
 ## 0.2.125

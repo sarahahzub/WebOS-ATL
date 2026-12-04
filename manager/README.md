@@ -41,9 +41,8 @@ with a message. The merged APK is unsigned (ATL does not check signatures).
 ## USB storage
 
 A FAT32, exFAT or NTFS stick that webOS mounts itself (`/tmp/usb/<dev>/<part>`, plugged in after the TV started) can
-hold an app's `app.apk` and its ART cache. LG's signed `jail_app.conf` + `.sig` make the app jail mount the
-stick: the manager downloads them from developer.lge.com for the TV's webOS release (never edited; not shipped in
-the IPK) and every app carries the pair. The move copies,
+hold an app's `app.apk` and its ART cache. LG's signed `build/jail_app.conf` + `.sig` (downloaded from
+developer.lge.com, never edited) make the app jail mount the stick; every app carries the pair. The move copies,
 verifies, switches and only then deletes the old copy, and leaves symlinks, so the app's paths don't change.
 `run/home`, `run/data` and the runtime stay internal (they need symlinks and FIFOs these filesystems can't hold). A
 reinstall or manager update moves the app home first; `run.sh` refuses to start on a missing drive.
