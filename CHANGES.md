@@ -2,16 +2,21 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
-## 0.2.126
+## Next (not released yet)
 
-Faster app starts, closer to Android.
+Faster app starts, closer to Android (being tested on a TV).
 
 - App classes load in ART's native path, as on Android (each class used to go through Java and a slow
   "class not found" message)
 - The TLS certificate store is read once and buffered: React Native apps such as NetMirror no longer stay on
   a white screen
 - Debug logging is off unless asked for, as on Android; APK resources open without a second signature check
-- When the manager can't open, a toast on the TV names the main error (also in the report)
+
+## 0.2.126
+
+- When ATL WebOS can't open, a message on the TV now says why (a crash, a missing file, the TV window not
+  starting). Please put that message in your GitHub issue.
+- Same runtime as 0.2.125
 
 ## 0.2.125
 
