@@ -2,23 +2,17 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
-## Next (not released yet)
-
-Faster app starts, closer to Android (being tested on a TV).
-
-- App classes load in ART's native path, as on Android (each class used to go through Java and a slow
-  "class not found" message)
-- The TLS certificate store is read once and buffered: React Native apps such as NetMirror no longer stay on
-  a white screen
-- Debug logging is off unless asked for, as on Android; APK resources open without a second signature check
-
 ## 0.2.132
 
 - TVs with a Mali GPU (many LG models, webOS 5 to 11): apps can draw with the GPU. ARM's Mali driver hands its
   frames to the TV as dma-buf buffers, and ATL's window bridge dropped the buffer's file descriptor on the way, so
   LG's compositor closed the window at the first frame ("Error flushing display: Invalid argument", issues #9 and #10)
 - App reports include the TV web engine's logs (why a WebView did not start)
-- Same runtime as 0.2.125
+- New runtime: faster app starts, closer to Android (SmartTube's first screen 8.8 s -> 6.0 s, Zoomi's 10.4 s ->
+  5.9 s on an LG webOS 10.3 TV). App classes load in ART's native path, as on Android; debug logging is off unless
+  asked for; APK resources open without a second signature check.
+- React Native apps (NetMirror and others) no longer stay on a blank or white screen (issue #12): the TLS
+  certificate store is read once and buffered, so the image library is ready before the first screen
 
 ## 0.2.131
 
