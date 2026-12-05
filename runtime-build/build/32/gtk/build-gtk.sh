@@ -109,6 +109,13 @@ install_debs() { # dir holding the 4 debs (globs are version-pinned so the
 		"$d"/libgtk-4-common_4.18.6+ds-2_*.deb "$d"/gir1.2-gtk-4.0_4.18.6+ds-2_*.deb
 	# shellcheck disable=SC2086
 	apt-mark hold $DEBS
+	# The rebuilt files have the stock files' size and mtime (same version, same SOURCE_DATE_EPOCH from the
+	# changelog: libgtk-4.so.1 is 10043772 bytes in both), and Docker's layer diff compares size + mtime: the
+	# fresh image held the backport, but docker save left the files out of this layer, so every cached image
+	# came back with stock GTK and failed the gate (a cold 12-18 min environment build on every run). A new
+	# mtime puts them in the layer.
+	# shellcheck disable=SC2086
+	dpkg -L $DEBS | while read -r f; do [ -f "$f" ] && [ ! -L "$f" ] && touch "$f"; done
 	echo "=== VH-DIAG installed: dpkg -L libgtk-4-1 ==="
 	dpkg -L libgtk-4-1
 	[ -n "${VH_STAGED_SHA:-}" ] && echo "=== VH-DIAG staged .so sha256 was $VH_STAGED_SHA (compare with installed sha above) ==="
