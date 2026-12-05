@@ -1997,6 +1997,11 @@ if [ -f /usr/lib/libcbe.so ] && [ -f "$D/bin/libatlcbe.so" ] && \
 	SHENV="$SHENV XDGSHIM_GROUP=$ID XDGSHIM_SHOWN=$R/cbe/owner.shown"
 	o "WebView engine: the TV's (LG)"
 fi
+# extractNativeLibs="false" (apk.conf LIBS_IN_APK=lib/<abi>/): Android loads the libraries from the APK and dladdr
+# names them "<apk>!/lib/<abi>/<name>"; bionic's dladdr does the same for the unpacked ones (runtime 0.2.141+)
+LIBENV=
+LA=$(sed -n 's/^LIBS_IN_APK=//p' "$D/apk.conf" 2>/dev/null | head -1)
+[ -n "$LA" ] && LIBENV="ATL_NATIVE_LIB_DIR=$R/data/app.apk_/lib ATL_NATIVE_LIB_APK=$D/app.apk!/$LA"
 # the start splash (runtime compat17+, ATL zzz93533): LG's launch picture stays in the window until the app has
 # drawn its content (LG removes its own at the window's first frame, often seconds before the app draws)
 SPENV=
@@ -2023,7 +2028,7 @@ env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$R/home" ANDROID_A
 	GSK_RENDERER=cairo PULSE_SERVER=unix:/var/run/pulse/native \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
 	ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
-	GIO_EXTRA_MODULES= $HWENV $CBEENV $SPENV $EXTRA \
+	GIO_EXTRA_MODULES= $HWENV $CBEENV $SPENV $LIBENV $EXTRA \
 	sh "$M/rt/AppRun" "$D/app.apk" >> "$R/app.log" 2>&1 &
 ATL=$!
 o "ATL pid $ATL"
@@ -2094,6 +2099,10 @@ def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_
     conf = "PKG=%s\nAPK=app.apk\n%s" % (pkg, "LEANBACK=1\nDPAD=keys\n" if leanback else "")
     if gl:  # draws only with OpenGL (Flutter, Unity ...): LG's GPU driver (the runtime has no software GL)
         conf += "ENV_ATL_GL=lg\n"
+    # extractNativeLibs="false": Android names the libraries "<apk>!/lib/<abi>/<name>" (run.sh, bionic's dladdr)
+    libs_in_apk = apkinfo.native_libs_in_apk(apk_path)
+    if libs_in_apk:
+        conf += "LIBS_IN_APK=%s\n" % libs_in_apk
     files = [("appinfo.json", json.dumps(appinfo, indent=1).encode(), 0o644),
              ("apk.conf", conf.encode(), 0o644),
              ("icon.png", icon_png, 0o644),

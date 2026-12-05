@@ -2,6 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.141
+
+- Apps whose native libraries Android loads straight from the APK (`android:extractNativeLibs="false"`, most new
+  apps) see the same library names as on Android (`<apk>!/lib/armeabi-v7a/<name>`). Tata Play Smart's app
+  protection looked for its APK through those names, opened a small library instead and crashed at start. Press
+  **Reinstall** on such apps after the update.
+
 ## 0.2.140
 
 - Typing into text fields of React Native apps works (NetMirrorTV and others, issue #12): ATL's text field told an

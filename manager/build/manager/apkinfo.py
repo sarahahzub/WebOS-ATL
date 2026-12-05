@@ -241,6 +241,32 @@ def info(apk):
     return r
 
 
+A_EXTRACTNATIVELIBS = 0x010104EA
+
+
+def native_libs_in_apk(apk):
+    """"lib/<abi>/" when Android loads this APK's 32-bit native libraries straight from the APK: the manifest says
+    android:extractNativeLibs="false" and every library of that ABI is stored uncompressed (the APK is then not
+    unpacked on Android, and dladdr names a library "<apk>!/lib/<abi>/<name>"); else None"""
+    try:
+        with zipfile.ZipFile(apk) as z:
+            ev, _ = axml(z.read("AndroidManifest.xml"))
+            v = None
+            for kind, tag, at in ev:
+                if kind == "start" and tag == "application":
+                    v = at.get(A_EXTRACTNATIVELIBS) or at.get("extractNativeLibs")
+                    break
+            if not v or not (v[0] == 0x12 and v[1] == 0 or (v[2] or "").lower() == "false"):
+                return None
+            for abi in ("lib/armeabi-v7a/", "lib/armeabi/"):
+                libs = [i for i in z.infolist() if i.filename.startswith(abi) and i.filename.endswith(".so")]
+                if libs:
+                    return abi if all(i.compress_type == zipfile.ZIP_STORED for i in libs) else None
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile, struct.error, IndexError):
+        pass
+    return None
+
+
 ICON_PX = 192
 RT_PREFIXES = ("/tmp/atl32/atl", "/tmp/atlnr/atl")  # rooted runtime mount link, no-root runtime link
 

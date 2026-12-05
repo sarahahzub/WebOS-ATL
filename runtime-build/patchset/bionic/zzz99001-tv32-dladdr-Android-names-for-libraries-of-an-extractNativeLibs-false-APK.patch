@@ -1,0 +1,103 @@
+From bc6009f4f461f02773d89d08c0286779f814b2ad Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:39:06 +0530
+Subject: [PATCH] tv32: dladdr names libraries of an extractNativeLibs=false
+ APK as Android does (<apk>!/lib/<abi>/<name>)
+
+Android loads the native libraries of an APK with extractNativeLibs="false" straight from the APK, and
+dladdr's dli_fname for such a library is "<apk>!/lib/<abi>/<name>". ATL loads the files it unpacked,
+so dladdr gave the .so path. Tata Play Smart's protector (libc2f2.so, raw syscalls) takes that name,
+cuts it at "!", maps the file and searches the ZIP end record from the end back 64 KB: on the .so of
+a small library (libdatastore_shared_counter.so, 4 KB) it read below the mapping and the app died at
+start with SEGV_MAPERR (fault at the mapping's start - 1, r2 = 0x06054b50).
+
+The launcher sets ATL_NATIVE_LIB_DIR (the unpacked libraries) and ATL_NATIVE_LIB_APK ("<apk>!/lib/<abi>/")
+for such APKs only; dladdr then names a library directly in that dir the Android way (cached per soinfo
+name). Other APKs, dl_iterate_phdr, link_map names and the unwinder are unchanged.
+---
+ linker/dlfcn.c | 62 +++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 61 insertions(+), 1 deletion(-)
+
+diff --git a/linker/dlfcn.c b/linker/dlfcn.c
+index 453445f..d467a83 100644
+--- a/linker/dlfcn.c
++++ b/linker/dlfcn.c
+@@ -366,6 +366,66 @@ err:
+ 	return 0;
+ }
+ 
++/* Android loads the native libraries of an APK with extractNativeLibs="false" straight from the APK, and dladdr
++ * names such a library "<apk>!/lib/<abi>/<name>". ATL loads them from the files it unpacked; app code that finds
++ * its APK through dladdr then opened the .so instead. A protector (Tata Play Smart's) mapped that file and looked
++ * for the ZIP end record from the file's end back 64 KB, which for a small library read below the mapping and
++ * crashed (SEGV_MAPERR). The launcher sets ATL_NATIVE_LIB_DIR (the unpacked libraries) and ATL_NATIVE_LIB_APK
++ * ("<apk>!/lib/<abi>/") for such APKs only; a library in that dir then gets the Android name. */
++static const char *android_lib_name(const char *name)
++{
++	static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++	static const char *dir, *apk;
++	static size_t dirlen;
++	static int init;
++	static struct alias { const char *from; char *to; struct alias *next; } *aliases;
++	if (!init) {
++		dir = getenv("ATL_NATIVE_LIB_DIR");
++		apk = getenv("ATL_NATIVE_LIB_APK");
++		if (dir && apk && *dir && *apk) {
++			dirlen = strlen(dir);
++			while (dirlen > 1 && dir[dirlen - 1] == '/')
++				dirlen--;
++		} else
++			dir = NULL;
++		init = 1;
++	}
++	if (!dir || !name)
++		return name;
++	/* name starts with dir, repeated slashes counted as one (a dependency's name is ".../app.apk_//lib/x.so") */
++	const char *n = name, *d = dir, *dend = dir + dirlen;
++	while (d < dend && *n) {
++		if (*d == '/' && *n == '/') {
++			while (*d == '/' && d < dend)
++				d++;
++			while (*n == '/')
++				n++;
++		} else if (*d++ != *n++)
++			return name;
++	}
++	if (d < dend || *n != '/')
++		return name;
++	const char *base = n;
++	while (*base == '/')
++		base++;
++	if (!*base || strchr(base, '/'))
++		return name;
++	pthread_mutex_lock(&mu);
++	struct alias *a;
++	for (a = aliases; a && a->from != name; a = a->next)
++		;
++	if (!a && (a = malloc(sizeof *a))) {
++		a->from = name;
++		if (asprintf(&a->to, "%s%s", apk, base) < 0)
++			a->to = NULL;
++		a->next = aliases;
++		aliases = a;
++	}
++	const char *r = a && a->to ? a->to : name;
++	pthread_mutex_unlock(&mu);
++	return r;
++}
++
+ int bionic_dladdr(const void *addr, Dl_info *info)
+ {
+ 	int ret = 0;
+@@ -378,7 +438,7 @@ int bionic_dladdr(const void *addr, Dl_info *info)
+ 	if (si) {
+ 		memset(info, 0, sizeof(*info));
+ 
+-		info->dli_fname = si->name;
++		info->dli_fname = android_lib_name(si->name);
+ 		info->dli_fbase = (void *)(uintptr_t)si->base;
+ 
+ 		/* Determine if any symbol in the library contains the specified address */
+-- 
+2.43.0
+
