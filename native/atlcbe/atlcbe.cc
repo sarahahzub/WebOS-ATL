@@ -31,6 +31,7 @@
 // logging") adds Chromium's own info logs to cbe.log; ATLCBE_CRASH_TEST=<step text> crashes at that step (to test
 // the report).
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <cxxabi.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -679,8 +680,31 @@ void* new_window() {
   step("window: InitWindow");
   E.waw_init(w, 1920, 1080);
   step("window: SetWindowProperty");
-  E.waw_prop(w, S("_WEBOS_WINDOW_TYPE"), S("_WEBOS_WINDOW_TYPE_CARD"));
-  E.waw_prop(w, S("appId"), S(O.appid));
+  // Test switches (an app's run/settings.conf ENV_ lines reach the helper through ATL): webOS 11.2 minimizes the
+  // ATL window, and with it the group, ~1 s after this CARD window with the app's id joins the group (issue #10;
+  // 10.3 stacks it). ATLCBE_WINDOW_TYPE=card|overlay|popup|floating|none (none: not set) or a full
+  // _WEBOS_WINDOW_TYPE_* name; ATLCBE_WINDOW_APPID=<id>|none; ATLCBE_GROUP=0: no surface group (a window of its own).
+  const char* wt = getenv("ATLCBE_WINDOW_TYPE");
+  char wtype[96] = "_WEBOS_WINDOW_TYPE_CARD";
+  if (wt && *wt) {
+    if (!strncmp(wt, "_WEBOS_WINDOW_TYPE_", 19))
+      snprintf(wtype, sizeof wtype, "%s", wt);
+    else if (!strcmp(wt, "none"))
+      wtype[0] = 0;
+    else {
+      snprintf(wtype, sizeof wtype, "_WEBOS_WINDOW_TYPE_%s", wt);
+      for (char* c = wtype + 19; *c; ++c)
+        *c = (char)toupper((unsigned char)*c);
+    }
+  }
+  const char* wa = getenv("ATLCBE_WINDOW_APPID");
+  const char* wappid = wa && *wa ? (strcmp(wa, "none") ? wa : nullptr) : O.appid;
+  logf("window: type %s, appId %s, group %s", wtype[0] ? wtype : "(not set)", wappid ? wappid : "(not set)",
+       O.group ? O.group : "(none)");
+  if (wtype[0])
+    E.waw_prop(w, S("_WEBOS_WINDOW_TYPE"), S(wtype));
+  if (wappid)
+    E.waw_prop(w, S("appId"), S(wappid));
   E.waw_prop(w, S("_WEBOS_ACCESS_POLICY_KEYS_BACK"), S("true"));  // BACK goes to the page/app, not LSM
   // Chromium's window takes keys by its key mask, and the default mask has no HOME/BACK/EXIT (WAM sets BACK for
   // its apps the same way): without it BACK never reached the page (TV: neither keydown 461 nor the app's BACK)
@@ -1142,6 +1166,9 @@ extern "C" __attribute__((visibility("default"))) int atlcbe_main(int argc, char
   g_layout = detect();
   if (!g_layout)
     return 4;
+  const char* gsw = getenv("ATLCBE_GROUP");  // test switch (see new_window): 0 = no surface group
+  if (gsw && !strcmp(gsw, "0"))
+    O.group = nullptr;
   logf("engine layout %s, socket %s, group %s", g_layout->name, O.sock ? O.sock : "-", O.group ? O.group : "-");
   layout_check();
   if (!O.sock) {

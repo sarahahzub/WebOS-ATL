@@ -2,6 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.139
+
+- Test build for webOS 11.2 (issue #10): 11.2 hides the app as soon as the web page's window joins it. The web
+  engine helper's window type, app id and surface group can be switched per app with `ENV_` lines in the app's
+  `run/settings.conf`: `ATLCBE_WINDOW_TYPE=card|overlay|popup|floating|none`, `ATLCBE_WINDOW_APPID=<id>|none`,
+  `ATLCBE_GROUP=0`. Without them it behaves as 0.2.138.
+
 ## 0.2.138
 
 - webOS 11.2: apps start again after a Reinstall (issue #10). Since 0.2.133 every app carried LG's jail file for
