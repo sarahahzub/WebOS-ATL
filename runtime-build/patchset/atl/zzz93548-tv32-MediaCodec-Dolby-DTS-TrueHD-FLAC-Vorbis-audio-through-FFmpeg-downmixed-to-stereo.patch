@@ -1,0 +1,195 @@
+From b15aa573ebda733854e2dadce904bdc947d98182 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 11:41:11 +0530
+Subject: [PATCH] MediaCodec: Dolby (AC-3, E-AC-3), DTS, TrueHD, FLAC, Vorbis,
+ MP2, ALAC audio through FFmpeg, multichannel downmixed to stereo (only AAC,
+ MP3 and Opus were listed: films with Dolby or DTS played without sound)
+
+---
+ .../media/android_media_MediaCodec.c          | 27 +++++++---
+ src/api-impl/android/media/MediaCodec.java    | 15 ++++--
+ .../android/media/MediaCodecInfo.java         |  3 +-
+ .../android/media/MediaCodecList.java         | 51 ++++++++++++-------
+ 4 files changed, 66 insertions(+), 30 deletions(-)
+
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index 6ef9c789..1ca2996f 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -785,14 +785,13 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1audio(JN
+ 
+ 	ctx->audio.sample_rate = sample_rate;
+ 	codec_ctx->sample_rate = sample_rate;
++	/* any channel count (5.1, 7.1 Dolby/DTS): FFmpeg's default layout for it; the output is downmixed to stereo */
+ 	if (nb_channels == 1)
+ 		codec_ctx->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO;
+ 	else if (nb_channels == 2)
+ 		codec_ctx->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
+-	else {
+-		printf("MediaCodec: Unsupported number of channels %d\n", nb_channels);
+-		exit(0);
+-	}
++	else if (nb_channels > 2 && nb_channels <= 16)
++		av_channel_layout_default(&codec_ctx->ch_layout, nb_channels);
+ 
+ 	if (extradata) {
+ 		codec_ctx->extradata_size = get_nio_buffer_size(env, extradata);
+@@ -1168,8 +1167,14 @@ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1dequeueOutputBuffer
+ 			printf("ctx->ch_layout.nb_channels = %d\n", codec_ctx->ch_layout.nb_channels);
+ 			printf("ctx->sample_fmt = %d\n", codec_ctx->sample_fmt);
+ 
++			/* at most stereo out: Android's mixer, and the app's AudioTrack (getOutputFormat), are stereo */
++			AVChannelLayout out_layout;
++			if (codec_ctx->ch_layout.nb_channels > 2)
++				out_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
++			else
++				av_channel_layout_copy(&out_layout, &codec_ctx->ch_layout);
+ 			int ret = swr_alloc_set_opts2(&ctx->audio.swr,
+-			                              &codec_ctx->ch_layout,
++			                              &out_layout,
+ 			                              AV_SAMPLE_FMT_S16,
+ 			                              ctx->audio.sample_rate,
+ 			                              &codec_ctx->ch_layout,
+@@ -1182,11 +1187,19 @@ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1dequeueOutputBuffer
+ 			}
+ 			swr_init(ctx->audio.swr);
+ 		}
++		int out_channels = codec_ctx->ch_layout.nb_channels > 2 ? 2 : codec_ctx->ch_layout.nb_channels;
++		if (out_channels < 1)
++			out_channels = 1;
++		/* never more samples than the output buffer holds (a FLAC frame of 4608 samples overran 16 KB) */
++		int room = (int)(get_nio_buffer_size(env, buffer) / (2 * out_channels));
+ 		uint8_t *raw_buffer = get_nio_buffer(env, buffer, &array_ref, &array);
+-		int outSamples = swr_convert(ctx->audio.swr, &raw_buffer, frame->nb_samples, (uint8_t const **)(frame->data), frame->nb_samples);
++		int outSamples = swr_convert(ctx->audio.swr, &raw_buffer, room < frame->nb_samples ? room : frame->nb_samples,
++		                             (uint8_t const **)(frame->data), frame->nb_samples);
+ 		release_nio_buffer(env, array_ref, array);
++		if (outSamples < 0)
++			outSamples = 0;
+ 		_SET_INT_FIELD(buffer_info, "offset", 0);
+-		_SET_INT_FIELD(buffer_info, "size", outSamples * 2 * codec_ctx->ch_layout.nb_channels);
++		_SET_INT_FIELD(buffer_info, "size", outSamples * 2 * out_channels);
+ 
+ 		av_frame_free(&frame);
+ 	} else if (codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+diff --git a/src/api-impl/android/media/MediaCodec.java b/src/api-impl/android/media/MediaCodec.java
+index c75e693d..8048d06d 100644
+--- a/src/api-impl/android/media/MediaCodec.java
++++ b/src/api-impl/android/media/MediaCodec.java
+@@ -60,12 +60,13 @@ public class MediaCodec {
+ 		outputBuffers = new ByteBuffer[4];
+ 		freeOutputBuffers = new ArrayDeque<>(outputBuffers.length);
+ 		for (int i = 0; i < outputBuffers.length; i++) {
+-			outputBuffers[i] = ByteBuffer.allocateDirect(16384).order(ByteOrder.LITTLE_ENDIAN);
++			outputBuffers[i] = ByteBuffer.allocateDirect(65536).order(ByteOrder.LITTLE_ENDIAN);  /* a FLAC or DTS frame in 16-bit stereo: up to 18 KB */
+ 			freeOutputBuffers.add(i);
+ 		}
+ 
+-		if ("aac".equals(codecName) || "mp3".equals(codecName) || "opus".equals(codecName)) {
+-			native_configure_audio(native_codec, format.getByteBuffer("csd-0"), format.getInteger("sample-rate"), format.getInteger("channel-count"));
++		if (MediaCodecList.isAudioDecoder(codecName)) {
++			native_configure_audio(native_codec, format.containsKey("csd-0") ? format.getByteBuffer("csd-0") : null,
++			                       format.getInteger("sample-rate"), format.getInteger("channel-count"));
+ 		} else if ("h264".equals(codecName) || "hevc".equals(codecName) || "vp8".equals(codecName) || "vp9".equals(codecName)) {
+ 			native_set_video_size(native_codec, format.containsKey("width") ? format.getInteger("width") : 0,
+ 			                      format.containsKey("height") ? format.getInteger("height") : 0);
+@@ -173,7 +174,15 @@ public class MediaCodec {
+ 		notifyAll();
+ 	}
+ 
++	/* audio comes out as 16-bit PCM, at most stereo (multichannel is downmixed): the output format says so, or the
++	 * app would set up a 6-channel AudioTrack for a 5.1 stream */
+ 	public MediaFormat getOutputFormat() {
++		if (mediaFormat != null && MediaCodecList.isAudioDecoder(codecName) && mediaFormat.containsKey("channel-count")
++		    && mediaFormat.getInteger("channel-count") > 2) {
++			MediaFormat out = MediaFormat.createAudioFormat("audio/raw", mediaFormat.getInteger("sample-rate"), 2);
++			out.setInteger("pcm-encoding", 2);
++			return out;
++		}
+ 		return mediaFormat;
+ 	}
+ 
+diff --git a/src/api-impl/android/media/MediaCodecInfo.java b/src/api-impl/android/media/MediaCodecInfo.java
+index 9401c0b2..f46c432d 100644
+--- a/src/api-impl/android/media/MediaCodecInfo.java
++++ b/src/api-impl/android/media/MediaCodecInfo.java
+@@ -360,8 +360,9 @@ public class MediaCodecInfo {
+ 			return true;
+ 		}
+ 
++		/* up to 7.1 in (Dolby, DTS): the decoder downmixes to stereo. 2 made ExoPlayer refuse every 5.1 track */
+ 		public int getMaxInputChannelCount() {
+-			return 2;
++			return 8;
+ 		}
+ 
+ 		public int getMinInputChannelCount() {
+diff --git a/src/api-impl/android/media/MediaCodecList.java b/src/api-impl/android/media/MediaCodecList.java
+index 6e22f6da..ef27a98e 100644
+--- a/src/api-impl/android/media/MediaCodecList.java
++++ b/src/api-impl/android/media/MediaCodecList.java
+@@ -13,29 +13,42 @@ public class MediaCodecList {
+ 		return hwdec() && ("video/avc".equals(mime) || "video/hevc".equals(mime) || "video/x-vnd.on2.vp9".equals(mime));
+ 	}
+ 
++	/* FFmpeg decoder name and the MIME type apps ask for. Audio is decoded by FFmpeg (multichannel downmixed to
++	 * stereo, see MediaCodec); only AAC, MP3 and Opus were listed, so ExoPlayer played films with Dolby (AC-3,
++	 * E-AC-3) or DTS audio without sound */
++	private static final String[][] CODECS = {
++		{"aac", "audio/mp4a-latm"}, {"h264", "video/avc"}, {"mp3", "audio/mpeg"}, {"opus", "audio/opus"},
++		{"vp8", "video/x-vnd.on2.vp8"}, {"vp9", "video/x-vnd.on2.vp9"},
++		{"ac3", "audio/ac3"}, {"eac3", "audio/eac3"}, {"eac3", "audio/eac3-joc"}, {"dca", "audio/vnd.dts"},
++		{"dca", "audio/vnd.dts.hd"}, {"truehd", "audio/true-hd"}, {"flac", "audio/flac"}, {"vorbis", "audio/vorbis"},
++		{"mp2", "audio/mpeg-L2"}, {"alac", "audio/alac"}, {"pcm_s16le", "audio/raw"},
++	};
++
++	/* FFmpeg's decoder name for an audio MIME type, or null */
++	static String audioDecoder(String mime) {
++		for (String[] c : CODECS)
++			if (c[1].equals(mime) && mime.startsWith("audio/"))
++				return c[0];
++		return null;
++	}
++
++	static boolean isAudioDecoder(String name) {
++		for (String[] c : CODECS)
++			if (c[0].equals(name) && c[1].startsWith("audio/"))
++				return true;
++		return false;
++	}
++
+ 	public static int getCodecCount() {
+-		return hwdec() ? 7 : 6;
++		return CODECS.length + (hwdec() ? 1 : 0);
+ 	}
+ 
+ 	public static MediaCodecInfo getCodecInfoAt(int index) {
+-		switch (index) {
+-			case 0:
+-				return new MediaCodecInfo("aac", "audio/mp4a-latm");
+-			case 1:
+-				return new MediaCodecInfo("h264", "video/avc");
+-			case 2:
+-				return new MediaCodecInfo("mp3", "audio/mpeg");
+-			case 3:
+-				return new MediaCodecInfo("opus", "audio/opus");
+-			case 4:
+-				return new MediaCodecInfo("vp8", "video/x-vnd.on2.vp8");
+-			case 5:
+-				return new MediaCodecInfo("vp9", "video/x-vnd.on2.vp9");
+-			case 6:
+-				return hwdec() ? new MediaCodecInfo("hevc", "video/hevc") : null;
+-			default:
+-				return null;
+-		}
++		if (index >= 0 && index < CODECS.length)
++			return new MediaCodecInfo(CODECS[index][0], CODECS[index][1]);
++		if (index == CODECS.length && hwdec())
++			return new MediaCodecInfo("hevc", "video/hevc");
++		return null;
+ 	}
+ 
+ 	public MediaCodecInfo[] getCodecInfos() {
+-- 
+2.43.0
+

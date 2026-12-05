@@ -4,6 +4,9 @@ Release notes: the section of a version is the text of its GitHub release.
 
 ## 0.2.134
 
+- Films with Dolby (AC-3, E-AC-3), DTS or TrueHD sound play with sound: ATL decodes them (and FLAC, Vorbis, MP2,
+  ALAC) through FFmpeg and downmixes 5.1/7.1 to stereo. Only AAC, MP3 and Opus were offered, so players such as
+  CloudStream played those films silently.
 - Apps with AndroidX transitions (CloudStream and others) no longer hit an error at each animated screen change:
   View.getWindowId() returns the view's window, as on Android
 
