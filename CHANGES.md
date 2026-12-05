@@ -6,6 +6,10 @@ Release notes: the section of a version is the text of its GitHub release.
 
 - USB storage on every webOS version: the manager now knows LG's signed jail files for webOS 3 to 12 (it trusted
   only webOS 10.3's, so the page said "no verified jail files ... the LG download failed" on other TVs)
+- Mali GPUs, second part: ARM's driver also hands frames over through its own buffer protocol
+  (mali_buffer_sharing), and the window bridge dropped that buffer's file descriptor too. LG's compositor refused
+  the frame, so apps on Mali TVs fell back to the CPU (seen on a 2025 QNED, Mali-G57). Apps that were moved to the
+  CPU need to be added again to use the GPU.
 - No sound after pause and resume (issue #13): AudioTrack.flush() works as on Android, so players that time their
   audio by the playback position (Sendspin players such as Klangbild, ExoPlayer after a seek) play again
 

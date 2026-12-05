@@ -132,6 +132,7 @@ enum {
 	T_DMABUF,   /* zwp_linux_dmabuf_v1 */
 	T_DMAPAR,   /* zwp_linux_buffer_params_v1: add carries a dma-buf fd */
 	T_DMAFB,    /* zwp_linux_dmabuf_feedback_v1 (v4): format_table carries an fd */
+	T_MALI,     /* mali_buffer_sharing (ARM's Mali EGL): create_buffer carries the buffer's dma-buf fd */
 	T_DSRC      /* a wl_data_source of the stub manager */
 };
 

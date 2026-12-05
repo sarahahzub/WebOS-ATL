@@ -112,6 +112,10 @@ static int on_request(const uint32_t *m, uint32_t size, const int *fds, int nfds
 	   must be typed, or the dma-buf fd of params.add and the feedback's format table never got their fd, and LG's
 	   compositor ended the client ("invalid arguments for zwp_linux_buffer_params_v1.add"; GTK: "Error flushing
 	   display: Invalid argument" on Mali TVs: a 2025 QNED, an LG C1, webOS 11.2) */
+	if (t == T_MALI) {
+		if (op == 0) settype(a[0], T_BUF);  /* create_buffer(new_id wl_buffer, ...) */
+		return 1;
+	}
 	if (t == T_DMABUF) {
 		if (op == 1) settype(a[0], T_DMAPAR);             /* create_params(params_id) */
 		if (op == 2 || op == 3) settype(a[0], T_DMAFB);   /* get_default_feedback(id), get_surface_feedback(id, s) */
@@ -156,6 +160,7 @@ static int on_request(const uint32_t *m, uint32_t size, const int *fds, int nfds
 		if (!strcmp(iface, "wl_seat")) settype(id, T_SEAT);
 		if (!strcmp(iface, "wl_drm")) settype(id, T_DRM);
 		if (!strcmp(iface, "zwp_linux_dmabuf_v1")) settype(id, T_DMABUF);
+		if (!strcmp(iface, "mali_buffer_sharing")) settype(id, T_MALI);
 		if (!strcmp(iface, "wl_shm")) {
 			settype(id, T_SHM);
 			wl.shm_id = id;

@@ -63,6 +63,10 @@ int msg_nfds(uint32_t obj, uint32_t op, int is_client)
 	if (is_client && t == T_DRM && op == 3) return 1;    /* wl_drm.create_prime_buffer(id, fd, ...) */
 	if (is_client && t == T_DMAPAR && op == 1) return 1; /* zwp_linux_buffer_params_v1.add(fd, ...) */
 	if (!is_client && t == T_DMAFB && op == 1) return 1; /* zwp_linux_dmabuf_feedback_v1.format_table(fd, size) */
+	/* mali_buffer_sharing.create_buffer(new_id wl_buffer, int w, int h, uint stride, uint format, uint, uint, fd):
+	   signature niiuuuuh in ARM's libmali (v5); without its fd LG's compositor ended the client ("invalid arguments
+	   for mali_buffer_sharing.create_buffer": no GPU drawing on Mali TVs such as a 2025 QNED, Mali-G57) */
+	if (is_client && t == T_MALI && op == 0) return 1;
 	return 0;
 }
 
