@@ -1865,7 +1865,7 @@ rec() { [ -f "$R/runs.log" ] && tail -n 29 "$R/runs.log" > "$R/runs.log.tmp" && 
 LIM=524288; XENV=; XL=false
 if [ -f "$R/extra-logging-next" ]; then
 	mv -f "$R/extra-logging-next" "$R/extra-logging"; LIM=2097152; XL=true
-	XENV="XDGSHIM_DEBUG=1 ATL_KEY_TRACE=4000 ATL_TOUCH_DEBUG=1 ATL_HWDEC_DEBUG=1 ATLVDEC_SF_DEBUG=1 ATL_SWAPDIAG=1 ATLCBE_VERBOSE=1"
+	XENV="XDGSHIM_DEBUG=1 ATL_KEY_TRACE=4000 ATL_TOUCH_DEBUG=1 ATL_HWDEC_DEBUG=1 ATLVDEC_SF_DEBUG=1 ATL_SWAPDIAG=1 ATLCBE_DEBUG=1"
 else
 	rm -f "$R/extra-logging"
 fi

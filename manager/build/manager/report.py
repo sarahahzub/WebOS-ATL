@@ -28,7 +28,7 @@ EXTRA_ENV = {                       # all logging only
     "ATL_HWDEC_DEBUG": "1",    # hardware video: each codec call between the app and the video helper
     "ATLVDEC_SF_DEBUG": "1",   # video helper: every frame due time on LG's media pipeline
     "ATL_SWAPDIAG": "1",       # GL apps: a content hash of the frames (reads them back from the GPU: extra only)
-    "ATLCBE_VERBOSE": "1",     # WebViews on the TV engine: Chromium's info logs (webview-engine.log)
+    "ATLCBE_DEBUG": "1",       # WebViews on the TV engine: Chromium's info logs (webview-engine.log)
 }
 # files made from the TV's system libraries only (engdump.py: C++ symbol names, which the token rule would blank)
 NO_REDACT = ("webview-engine-layout.txt",)

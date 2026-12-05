@@ -51,7 +51,7 @@ all of them.
 - Diagnostics in `<app>/run/cbe/atlcbe.log` (`webview-helper.log` in the app's report): each start-up step once,
   the engine's vtable sizes against the layout, which `WebOSMainDelegate` slots the engine calls, and a crash report
   for the helper and the engine's subprocesses (signal, registers, the code addresses on the stack as
-  `lib+offset` with the nearest exported name, thread, last step). `ATLCBE_VERBOSE=1` (the manager's Extra logging)
+  `lib+offset` with the nearest exported name, thread, last step). `ATLCBE_DEBUG=1` (the manager's Extra logging)
   adds Chromium's info logs to `cbe.log`; `ATLCBE_CRASH_TEST=<step text>` crashes at that step, to test the report.
 - **A new webOS version:** the report's `webview-engine-layout.txt` holds the engine's vtables, read from the TV's
   own `libcbe.so` and `libWebAppMgr*.so` by the manager (`manager/build/manager/engdump.py`; checked against the

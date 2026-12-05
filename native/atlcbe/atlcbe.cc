@@ -27,7 +27,7 @@
 // Diagnostics (<data>/atlcbe.log, in the app's problem report as webview-helper.log): each start-up step once, a
 // check of the engine's vtable sizes against the layout, which WebOSMainDelegate slots the engine calls, and on a
 // crash of the helper or an engine subprocess the signal, registers, the code addresses on the stack with their
-// library offsets and nearest exported names, the thread and the last step. ATLCBE_VERBOSE=1 (the manager's "Extra
+// library offsets and nearest exported names, the thread and the last step. ATLCBE_DEBUG=1 (the manager's "Extra
 // logging") adds Chromium's own info logs to cbe.log; ATLCBE_CRASH_TEST=<step text> crashes at that step (to test
 // the report).
 #include <arpa/inet.h>
@@ -1162,7 +1162,7 @@ extern "C" __attribute__((visibility("default"))) int atlcbe_main(int argc, char
                       "--enable-features=NetworkServiceInProcess2", "--user-agent-suffix=SmartTV"};
   for (const char* s : sw)
     args[na++] = s;
-  const char* verbose = getenv("ATLCBE_VERBOSE");
+  const char* verbose = getenv("ATLCBE_DEBUG");
   if (verbose && *verbose && *verbose != '0') {  // Extra logging: Chromium's info logs too (cbe.log)
     args[na++] = "--enable-logging=stderr";
     args[na++] = "--log-level=0";
