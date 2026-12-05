@@ -23,12 +23,22 @@
 // addscript <js>: run on every new document (after the bridge shim) and now (addJavascriptInterface).
 // Switches (after --atlcbe=<socket>): --data=<dir> (user data, logs) --group=<name> --app-path=<dir>
 //   --appid=<id> --url=<first url, optional> and any Chromium switch.
+//
+// Diagnostics (<data>/atlcbe.log, in the app's problem report as webview-helper.log): each start-up step once, a
+// check of the engine's vtable sizes against the layout, which WebOSMainDelegate slots the engine calls, and on a
+// crash of the helper or an engine subprocess the signal, registers, the code addresses on the stack with their
+// library offsets and nearest exported names, the thread and the last step. ATLCBE_VERBOSE=1 (the manager's "Extra
+// logging") adds Chromium's own info logs to cbe.log; ATLCBE_CRASH_TEST=<step text> crashes at that step (to test
+// the report).
 #include <arpa/inet.h>
+#include <cxxabi.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -36,8 +46,10 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include <string>
@@ -157,6 +169,7 @@ const Sym kSyms[] = {
 FILE* g_log = stderr;
 double g_t0;
 pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+const char* g_role = nullptr;  // an engine subprocess: its --type (renderer, utility ...); the browser: null
 
 double now_ms() {
   struct timespec ts;
@@ -166,7 +179,10 @@ double now_ms() {
 
 void logf(const char* fmt, ...) {
   pthread_mutex_lock(&g_mu);
-  fprintf(g_log, "atlcbe %7.0f ms: ", now_ms() - g_t0);
+  if (g_role)
+    fprintf(g_log, "atlcbe %7.0f ms [%s %d]: ", now_ms() - g_t0, g_role, (int)getpid());
+  else
+    fprintf(g_log, "atlcbe %7.0f ms: ", now_ms() - g_t0);
   va_list ap;
   va_start(ap, fmt);
   vfprintf(g_log, fmt, ap);
@@ -324,6 +340,289 @@ const Layout* g_layout = nullptr;
 void* g_vt[128];
 void* g_wvt[64];
 
+// ---------------------------------------------------------------- diagnostics: steps, crash report
+// The last start-up step reached (in the crash report). Each step is logged the first time only (focus and show
+// repeat); ATLCBE_CRASH_TEST=<text> crashes at the first step containing it, to test the report on a TV.
+const char* volatile g_step = "start";
+const char* g_seen_steps[64];
+int g_nseen = 0;
+void step(const char* s) {
+  g_step = s;
+  pthread_mutex_lock(&g_mu);
+  bool seen = false;
+  for (int i = 0; i < g_nseen && !seen; ++i)
+    seen = g_seen_steps[i] == s;
+  if (!seen && g_nseen < 64)
+    g_seen_steps[g_nseen++] = s;
+  pthread_mutex_unlock(&g_mu);
+  if (seen)
+    return;
+  logf("step: %s", s);
+  const char* t = getenv("ATLCBE_CRASH_TEST");
+  if (t && *t && strstr(s, t)) {
+    logf("ATLCBE_CRASH_TEST: crashing here");
+    int* volatile bad = (int*)16;
+    *bad = 1;
+  }
+}
+
+// "libcbe.so+0x1234 in webos::WebViewBase::Foo()+0x10": a code address, by the dynamic loader's view (the exported
+// symbol at or before it; a local function has no name and shows the nearest exported one before it)
+void where(uintptr_t a, char* out, size_t n) {
+  Dl_info di;
+  const ElfW(Sym)* sym = nullptr;
+  if (a < 4096 || !dladdr1((void*)a, &di, (void**)&sym, RTLD_DL_SYMENT) || !di.dli_fname) {
+    snprintf(out, n, "0x%lx (in no library)", (unsigned long)a);
+    return;
+  }
+  const char* lib = strrchr(di.dli_fname, '/');
+  lib = lib ? lib + 1 : di.dli_fname;
+  unsigned long off = (unsigned long)(a - (uintptr_t)di.dli_fbase);
+  if (!di.dli_sname || !di.dli_saddr) {
+    snprintf(out, n, "%s+0x%lx", lib, off);
+    return;
+  }
+  unsigned long so = (unsigned long)(a - ((uintptr_t)di.dli_saddr & ~(uintptr_t)1));
+  bool inside = sym && sym->st_size && so < sym->st_size;
+  int st = -1;
+  char* dn = abi::__cxa_demangle(di.dli_sname, nullptr, nullptr, &st);
+  const char* nm = dn && st == 0 ? dn : di.dli_sname;
+  if (inside)
+    snprintf(out, n, "%s+0x%lx in %s+0x%lx", lib, off, nm, so);
+  else
+    snprintf(out, n, "%s+0x%lx (local function; nearest name before it: %s+0x%lx)", lib, off, nm, so);
+  free(dn);
+}
+
+int g_crash_fd = 2;
+const int kCrashSigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP};
+struct sigaction g_prev[NSIG];
+volatile sig_atomic_t g_crashing = 0;
+char g_altstack[65536];
+char g_maps[262144];
+struct Map {
+  uintptr_t lo, hi;
+  bool x;
+};
+Map g_mapv[4096];
+int g_nmap = 0;
+
+const char* signame(int s) {
+  switch (s) {
+    case SIGSEGV: return "SEGV (bad memory access)";
+    case SIGBUS: return "BUS (bad memory access)";
+    case SIGILL: return "ILL (illegal instruction, also Chromium's CHECK)";
+    case SIGFPE: return "FPE (arithmetic)";
+    case SIGABRT: return "ABRT (abort)";
+    case SIGTRAP: return "TRAP (Chromium's CHECK or a breakpoint)";
+  }
+  return "?";
+}
+
+// a crash report line: straight to the log's file descriptor (no stdio lock: the crash may hold it)
+void cprintf(const char* fmt, ...) {
+  char b[1200];
+  int h = snprintf(b, sizeof b, g_role ? "atlcbe %7.0f ms [%s %d]: " : "atlcbe %7.0f ms: ", now_ms() - g_t0,
+                   g_role ? g_role : "", (int)getpid());
+  if (h < 0 || h >= (int)sizeof b)  // (without a role the format ignores the role and pid arguments)
+    h = 0;
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(b + h, sizeof b - h - 1, fmt, ap);
+  va_end(ap);
+  if (n < 0)
+    return;
+  n += h;
+  if (n > (int)sizeof b - 2)
+    n = sizeof b - 2;
+  b[n++] = '\n';
+  ssize_t w = write(g_crash_fd, b, n);
+  (void)w;
+}
+
+void read_maps() {
+  int fd = open("/proc/self/maps", O_RDONLY);
+  if (fd < 0)
+    return;
+  size_t len = 0;
+  ssize_t r;
+  while (len < sizeof g_maps - 1 && (r = read(fd, g_maps + len, sizeof g_maps - 1 - len)) > 0)
+    len += r;
+  close(fd);
+  g_maps[len] = 0;
+  g_nmap = 0;
+  for (char* p = g_maps; *p && g_nmap < 4096;) {
+    char* q;
+    unsigned long lo = strtoul(p, &q, 16);
+    if (*q == '-') {
+      unsigned long hi = strtoul(q + 1, &q, 16);
+      g_mapv[g_nmap++] = {lo, hi, q[0] == ' ' && q[3] == 'x'};
+    }
+    char* e = strchr(p, '\n');
+    if (!e)
+      break;
+    p = e + 1;
+  }
+}
+
+const Map* map_of(uintptr_t a) {
+  for (int i = 0; i < g_nmap; ++i)
+    if (g_mapv[i].lo <= a && a < g_mapv[i].hi)
+      return &g_mapv[i];
+  return nullptr;
+}
+
+void crash_handler(int sig, siginfo_t* si, void* ucv) {
+  if (g_crashing++) {  // a second crash (in here or another thread): end with the signal
+    signal(sig, SIG_DFL);
+    if (si->si_code <= 0 || sig == SIGABRT)
+      raise(sig);
+    return;
+  }
+  int saved = errno;
+  char tname[32] = "?";
+  long tid = syscall(SYS_gettid);
+  char p[64];
+  snprintf(p, sizeof p, "/proc/self/task/%ld/comm", tid);
+  int fd = open(p, O_RDONLY);
+  if (fd >= 0) {
+    ssize_t n = read(fd, tname, sizeof tname - 1);
+    if (n > 0)
+      tname[n - (tname[n - 1] == '\n')] = 0;
+    close(fd);
+  }
+  cprintf("CRASH in the web engine: %s, sig %d code %d, address %p; %s process pid %d, thread %ld \"%s\"; "
+          "last step: %s; layout %s",
+          signame(sig), sig, si->si_code, si->si_addr, g_role ? g_role : "browser (helper)", (int)getpid(), tid,
+          tname, g_step, g_layout ? g_layout->name : "-");
+  uintptr_t pc = 0, lr = 0, sp = 0;
+#if defined(__arm__)
+  const mcontext_t& m = ((ucontext_t*)ucv)->uc_mcontext;
+  pc = m.arm_pc;
+  lr = m.arm_lr;
+  sp = m.arm_sp;
+  cprintf("  r0 %08lx r1 %08lx r2 %08lx r3 %08lx r4 %08lx r5 %08lx r6 %08lx r7 %08lx", m.arm_r0, m.arm_r1, m.arm_r2,
+          m.arm_r3, m.arm_r4, m.arm_r5, m.arm_r6, m.arm_r7);
+  cprintf("  r8 %08lx r9 %08lx r10 %08lx fp %08lx ip %08lx sp %08lx lr %08lx pc %08lx cpsr %08lx", m.arm_r8,
+          m.arm_r9, m.arm_r10, m.arm_fp, m.arm_ip, m.arm_sp, m.arm_lr, m.arm_pc, m.arm_cpsr);
+#else
+  (void)ucv;
+#endif
+  // the names come from the dynamic loader and the demangler (malloc): should the crash hold one of their locks,
+  // the alarm ends the process after 5 s (exit by SIGALRM instead of the crash signal; the lines above are written)
+  alarm(5);
+  char w[800];
+  if (pc) {
+    where(pc, w, sizeof w);
+    cprintf("  pc %s", w);
+    where(lr & ~(uintptr_t)1, w, sizeof w);
+    cprintf("  lr %s", w);
+  }
+  read_maps();
+  const Map* st = sp ? map_of(sp) : nullptr;
+  if (st) {
+    // the code addresses on the stack (return addresses, newest first; a few may be stale or data)
+    uintptr_t end = st->hi < sp + 16384 ? st->hi : sp + 16384;
+    int found = 0;
+    for (uintptr_t a = sp & ~(uintptr_t)3; a + 4 <= end && found < 48; a += 4) {
+      uintptr_t v = *(const uintptr_t*)a;
+      const Map* mp = v > 4096 ? map_of(v) : nullptr;
+      if (!mp || !mp->x)
+        continue;
+      uintptr_t q = (v & ~(uintptr_t)1) - 1;  // inside the call instruction
+      where(q, w, sizeof w);
+      cprintf("  stack sp+0x%04lx: %08lx %s", (unsigned long)(a - sp), (unsigned long)v, w);
+      ++found;
+    }
+    cprintf("  (%d code addresses on the stack)", found);
+  }
+  alarm(0);
+  // the previous handler (the engine's own, or the default that ends the process) takes over
+  sigaction(sig, &g_prev[sig], nullptr);
+  if (!(g_prev[sig].sa_flags & SA_SIGINFO) && g_prev[sig].sa_handler == SIG_IGN)
+    signal(sig, SIG_DFL);
+  errno = saved;
+  if (si->si_code <= 0 || sig == SIGABRT)
+    raise(sig);  // sent (kill, raise, abort): send it again
+  // a fault: returning runs the instruction again, now under the previous handler
+}
+
+void install_one(int s, bool save) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = crash_handler;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  sigemptyset(&sa.sa_mask);
+  sigaction(s, &sa, save ? &g_prev[s] : nullptr);
+}
+
+// Chromium may set its own handlers during start-up: ours goes back in front and runs theirs after it
+void* sig_watch(void*) {
+  for (int i = 0;; ++i) {
+    usleep(i < 600 ? 100000 : 2000000);
+    for (int s : kCrashSigs) {
+      struct sigaction cur;
+      if (g_crashing || sigaction(s, nullptr, &cur))
+        continue;
+      void* h = (cur.sa_flags & SA_SIGINFO) ? (void*)cur.sa_sigaction : (void*)cur.sa_handler;
+      if (h == (void*)crash_handler)
+        continue;
+      char w[400];
+      if ((uintptr_t)h < 4096)
+        snprintf(w, sizeof w, "%s", h == (void*)SIG_IGN ? "ignore" : "default");
+      else
+        where((uintptr_t)h, w, sizeof w);
+      logf("signal %d: the engine set its own handler (%s): ours runs first again, then that one", s, w);
+      g_prev[s] = cur;
+      install_one(s, false);
+    }
+  }
+  return nullptr;
+}
+
+void install_crash_report() {
+  stack_t ss;
+  memset(&ss, 0, sizeof ss);
+  ss.ss_sp = g_altstack;
+  ss.ss_size = sizeof g_altstack;
+  sigaltstack(&ss, nullptr);  // this thread only: a stack overflow on the main thread can still be reported
+  g_crash_fd = fileno(g_log);
+  for (int s : kCrashSigs)
+    install_one(s, true);
+  pthread_t t;
+  if (pthread_create(&t, nullptr, sig_watch, nullptr) == 0)
+    pthread_detach(t);
+}
+
+// the engine's own vtable sizes (its symbol table) against the layout: a mismatch is a webOS version that needs
+// its own layout (the report's webview-engine-layout.txt then has what genlayouts.py needs)
+int vt_words(void* vt) {
+  Dl_info di;
+  const ElfW(Sym)* sym = nullptr;
+  if (!vt || !dladdr1(vt, &di, (void**)&sym, RTLD_DL_SYMENT) || !sym)
+    return -1;
+  return (int)(sym->st_size / sizeof(void*));
+}
+
+void layout_check() {
+  Dl_info di;
+  memset(&di, 0, sizeof di);
+  dladdr((void*)E.wvb_vtable, &di);
+  struct stat st;
+  memset(&st, 0, sizeof st);
+  stat(di.dli_fname ? di.dli_fname : "/usr/lib/libcbe.so", &st);
+  int wvb = vt_words(E.wvb_vtable), waw = vt_words(E.waw_vtable);
+  int del = vt_words(dlsym(RTLD_DEFAULT, "_ZTVN5webos17WebOSMainDelegateE"));
+  logf("engine %s (%lld bytes, mtime %lld, at %p): vtable words WebViewBase %d (layout %d), WebAppWindowBase %d "
+       "(layout %d), WebOSMainDelegate %d; constructor %s, Initialize %s, WebOSMain %s",
+       di.dli_fname ? di.dli_fname : "?", (long long)st.st_size, (long long)st.st_mtime, di.dli_fbase, wvb,
+       g_layout->vt_words, waw, g_layout->win_words, del, E.wvb_ctor ? "(bool,int,int)" : "(int,int)",
+       E.wvb_init ? "6 args" : "11 args (WebViewMode)", E.wom_ctor ? "C++" : "C");
+  if ((wvb > 0 && wvb != g_layout->vt_words) || (waw > 0 && waw != g_layout->win_words))
+    logf("WARNING: this engine's vtables differ from layout %s: this webOS version needs its own layout",
+         g_layout->name);
+}
+
 // the engine's layout: the base vtable's pure slots and the end of its primary group identify it
 const Layout* detect() {
   void* pure = dlsym(RTLD_DEFAULT, "__cxa_pure_virtual");
@@ -348,10 +647,12 @@ const Layout* detect() {
 
 void* new_view() {
   void* p = calloc(1, 1024);  // WAM allocates 92 bytes for BlinkWebView (base + its fields)
+  step("view: WebViewBase constructor");
   if (E.wvb_ctor)
     E.wvb_ctor(p, false, 1920, 1080);
   else
     E.wvb_ctor_old(p, 1920, 1080);
+  step("view: our handlers into its vtable");
   memcpy(g_vt, E.wvb_vtable, g_layout->vt_words * sizeof(void*));
   for (const Slot* s = g_layout->slots; s->index >= 0; ++s)
     g_vt[2 + s->index] = s->fn;
@@ -361,6 +662,7 @@ void* new_view() {
 
 void* new_window() {
   void* w = calloc(1, 4096);
+  step("window: WebAppWindowBase constructor");
   E.waw_ctor(w);
   memcpy(g_wvt, E.waw_vtable, g_layout->win_words * sizeof(void*));
   if (g_layout->win_ml_created >= 0)
@@ -368,15 +670,19 @@ void* new_window() {
   if (g_layout->win_ml_will_destroy >= 0)
     g_wvt[2 + g_layout->win_ml_will_destroy] = (void*)w_ml_will_destroy;
   *(void**)w = &g_wvt[2];
+  step("window: InitWindow");
   E.waw_init(w, 1920, 1080);
+  step("window: SetWindowProperty");
   E.waw_prop(w, S("_WEBOS_WINDOW_TYPE"), S("_WEBOS_WINDOW_TYPE_CARD"));
   E.waw_prop(w, S("appId"), S(O.appid));
   E.waw_prop(w, S("_WEBOS_ACCESS_POLICY_KEYS_BACK"), S("true"));  // BACK goes to the page/app, not LSM
   // Chromium's window takes keys by its key mask, and the default mask has no HOME/BACK/EXIT (WAM sets BACK for
   // its apps the same way): without it BACK never reached the page (TV: neither keydown 461 nor the app's BACK)
+  step("window: SetKeyMask");
   if (E.waw_key_mask)
     E.waw_key_mask(w, 2 /* webos::KEY_MASK_BACK */, true);
   if (O.group) {
+    step("window: AttachToWindowGroup");
     E.waw_attach_group(w, S(O.group), S("webview"));
     logf("window attached to surface group %s, layer webview", O.group);
   }
@@ -443,16 +749,21 @@ int run_cmd(void* p) {
   } else if (!strcmp(line, "show") || !strcmp(line, "focus")) {
     if (!g_win) {
       g_win = new_window();
+      step("window: AttachWebContents");
       E.waw_attach_wc(g_win, E.web_contents(g_view));
     }
+    step("window: Show");
     E.waw_show(g_win);
+    step("view: SetVisible");
     E.visible(g_view, true);
     g_shown = true;
     if (!strcmp(line, "focus") || O.group) {
+      step("window: FocusWindowGroupLayer, view: SetFocus");
       if (O.group && E.waw_focus_layer)
         E.waw_focus_layer(g_win);
       E.focus(g_view, true);
     }
+    step("running (window shown)");
   } else if (!strcmp(line, "hide") || !strcmp(line, "unfocus")) {
     if (!strcmp(line, "hide"))
       g_show_wanted = false;  // a show still waiting for the app window is dropped
@@ -667,24 +978,43 @@ int start_bridge() {
 // ---------------------------------------------------------------- start-up
 int create_view(void*) {
   g_view = new_view();
+  step("view: Initialize");
   if (E.wvb_init)
     E.wvb_init(g_view, S(O.appid), S(O.app_path), S("default"), S(""), S(""), false);
   else
     E.wvb_init_mode(g_view, S(O.appid), S(O.app_path), S("default"), S(""), S(""), 1920, 1080, false, 0, false);
+  step("view: SetViewportSize");
   E.viewport(g_view, 1920, 1080);
+  step("view: SetBackgroundColor, SetAllowLocalResourceLoad, SetSpatialNavigationEnabled");
   if (E.bg) E.bg(g_view, 255, 255, 255, 0xFF);
   if (E.local_res) E.local_res(g_view, true);
   if (E.spatial) E.spatial(g_view, true);
   logf("view ready (%s), bridge port %d", g_layout->name, O.bridge_port);
-  if (O.url)
+  if (O.url) {
+    step("view: LoadUrl (first url)");
     E.load_url(g_view, S(O.url));
+  }
   pthread_t t;
   pthread_create(&t, nullptr, client_thread, nullptr);
+  step("running (view ready, waiting for ATL's commands)");
   return 0;
 }
 
-void d_about_to_create(void*) { E.g_timeout_add(50, create_view, nullptr); }
-void* g_dvt[3] = {nullptr, nullptr, (void*)d_about_to_create};  // LG's WebOSMainDelegate: one virtual
+// LG's WebOSMainDelegate has one virtual (AboutToCreateContentBrowserClient) on every webOS checked: the engine calls
+// it once its UI loop runs, and we make the view then. Spare slots log a call, so an engine with more virtuals
+// (another webOS version) shows which one it calls instead of jumping to whatever follows the table.
+bool g_view_scheduled = false;
+template <int N>
+void* d_slot(void*) {
+  logf("engine called WebOSMainDelegate slot %d%s", N, N ? " (10.3 has only slot 0)" : "");
+  if (!g_view_scheduled && !g_role) {
+    g_view_scheduled = true;
+    E.g_timeout_add(50, create_view, nullptr);
+  }
+  return nullptr;
+}
+void* g_dvt[2 + 8] = {nullptr, nullptr, (void*)d_slot<0>, (void*)d_slot<1>, (void*)d_slot<2>, (void*)d_slot<3>,
+                      (void*)d_slot<4>, (void*)d_slot<5>, (void*)d_slot<6>, (void*)d_slot<7>};
 struct {
   void** vptr;
 } g_delegate = {&g_dvt[2]};
@@ -741,6 +1071,8 @@ extern "C" __attribute__((visibility("default"))) int atlcbe_main(int argc, char
     snprintf(pre, sizeof pre, "/usr/lib/libcbe.so%s%s", old && *old ? ":" : "", old && *old ? old : "");
     setenv("LD_PRELOAD", pre, 1);
     setenv("ATLCBE_PRELOADED", "1", 1);
+    // glibc's fatal messages (double free, stack smashing) go to the terminal otherwise: none here, so to cbe.log
+    setenv("LIBC_FATAL_STDERR_", "1", 1);
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     exe[n > 0 ? n : 0] = 0;
     execv(exe, argv);
@@ -748,12 +1080,22 @@ extern "C" __attribute__((visibility("default"))) int atlcbe_main(int argc, char
     return 127;
   }
   static char wom[256];
-  bool child = false;
+  static char role[32];
   for (int i = 1; i < argc; ++i)
-    child |= !strncmp(argv[i], "--type=", 7);
-  if (!load_engine())
-    return 3;
-  if (child) {  // engine subprocess (renderer, utility)
+    if (!strncmp(argv[i], "--type=", 7)) {
+      snprintf(role, sizeof role, "%s", argv[i] + 7);
+      g_role = role;
+    }
+  if (g_role) {  // engine subprocess (renderer, utility): the helper's log (ATLCBE_LOG), else stderr (cbe.log)
+    const char* lp = getenv("ATLCBE_LOG");
+    FILE* f = lp && *lp ? fopen(lp, "a") : nullptr;
+    if (f)
+      g_log = f;
+    install_crash_report();
+    logf("engine subprocess started");
+    if (!load_engine())
+      return 3;
+    step("subprocess: WebOSMain::Run");
     if (!E.wom_ctor || !E.wom_run)
       return E.wom_c(argc, (const char**)argv);
     E.wom_ctor(wom, &g_delegate);
@@ -775,10 +1117,27 @@ extern "C" __attribute__((visibility("default"))) int atlcbe_main(int argc, char
   FILE* f = fopen(logp, "a");
   if (f)
     g_log = f;
+  setenv("ATLCBE_LOG", logp, 1);  // the engine's subprocesses log here too
+  {
+    char when[64] = "?";
+    time_t t = time(nullptr);
+    struct tm tm;
+    if (localtime_r(&t, &tm))
+      strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", &tm);
+    logf("---- helper start %s, pid %d", when, (int)getpid());
+    fprintf(stderr, "---- atlcbe helper start %s, pid %d ----\n", when, (int)getpid());  // cbe.log: the engine's
+    fflush(stderr);
+  }
+  install_crash_report();
+  step("engine: looking up its functions");
+  if (!load_engine())
+    return 3;
+  step("engine: matching its layout");
   g_layout = detect();
   if (!g_layout)
     return 4;
   logf("engine layout %s, socket %s, group %s", g_layout->name, O.sock ? O.sock : "-", O.group ? O.group : "-");
+  layout_check();
   if (!O.sock) {
     logf("no --atlcbe=<socket>");
     return 2;
@@ -803,16 +1162,25 @@ extern "C" __attribute__((visibility("default"))) int atlcbe_main(int argc, char
                       "--enable-features=NetworkServiceInProcess2", "--user-agent-suffix=SmartTV"};
   for (const char* s : sw)
     args[na++] = s;
+  const char* verbose = getenv("ATLCBE_VERBOSE");
+  if (verbose && *verbose && *verbose != '0') {  // Extra logging: Chromium's info logs too (cbe.log)
+    args[na++] = "--enable-logging=stderr";
+    args[na++] = "--log-level=0";
+    logf("verbose: Chromium logs at info level");
+  }
   args[na] = nullptr;
   setenv("EGL_PLATFORM", "wayland", 1);
   setenv("XDG_RUNTIME_DIR", "/tmp/xdg", 0);
   int rc;
   if (E.wom_ctor && E.wom_run) {
+    step("engine: WebOSMain constructor");
     E.wom_ctor(wom, &g_delegate);
+    step("engine: WebOSMain::Run (Chromium starts, then calls the delegate)");
     rc = E.wom_run(wom, na, args);
   } else {
     // webOS 4.x: plain C WebOSMain, no delegate; the view is made once the engine's glib UI loop runs (untested)
     E.g_timeout_add(500, create_view, nullptr);
+    step("engine: WebOSMain (C, webOS 4.x)");
     rc = E.wom_c(na, args);
   }
   logf("engine ended (%d)", rc);

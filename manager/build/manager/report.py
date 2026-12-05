@@ -2,7 +2,8 @@
 
 The phone page's "Get report" downloads a zip: summary.txt (versions, TV, app, settings, the last 3 runs and the
 likely causes found in the logs) plus the logs of the last 3 runs. Private details (tokens, keys, passwords,
-cookies, e-mail addresses, IP and MAC addresses, URL query strings, device ids) are blanked in every file.
+cookies, e-mail addresses, IP and MAC addresses, URL query strings, device ids) are blanked in every file but
+NO_REDACT (the TV web engine's vtables, made from the TV's system libraries only).
 
 Logs of the last 3 runs: each start rotates <log> -> <log>.run1 -> <log>.run2 (rotate(); the shell launchers do
 the same for their own logs). run/runs.log records each start and how the run ended (run_start(), run_end()), so a
@@ -27,7 +28,10 @@ EXTRA_ENV = {                       # all logging only
     "ATL_HWDEC_DEBUG": "1",    # hardware video: each codec call between the app and the video helper
     "ATLVDEC_SF_DEBUG": "1",   # video helper: every frame due time on LG's media pipeline
     "ATL_SWAPDIAG": "1",       # GL apps: a content hash of the frames (reads them back from the GPU: extra only)
+    "ATLCBE_VERBOSE": "1",     # WebViews on the TV engine: Chromium's info logs (webview-engine.log)
 }
+# files made from the TV's system libraries only (engdump.py: C++ symbol names, which the token rule would blank)
+NO_REDACT = ("webview-engine-layout.txt",)
 EXTRA_LOG_FACTOR = 4           # log size limit x4 for that run
 
 
@@ -242,6 +246,11 @@ _CAUSES = [
     (r"UnknownHostException|ConnectException|SSLHandshakeException|SocketTimeoutException", "network errors "
      "(no connection, DNS or TLS)"),
     (r"Out of memory|OutOfMemoryError|lowmemorykiller|Killed process", "out of memory"),
+    # the TV web engine helper (native/atlcbe): its own crash report and layout check (webview-helper.log)
+    (r"atlcbe .*CRASH in the web engine", "the TV web engine (WebView helper) crashed: webview-helper.log has "
+     "where, webview-engine-layout.txt this TV's engine layout"),
+    (r"atlcbe .*vtables differ from layout|atlcbe .*unknown engine layout", "this TV's web engine differs from the "
+     "engine layouts ATL knows: webview-engine-layout.txt has what a fix needs"),
     (r"SIGSEGV|signal 11\b", "native crash (SIGSEGV)"),
     (r"SIGABRT|signal 6\b|Abort message", "native abort (SIGABRT)"),
     (r"FATAL EXCEPTION|Uncaught exception|AndroidRuntime", "uncaught Java exception"),
@@ -344,6 +353,9 @@ def build(title, fields, runs, files, extra_text=None):
         data = src if isinstance(src, (bytes, bytearray)) else _read(src)
         if data is None:
             continue
+        if name.split("/")[-1] in NO_REDACT:
+            texts.append((name, data.decode("utf-8", "replace")))
+            continue
         t, k = redact(data.decode("utf-8", "replace"))
         n_hidden += k
         texts.append((name, t))
@@ -352,9 +364,10 @@ def build(title, fields, runs, files, extra_text=None):
     bad = next((i for i, (st, en) in enumerate(runs) if en and not en.get("how", "").startswith("closed")), None)
     picks = [0] + ([bad] if bad else [])
 
-    def run_logs(i):
-        return "\n".join(t for n, t in texts if n.split("/")[0].startswith("run%d" % i)
+    def run_logs(i):  # (the web engine helper's log holds every run: read with the newest)
+        return "\n".join(t for n, t in texts if (n.split("/")[0].startswith("run%d" % i)
                          and ("app.log" in n or "system.log" in n or "vdec.log" in n))
+                         or (i == 0 and n == "webview-helper.log"))
     sections = [(i, analyze(run_logs(i))) for i in picks] if runs else []
     s = ["ATL WebOS problem report: %s" % title, "made %s" % _when(time.time()), ""]
     s += ["%-16s %s" % (k + ":", v) for k, v in fields]

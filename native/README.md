@@ -48,3 +48,13 @@ all of them.
   `gone`, `backtop`. A local HTTP port carries `addJavascriptInterface` calls from the page (synchronous XHR).
 - Limits: one engine view per app; the engine window is shown only for a WebView of at least 60% of the screen in
   both directions (LG shows the layer full-screen); no `shouldInterceptRequest` or request headers.
+- Diagnostics in `<app>/run/cbe/atlcbe.log` (`webview-helper.log` in the app's report): each start-up step once,
+  the engine's vtable sizes against the layout, which `WebOSMainDelegate` slots the engine calls, and a crash report
+  for the helper and the engine's subprocesses (signal, registers, the code addresses on the stack as
+  `lib+offset` with the nearest exported name, thread, last step). `ATLCBE_VERBOSE=1` (the manager's Extra logging)
+  adds Chromium's info logs to `cbe.log`; `ATLCBE_CRASH_TEST=<step text>` crashes at that step, to test the report.
+- **A new webOS version:** the report's `webview-engine-layout.txt` holds the engine's vtables, read from the TV's
+  own `libcbe.so` and `libWebAppMgr*.so` by the manager (`manager/build/manager/engdump.py`; checked against the
+  firmware dumps of webOS 10.3.1 and 22: identical, and genlayouts.py makes the same layouts from it).
+  `fromreport.py webview-engine-layout.txt VERSIONS_DIR <ver>` turns it into the vtdump files genlayouts.py reads,
+  then `genlayouts.py VERSIONS_DIR > layouts.inc` adds that version's layout.

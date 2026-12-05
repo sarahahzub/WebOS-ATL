@@ -1762,6 +1762,10 @@ def problem_report(appid):
                 data = _log_tail(os.path.join(r, n), 393216)
                 if data:
                     files.append(("apps/%s/%s" % (report.safe_name(a["title"]), n), data))
+            files += webview_files(r, "apps/%s/" % report.safe_name(a["title"]))
+        lay = engine_layout() if os.path.isfile("/usr/lib/libcbe.so") else None
+        if lay:
+            files.append(("webview-engine-layout.txt", lay))
         return report.tv_report(apps, fields, files)
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         raise ValueError("unknown app")
@@ -1769,11 +1773,31 @@ def problem_report(appid):
     r = os.path.join(d, "run")
     logs = [("app.log", r + "/app.log"), ("shim.log", r + "/shim.log"), ("vdec.log", r + "/vdec.log"),
             ("launcher.log", r + "/nr.log")]
-    # the TV web engine of the app's WebViews (the helper's own log and the engine's): why it did not start
-    files_web = [("webview-helper.log", _log_tail(os.path.join(r, "cbe", "atlcbe.log"), 65536)),
-                 ("webview-engine.log", _log_tail(os.path.join(r, "cbe", "cbe.log"), 131072))]
-    files = [("manager-activity.log", report.lines_about(LOG, appid))] + [(n, b) for n, b in files_web if b]
+    # the TV web engine of the app's WebViews: the helper's own log (steps, crash report), the engine's output and,
+    # once the app has used it, the engine's class layouts read from this TV's libraries (engdump.py)
+    files = [("manager-activity.log", report.lines_about(LOG, appid))] + webview_files(r)
     return report.app_report(appid, d, logs, fields, files, settings=read_settings(appid))
+
+
+def engine_layout():
+    """this TV's web engine vtables (engdump.py, cached in run/), or None; never raises"""
+    try:
+        import engdump
+        return engdump.cached(RUN)
+    except Exception as e:
+        return ("# engdump failed: %r\n" % e).encode()
+
+
+def webview_files(rundir, prefix=""):
+    """[(name in the report, bytes)] of an app's TV web engine files, when it used the engine"""
+    c = os.path.join(rundir, "cbe")
+    if not os.path.isdir(c):
+        return []
+    out = [(prefix + "webview-helper.log", _log_tail(os.path.join(c, "atlcbe.log"), 131072)),
+           (prefix + "webview-engine.log", _log_tail(os.path.join(c, "cbe.log"), 131072))]
+    if not prefix:
+        out.append(("webview-engine-layout.txt", engine_layout()))
+    return [(n, b) for n, b in out if b]
 
 
 def extra_logging(appid):
@@ -1828,6 +1852,12 @@ rot() {
 	fi
 }
 for f in nr app shim vdec; do [ -f "$R/$f.log.prev" ] && [ ! -f "$R/$f.log.run1" ] && mv -f "$R/$f.log.prev" "$R/$f.log.run1"; rot "$R/$f.log"; done
+# the TV web engine helper's logs (run/cbe) get every run appended (each starts with a "---- helper start" line):
+# their last 256 KB stay, rewritten in place (the engine appends to cbe.log while it runs)
+cbetrim() { for f in "$R/cbe/cbe.log" "$R/cbe/atlcbe.log"; do
+	[ -f "$f" ] && [ "$(wc -c < "$f")" -gt 262144 ] && tail -c 262144 "$f" > "$f.t" && cat "$f.t" > "$f"
+	rm -f "$f.t"
+done; }
 up() { cut -d' ' -f1 /proc/uptime; }
 rec() { [ -f "$R/runs.log" ] && tail -n 29 "$R/runs.log" > "$R/runs.log.tmp" && mv -f "$R/runs.log.tmp" "$R/runs.log"; echo "$1" >> "$R/runs.log"; }
 # extra logging for this one run (page: "Extra logging next run"): debug logs only, no behaviour change; logs may
@@ -1835,7 +1865,7 @@ rec() { [ -f "$R/runs.log" ] && tail -n 29 "$R/runs.log" > "$R/runs.log.tmp" && 
 LIM=524288; XENV=; XL=false
 if [ -f "$R/extra-logging-next" ]; then
 	mv -f "$R/extra-logging-next" "$R/extra-logging"; LIM=2097152; XL=true
-	XENV="XDGSHIM_DEBUG=1 ATL_KEY_TRACE=4000 ATL_TOUCH_DEBUG=1 ATL_HWDEC_DEBUG=1 ATLVDEC_SF_DEBUG=1 ATL_SWAPDIAG=1"
+	XENV="XDGSHIM_DEBUG=1 ATL_KEY_TRACE=4000 ATL_TOUCH_DEBUG=1 ATL_HWDEC_DEBUG=1 ATLVDEC_SF_DEBUG=1 ATL_SWAPDIAG=1 ATLCBE_VERBOSE=1"
 else
 	rm -f "$R/extra-logging"
 fi
@@ -1940,6 +1970,7 @@ fi
 # with libatlcbe.so next to it is the engine helper, started by ATL at the first WebView (android.webkit.CbeEngine);
 # its window joins the surface group xdgshim makes this window own. Every WebView of every app uses it.
 CBEENV=
+cbetrim
 if [ -f /usr/lib/libcbe.so ] && [ -f "$D/bin/libatlcbe.so" ] && \
    [ "$(head -c 4 "$D/bin/run")" = "$(printf '\177ELF')" ]; then
 	mkdir -p "$R/cbe" 2>/dev/null
@@ -1984,7 +2015,7 @@ o "ATL pid $ATL"
 trim() { for f in "$R/app.log" "$R/shim.log" "$R/vdec.log"; do
 	[ -f "$f" ] && [ "$(wc -c < "$f")" -gt "${LIM:-524288}" ] && tail -c "${LIM:-524288}" "$f" > "$f.1" && : > "$f"
 done; }
-( while sleep 60; do trim; done ) < /dev/null > /dev/null 2>&1 &
+( while sleep 60; do trim; cbetrim; done ) < /dev/null > /dev/null 2>&1 &
 TRIM=$!
 # the helper must not outlive the app: one stuck in NDL holds the TV's only video decoder
 vstop() { [ -n "$VDEC" ] || return; kill $VDEC 2>/dev/null; i=0; while kill -0 $VDEC 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $VDEC 2>/dev/null; rm -f "$V" "$V.winid" "$V.winid.region"; }

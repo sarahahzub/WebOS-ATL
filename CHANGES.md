@@ -2,6 +2,19 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.135
+
+- WebViews on webOS 11 (and other versions ATL has no engine layout for): apps such as HDHomeRun and
+  SmarterPurpleTV showed a black screen because the TV web engine helper crashed ("helper exited with 139", issues
+  #14 and #10). This version does not fix that yet; it makes the app's report hold what the fix needs. Please open
+  the app once with 0.2.135, then send its report (**Get report** on the manager page):
+  - `webview-engine-layout.txt`: the TV web engine's class layouts, read from the TV's own engine libraries (only
+    library symbol names, nothing about you)
+  - `webview-helper.log`: each start-up step, a check of the engine against the layout ATL used, and on a crash
+    where it happened (signal, thread, code addresses with their library offsets and names)
+- The helper's logs no longer grow without bound (the last 256 KB are kept). Extra logging adds the web engine's
+  own info logs.
+
 ## 0.2.134
 
 - Films with Dolby (AC-3, E-AC-3), DTS or TrueHD sound play with sound: ATL decodes them (and FLAC, Vorbis, MP2,

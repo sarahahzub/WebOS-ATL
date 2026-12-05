@@ -174,7 +174,7 @@ cp "$Z/jail_app.conf" "$Z/jail_app.conf.sig" "$S/"
 chmod 644 "$S/jail_app.conf" "$S/jail_app.conf.sig"
 cp "$B/runelf" "$S/bin/run"
 cp -a "$W/py3x/py3" "$S/bin/py3"   # bin/py3/bin/python3 with its own loader and libs
-cp "$Z/manager/apkinfo.py" "$Z/manager/atlicon.py" "$Z/manager/atlfont.dat" "$Z/manager/report.py" "$Z/manager/qrcodegen.py" "$S/bin/"   # atlfont.dat: splash text (tools/mkfont.py)
+cp "$Z/manager/apkinfo.py" "$Z/manager/atlicon.py" "$Z/manager/atlfont.dat" "$Z/manager/report.py" "$Z/manager/engdump.py" "$Z/manager/qrcodegen.py" "$S/bin/"   # atlfont.dat: splash text (tools/mkfont.py)
 cp "$Z/manager/default-icon.png" "$S/bin/default-icon.png"
 cp "$Z/manager/art/icon512.png" "$S/bin/logo.png"; cp "$Z/manager/art/icon.png" "$S/icon.png"; cp "$Z/manager/art/splash.png" "$S/splash.png"
 chmod 755 "$S"/bin/run "$S"/bin/run.sh "$S"/bin/xdgshim "$S"/bin/nrui "$S"/bin/atlimg "$S"/bin/nrmgr.py "$S"/bin/atlvdec
