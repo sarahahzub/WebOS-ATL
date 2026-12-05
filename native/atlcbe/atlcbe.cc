@@ -716,6 +716,13 @@ void autotry_pick() {
       logf("window test: setting %d (%s) stayed on screen before: kept", i, g_try->name);
       return;
     }
+  // webOS 11.2 (OLED77C5, issue #10: settings 1-4 hidden, "no app id" stayed on screen with the remote working):
+  // without a result of this app's own and unless ATLCBE_AUTOTRY=1 asks for the test, the window has no app id
+  if (!(force && *force)) {
+    g_try_n = 4, g_try = &kWinTry[4], g_try_kept = true;
+    logf("window: no app id (webOS 11.2 hides the app's window when this window has the app's id)");
+    return;
+  }
   for (int i = 0; i < kWinTries; ++i)
     if (!res[i]) {
       g_try_n = i, g_try = &kWinTry[i];

@@ -2,6 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.145
+
+- WebView apps on webOS 11.2 work (SmarterPurpleTV tested on an OLED C5, issue #10, likely also HDHomeRun, #14):
+  webOS 11.2 hid the app as soon as its web page window carried the app's id. The page window now has no app id
+  there, so the page shows and the remote works. Press **Reinstall** on your WebView apps after the update.
+  (The 0.2.142 test build found this setting by itself; it now applies without a test.)
+
 ## 0.2.144
 
 - TVs where the GPU window check fails (Mali-G31 with an older driver, issue #12): the check now records each
