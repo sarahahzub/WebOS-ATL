@@ -2,6 +2,11 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.147
+
+- WebView apps on the TV's web engine: the app's report shows which calls the web page makes into the app (how
+  such apps start their video player), to find why SmarterPurpleTV's streams stay black on webOS 11.2 (issue #10).
+
 ## 0.2.146
 
 - Apps that act on a key when it is released, or on a long press, work with the remote (Klangbild, issue #15: OK
