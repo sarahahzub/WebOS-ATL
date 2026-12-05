@@ -1,0 +1,157 @@
+From ec08838ffdc329f170f845e9c85e5e1aaae89a77 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 08:38:28 +0530
+Subject: [PATCH] AudioTrack: flush() drops queued audio and resets the
+ playback head as on Android; getUnderrunCount(); play() resumes a paused
+ stream and adds the ALSA period callback once
+
+---
+ .../audio/android_media_AudioTrack.c          | 54 +++++++++++++++++--
+ .../android_media_AudioTrack.h                |  8 +++
+ src/api-impl/android/media/AudioTrack.java    | 17 +++++-
+ 3 files changed, 75 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+index aff5592b..f676e587 100644
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -145,6 +145,21 @@ static snd_pcm_sframes_t null_clock_delay(snd_pcm_t *pcm_handle)
+ 	return delay;
+ }
+ 
++/* flush: the null PCM's written frames are gone, its clock starts again at 0 */
++static void null_clock_flush(snd_pcm_t *pcm_handle)
++{
++	g_mutex_lock(&null_clocks_lock);
++	struct null_clock *c = null_clock_get(pcm_handle);
++	if (c) {
++		gint64 now = g_get_monotonic_time();
++		c->frames = 0;
++		c->t0 = now;
++		if (c->paused_at)
++			c->paused_at = now;
++	}
++	g_mutex_unlock(&null_clocks_lock);
++}
++
+ static void null_clock_release(snd_pcm_t *pcm_handle)
+ {
+ 	g_mutex_lock(&null_clocks_lock);
+@@ -378,9 +393,31 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play(JNIEnv *env, j
+ 
+ 	snd_async_handler_t *pcm_callback;
+ 
+-	snd_async_add_pcm_handler(&pcm_callback, pcm_handle, periodic_update_callback, callback_data);
+-	snd_pcm_start(pcm_handle);
+-	snd_pcm_pause(pcm_handle, FALSE);
++	/* once per track: every play() after a pause added another handler (and leaked its callback data) */
++	if (!_GET_INT_FIELD(this, "async_handler_added")) {
++		snd_async_add_pcm_handler(&pcm_callback, pcm_handle, periodic_update_callback, callback_data);
++		_SET_INT_FIELD(this, "async_handler_added", 1);
++	} else {
++		_UNREF(callback_data->this);
++		_UNREF(callback_data->this_class);
++		if (callback_data->listener)
++			_UNREF(callback_data->listener);
++		free(callback_data);
++	}
++	/* resume a paused stream; a prepared one (new, or flushed) starts only when audio is queued, else
++	 * snd_pcm_start would underrun at once; an empty one starts by itself at the first writes (start threshold) */
++	snd_pcm_state_t st = snd_pcm_state(pcm_handle);
++	if (st == SND_PCM_STATE_PAUSED) {
++		if (snd_pcm_pause(pcm_handle, FALSE) < 0) {
++			snd_pcm_prepare(pcm_handle);
++			st = SND_PCM_STATE_PREPARED;
++		}
++	}
++	if (st == SND_PCM_STATE_SETUP || st == SND_PCM_STATE_XRUN)
++		snd_pcm_prepare(pcm_handle);
++	snd_pcm_sframes_t queued = 0;
++	if (snd_pcm_state(pcm_handle) == SND_PCM_STATE_PREPARED && snd_pcm_delay(pcm_handle, &queued) == 0 && queued > 0)
++		snd_pcm_start(pcm_handle);
+ 	null_clock_pause(pcm_handle, FALSE);
+ 	/*--↑*/
+ }
+@@ -437,6 +474,17 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1pause(JNIEnv *env,
+ 	null_clock_pause(pcm_handle, TRUE);
+ }
+ 
++/* AudioTrack.flush() (not while playing): drop the queued frames, back to PREPARED */
++JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1flush(JNIEnv *env, jobject this)
++{
++	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	if (pcm_handle == NULL)
++		return;
++	snd_pcm_drop(pcm_handle);
++	snd_pcm_prepare(pcm_handle);
++	null_clock_flush(pcm_handle);
++}
++
+ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1release(JNIEnv *env, jobject this)
+ {
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
+diff --git a/src/api-impl-jni/generated_headers/android_media_AudioTrack.h b/src/api-impl-jni/generated_headers/android_media_AudioTrack.h
+index 651938f6..db329a0a 100644
+--- a/src/api-impl-jni/generated_headers/android_media_AudioTrack.h
++++ b/src/api-impl-jni/generated_headers/android_media_AudioTrack.h
+@@ -55,6 +55,14 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play
+ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1pause
+   (JNIEnv *, jobject);
+ 
++/*
++ * Class:     android_media_AudioTrack
++ * Method:    native_flush
++ * Signature: ()V
++ */
++JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1flush
++  (JNIEnv *, jobject);
++
+ /*
+  * Class:     android_media_AudioTrack
+  * Method:    native_write
+diff --git a/src/api-impl/android/media/AudioTrack.java b/src/api-impl/android/media/AudioTrack.java
+index 4fddade1..1b9ef2e7 100644
+--- a/src/api-impl/android/media/AudioTrack.java
++++ b/src/api-impl/android/media/AudioTrack.java
+@@ -33,6 +33,7 @@ public class AudioTrack {
+ 	// mostly
+ 	static int frames;
+ 	OnPlaybackPositionUpdateListener periodic_update_listener;
++	int async_handler_added; // native_play adds the ALSA period callback once per track
+ 
+ 	native void native_constructor(int streamType, int sampleRateInHz, int num_channels, int audioFormat, int bufferSizeInBytes, int mode);
+ 	public AudioTrack(int streamType, int sampleRateInHz, int channelConfig, int audioFormat, int bufferSizeInBytes, int mode) {
+@@ -82,8 +83,21 @@ public class AudioTrack {
+ 		playbackState = PLAYSTATE_STOPPED;
+ 	}
+ 
++	/* As on Android: when the track is not playing, queued audio is dropped and the playback head goes back to 0.
++	 * It was a stub, so after pause() + flush() + play() the head kept counting from before the pause and apps that
++	 * time their audio by it (Sendspin players such as Klangbild, ExoPlayer after a seek) wrote into a clock far
++	 * ahead of their stream: no sound until the app was restarted (issue #13). */
+ 	public void flush() {
+-		System.out.println("STUB: AudioTrack.flush()\n");
++		if (playbackState == PLAYSTATE_PLAYING)
++			return;
++		native_flush();
++		playbackHeadPosition = 0;
++		lastHeadPosition = 0;
++	}
++
++	/* ALSA does not count underruns per track: none reported (it was an ATL stub that logged every call) */
++	public int getUnderrunCount() {
++		return 0;
+ 	}
+ 
+ 	public void release() {
+@@ -205,6 +219,7 @@ public class AudioTrack {
+ 	private native int native_getPlaybackHeadPosition();
+ 	public native void native_play();
+ 	public native void native_pause();
++	private native void native_flush();
+ 	private native int native_write(byte[] audioData, int offsetInBytes, int framesToWrite, float volume);
+ 	private native int native_write(short[] audioData, int offsetInShorts, int framesToWrite, float volume);
+ 	public native void native_release();
+-- 
+2.43.0
+

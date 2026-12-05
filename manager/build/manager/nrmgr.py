@@ -856,13 +856,123 @@ def claim_usb_drive(mount):
     status("USB drive %s is now the app-data drive" % mount)
     return True, "USB drive %s is now used for app data" % mount
 
-# LG's signed jail configs, per webOS release: (size in bytes, md5). 10.3.0/10.3.1/10.3.2 all get
-# the same file. Add a row here only after verifying the download against LG's signature.
+# LG's signed jail configs (developer.lge.com, the files Developer Mode apps use), per webOS major.minor release:
+# (size in bytes, md5). Every one carries mountusbdir (USB sticks in the app jail). Taken from LG on 2026-12-05 for
+# webOS 3.0 to 12.9, each signature verified (openssl smime); releases with the same file share a row's values.
+# A pair is used only when it matches its release's row: never edit the files, any change breaks LG's signature.
 KNOWN_JAIL_FILES = {
-    "10.3.0": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.3.1": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.3.2": (14199, "46922cc48f679ff69b49a34978279570"),
+    "3.0": (12711, "410cb71a593449bcaccf000134592c87"),
+    "3.1": (12711, "410cb71a593449bcaccf000134592c87"),
+    "3.2": (12711, "410cb71a593449bcaccf000134592c87"),
+    "3.3": (12711, "410cb71a593449bcaccf000134592c87"),
+    "3.4": (12711, "410cb71a593449bcaccf000134592c87"),
+    "3.5": (12711, "410cb71a593449bcaccf000134592c87"),
+    "3.6": (12711, "410cb71a593449bcaccf000134592c87"),
+    "3.7": (12711, "410cb71a593449bcaccf000134592c87"),
+    "3.8": (12711, "410cb71a593449bcaccf000134592c87"),
+    "3.9": (12711, "410cb71a593449bcaccf000134592c87"),
+    "4.0": (12711, "410cb71a593449bcaccf000134592c87"),
+    "4.1": (12711, "410cb71a593449bcaccf000134592c87"),
+    "4.2": (12711, "410cb71a593449bcaccf000134592c87"),
+    "4.3": (12711, "410cb71a593449bcaccf000134592c87"),
+    "4.4": (12711, "410cb71a593449bcaccf000134592c87"),
+    "4.5": (12711, "410cb71a593449bcaccf000134592c87"),
+    "4.6": (12711, "410cb71a593449bcaccf000134592c87"),
+    "4.7": (12711, "410cb71a593449bcaccf000134592c87"),
+    "4.8": (12711, "410cb71a593449bcaccf000134592c87"),
+    "4.9": (12711, "410cb71a593449bcaccf000134592c87"),
+    "5.0": (12711, "410cb71a593449bcaccf000134592c87"),
+    "5.1": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
+    "5.2": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
+    "5.3": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
+    "5.4": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
+    "5.5": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
+    "5.6": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
+    "5.7": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
+    "5.8": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
+    "5.9": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
+    "6.0": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
+    "6.1": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
+    "6.2": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
+    "6.3": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
+    "6.4": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
+    "6.5": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
+    "6.6": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
+    "6.7": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
+    "6.8": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
+    "6.9": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
+    "7.0": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
+    "7.1": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "7.2": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "7.3": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "7.4": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "7.5": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "7.6": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "7.7": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "7.8": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "7.9": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "8.0": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "8.1": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "8.2": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "8.3": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "8.4": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "8.5": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "8.6": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "8.7": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "8.8": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "8.9": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "9.0": (13658, "032f5777ec3a35db01d64e43678c03e5"),
+    "9.1": (13755, "2458053fabeb8110a066951fd254f975"),
+    "9.2": (13755, "2458053fabeb8110a066951fd254f975"),
+    "9.3": (13755, "2458053fabeb8110a066951fd254f975"),
+    "9.4": (13755, "2458053fabeb8110a066951fd254f975"),
+    "9.5": (13755, "2458053fabeb8110a066951fd254f975"),
+    "9.6": (13755, "2458053fabeb8110a066951fd254f975"),
+    "9.7": (13755, "2458053fabeb8110a066951fd254f975"),
+    "9.8": (13755, "2458053fabeb8110a066951fd254f975"),
+    "9.9": (13755, "2458053fabeb8110a066951fd254f975"),
+    "10.0": (12711, "410cb71a593449bcaccf000134592c87"),
+    "10.1": (14199, "46922cc48f679ff69b49a34978279570"),
+    "10.2": (14199, "46922cc48f679ff69b49a34978279570"),
+    "10.3": (14199, "46922cc48f679ff69b49a34978279570"),
+    "10.4": (14199, "46922cc48f679ff69b49a34978279570"),
+    "10.5": (14199, "46922cc48f679ff69b49a34978279570"),
+    "10.6": (14199, "46922cc48f679ff69b49a34978279570"),
+    "10.7": (14199, "46922cc48f679ff69b49a34978279570"),
+    "10.8": (14199, "46922cc48f679ff69b49a34978279570"),
+    "10.9": (14199, "46922cc48f679ff69b49a34978279570"),
+    "11.0": (14199, "46922cc48f679ff69b49a34978279570"),
+    "11.1": (14457, "7a7e166c4752c1f6af59530c54e74515"),
+    "11.2": (14457, "7a7e166c4752c1f6af59530c54e74515"),
+    "11.3": (14457, "7a7e166c4752c1f6af59530c54e74515"),
+    "11.4": (14457, "7a7e166c4752c1f6af59530c54e74515"),
+    "11.5": (14457, "7a7e166c4752c1f6af59530c54e74515"),
+    "11.6": (14457, "7a7e166c4752c1f6af59530c54e74515"),
+    "11.7": (14457, "7a7e166c4752c1f6af59530c54e74515"),
+    "11.8": (14457, "7a7e166c4752c1f6af59530c54e74515"),
+    "11.9": (14457, "7a7e166c4752c1f6af59530c54e74515"),
+    "12.0": (14457, "7a7e166c4752c1f6af59530c54e74515"),
+    "12.1": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
+    "12.2": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
+    "12.3": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
+    "12.4": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
+    "12.5": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
+    "12.6": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
+    "12.7": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
+    "12.8": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
+    "12.9": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
 }
+
+
+def jail_key(release):
+    """the KNOWN_JAIL_FILES key of a webOS release ("5.6.2" -> "5.6", "10.3.2" -> "10.3"), or None"""
+    parts = (release or "").split(".")
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        return None
+    k = "%d.%d" % (int(parts[0]), int(parts[1]))
+    return k if k in KNOWN_JAIL_FILES else None
+
+
 JAIL_URL = "https://developer.lge.com/common/file/DownloadFile.dev?sdkVersion=%s&fileType=%s"
 _jail_cache = {"at": 0.0}
 
@@ -923,7 +1033,7 @@ def _jail_pair_ok(conf_path, sig_path, release):
     """True if the pair is LG's known signed file for this release (size + md5), and its signature
     also verifies when openssl is available to check it. Never edit the files: any change breaks
     the signature and jailer ignores them."""
-    known = KNOWN_JAIL_FILES.get(release or "")
+    known = KNOWN_JAIL_FILES.get(jail_key(release) or "")
     if not known:
         return False
     try:
@@ -941,7 +1051,7 @@ def _jail_pair_ok(conf_path, sig_path, release):
 def jail_files():
     """(conf_path, sig_path) of LG's signed jail config for this TV's webOS release, or (None, reason).
     Order: the cached pair in run/ (verified), else the pair build.sh shipped in the manager's own
-    folder — but only when this release is a known one (10.3.x) — else a fresh download from LG
+    folder (LG's 10.3 file) when it is this release's file, else a fresh download from LG
     (verified, throttled to once an hour). A pair that cannot be verified is never used: the move
     feature stays off and the page says why."""
     release = webos_release()
@@ -951,7 +1061,7 @@ def jail_files():
         return cached_conf, cached_sig
     bundled_conf = os.path.join(D, "jail_app.conf")
     bundled_sig = os.path.join(D, "jail_app.conf.sig")
-    if release in KNOWN_JAIL_FILES and _jail_pair_ok(bundled_conf, bundled_sig, release):
+    if jail_key(release) and _jail_pair_ok(bundled_conf, bundled_sig, release):
         return bundled_conf, bundled_sig
     if release and time.time() - _jail_cache["at"] > 3600:
         _jail_cache["at"] = time.time()
@@ -969,9 +1079,9 @@ def jail_files():
             log("jail files: download for", release, "failed:", repr(e))
     if not release:
         return None, "cannot read this TV's webOS release, so no jail files can be checked"
-    if release not in KNOWN_JAIL_FILES:
-        return None, "no verified jail files for webOS %s (the LG download failed)" % release
-    return None, "no verified jail files for webOS %s" % release
+    if not jail_key(release):
+        return None, "no known LG jail files for webOS %s" % release
+    return None, "no verified jail files for webOS %s (the LG download failed; tried again within an hour)" % release
 
 
 def _rt_identity():

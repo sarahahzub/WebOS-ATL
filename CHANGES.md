@@ -2,6 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.133
+
+- USB storage on every webOS version: the manager now knows LG's signed jail files for webOS 3 to 12 (it trusted
+  only webOS 10.3's, so the page said "no verified jail files ... the LG download failed" on other TVs)
+- No sound after pause and resume (issue #13): AudioTrack.flush() works as on Android, so players that time their
+  audio by the playback position (Sendspin players such as Klangbild, ExoPlayer after a seek) play again
+
 ## 0.2.132
 
 - TVs with a Mali GPU (many LG models, webOS 5 to 11): apps can draw with the GPU. ARM's Mali driver hands its
