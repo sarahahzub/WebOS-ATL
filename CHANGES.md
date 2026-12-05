@@ -2,6 +2,11 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.134
+
+- Apps with AndroidX transitions (CloudStream and others) no longer hit an error at each animated screen change:
+  View.getWindowId() returns the view's window, as on Android
+
 ## 0.2.133
 
 - USB storage on every webOS version: the manager now knows LG's signed jail files for webOS 3 to 12 (it trusted
