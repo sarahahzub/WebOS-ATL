@@ -1048,7 +1048,24 @@ def _jail_pair_ok(conf_path, sig_path, release):
     return _jail_sig_ok(conf_path, sig_path) is not False
 
 
+# The jail files ATL apps were tested with on a TV (LG's file for webOS 10.0 to 11.0). Every other release's file
+# stays out of the apps until it is tested: webOS 11.2's made LG's jailer fail ("SETUP_JAIL_FAIL copyFile failed",
+# issue #10), so the app went back to Home at once and never started. Without the files an app runs, only the move
+# to USB is off.
+TESTED_JAIL_MD5 = ("46922cc48f679ff69b49a34978279570",)
+
+
 def jail_files():
+    """(conf_path, sig_path) of LG's signed jail config for this TV's webOS release when ATL apps were tested with
+    that file (TESTED_JAIL_MD5), or (None, reason)"""
+    conf, sig = lg_jail_files()
+    if conf and _file_md5(conf) not in TESTED_JAIL_MD5:
+        return None, ("LG's jail file for webOS %s is not tested with ATL apps yet (on webOS 11.2 it stopped apps "
+                      "from starting), so apps are built without it" % webos_release())
+    return conf, sig
+
+
+def lg_jail_files():
     """(conf_path, sig_path) of LG's signed jail config for this TV's webOS release, or (None, reason).
     Order: the cached pair in run/ (verified), else the pair build.sh shipped in the manager's own
     folder (LG's 10.3 file) when it is this release's file, else a fresh download from LG

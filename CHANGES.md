@@ -2,6 +2,17 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.138
+
+- webOS 11.2: apps start again after a Reinstall (issue #10). Since 0.2.133 every app carried LG's jail file for
+  the TV's webOS version (for USB storage), and 11.2's made LG's jailer fail ("copyFile failed"): the app went back
+  to Home right after its splash. Apps now carry LG's jail file only on webOS versions it was tested on (10.x,
+  11.0); elsewhere they run without it and the move to USB stays off. Press **Reinstall** on your apps after the
+  update.
+- WebViews on webOS 11.2: the web engine helper knows 11.2's engine (Chrome 132), from a report of 0.2.137. Its
+  start-up callback table has two functions (one before), which crashed the helper on 0.2.134 and older ("helper
+  exited with 139", issues #10 and #14); video inside web pages uses 11.2's slots.
+
 ## 0.2.137
 
 - WebViews on webOS 11 (and other versions ATL has no engine layout for): apps such as HDHomeRun and
