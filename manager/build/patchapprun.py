@@ -153,7 +153,7 @@ if [ "${ATL_GL:-lg}" = lg ] && [ "${ATL_GL_PROBE:-1}" != 0 ] && [ -f "$R/bin/atl
 			XS="$A/../bin/xdgshim"; TS=/tmp/xdg/wayland-glprobe-$(id -u); XP=
 			if [ -x "$XS" ]; then
 				rm -f "$TS"
-				XDG_RUNTIME_DIR=/tmp/xdg XDGSHIM_APPID=atl.glprobe "$XS" "$TS" 2> "$G/probe-shim.err" &
+				XDG_RUNTIME_DIR=/tmp/xdg XDGSHIM_DEBUG=1 XDGSHIM_APPID=atl.glprobe "$XS" "$TS" 2> "$G/probe-shim.err" &
 				XP=$!
 				i=0; while [ ! -S "$TS" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done
 				[ -S "$TS" ] || { kill $XP 2>/dev/null; XP=; }
@@ -163,8 +163,19 @@ if [ "${ATL_GL:-lg}" = lg ] && [ "${ATL_GL_PROBE:-1}" != 0 ] && [ -f "$R/bin/atl
 			    export __EGL_VENDOR_LIBRARY_DIRS=/nonexistent ATL_GL_PROBE_WAYLAND=1 XDG_RUNTIME_DIR=/tmp/xdg
 			    exec $TO "$R/sys/lib/ld-linux.so.3" --preload "$PL" --library-path "$G/wl:$G:$LP:/usr/lib:/lib" "$R/bin/atlglprobe" ) 2> "$G/probe-wl.err" | grep '^wl_'
 			  echo "wl_via=$([ -n "$XP" ] && echo xdgshim || echo compositor)"
-			  tail -n 3 "$G/probe-wl.err" | sed 's/^/wl_stderr: /'; } >> "$P"
+			  tail -n 12 "$G/probe-wl.err" | sed 's/^/wl_stderr: /'; } >> "$P"
 			[ -n "$XP" ] && { kill $XP 2>/dev/null; rm -f "$TS"; }
+			# information for reports (the decision reads only the wl_ lines): the window bridge's own log of that
+			# test, and the same test straight on LG's compositor (wld_ lines), as homebrew apps (Kodi, Moonlight,
+			# SDL2 apps) draw: when only the bridge fails, the bug is in xdgshim
+			[ -n "$XP" ] && tail -n 40 "$G/probe-shim.err" | sed 's/^/wl_shim: /' >> "$P"
+			if [ -n "$XP" ] && [ -S /tmp/xdg/wayland-0 ]; then
+				{ ( export WAYLAND_DISPLAY=wayland-0
+				    PL="$G/libGLESv2.so.2${LD_PRELOAD:+:$LD_PRELOAD}"; unset LD_PRELOAD
+				    export __EGL_VENDOR_LIBRARY_DIRS=/nonexistent ATL_GL_PROBE_WAYLAND=1 XDG_RUNTIME_DIR=/tmp/xdg
+				    exec $TO "$R/sys/lib/ld-linux.so.3" --preload "$PL" --library-path "$G/wl:$G:$LP:/usr/lib:/lib" "$R/bin/atlglprobe" ) 2> "$G/probe-wld.err" | grep '^wl_' | grep -v -E '^wl_(globals|client_ext|egl_ext|iface)=' | sed 's/^wl_/wld_/'
+				  tail -n 6 "$G/probe-wld.err" | sed 's/^/wld_stderr: /'; } >> "$P"
+			fi
 			WE=$(pv wl_egl_from)
 			[ -n "$WE" ] && [ "$WE" != none ] && ln -sfn "$WE" "$G/wl/libwayland-egl.so.1"
 		fi

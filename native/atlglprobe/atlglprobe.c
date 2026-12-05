@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* atlglprobe: can this TV's GL driver run ATL? Started by AppRun before an app, in its own process, with the same
  * loader, library path and LD_PRELOAD the app gets, so a driver that fails to load or crashes takes down only the
  * probe. Prints key=value lines on stdout and exits 0 when a GLES context could be made current:
@@ -24,6 +25,7 @@
 #include <EGL/egl.h>
 #include <wayland-client.h>
 #include <dlfcn.h>
+#include <ucontext.h>
 #include <errno.h>
 #include <sys/wait.h>
 #include <EGL/eglext.h>
@@ -61,6 +63,71 @@ static int has_ext(const char *list, const char *name)
 }
 
 static const char *s(const char *v) { return v ? v : "?"; }
+
+/* Window test diagnostics (a Mali-G31 r17p0 driver crashed in it, issue #12, and the buffered output lost where):
+ * every line is flushed at once, each step is printed as wl_step=, and a crash prints wl_crash= with the signal,
+ * the last step and the code address as library+offset (nearest exported name). wl_iface= lines give the
+ * request and event signatures of the driver's own Wayland buffer protocols, which xdgshim must know to pass
+ * their file descriptors on. */
+static const char *volatile wl_cur = "start";
+static void wl_step(const char *st)
+{
+	wl_cur = st;
+	printf("wl_step=%s\n", st);
+	fflush(stdout);
+}
+
+static void where(const void *a, char *out, size_t n)
+{
+	Dl_info di;
+	if (!a || !dladdr(a, &di) || !di.dli_fname) {
+		snprintf(out, n, "%p", a);
+		return;
+	}
+	const char *lib = strrchr(di.dli_fname, '/');
+	lib = lib ? lib + 1 : di.dli_fname;
+	if (di.dli_sname && di.dli_saddr)
+		snprintf(out, n, "%s+0x%lx (%s+0x%lx)", lib, (unsigned long)((const char *)a - (const char *)di.dli_fbase),
+		         di.dli_sname, (unsigned long)((const char *)a - (const char *)di.dli_saddr));
+	else
+		snprintf(out, n, "%s+0x%lx", lib, (unsigned long)((const char *)a - (const char *)di.dli_fbase));
+}
+
+static void on_crash(int sig, siginfo_t *si, void *uc)
+{
+	char b[900], pc[300] = "?", lr[300] = "?";
+#if defined(__arm__)
+	const mcontext_t *m = &((ucontext_t *)uc)->uc_mcontext;
+	where((void *)m->arm_pc, pc, sizeof pc);
+	where((void *)(m->arm_lr & ~1UL), lr, sizeof lr);
+#else
+	(void)uc;
+#endif
+	int k = snprintf(b, sizeof b, "wl_crash=signal %d (code %d, address %p) in step %s at %s, called from %s\n", sig,
+	                 si->si_code, si->si_addr, wl_cur, pc, lr);
+	if (k > 0)
+		write(1, b, (size_t)k < sizeof b ? (size_t)k : sizeof b - 1);
+	_exit(128 + sig);
+}
+
+static void dump_iface(const char *sym)
+{
+	const struct wl_interface *i = dlsym(RTLD_DEFAULT, sym);
+	if (!i) {
+		printf("wl_iface=%s: not exported\n", sym);
+		return;
+	}
+	char where_[300];
+	where(i, where_, sizeof where_);
+	printf("wl_iface=%s v%d in %s; requests", s(i->name), i->version, where_);
+	for (int k = 0; k < i->method_count; k++)
+		printf(" %d:%s(%s)", k, s(i->methods[k].name), s(i->methods[k].signature));
+	printf("; events");
+	for (int k = 0; k < i->event_count; k++)
+		printf(" %d:%s(%s)", k, s(i->events[k].name), s(i->events[k].signature));
+	printf("\n");
+	fflush(stdout);
+}
 
 typedef EGLDisplay (*get_platform_display_fn)(EGLenum, void *, const EGLint *);
 
@@ -102,6 +169,7 @@ static int wl_fail(const char *step, struct wl_display *wd)
 		       iface ? iface->name : "?", id);
 	}
 	printf("wl_result=%s\n", step);
+	fflush(stdout);
 	return 1;
 }
 
@@ -133,6 +201,14 @@ static wl_egl_create_fn find_wl_egl(void)
 static int wayland_test(void)
 {
 	alarm(4);
+	struct sigaction sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sa_sigaction = on_crash;
+	sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+	static const int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP};
+	for (unsigned k = 0; k < sizeof sigs / sizeof *sigs; k++)
+		sigaction(sigs[k], &sa, NULL);
+	wl_step("connect");
 	struct wl_display *wd = wl_display_connect(NULL);
 	if (!wd) {
 		printf("wl_connect=%s\n", strerror(errno));
@@ -144,15 +220,22 @@ static int wayland_test(void)
 	printf("wl_globals=%s\n", wl_globals);
 	if (!wl_comp)
 		return wl_fail("no-compositor", wd);
+	wl_step("find wl_egl_window_create");
 	wl_egl_create_fn create = find_wl_egl();
 	if (!create)
 		return wl_fail("no-wl-egl", wd);
+	dump_iface("mali_buffer_sharing_interface");
+	dump_iface("zwp_linux_dmabuf_v1_interface");
+	dump_iface("zwp_linux_buffer_params_v1_interface");
+	dump_iface("wl_drm_interface");
+	wl_step("wl_egl_window_create");
 	struct wl_surface *ws = wl_compositor_create_surface(wl_comp);
 	struct wl_egl_window *ew = create(ws, 64, 64);
 	if (!ew)
 		return wl_fail("no-egl-window", wd);
 	const char *cext = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
 	printf("wl_client_ext=%s\n", s(cext));
+	wl_step("eglInitialize");
 	EGLDisplay dpy = EGL_NO_DISPLAY;
 	const char *how = "native";
 	if (has_ext(cext, "EGL_KHR_platform_wayland") || has_ext(cext, "EGL_EXT_platform_wayland")) {
@@ -178,6 +261,7 @@ static int wayland_test(void)
 		if (!(eglChooseConfig(dpy, want, &cfg, 1, &n) && n > 0))
 			return wl_fail("no-config", wd);
 	}
+	wl_step("eglCreateContext");
 	EGLint ctx3[] = {EGL_CONTEXT_MAJOR_VERSION_KHR, 3, EGL_NONE};
 	EGLint ctx2[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
 	EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx3);
@@ -185,14 +269,18 @@ static int wayland_test(void)
 		ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx2);
 	if (ctx == EGL_NO_CONTEXT)
 		return wl_fail("no-context", wd);
+	wl_step("eglCreateWindowSurface");
 	EGLSurface es = eglCreateWindowSurface(dpy, cfg, (EGLNativeWindowType)ew, NULL);
 	if (es == EGL_NO_SURFACE)
 		return wl_fail("no-window-surface", wd);
+	wl_step("eglMakeCurrent");
 	if (!eglMakeCurrent(dpy, es, es, ctx))
 		return wl_fail("no-current", wd);
 	const char *ver = (const char *)glGetString(GL_VERSION);
 	printf("wl_gl_version=%s\nwl_gl_renderer=%s\nwl_gles_major=%d\n", s(ver), s((const char *)glGetString(GL_RENDERER)),
 	       ver && !strncmp(ver, "OpenGL ES ", 10) ? atoi(ver + 10) : 0);
+	fflush(stdout);
+	wl_step("glClear, glReadPixels");
 	glClearColor(1, 0, 0, 1);
 	glClear(GL_COLOR_BUFFER_BIT);
 	unsigned char px[4] = {0, 0, 0, 0};
@@ -202,10 +290,14 @@ static int wayland_test(void)
 		return wl_fail("no-draw", wd);
 	printf("wl_result=ok\n");
 	eglSwapInterval(dpy, 0);
-	int swapped = eglSwapBuffers(dpy, es) && wl_display_roundtrip(wd) >= 0;
+	wl_step("eglSwapBuffers");
+	int swapped = eglSwapBuffers(dpy, es);
+	wl_step("roundtrip after the swap");
+	swapped = swapped && wl_display_roundtrip(wd) >= 0;
 	printf("wl_swap=%s\n", swapped ? "ok" : "failed");
 	if (!swapped && wl_display_get_error(wd))
 		printf("wl_display_error=%s\n", strerror(wl_display_get_error(wd)));
+	wl_step("done");
 	return 0;
 }
 

@@ -2,6 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.144
+
+- TVs where the GPU window check fails (Mali-G31 with an older driver, issue #12): the check now records each
+  step, where it crashed, the driver's own buffer protocol, the window bridge's log, and the same check straight
+  on LG's compositor (as Kodi, Moonlight and other homebrew apps draw). "Report for all apps" shows it in
+  `manager/gpu.txt`. Drawing decisions are unchanged.
+
 ## 0.2.143
 
 - React Native apps no longer hang after text is typed into a field (NetMirrorTV, issue #12): Android's text
