@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.143
+
+- React Native apps no longer hang after text is typed into a field (NetMirrorTV, issue #12): Android's text
+  type Editable also offers the span methods of Spannable (getSpanFlags and others), and ATL's did not, so React
+  Native's text field failed each time it updated its text.
+
 ## 0.2.142
 
 - Test build for webOS 11.2 (issue #10): the app finds the web page window setting webOS 11.2 accepts by itself.
