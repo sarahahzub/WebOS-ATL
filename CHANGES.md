@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.148
+
+- Compose apps that read the remote in their Activity (Klangbild, issue #15): OK and a long OK work. With nothing
+  focusable on screen, the full-window Compose view took the OK key-down, so the app saw only the key-up and
+  ignored it. As on Android, the app now gets OK first when nothing is focused in the Compose view.
+
 ## 0.2.147
 
 - WebView apps on the TV's web engine: the app's report shows which calls the web page makes into the app (how

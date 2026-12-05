@@ -1,0 +1,81 @@
+From eaa7cf61cea0e549d658ca406192c60944861b09 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 00:47:41 +0530
+Subject: [PATCH] tv32: OK on a full-window Compose root with nothing focused
+ inside goes to the Activity first, as on Android
+
+Newer Compose keeps a ComposeView without focusable content out of the framework's focus
+(AndroidComposeView.addFocusables adds nothing), so on Android no view is focused and every key goes
+through Activity.dispatchKeyEvent to onKeyDown. ATL's D-pad focus takes such a root anyway (older Compose
+roots need the view focus to take keys at all), and the focused root handled OK as FocusDirection.Enter
+and consumed the key-down. Klangbild (issue #15) reads every remote key in MainActivity.onKeyDown/onKeyUp:
+it got only the lone OK key-up (arrows go through, Compose does not consume them) and ignored it, so OK
+and long OK did nothing.
+
+Activity.dispatchKeyEvent now offers a confirm key-down to the Activity first (KeyEvent.dispatch with the
+decor's dispatcher state) when the D-pad focus is on a full-window view with its own inner focus
+(getFocusedRect: Compose), custom key handling, and nothing focused inside. When the Activity does not take
+it, the view hierarchy gets it as before, and the Activity is not asked twice.
+---
+ src/api-impl/android/app/Activity.java  |  9 +++++++++
+ src/api-impl/android/atl/DpadFocus.java | 17 +++++++++++++++++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 1cb58b92..229df70a 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -1185,6 +1185,13 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	 * through GTK (WrapperWidget controllers), so this only sees keys no view consumed. */
+ 	public boolean dispatchKeyEvent(KeyEvent event) {
+ 		onUserInteraction();
++		boolean activityHadIt = false; /* the Activity declined it already: not again at the end */
++		if (getWindow() != null && android.atl.DpadFocus.confirmToActivityFirst(event, getWindow().getDecorView())) {
++			android.view.View d = getWindow().getDecorView();
++			if (event.dispatch(this, d != null ? d.getKeyDispatcherState() : null, this))
++				return true;
++			activityHadIt = true;
++		}
+ 		if (getWindow() != null && android.atl.DpadFocus.dispatchToFocused(event, getWindow().getDecorView())) /* the D-pad focused view first, as Window.superDispatchKeyEvent — scoped to this window, so a focus left over from a previous Activity cannot eat the key (Gramophone: OK on Add re-opened Select) */
+ 			return true;
+ 		if (getWindow() == null && android.atl.DpadFocus.dispatchToFocused(event))
+@@ -1192,6 +1199,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		/* AOSP: event.dispatch(this, decor.getKeyDispatcherState(), this). Without the state, event.startTracking() in
+ 		 * onKeyDown did nothing: the key-up never had isTracking() and onKeyLongPress never ran (Klangbild, issue #15:
+ 		 * OK acts on a tracked key-up and a long press opens the settings; neither happened) */
++		if (activityHadIt)
++			return false;
+ 		android.view.View decor = getWindow() != null ? getWindow().getDecorView() : null;
+ 		return event.dispatch(this, decor != null ? decor.getKeyDispatcherState() : null, this);
+ 	}
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index cb869211..7153b8ba 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -344,6 +344,23 @@ public final class DpadFocus {
+ 	}
+ 
+ 	/* Dialog.dispatchKeyEvent: the focused view gets the key first when it is in that dialog */
++	/* Activity.dispatchKeyEvent: an OK key-down goes to the Activity before the view hierarchy when the D-pad focus is
++	 * on a full-window Compose root with nothing focused inside. Newer Compose keeps such a root out of the
++	 * framework's focus (AndroidComposeView.addFocusables adds nothing without focusable content), so on Android no
++	 * view has the focus and every key goes to Activity.onKeyDown. ATL focuses the root anyway (older Compose roots
++	 * need it to take keys at all), and the focused root took OK as FocusDirection.Enter and consumed it: Klangbild
++	 * (issue #15) reads all keys in onKeyDown/onKeyUp, saw only the lone key-up and ignored it. When the Activity does
++	 * not take the key, the root still gets it, as before. */
++	public static boolean confirmToActivityFirst(KeyEvent e, View root) {
++		View v = current;
++		if (!ENABLED || v == null || root == null || e.getAction() != KeyEvent.ACTION_DOWN || !isConfirm(e.getKeyCode()))
++			return false;
++		boolean r = within(v, root) && v.atlInnerFocus() && v.atlCustomKeys() && coversWindow(v) && innerRect(v) == null;
++		if (r && traceLeft > 0)
++			trace("confirm " + e.getKeyCode() + "/" + e.getAction() + " to the Activity first: " + name(v) + " has nothing focused inside");
++		return r;
++	}
++
+ 	public static boolean dispatchToFocused(KeyEvent e, View root) {
+ 		View v = current;
+ 		if (!ENABLED || v == null || root == null || !within(v, root))
+-- 
+2.43.0
+
