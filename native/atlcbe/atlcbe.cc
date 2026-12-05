@@ -524,10 +524,11 @@ void crash_handler(int sig, siginfo_t* si, void* ucv) {
     // the code addresses on the stack (return addresses, newest first; a few may be stale or data)
     uintptr_t end = st->hi < sp + 16384 ? st->hi : sp + 16384;
     int found = 0;
-    for (uintptr_t a = sp & ~(uintptr_t)3; a + 4 <= end && found < 48; a += 4) {
+    // (the stack itself is executable on webOS 10.3: pointers into it are frame links, not code)
+    for (uintptr_t a = sp & ~(uintptr_t)3; a + 4 <= end && found < 64; a += 4) {
       uintptr_t v = *(const uintptr_t*)a;
       const Map* mp = v > 4096 ? map_of(v) : nullptr;
-      if (!mp || !mp->x)
+      if (!mp || !mp->x || mp == st)
         continue;
       uintptr_t q = (v & ~(uintptr_t)1) - 1;  // inside the call instruction
       where(q, w, sizeof w);
