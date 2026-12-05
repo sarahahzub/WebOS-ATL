@@ -2,6 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.140
+
+- Typing into text fields of React Native apps works (NetMirrorTV and others, issue #12): ATL's text field told an
+  app's text watchers about a change without first telling them what the text was before, as Android does. React
+  Native checks that and stopped the app at the first typed character. Text watchers now get the old text, the
+  changed range and the new text, in Android's order.
+
 ## 0.2.139
 
 - Test build for webOS 11.2 (issue #10): 11.2 hides the app as soon as the web page's window joins it. The web

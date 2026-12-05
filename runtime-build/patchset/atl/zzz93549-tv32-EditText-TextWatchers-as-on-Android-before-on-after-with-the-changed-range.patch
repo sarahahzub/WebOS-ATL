@@ -1,0 +1,225 @@
+From 2a8d6a148ea945245eaa55365bc6864dd51cd2d7 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:03:28 +0530
+Subject: [PATCH] tv32: EditText TextWatchers as on Android: beforeTextChanged,
+ then onTextChanged with the changed range, then afterTextChanged
+
+Each TextWatcher got only onTextChanged(text, 0, 0, length) and afterTextChanged from the GtkText
+"changed" signal, never beforeTextChanged. React Native's ReactTextInputTextWatcher keeps the old text
+from beforeTextChanged and asserts it in onTextChanged, so the first typed character aborted the app
+(NetMirrorTV on webOS 8.3.6, issue #12: AssertionError in
+ReactTextInputManager$ReactTextInputTextWatcher.onTextChanged, then "No pending exception expected"
+and SIGSEGV). Watchers that track edits by range got wrong ranges too.
+
+EditText keeps its TextWatchers and the text they saw last; one "changed" handler (connected in
+native_constructor) calls EditText.onNativeTextChanged, which calls every watcher's
+beforeTextChanged(old text, start, before, count), then onTextChanged(the Editable, start, before,
+count), then afterTextChanged, as AOSP's TextView does. start/before/count are the changed part (the
+common start and end of the old and new text, in UTF-16 chars). An exception from a watcher is logged
+and cleared in the signal handler instead of staying pending into the next JNI call.
+---
+ .../android_widget_EditText.h                 | 16 ------
+ .../widgets/android_widget_EditText.c         | 55 ++++++-------------
+ src/api-impl/android/widget/EditText.java     | 54 ++++++++++++++++--
+ 3 files changed, 66 insertions(+), 59 deletions(-)
+
+diff --git a/src/api-impl-jni/generated_headers/android_widget_EditText.h b/src/api-impl-jni/generated_headers/android_widget_EditText.h
+index 11466bea..7a0d70de 100644
+--- a/src/api-impl-jni/generated_headers/android_widget_EditText.h
++++ b/src/api-impl-jni/generated_headers/android_widget_EditText.h
+@@ -227,22 +227,6 @@ JNIEXPORT jlong JNICALL Java_android_widget_EditText_native_1constructor
+ JNIEXPORT jstring JNICALL Java_android_widget_EditText_native_1getText
+   (JNIEnv *, jobject, jlong);
+ 
+-/*
+- * Class:     android_widget_EditText
+- * Method:    native_addTextChangedListener
+- * Signature: (JLandroid/text/TextWatcher;)V
+- */
+-JNIEXPORT void JNICALL Java_android_widget_EditText_native_1addTextChangedListener
+-  (JNIEnv *, jobject, jlong, jobject);
+-
+-/*
+- * Class:     android_widget_EditText
+- * Method:    native_removeTextChangedListener
+- * Signature: (JLandroid/text/TextWatcher;)V
+- */
+-JNIEXPORT void JNICALL Java_android_widget_EditText_native_1removeTextChangedListener
+-  (JNIEnv *, jobject, jlong, jobject);
+-
+ /*
+  * Class:     android_widget_EditText
+  * Method:    native_setOnEditorActionListener
+diff --git a/src/api-impl-jni/widgets/android_widget_EditText.c b/src/api-impl-jni/widgets/android_widget_EditText.c
+index 9e85e100..cf0fd3b1 100644
+--- a/src/api-impl-jni/widgets/android_widget_EditText.c
++++ b/src/api-impl-jni/widgets/android_widget_EditText.c
+@@ -7,6 +7,8 @@
+ 
+ #include "../generated_headers/android_widget_EditText.h"
+ 
++static void changed_cb(GtkEditable *self, jobject this_weak);
++
+ JNIEXPORT jlong JNICALL Java_android_widget_EditText_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+ 	GtkWidget *wrapper = g_object_ref(wrapper_widget_new());
+@@ -14,6 +16,7 @@ JNIEXPORT jlong JNICALL Java_android_widget_EditText_native_1constructor(JNIEnv
+ 	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), gtk_text);
+ 	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
+ 	wrapper_widget_register_invalidation_listener(WRAPPER_WIDGET(wrapper));
++	g_signal_connect(GTK_EDITABLE(gtk_text), "changed", G_CALLBACK(changed_cb), _WEAK_REF(this));
+ 	return _INTPTR(gtk_text);
+ }
+ 
+@@ -31,50 +34,24 @@ struct changed_callback_data {
+ 	jmethodID getText;
+ };
+ 
+-static void changed_cb(GtkEditable *self, jobject listener)
++/* every change of the field: EditText.onNativeTextChanged calls the app's TextWatchers (before, on, after, with
++ * the changed range, as on Android). this_weak: a weak global ref to the EditText. */
++static void changed_cb(GtkEditable *self, jobject this_weak)
+ {
+ 	JNIEnv *env = get_jni_env();
++	static jmethodID on_changed;
+ 
+-	const char *text = gtk_editable_get_text(self);
+-	jclass spannable_string_builder = (*env)->FindClass(env, "android/text/SpannableStringBuilder");
+-	jmethodID spannable_string_builder_constructor = _METHOD(spannable_string_builder, "<init>", "(Ljava/lang/CharSequence;)V");
+-	jobject text_obj = (*env)->NewObject(env, spannable_string_builder, spannable_string_builder_constructor, atl_jstring_from_utf8(env, text));
+-	jmethodID onTextChanged = _METHOD(_CLASS(listener), "onTextChanged", "(Ljava/lang/CharSequence;III)V");
+-	(*env)->CallVoidMethod(env, listener, onTextChanged, text_obj, 0, 0, strlen(text));
+-	if ((*env)->ExceptionCheck(env))
+-		atl_describe_exception(env, __func__);
+-	jmethodID listener_method = _METHOD(_CLASS(listener), "afterTextChanged", "(Landroid/text/Editable;)V");
+-	(*env)->CallVoidMethod(env, listener, listener_method, text_obj);
+-	if ((*env)->ExceptionCheck(env))
++	jobject this = (*env)->NewLocalRef(env, this_weak);
++	if (!this)
++		return;
++	if (!on_changed)
++		on_changed = _METHOD((*env)->FindClass(env, "android/widget/EditText"), "onNativeTextChanged", "()V");
++	(*env)->CallVoidMethod(env, this, on_changed);
++	if ((*env)->ExceptionCheck(env)) {
+ 		atl_describe_exception(env, __func__);
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_EditText_native_1addTextChangedListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
+-{
+-	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
+-	listener = _REF(listener);
+-
+-	GList *listeners = g_object_get_data(G_OBJECT(gtk_text), "text_changed_listeners");
+-	listeners = g_list_append(listeners, listener);
+-	g_object_set_data(G_OBJECT(gtk_text), "text_changed_listeners", listeners);
+-	g_signal_connect(GTK_EDITABLE(gtk_text), "changed", G_CALLBACK(changed_cb), listener);
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_EditText_native_1removeTextChangedListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
+-{
+-	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
+-
+-	GList *listeners = g_object_get_data(G_OBJECT(gtk_text), "text_changed_listeners");
+-	GList *l;
+-	for (l = listeners; l != NULL; l = l->next) {
+-		if ((*env)->IsSameObject(env, l->data, listener)) {
+-			g_signal_handlers_disconnect_by_func(GTK_EDITABLE(gtk_text), changed_cb, l->data);
+-			_UNREF(l->data);
+-			listeners = g_list_delete_link(listeners, l);
+-			break;
+-		}
++		(*env)->ExceptionClear(env); /* a GTK signal handler: nothing Java above it to take the exception */
+ 	}
+-	g_object_set_data(G_OBJECT(gtk_text), "text_changed_listeners", listeners);
++	(*env)->DeleteLocalRef(env, this);
+ }
+ 
+ #define IME_ACTION_SEARCH 3
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index 364877d1..d515746f 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -11,6 +11,8 @@ import android.view.inputmethod.BaseInputConnection;
+ import android.view.inputmethod.EditorInfo;
+ import android.view.inputmethod.InputConnection;
+ 
++import java.util.ArrayList;
++
+ public class EditText extends TextView {
+ 	public EditText(Context context) {
+ 		super(context);
+@@ -33,8 +35,6 @@ public class EditText extends TextView {
+ 	@Override
+ 	protected native long native_constructor(Context context, AttributeSet attrs);
+ 	protected native String native_getText(long widget);
+-	protected native void native_addTextChangedListener(long widget, TextWatcher watcher);
+-	protected native void native_removeTextChangedListener(long widget, TextWatcher watcher);
+ 	protected native void native_setOnEditorActionListener(long widget, OnEditorActionListener l);
+ 	protected native void native_setText(long widget, String text);
+ 	protected native void native_setHint(long widget, CharSequence s);
+@@ -112,14 +112,60 @@ public class EditText extends TextView {
+ 	}
+ 	private native void native_setTextSize(long widget, float size);
+ 
++	/* TextWatchers as AOSP's TextView calls them on each change: every watcher's beforeTextChanged(the old text,
++	 * start, before, count), then onTextChanged(the text, start, before, count), then afterTextChanged(the
++	 * Editable). The GtkText's "changed" signal (native_constructor) calls onNativeTextChanged. Each watcher got
++	 * only onTextChanged(text, 0, 0, length) and afterTextChanged: React Native's ReactTextInputTextWatcher keeps
++	 * the old text from beforeTextChanged and asserts it in onTextChanged, so the first typed character aborted
++	 * the app (NetMirrorTV, issue #12: AssertionError in ReactTextInputManager$ReactTextInputTextWatcher
++	 * .onTextChanged, then "No pending exception expected"). start/before/count are the changed part: the common
++	 * start and end of the old and the new text, in UTF-16 chars as on Android. */
++	private ArrayList<TextWatcher> watchers; // (no initializer: the super constructor can already change the text)
++	private String watchedText;              // the text the watchers saw last
++
+ 	@Override
+ 	public void removeTextChangedListener(TextWatcher watcher) {
+-		native_removeTextChangedListener(widget, watcher);
++		if (watchers != null)
++			watchers.remove(watcher);
+ 	}
+ 
+ 	@Override
+ 	public void addTextChangedListener(TextWatcher watcher) {
+-		native_addTextChangedListener(widget, watcher);
++		if (watchers == null)
++			watchers = new ArrayList<TextWatcher>();
++		if (watchedText == null)
++			watchedText = text();
++		watchers.add(watcher);
++	}
++
++	private String text() {
++		String t = widget != 0 ? native_getText(widget) : null;
++		return t == null ? "" : t;
++	}
++
++	void onNativeTextChanged() {
++		String now = text();
++		String old = watchedText == null ? "" : watchedText;
++		watchedText = now; // before the calls: a watcher that changes the text again gets the next change from here
++		if (now.equals(old) || watchers == null || watchers.isEmpty())
++			return;
++		int oldLen = old.length(), newLen = now.length();
++		int start = 0;
++		while (start < oldLen && start < newLen && old.charAt(start) == now.charAt(start))
++			start++;
++		int end = 0;
++		while (end < oldLen - start && end < newLen - start &&
++		       old.charAt(oldLen - 1 - end) == now.charAt(newLen - 1 - end))
++			end++;
++		int before = oldLen - start - end, count = newLen - start - end;
++		TextWatcher[] list = watchers.toArray(new TextWatcher[watchers.size()]);
++		for (TextWatcher w : list)
++			w.beforeTextChanged(old, start, before, count);
++		Editable e = getText();
++		for (TextWatcher w : list)
++			w.onTextChanged(e, start, before, count);
++		for (TextWatcher w : list)
++			w.afterTextChanged(e);
+ 	}
+ 
+ 	private OnEditorActionListener editorActionListener;
+-- 
+2.43.0
+
