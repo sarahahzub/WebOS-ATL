@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.146
+
+- Apps that act on a key when it is released, or on a long press, work with the remote (Klangbild, issue #15: OK
+  did nothing and holding OK did not open its settings): keys now reach the app with Android's key tracking, and
+  holding a key gives the app its long press.
+
 ## 0.2.145
 
 - WebView apps on webOS 11.2 work (SmarterPurpleTV tested on an OLED C5, issue #10, likely also HDHomeRun, #14):

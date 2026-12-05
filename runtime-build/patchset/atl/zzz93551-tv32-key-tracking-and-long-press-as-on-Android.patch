@@ -1,0 +1,82 @@
+From 8808c0fe9eb45bb7ede37eb367174d755dc090d7 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 00:01:07 +0530
+Subject: [PATCH] tv32: key tracking and long press as on Android: Activity
+ keys go through the decor's KeyEvent.DispatcherState, auto-repeat counts up
+ with FLAG_LONG_PRESS on the first repeat
+
+Activity.dispatchKeyEvent called event.dispatch(this, null, this), so event.startTracking() in onKeyDown
+did nothing: the key-up never had isTracking() and onKeyLongPress never ran. A held key's repeats also
+came as new presses (repeat count 0, a new down time), so there was no long press to report anyway.
+Klangbild (issue #15) acts on OK at a tracked key-up and opens its settings on a long OK: neither
+happened, OK did nothing (its key-down reached onKeyDown, which returned true after startTracking).
+
+Activity.dispatchKeyEvent passes the decor view's getKeyDispatcherState(), as AOSP does. activity_key
+counts the key-downs of a held key (getRepeatCount), keeps the first down time, and marks the first
+repeat FLAG_LONG_PRESS, as Android's input dispatcher does; KeyEvent.dispatch then calls onKeyLongPress
+for a tracked key and the key-up gets FLAG_TRACKING (or FLAG_CANCELED_LONG_PRESS after a long press).
+---
+ src/api-impl-jni/app/android_app_Activity.c | 23 ++++++++++++++++++---
+ src/api-impl/android/app/Activity.java      |  6 +++++-
+ 2 files changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 3f884b91..6bfa7164 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -832,15 +832,32 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 	JNIEnv *env = get_jni_env();
+ 	static jlong down_time;
+ 	jlong now = g_get_monotonic_time() / 1000;
+-	if (action == 0)
+-		down_time = now;
+ 	int code = atl_map_key_code(keyval, keycode);
+ 	if (!code)
+ 		return FALSE;
++	/* auto-repeat as Android's input dispatcher reports it: the key-downs of a held key count up (getRepeatCount),
++	 * keep the first one's down time, and the first repeat carries FLAG_LONG_PRESS, which KeyEvent.dispatch turns
++	 * into onKeyLongPress for a tracked key. Every repeat came as a new press (repeat 0), so no long press ever ran. */
++	static int held_code, repeat;
++	if (action == 0) {
++		if (held_code == code)
++			repeat++;
++		else {
++			repeat = 0;
++			down_time = now;
++		}
++		held_code = code;
++	} else {
++		if (held_code == code)
++			held_code = 0;
++		repeat = 0;
++	}
+ 	if ((*env)->ExceptionCheck(env)) /* left pending by an earlier call: CheckJNI aborts at NewObject below */
+ 		atl_describe_exception(env, "activity_key: pending from an earlier call");
+-	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, down_time, now, action, code, 0, atl_map_meta_state(state));
++	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, down_time, now, action, code, action == 0 ? repeat : 0, atl_map_meta_state(state));
+ 	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
++	if (action == 0 && repeat == 1)
++		_SET_INT_FIELD(key_event, "mFlags", _GET_INT_FIELD(key_event, "mFlags") | 0x80 /* KeyEvent.FLAG_LONG_PRESS */);
+ 	atl_key_event_set_hw(env, key_event, keycode);
+ 	jobject target = atl_inline_popup_top(); /* a popup (menu, spinner list) over everything gets keys first */
+ 	gboolean in_key_window = FALSE;
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 798b31b5..1cb58b92 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -1189,7 +1189,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 			return true;
+ 		if (getWindow() == null && android.atl.DpadFocus.dispatchToFocused(event))
+ 			return true;
+-		return event.dispatch(this, null, this);
++		/* AOSP: event.dispatch(this, decor.getKeyDispatcherState(), this). Without the state, event.startTracking() in
++		 * onKeyDown did nothing: the key-up never had isTracking() and onKeyLongPress never ran (Klangbild, issue #15:
++		 * OK acts on a tracked key-up and a long press opens the settings; neither happened) */
++		android.view.View decor = getWindow() != null ? getWindow().getDecorView() : null;
++		return event.dispatch(this, decor != null ? decor.getKeyDispatcherState() : null, this);
+ 	}
+ 
+ 	/* AOSP Activity.dispatchTouchEvent — Window -> view hierarchy ->
+-- 
+2.43.0
+
