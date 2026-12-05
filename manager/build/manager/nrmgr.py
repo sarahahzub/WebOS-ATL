@@ -1811,7 +1811,8 @@ def webview_files(rundir, prefix=""):
     if not os.path.isdir(c):
         return []
     out = [(prefix + "webview-helper.log", _log_tail(os.path.join(c, "atlcbe.log"), 131072)),
-           (prefix + "webview-engine.log", _log_tail(os.path.join(c, "cbe.log"), 131072))]
+           (prefix + "webview-engine.log", _log_tail(os.path.join(c, "cbe.log"), 131072)),
+           (prefix + "webview-window-test.txt", _log_tail(os.path.join(c, "autotry.txt"), 16384))]
     if not prefix:
         out.append(("webview-engine-layout.txt", engine_layout()))
     return [(n, b) for n, b in out if b]
@@ -2062,6 +2063,31 @@ else
 fi
 kill $TRIM 2>/dev/null
 vstop
+# the web engine's automatic window test (webOS 11.2 hides the app when the page's window joins it; native/atlcbe
+# autotry): the helper wrote "shown <n> <uptime> <name>" to run/cbe/autotry.txt. Hidden by webOS within 8 s of that
+# -> "result <n> hidden" and the app starts again with the next setting (up to 8 times per open); on screen for
+# 15 s -> "result <n> ok", which the helper keeps from then on
+AT=$R/cbe/autotry.txt
+if [ -f "$AT" ]; then
+	LS=$(grep '^shown ' "$AT" | tail -n 1)
+	TI=$(echo "$LS" | cut -d' ' -f2); TT=$(echo "$LS" | cut -d' ' -f3); TN=$(echo "$LS" | cut -d' ' -f4-)
+	if [ -n "$TI" ] && ! grep -q "^result $TI " "$AT"; then
+		MIN=$(awk -v t="$TT" '/ window minimized/ { if ($2 + 0 >= t - 1 && $2 + 0 <= t + 8) { print $2; exit } }' "$R/shim.log" 2>/dev/null)
+		if [ -n "$MIN" ]; then
+			echo "result $TI hidden" >> "$AT"
+			o "web engine window test: setting $TI ($TN) hidden by webOS after $(awk -v a="$TT" -v b="$MIN" 'BEGIN { printf "%.1f", b - a }') s"
+			if [ "${ATL_AUTOTRY_N:-0}" -lt 8 ]; then
+				ATL_AUTOTRY_N=$((${ATL_AUTOTRY_N:-0} + 1)); export ATL_AUTOTRY_N
+				o "web engine window test: starting again with the next setting"
+				fixperm
+				exec sh "$0" "$@"
+			fi
+		elif awk -v a="$TT" -v b="$(up)" 'BEGIN { exit !(b - a >= 15) }'; then
+			echo "result $TI ok" >> "$AT"
+			o "web engine window test: setting $TI ($TN) stayed on screen: kept for this app"
+		fi
+	fi
+fi
 # a crash or failure within a minute on the GPU: the next start draws on the CPU (run/gpu-off; adding the app again
 # clears it). The Wayland-window GPU path (Mali), or any GPU start where GTK lost the display at its first
 # GL flush (LG C1, webOS 6.5.3: "Error flushing display: Invalid argument")

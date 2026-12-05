@@ -2,6 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.142
+
+- Test build for webOS 11.2 (issue #10): the app finds the web page window setting webOS 11.2 accepts by itself.
+  Each start tries the next of 8 settings; when webOS hides the app within a few seconds, the app starts again
+  with the next one, and the first that stays on screen is kept. The results are in the app's report
+  (`webview-window-test.txt`). Other webOS versions are unchanged.
+
 ## 0.2.141
 
 - Apps whose native libraries Android loads straight from the APK (`android:extractNativeLibs="false"`, most new

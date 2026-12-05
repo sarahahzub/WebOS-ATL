@@ -667,6 +667,82 @@ void* new_view() {
   return p;
 }
 
+// Automatic window test (webOS 11.2, issue #10): 11.2 hides the ATL window ~1 s after this window (CARD, the app's
+// id, in its surface group) joins it. On an engine with a marker layout (11.2), or with ATLCBE_AUTOTRY=1, each start
+// takes the next setting below without a result in <data>/autotry.txt; once shown the helper adds
+// "shown <n> <uptime>". The app's launcher (run.sh) reads the window helper's log when the app ends: hidden within
+// 8 s -> "result <n> hidden" and the app starts again with the next one; on screen 15 s -> "result <n> ok", kept
+// from then on. Explicit ATLCBE_WINDOW_TYPE / ATLCBE_WINDOW_APPID / ATLCBE_GROUP switch the test off.
+struct WinTry {
+  const char* name;
+  const char* type;  // "" = not set
+  bool appid, group;
+};
+const WinTry kWinTry[] = {
+    {"overlay", "_WEBOS_WINDOW_TYPE_OVERLAY", true, true},
+    {"popup", "_WEBOS_WINDOW_TYPE_POPUP", true, true},
+    {"no window type", "", true, true},
+    {"floating", "_WEBOS_WINDOW_TYPE_FLOATING", true, true},
+    {"no app id", "_WEBOS_WINDOW_TYPE_CARD", false, true},
+    {"no surface group", "_WEBOS_WINDOW_TYPE_CARD", true, false},
+    {"overlay, no surface group", "_WEBOS_WINDOW_TYPE_OVERLAY", true, false},
+    {"no window type, app id or surface group", "", false, false},
+};
+const int kWinTries = (int)(sizeof kWinTry / sizeof kWinTry[0]);
+const WinTry* g_try = nullptr;
+int g_try_n = -1;
+bool g_try_kept = false;
+
+void autotry_pick() {
+  const char* force = getenv("ATLCBE_AUTOTRY");
+  bool on = force && *force ? strcmp(force, "0") != 0 : (g_layout && g_layout->marker);
+  if (!on || getenv("ATLCBE_WINDOW_TYPE") || getenv("ATLCBE_WINDOW_APPID") || getenv("ATLCBE_GROUP"))
+    return;
+  char p[640];
+  snprintf(p, sizeof p, "%s/autotry.txt", O.data);
+  int res[16] = {};  // 0 untried, 1 hidden, 2 ok
+  FILE* f = fopen(p, "r");
+  if (f) {
+    char l[256], r[32];
+    int n;
+    while (fgets(l, sizeof l, f))
+      if (sscanf(l, "result %d %31s", &n, r) == 2 && n >= 0 && n < kWinTries)
+        res[n] = strcmp(r, "ok") ? 1 : 2;
+    fclose(f);
+  }
+  for (int i = 0; i < kWinTries; ++i)
+    if (res[i] == 2) {
+      g_try_n = i, g_try = &kWinTry[i], g_try_kept = true;
+      logf("window test: setting %d (%s) stayed on screen before: kept", i, g_try->name);
+      return;
+    }
+  for (int i = 0; i < kWinTries; ++i)
+    if (!res[i]) {
+      g_try_n = i, g_try = &kWinTry[i];
+      logf("window test: trying setting %d of %d (%s)", i + 1, kWinTries, g_try->name);
+      return;
+    }
+  logf("window test: every setting was hidden by webOS; the normal window again");
+}
+
+void autotry_shown() {
+  if (!g_try || g_try_kept)
+    return;
+  char p[640], up[64] = "0";
+  snprintf(p, sizeof p, "%s/autotry.txt", O.data);
+  FILE* u = fopen("/proc/uptime", "r");
+  if (u) {
+    if (fscanf(u, "%63s", up) != 1)
+      snprintf(up, sizeof up, "0");
+    fclose(u);
+  }
+  FILE* f = fopen(p, "a");
+  if (f) {
+    fprintf(f, "shown %d %s %s\n", g_try_n, up, g_try->name);
+    fclose(f);
+  }
+}
+
 void* new_window() {
   void* w = calloc(1, 4096);
   step("window: WebAppWindowBase constructor");
@@ -680,11 +756,12 @@ void* new_window() {
   step("window: InitWindow");
   E.waw_init(w, 1920, 1080);
   step("window: SetWindowProperty");
+  autotry_pick();
   // Test switches (an app's run/settings.conf ENV_ lines reach the helper through ATL): webOS 11.2 minimizes the
   // ATL window, and with it the group, ~1 s after this CARD window with the app's id joins the group (issue #10;
   // 10.3 stacks it). ATLCBE_WINDOW_TYPE=card|overlay|popup|floating|none (none: not set) or a full
   // _WEBOS_WINDOW_TYPE_* name; ATLCBE_WINDOW_APPID=<id>|none; ATLCBE_GROUP=0: no surface group (a window of its own).
-  const char* wt = getenv("ATLCBE_WINDOW_TYPE");
+  const char* wt = g_try ? (*g_try->type ? g_try->type : "none") : getenv("ATLCBE_WINDOW_TYPE");
   char wtype[96] = "_WEBOS_WINDOW_TYPE_CARD";
   if (wt && *wt) {
     if (!strncmp(wt, "_WEBOS_WINDOW_TYPE_", 19))
@@ -697,8 +774,10 @@ void* new_window() {
         *c = (char)toupper((unsigned char)*c);
     }
   }
-  const char* wa = getenv("ATLCBE_WINDOW_APPID");
+  const char* wa = g_try ? (g_try->appid ? nullptr : "none") : getenv("ATLCBE_WINDOW_APPID");
   const char* wappid = wa && *wa ? (strcmp(wa, "none") ? wa : nullptr) : O.appid;
+  if (g_try && !g_try->group)
+    O.group = nullptr;
   logf("window: type %s, appId %s, group %s", wtype[0] ? wtype : "(not set)", wappid ? wappid : "(not set)",
        O.group ? O.group : "(none)");
   if (wtype[0])
@@ -784,6 +863,11 @@ int run_cmd(void* p) {
     }
     step("window: Show");
     E.waw_show(g_win);
+    static bool told;
+    if (!told) {
+      told = true;
+      autotry_shown();
+    }
     step("view: SetVisible");
     E.visible(g_view, true);
     g_shown = true;
