@@ -573,7 +573,8 @@ void* sig_watch(void*) {
         snprintf(w, sizeof w, "%s", h == (void*)SIG_IGN ? "ignore" : "default");
       else
         where((uintptr_t)h, w, sizeof w);
-      logf("signal %d: the engine set its own handler (%s): ours runs first again, then that one", s, w);
+      // (not "signal N": the report's likely causes read that as a crash)
+      logf("the engine set its own handler for sig %d (%s): ours runs first again, then that one", s, w);
       g_prev[s] = cur;
       install_one(s, false);
     }
