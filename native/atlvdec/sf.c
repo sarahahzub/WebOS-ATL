@@ -51,7 +51,8 @@ void *SDL_webOSSetExportedWindow(const char *id, const int *src, const int *dst)
 #define DEADBAND_NS 5000000LL   /* sync errors below this are left alone */
 #define RESYNC_NS 250000000LL   /* video this far early: hold the clock and restart in step */
 #define RING 256
-#define LEAD_US 1000000LL        /* while playing, AUs are fed at most this far ahead of the clock (ATLVDEC_SF_LEAD_MS) */
+#define LEAD_US 300000LL         /* while playing, AUs are fed at most this far ahead of the clock (ATLVDEC_SF_LEAD_MS); what the
+                                  * pipeline holds plays out after a seek: 1 s left the new picture ~1 s late, 300 ms ~0.2 s */
 #define POST_SEEK_WAIT_NS 3000000000LL /* after a seek, AUs wait this long at most for the first frame the app shows */
 
 typedef void (*sf_event_cb)(int type, long long num, const char *str, void *ctx);

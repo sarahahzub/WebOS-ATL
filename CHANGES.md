@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.164
+
+- Hardware video after a seek while playing: the new picture comes about 0.2 s after its time instead of about 1 s,
+  with fewer dropped frames while it catches up. The decoder is now fed at most 0.3 s ahead (was 1 s); what it
+  still holds from before the seek plays out first. Normal playback is unchanged on the TV this was tested on.
+
 ## 0.2.163
 
 - OK on an item that has no click handler of its own now taps it the way a finger would, through the whole screen.
