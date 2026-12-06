@@ -2,6 +2,14 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.153
+
+- Web page apps on the TV's web engine: keys an app sends to its page arrive as a key press again, not only as a
+  key release. In 0.2.152 the page rejected the press, so BACK in apps that turn it into their page's own back key
+  (issue #10) did nothing.
+- The manager and the apps wait up to 20 s for their display connection to start. On a TV short of memory it can
+  take longer than the 4 s they waited, and the manager then failed to open with "no TV window (display bridge)".
+
 ## 0.2.152
 
 - Text drawn by an app's own text layouts keeps the colours, sizes, bold, italic, underline and strikethrough the

@@ -2010,7 +2010,9 @@ SPENV=
 # XDGSHIM_TI: run/ti.in takes phone typing and test keys ("k <evdev code> <1|0>": no LG input, the screen can stay off)
 env $XENV XDG_RUNTIME_DIR=/tmp/xdg XDGSHIM_APPID=$ID XDGSHIM_TI="$R/ti" $SHENV ${DP:+XDGSHIM_DPAD=$DP} ${SC:+XDGSHIM_SOFTCURSOR=$SC} "$M/bin/xdgshim" -1 "$S" 2>> "$R/shim.log" &
 SHIM=$!
-i=0; while [ ! -S "$S" ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done
+# the bridge makes its socket at once, but on a TV short of memory (apps in swap) its start can take more than the
+# 4 s this waited (the manager failed that way), and the app then started without a display: up to 20 s while it runs
+i=0; while [ ! -S "$S" ] && [ $i -lt 1000 ] && kill -0 $SHIM 2>/dev/null; do sleep 0.02; i=$((i+1)); done
 o "wayland socket $( [ -S "$S" ] && echo ok || echo missing) after $i polls"
 EXTRA=$( (sed -n 's/^ENV_//p' "$D/apk.conf"; sed -n 's/^ENV_//p' "$R/settings.conf" 2>/dev/null) | tr '\n' ' ')
 # atlfix32.so is optional. If the TV's loader can't load a preload (e.g. a symbol version is missing),
