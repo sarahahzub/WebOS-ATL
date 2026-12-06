@@ -1,0 +1,193 @@
+From 01d578e4a78bd86a13e1e6e9b0e7906cc72dfe91 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 17:19:18 +0530
+Subject: [PATCH] tv32: AudioTrack logs what it was given and how the output
+ keeps up (written vs. wall clock, queued frames, underruns)
+
+At open: the PCM, its type, rate, buffer and period. While playing, every 5 s per track: the audio written against the time, the frames queued before the writes and the underruns; the first 10 underruns each with the frames queued before the failing write. The "XRUN." line printed at every underrun and ALSA's own message are gone (counted instead).
+---
+ .../audio/android_media_AudioTrack.c          | 129 +++++++++++++++++-
+ 1 file changed, 126 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+index b640d9ac..5a456bf3 100644
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -267,6 +267,14 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv
+ 	printf("rate: %d bps\n", tmp);
+ 
+ 	snd_pcm_hw_params_get_period_time(params, &period_time, NULL);
++	{
++		snd_pcm_uframes_t got_buffer = 0, got_period = 0;
++		snd_pcm_get_params(pcm_handle, &got_buffer, &got_period);
++		printf("AudioTrack: PCM '%s' (%s), %u Hz, buffer %lu frames (%lu ms, the app asked for %lu), period %lu frames, "
++		       "starts at %lu frames\n", snd_pcm_name(pcm_handle), snd_pcm_type_name(snd_pcm_type(pcm_handle)), tmp,
++		       (unsigned long)got_buffer, tmp ? (unsigned long)(got_buffer * 1000 / tmp) : 0, (unsigned long)app_frames,
++		       (unsigned long)got_period, (unsigned long)(start_frames ? start_frames : period_size));
++	}
+ 
+ 	_SET_LONG_FIELD(this, "pcm_handle", _INTPTR(pcm_handle));
+ 	_SET_LONG_FIELD(this, "params", _INTPTR(params));
+@@ -369,6 +377,8 @@ void periodic_update_callback(snd_async_handler_t *pcm_callback)
+ 	//return G_SOURCE_REMOVE;
+ }
+ 
++static void track_stats_restart(snd_pcm_t *pcm_handle);
++
+ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play(JNIEnv *env, jobject this)
+ {
+ 	jint period_time = _GET_INT_FIELD(this, "period_time");
+@@ -419,9 +429,116 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play(JNIEnv *env, j
+ 	if (snd_pcm_state(pcm_handle) == SND_PCM_STATE_PREPARED && snd_pcm_delay(pcm_handle, &queued) == 0 && queued > 0)
+ 		snd_pcm_start(pcm_handle);
+ 	null_clock_pause(pcm_handle, FALSE);
++	track_stats_restart(pcm_handle);
+ 	/*--↑*/
+ }
+ 
++/*
++ * Audio diagnostics. On webOS 11.2 (issue #10) there was no sound and ALSA reported an underrun at almost every
++ * write (819 in 35 s), each one restarting the PulseAudio stream. Per track, every 5 s of playing: the frames written
++ * against the wall clock, the frames queued before the writes (smallest, largest) and the underruns; and the first
++ * 10 underruns, each with the frames queued just before the write that failed. An app that writes too slowly trails
++ * the clock with little queued; underruns with plenty queued come from the sound server's side.
++ */
++struct track_stats {
++	unsigned int rate;
++	gint64 t0; /* us, start of the window; 0 = not started */
++	gint64 frames; /* written in the window */
++	int xruns, xruns_total;
++	snd_pcm_sframes_t min_q, max_q; /* queued before a write, in the window (-1: none) */
++	gint64 since_xrun; /* frames written since the last underrun */
++	gint64 t_xrun; /* us, the last underrun (or the first write) */
++};
++static GHashTable *track_stats_map;
++static GMutex track_stats_lock;
++
++static struct track_stats *track_stats_get(snd_pcm_t *pcm_handle)
++{
++	if (!track_stats_map)
++		track_stats_map = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
++	struct track_stats *s = g_hash_table_lookup(track_stats_map, pcm_handle);
++	if (!s) {
++		snd_pcm_hw_params_t *params;
++		snd_pcm_hw_params_alloca(&params);
++		s = g_new0(struct track_stats, 1);
++		if (snd_pcm_hw_params_current(pcm_handle, params) == 0)
++			snd_pcm_hw_params_get_rate(params, &s->rate, NULL);
++		if (!s->rate)
++			s->rate = 44100;
++		s->min_q = s->max_q = -1;
++		g_hash_table_insert(track_stats_map, pcm_handle, s);
++	}
++	return s;
++}
++
++static long frames_ms(struct track_stats *s, gint64 frames)
++{
++	return (long)(frames * 1000 / s->rate);
++}
++
++/* a new window (play after a pause: the paused time is not counted as playing) */
++static void track_stats_restart(snd_pcm_t *pcm_handle)
++{
++	g_mutex_lock(&track_stats_lock);
++	if (pcm_handle) {
++		struct track_stats *s = track_stats_get(pcm_handle);
++		s->t0 = 0;
++		s->frames = 0;
++		s->xruns = 0;
++		s->min_q = s->max_q = -1;
++	}
++	g_mutex_unlock(&track_stats_lock);
++}
++
++static void track_stats_write(snd_pcm_t *pcm_handle, snd_pcm_sframes_t queued, snd_pcm_sframes_t written, gboolean xrun)
++{
++	g_mutex_lock(&track_stats_lock);
++	struct track_stats *s = track_stats_get(pcm_handle);
++	gint64 now = g_get_monotonic_time();
++	if (!s->t0)
++		s->t0 = now;
++	if (!s->t_xrun)
++		s->t_xrun = now;
++	if (queued >= 0) {
++		if (s->min_q < 0 || queued < s->min_q)
++			s->min_q = queued;
++		if (queued > s->max_q)
++			s->max_q = queued;
++	}
++	if (xrun) {
++		s->xruns++;
++		s->xruns_total++;
++		if (s->xruns_total <= 10)
++			printf("AudioTrack: underrun %d: %ld ms queued before the write; %lld frames (%ld ms of audio) written in the %lld ms since the %s\n",
++			       s->xruns_total, queued >= 0 ? frames_ms(s, queued) : -1L, (long long)s->since_xrun, frames_ms(s, s->since_xrun),
++			       (long long)((now - s->t_xrun) / 1000), s->xruns_total > 1 ? "last underrun" : "first write");
++		s->since_xrun = 0;
++		s->t_xrun = now;
++	}
++	if (written > 0) {
++		s->frames += written;
++		s->since_xrun += written;
++	}
++	if (now - s->t0 >= 5 * G_USEC_PER_SEC) {
++		printf("AudioTrack: %.1f s playing: wrote %ld ms of audio (%lld frames at %u Hz), %d underruns (%d in all), queued %ld..%ld ms before writes\n",
++		       (now - s->t0) / 1e6, frames_ms(s, s->frames), (long long)s->frames, s->rate, s->xruns, s->xruns_total,
++		       s->min_q >= 0 ? frames_ms(s, s->min_q) : -1L, s->max_q >= 0 ? frames_ms(s, s->max_q) : -1L);
++		s->t0 = now;
++		s->frames = 0;
++		s->xruns = 0;
++		s->min_q = s->max_q = -1;
++	}
++	g_mutex_unlock(&track_stats_lock);
++}
++
++static void track_stats_release(snd_pcm_t *pcm_handle)
++{
++	g_mutex_lock(&track_stats_lock);
++	if (track_stats_map)
++		g_hash_table_remove(track_stats_map, pcm_handle);
++	g_mutex_unlock(&track_stats_lock);
++}
++
+ static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume)
+ {
+ 	if (volume != 1.f) {
+@@ -430,10 +547,14 @@ static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to
+ 	}
+ 	if (!null_clock_wait(pcm_handle, frames_to_write))
+ 		return 0;
++	snd_pcm_sframes_t queued = -1;
++	if (snd_pcm_state(pcm_handle) == SND_PCM_STATE_RUNNING && snd_pcm_delay(pcm_handle, &queued) < 0)
++		queued = -1;
++	gboolean xrun = FALSE;
+ 	snd_pcm_sframes_t frames_written = snd_pcm_writei(pcm_handle, buffer, frames_to_write);
+-	if (frames_written == -EPIPE) {
+-		printf("XRUN.\n");
+-		snd_pcm_recover(pcm_handle, frames_written, 0);
++	if (frames_written == -EPIPE) { /* counted and logged by track_stats_write (it printed "XRUN." each time) */
++		xrun = TRUE;
++		snd_pcm_recover(pcm_handle, frames_written, 1);
+ 		frames_written = snd_pcm_writei(pcm_handle, buffer, frames_to_write);
+ 		snd_pcm_start(pcm_handle);
+ 	}
+@@ -442,6 +563,7 @@ static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to
+ 		frames_written = 0;
+ 	}
+ 	null_clock_add(pcm_handle, frames_written);
++	track_stats_write(pcm_handle, queued, frames_written, xrun);
+ 	return frames_written;
+ }
+ 
+@@ -489,6 +611,7 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1release(JNIEnv *env
+ {
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
+ 	null_clock_release(pcm_handle);
++	track_stats_release(pcm_handle);
+ 	snd_pcm_close(pcm_handle);
+ }
+ 
+-- 
+2.43.0
+

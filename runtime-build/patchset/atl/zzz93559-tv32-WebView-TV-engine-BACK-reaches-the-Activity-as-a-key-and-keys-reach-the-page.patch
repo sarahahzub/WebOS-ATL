@@ -1,0 +1,171 @@
+From 8c2f65916fb10ec79e33e2e220d2ed44a908d0f1 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 17:17:15 +0530
+Subject: [PATCH] tv32: WebView on the TV engine: BACK from the page reaches
+ the Activity as a key press and release, and keys that reach the WebView go
+ to the page as DOM key events
+
+BACK called Activity.onBackPressed directly, so an app that handles BACK in onKeyDown/onKeyUp (a tracked key-up that sends the page its own back key) closed instead. Keys an app dispatched to its WebView ended in the placeholder view; they now reach the page's focused element as keydown/keypress/keyup with Android's key codes mapped as Chromium maps them, and system keys stay with the app.
+---
+ src/api-impl/android/webkit/CbeEngine.java | 102 ++++++++++++++++++++-
+ src/api-impl/android/webkit/WebView.java   |  13 +++
+ 2 files changed, 113 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/webkit/CbeEngine.java b/src/api-impl/android/webkit/CbeEngine.java
+index 741b3fce..addde925 100644
+--- a/src/api-impl/android/webkit/CbeEngine.java
++++ b/src/api-impl/android/webkit/CbeEngine.java
+@@ -3,6 +3,8 @@ package android.webkit;
+ import android.content.Context;
+ import android.os.Handler;
+ import android.os.Looper;
++import android.os.SystemClock;
++import android.view.KeyEvent;
+ 
+ import java.io.BufferedReader;
+ import java.io.File;
+@@ -404,6 +406,102 @@ final class CbeEngine {
+ 		}
+ 	}
+ 
++	/* BACK from the page as a key press and release through the Activity, as the remote's BACK reaches an Activity
++	 * on Android: an app that handles it in onKeyDown/onKeyUp gets it there (SmarterPurpleTV tracks the key and on its
++	 * release sends its page the page's own back key), and Activity.onKeyUp still calls onBackPressed for the others.
++	 * onBackPressed was called directly, so such apps closed on BACK instead of going back a page (issue #10). */
++	private static void backKey(android.app.Activity a) {
++		long now = SystemClock.uptimeMillis();
++		try {
++			a.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0));
++			a.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0));
++		} catch (RuntimeException e) {
++			System.err.println(TAG + "BACK to " + a + ": " + e);
++		}
++	}
++
++	/* an Android key code as the page sees it: {DOM keyCode, key, code}, as Chromium's WebView maps Android keys;
++	 * null for keys a WebView leaves to the app (BACK, HOME, MENU, volume, ...) and keys not mapped here */
++	private static Object[] domKey(int k, boolean shift) {
++		if (k >= KeyEvent.KEYCODE_A && k <= KeyEvent.KEYCODE_Z) {
++			char c = (char)('a' + k - KeyEvent.KEYCODE_A);
++			return new Object[] {65 + k - KeyEvent.KEYCODE_A, String.valueOf(shift ? Character.toUpperCase(c) : c), "Key" + Character.toUpperCase(c)};
++		}
++		if (k >= KeyEvent.KEYCODE_0 && k <= KeyEvent.KEYCODE_9)
++			return new Object[] {48 + k - KeyEvent.KEYCODE_0, String.valueOf(k - KeyEvent.KEYCODE_0), "Digit" + (k - KeyEvent.KEYCODE_0)};
++		if (k >= KeyEvent.KEYCODE_NUMPAD_0 && k <= KeyEvent.KEYCODE_NUMPAD_9)
++			return new Object[] {96 + k - KeyEvent.KEYCODE_NUMPAD_0, String.valueOf(k - KeyEvent.KEYCODE_NUMPAD_0), "Numpad" + (k - KeyEvent.KEYCODE_NUMPAD_0)};
++		if (k >= KeyEvent.KEYCODE_F1 && k <= KeyEvent.KEYCODE_F12)
++			return new Object[] {112 + k - KeyEvent.KEYCODE_F1, "F" + (1 + k - KeyEvent.KEYCODE_F1), "F" + (1 + k - KeyEvent.KEYCODE_F1)};
++		switch (k) {
++		case KeyEvent.KEYCODE_DPAD_UP: return new Object[] {38, "ArrowUp", "ArrowUp"};
++		case KeyEvent.KEYCODE_DPAD_DOWN: return new Object[] {40, "ArrowDown", "ArrowDown"};
++		case KeyEvent.KEYCODE_DPAD_LEFT: return new Object[] {37, "ArrowLeft", "ArrowLeft"};
++		case KeyEvent.KEYCODE_DPAD_RIGHT: return new Object[] {39, "ArrowRight", "ArrowRight"};
++		case KeyEvent.KEYCODE_DPAD_CENTER:
++		case KeyEvent.KEYCODE_ENTER: return new Object[] {13, "Enter", "Enter"};
++		case KeyEvent.KEYCODE_NUMPAD_ENTER: return new Object[] {13, "Enter", "NumpadEnter"};
++		case KeyEvent.KEYCODE_SPACE: return new Object[] {32, " ", "Space"};
++		case KeyEvent.KEYCODE_TAB: return new Object[] {9, "Tab", "Tab"};
++		case KeyEvent.KEYCODE_DEL: return new Object[] {8, "Backspace", "Backspace"};
++		case KeyEvent.KEYCODE_FORWARD_DEL: return new Object[] {46, "Delete", "Delete"};
++		case KeyEvent.KEYCODE_ESCAPE: return new Object[] {27, "Escape", "Escape"};
++		case KeyEvent.KEYCODE_PAGE_UP: return new Object[] {33, "PageUp", "PageUp"};
++		case KeyEvent.KEYCODE_PAGE_DOWN: return new Object[] {34, "PageDown", "PageDown"};
++		case KeyEvent.KEYCODE_MOVE_HOME: return new Object[] {36, "Home", "Home"};
++		case KeyEvent.KEYCODE_MOVE_END: return new Object[] {35, "End", "End"};
++		case KeyEvent.KEYCODE_COMMA: return new Object[] {188, shift ? "<" : ",", "Comma"};
++		case KeyEvent.KEYCODE_PERIOD: return new Object[] {190, shift ? ">" : ".", "Period"};
++		case KeyEvent.KEYCODE_MINUS: return new Object[] {189, shift ? "_" : "-", "Minus"};
++		case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: return new Object[] {179, "MediaPlayPause", "MediaPlayPause"};
++		case KeyEvent.KEYCODE_MEDIA_STOP: return new Object[] {178, "MediaStop", "MediaStop"};
++		case KeyEvent.KEYCODE_MEDIA_NEXT: return new Object[] {176, "MediaTrackNext", "MediaTrackNext"};
++		case KeyEvent.KEYCODE_MEDIA_PREVIOUS: return new Object[] {177, "MediaTrackPrevious", "MediaTrackPrevious"};
++		}
++		return null;
++	}
++
++	private int keysLogged;
++
++	/*
++	 * WebView.dispatchKeyEvent: the key as DOM events on the page's focused element (keydown, keypress for a
++	 * character or Enter unless keydown was cancelled, keyup), with the keyCode/which/charCode a page reads. Keys an
++	 * app sends its WebView itself (SmarterPurpleTV: F2 is the page's back key, P/S play and pause) never reached the
++	 * page. Returns false for keys the page does not get (they stay with the app, as on Android).
++	 */
++	boolean key(KeyEvent ev) {
++		int a = ev.getAction();
++		if (a != KeyEvent.ACTION_DOWN && a != KeyEvent.ACTION_UP)
++			return false;
++		Object[] d = domKey(ev.getKeyCode(), ev.isShiftPressed());
++		if (d == null)
++			return false;
++		String key = (String)d[1];
++		int ch = key.length() == 1 ? key.charAt(0) : key.equals("Enter") ? 13 : 0;
++		StringBuilder js = new StringBuilder("(function(){var t=document.activeElement||document.body||document.documentElement;if(!t)return;");
++		js.append("var f=function(y,c){var e=new KeyboardEvent(y,{key:").append(JSONObject.quote(key))
++		    .append(",code:").append(JSONObject.quote((String)d[2]))
++		    .append(",bubbles:true,cancelable:true,composed:true,repeat:").append(ev.getRepeatCount() > 0)
++		    .append(",shiftKey:").append(ev.isShiftPressed()).append(",ctrlKey:").append(ev.isCtrlPressed())
++		    .append(",altKey:").append(ev.isAltPressed()).append("});")
++		    .append("try{Object.defineProperty(e,'keyCode',{get:function(){return c}});")
++		    .append("Object.defineProperty(e,'which',{get:function(){return c}});")
++		    .append("Object.defineProperty(e,'charCode',{get:function(){return y=='keypress'?c:0}});}catch(x){}")
++		    .append("return t.dispatchEvent(e);};");
++		if (a == KeyEvent.ACTION_DOWN)
++			js.append("if(f('keydown',").append(d[0]).append(")").append(ch > 0 ? "&&" : "").append(ch > 0 ? "f('keypress'," + ch + ")" : "").append(";");
++		else
++			js.append("f('keyup',").append(d[0]).append(");");
++		js.append("})()");
++		send("js", js.toString());
++		if (keysLogged < 10) {
++			keysLogged++;
++			System.err.println(TAG + "key " + ev.getKeyCode() + (a == KeyEvent.ACTION_DOWN ? " down" : " up") + " to the page as " + key +
++			                   " (" + d[0] + ")" + (keysLogged == 10 ? " (more keys are not logged)" : ""));
++		}
++		return true;
++	}
++
+ 	/* one helper event, on the reader thread */
+ 	private void event(String line) {
+ 		int sp = line.indexOf(' ');
+@@ -476,12 +574,12 @@ final class CbeEngine {
+ 				case "history":
+ 					canGoBack = "1".equals(arg);
+ 					break;
+-				case "backtop": {  // BACK on the page's first history entry: the app gets it, as on Android
++				case "backtop": {  // BACK on the page: the app gets the key, as on Android
+ 					Context c = v.getContext();
+ 					while (c instanceof android.content.ContextWrapper && !(c instanceof android.app.Activity))
+ 						c = ((android.content.ContextWrapper)c).getBaseContext();
+ 					if (c instanceof android.app.Activity)
+-						((android.app.Activity)c).onBackPressed();
++						backKey((android.app.Activity)c);
+ 					break;
+ 				}
+ 				case "gone":
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index b5760ab9..fcf1ef0c 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -965,6 +965,19 @@ public class WebView extends ViewGroup {
+ 
+ 	public void onPause() {}
+ 
++	/* ATL: keys that reach the WebView (an app's own key events for its page, or the D-pad focus on it) go to the
++	 * page of the TV's engine as DOM key events, as Chromium's WebView sends them to its renderer; system keys (BACK,
++	 * HOME, MENU, volume) stay with the app, as there. They ended in the placeholder view. */
++	@Override
++	public boolean dispatchKeyEvent(android.view.KeyEvent event) {
++		if (CBE && event != null) {
++			CbeEngine e = CbeEngine.get();
++			if (e != null && e.owns(this) && e.key(event))
++				return true;
++		}
++		return super.dispatchKeyEvent(event);
++	}
++
+ 	@Override
+ 	public void setBackgroundColor(int color) {
+ 		super.setBackgroundColor(color);
+-- 
+2.43.0
+

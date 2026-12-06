@@ -8,6 +8,16 @@ Release notes: the section of a version is the text of its GitHub release.
   app gives parts of it. The runtime drew the whole text in one colour, so apps that set the text colour that way
   (all React Native apps do) showed black text, often unreadable on a dark background.
 - Text an app lays out off its main thread uses the same font as the rest of the app, not a serif font.
+- Web page apps on the TV's web engine: BACK on the page reaches the app as a real key press. Apps that handle BACK
+  themselves (for example to send their page its own "back" key) go back a page instead of closing.
+- Keys an app sends to its web page reach the page (issue #10).
+- Web page apps whose page the app serves itself (pages at `https://appassets.androidplatform.net/` and similar
+  addresses that exist only inside the app) load on the TV's web engine instead of showing the engine's error page
+  (issue #14). Only the app's own web engine window can read these pages.
+- The app log shows how audio output keeps up (audio written against the clock, how much is queued, underruns),
+  to find out why some TVs play video without sound.
+- Builds: the runtime build tries ATL's step again when the code converter crashes (it does now and then on
+  GitHub's ARM machines).
 
 ## 0.2.151
 

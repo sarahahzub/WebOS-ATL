@@ -1,0 +1,379 @@
+From 4884001e97d3d64fa2feb6dd7c7cb503a33ce843 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 17:18:05 +0530
+Subject: [PATCH] tv32: WebView on the TV engine: pages of a virtual origin the
+ app serves itself (shouldInterceptRequest) load through a loopback server
+
+WebViewAssetLoader (https://appassets.androidplatform.net/) and similar virtual origins are answered by the app in WebViewClient.shouldInterceptRequest, which the TV engine cannot call: it looked the name up and showed its own error page. Such a page now loads from http://127.0.0.1:<port>/ (one server per origin) whose requests go to shouldInterceptRequest with the app's URL; the app sees its own URLs. A token in the first load sets a cookie and requests without it are refused.
+---
+ src/api-impl/android/webkit/CbeEngine.java | 290 ++++++++++++++++++++-
+ src/api-impl/android/webkit/WebView.java   |   9 +
+ 2 files changed, 294 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl/android/webkit/CbeEngine.java b/src/api-impl/android/webkit/CbeEngine.java
+index addde925..0a819138 100644
+--- a/src/api-impl/android/webkit/CbeEngine.java
++++ b/src/api-impl/android/webkit/CbeEngine.java
+@@ -6,14 +6,22 @@ import android.os.Looper;
+ import android.os.SystemClock;
+ import android.view.KeyEvent;
+ 
++import java.io.BufferedInputStream;
++import java.io.BufferedOutputStream;
+ import java.io.BufferedReader;
++import java.io.IOException;
+ import java.io.File;
+ import java.io.FileOutputStream;
+ import java.io.InputStream;
+ import java.io.InputStreamReader;
+ import java.io.OutputStream;
+ import java.lang.ref.WeakReference;
++import java.net.InetAddress;
++import java.net.ServerSocket;
+ import java.net.Socket;
++import java.net.URLDecoder;
++import java.net.URLEncoder;
++import java.security.SecureRandom;
+ import java.nio.charset.StandardCharsets;
+ import java.util.ArrayList;
+ import java.util.Enumeration;
+@@ -33,8 +41,8 @@ import org.json.JSONObject;
+  *   ATL_WEBVIEW_ENGINE=lg  ATL_CBE_EXE=<app>/bin/run  ATL_CBE_DATA=<dir>  ATL_CBE_GROUP=<app id>
+  *   ATL_CBE_LDPATH=<the TV's library path for the engine>
+  * One engine view per app: the first WebView that loads something while visible owns it; others stay empty
+- * placeholders. Not supported (yet): shouldInterceptRequest, request headers, partial-screen placement (the
+- * compositor shows the layer full-screen). */
++ * placeholders. shouldInterceptRequest works for virtual origins only (LocalOrigin below). Not supported (yet):
++ * request headers, partial-screen placement (the compositor shows the layer full-screen). */
+ final class CbeEngine {
+ 	private static final String TAG = "WebView/cbe: ";
+ 	private static CbeEngine instance;
+@@ -246,7 +254,7 @@ final class CbeEngine {
+ 		if (!claim(v))
+ 			return;
+ 		url = u;
+-		send("load", mapUrl(v, u));
++		send("load", localOrigin(v, mapUrl(v, u)));
+ 		show(v);
+ 	}
+ 
+@@ -309,6 +317,278 @@ final class CbeEngine {
+ 		}
+ 	}
+ 
++	private final HashMap<String, LocalOrigin> localOrigins = new HashMap<String, LocalOrigin>();
++
++	/* scheme://host[:port] of an http(s) URL, as written in it */
++	private static String originOf(String u) {
++		int s = u.indexOf("://");
++		if (s < 0)
++			return null;
++		int e = s + 3;
++		while (e < u.length() && "/?#".indexOf(u.charAt(e)) < 0)
++			e++;
++		return e > s + 3 ? u.substring(0, e) : null;
++	}
++
++	/* a virtual-origin URL the app answers itself: its loopback server's URL for the engine */
++	private String localOrigin(WebView v, String u) {
++		if (u == null || !WebView.isLocalOriginUrl(u) || !v.cbeInterceptsRequests())
++			return u;
++		String o = originOf(u);
++		if (o == null)
++			return u;
++		LocalOrigin lo;
++		synchronized (localOrigins) {
++			lo = localOrigins.get(o);
++			if (lo == null) {
++				try {
++					lo = new LocalOrigin(this, o);
++				} catch (IOException e) {
++					System.err.println(TAG + "no server for " + o + ": " + e);
++					return u;
++				}
++				localOrigins.put(o, lo);
++				System.err.println(TAG + o + " is served by the app (shouldInterceptRequest) through " + lo.base);
++			}
++		}
++		v.cbeMainFrame(u);
++		return lo.firstUrl(u);
++	}
++
++	/* an engine URL as the app knows it (a loopback server's URL -> its virtual origin) */
++	String toAppUrl(String u) {
++		if (u == null || !u.startsWith("http://127.0.0.1:"))
++			return u;
++		synchronized (localOrigins) {
++			for (LocalOrigin lo : localOrigins.values()) {
++				String a = lo.appUrl(u);
++				if (a != null)
++					return a;
++			}
++		}
++		return u;
++	}
++
++	WebView ownerView() {
++		return owner.get();
++	}
++
++	/*
++	 * Virtual origins (WebViewAssetLoader's https://appassets.androidplatform.net/, Capacitor's https://localhost/):
++	 * the app serves them in WebViewClient.shouldInterceptRequest, which the TV's engine cannot call, so the engine
++	 * looked the name up and showed its error page (HDHomeRun, issue #14: grey, a globe and a blank button). The page
++	 * loads from a loopback HTTP server per origin instead (http://127.0.0.1:<port>/<path>), whose requests go to
++	 * shouldInterceptRequest with the app's URL on the server's threads (Android also calls it off the main thread);
++	 * the app sees its own URLs. The first load carries a random token that sets a cookie, and requests without it
++	 * are refused, so other programs on the TV cannot read what the app serves. Absolute URLs of the virtual origin
++	 * written in the page's scripts still go to the network and fail.
++	 */
++	static final class LocalOrigin {
++		final String origin, base;
++		private final String token, cookie;
++		private final CbeEngine engine;
++		private final ServerSocket server;
++		private int logged;
++
++		LocalOrigin(CbeEngine engine, String origin) throws IOException {
++			this.engine = engine;
++			this.origin = origin;
++			server = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
++			base = "http://127.0.0.1:" + server.getLocalPort();
++			byte[] b = new byte[16];
++			new SecureRandom().nextBytes(b);
++			StringBuilder t = new StringBuilder();
++			for (byte x : b)
++				t.append(String.format("%02x", x & 0xff));
++			token = t.toString();
++			cookie = "atl_lo_" + server.getLocalPort() + "=" + token;
++			Thread a = new Thread("cbe-origin") {
++				public void run() {
++					for (;;) {
++						final Socket s;
++						try {
++							s = server.accept();
++						} catch (IOException e) {
++							System.err.println(TAG + "origin server " + base + " stopped: " + e);
++							return;
++						}
++						Thread r = new Thread("cbe-origin-req") {
++							public void run() {
++								try {
++									serve(s);
++								} catch (Throwable e) {
++									System.err.println(TAG + "origin request: " + e);
++								} finally {
++									try {
++										s.close();
++									} catch (IOException e) {
++									}
++								}
++							}
++						};
++						r.setDaemon(true);
++						r.start();
++					}
++				}
++			};
++			a.setDaemon(true);
++			a.start();
++		}
++
++		/* the first load: the token sets the cookie, then a redirect to the page */
++		String firstUrl(String appUrl) {
++			String rest = appUrl.substring(origin.length());
++			if (!rest.startsWith("/"))
++				rest = "/" + rest;
++			try {
++				return base + "/__atl/" + token + "?to=" + URLEncoder.encode(rest, "UTF-8");
++			} catch (java.io.UnsupportedEncodingException e) {
++				return base + rest;
++			}
++		}
++
++		String appUrl(String engineUrl) {
++			if (engineUrl.equals(base))
++				return origin + "/";
++			if (!engineUrl.startsWith(base) || "/?#".indexOf(engineUrl.charAt(base.length())) < 0)
++				return null;
++			return WebView.canonicalHttpUrl(origin + engineUrl.substring(base.length()));
++		}
++
++		private static String readLine(InputStream in) throws IOException {
++			StringBuilder b = new StringBuilder();
++			int c;
++			while ((c = in.read()) >= 0 && c != '\n') {
++				if (b.length() > 16384)
++					throw new IOException("header line too long");
++				if (c != '\r')
++					b.append((char)c);
++			}
++			return c < 0 && b.length() == 0 ? null : b.toString();
++		}
++
++		private static String clean(String s) {
++			return s == null ? "" : s.replace('\r', ' ').replace('\n', ' ');
++		}
++
++		private static void reply(OutputStream out, int status, String reason, ArrayList<String> headers, byte[] body, boolean head) throws IOException {
++			StringBuilder h = new StringBuilder("HTTP/1.1 ").append(status).append(' ').append(clean(reason)).append("\r\n");
++			for (int i = 0; headers != null && i + 1 < headers.size(); i += 2)
++				h.append(clean(headers.get(i))).append(": ").append(clean(headers.get(i + 1))).append("\r\n");
++			h.append("Content-Length: ").append(body != null ? body.length : 0).append("\r\nConnection: close\r\n\r\n");
++			out.write(h.toString().getBytes(StandardCharsets.ISO_8859_1));
++			if (body != null && !head)
++				out.write(body);
++			out.flush();
++		}
++
++		private void log(String m) {
++			if (logged < 40) {
++				logged++;
++				System.err.println(TAG + "origin " + m + (logged == 40 ? " (more requests are not logged)" : ""));
++			}
++		}
++
++		private void serve(Socket s) throws IOException {
++			s.setSoTimeout(30000);
++			InputStream in = new BufferedInputStream(s.getInputStream());
++			OutputStream out = new BufferedOutputStream(s.getOutputStream());
++			String line = readLine(in);
++			if (line == null)
++				return;
++			String[] p = line.split(" ");
++			if (p.length < 2 || !p[1].startsWith("/"))
++				return;
++			String method = p[0], target = p[1];
++			ArrayList<String> headers = new ArrayList<String>();
++			long len = 0;
++			boolean authorized = false;
++			for (String h; (h = readLine(in)) != null && !h.isEmpty();) {
++				int c = h.indexOf(':');
++				if (c <= 0)
++					continue;
++				String n = h.substring(0, c).trim(), val = h.substring(c + 1).trim();
++				if (n.equalsIgnoreCase("Content-Length")) {
++					try {
++						len = Long.parseLong(val);
++					} catch (NumberFormatException e) {
++					}
++					continue;
++				} else if (n.equalsIgnoreCase("Cookie")) {
++					for (String ck : val.split(";"))
++						if (ck.trim().equals(cookie))
++							authorized = true;
++					continue;
++				}
++				if (!n.equalsIgnoreCase("Host") && !n.equalsIgnoreCase("Connection")) {
++					headers.add(n);
++					headers.add(val);
++				}
++			}
++			for (long left = Math.min(len, 64L << 20); left > 0;) {  // the body: WebResourceRequest has none
++				long n = in.skip(left);
++				if (n <= 0)
++					break;
++				left -= n;
++			}
++			String path = target.indexOf('?') >= 0 ? target.substring(0, target.indexOf('?')) : target;
++			String first = "/__atl/" + token + "?to=";
++			if (target.startsWith(first)) {
++				String to = URLDecoder.decode(target.substring(first.length()), "UTF-8");
++				if (!to.startsWith("/") || to.startsWith("//"))
++					to = "/";
++				ArrayList<String> h = new ArrayList<String>();
++				h.add("Location");
++				h.add(to);
++				h.add("Set-Cookie");
++				h.add(cookie + "; Path=/; HttpOnly; SameSite=Strict");
++				h.add("Cache-Control");
++				h.add("no-store");
++				reply(out, 302, "Found", h, null, false);
++				return;
++			}
++			if (!authorized) {
++				log(method + " " + path + " -> 403 (no token)");
++				reply(out, 403, "Forbidden", null, null, false);
++				return;
++			}
++			WebView v = engine.ownerView();
++			Object[] r = v != null ? v.internalInterceptRequest(origin + target, method, headers.toArray(new String[headers.size()])) : null;
++			boolean head = method.equals("HEAD");
++			if (r == null) {
++				log(method + " " + path + " -> 404 (the app has no response)");
++				reply(out, 404, "Not Found", null, null, head);
++				return;
++			}
++			int status = 200;
++			try {
++				status = Integer.parseInt((String)r[2]);
++			} catch (RuntimeException e) {
++			}
++			String reason = r[3] != null ? (String)r[3] : "OK";
++			ArrayList<String> h = new ArrayList<String>();
++			boolean type = false;
++			String[] rh = (String[])r[4];
++			for (int i = 0; rh != null && i + 1 < rh.length; i += 2) {
++				String n = rh[i];
++				if (n.equalsIgnoreCase("Content-Length") || n.equalsIgnoreCase("Connection") || n.equalsIgnoreCase("Transfer-Encoding"))
++					continue;
++				if (n.equalsIgnoreCase("Content-Type"))
++					type = true;
++				h.add(n);
++				h.add(rh[i + 1]);
++			}
++			if (!type) {
++				String mime = r[0] != null ? (String)r[0] : "application/octet-stream";
++				h.add("Content-Type");
++				h.add(r[1] != null ? mime + "; charset=" + r[1] : mime);
++			}
++			byte[] body = (byte[])r[5];
++			log(method + " " + path + " -> " + status + " (" + (body != null ? body.length : 0) + " bytes)");
++			reply(out, status, reason, h, body, head);
++		}
++	}
++
+ 	/* the engine's window covers the whole screen (the compositor shows the layer full-screen), so it is shown only
+ 	 * for a WebView that is the app's page: attached, visible and at least 60% of the window in both directions.
+ 	 * Hidden WebViews (script runners such as YouTube clients' PoToken pages) and small ones still load and run in
+@@ -545,7 +825,7 @@ final class CbeEngine {
+ 					v.internalLoadChanged(2, url);
+ 					break;
+ 				case "finished": {
+-					String u = arg;
++					String u = toAppUrl(arg);
+ 					int a = u.indexOf("/assets-");
+ 					if (u.startsWith("file://" + data + "/assets-") && u.indexOf('/', a + 8) > 0)
+ 						u = "file:///android_asset/" + u.substring(u.indexOf('/', a + 8) + 1);  // the app's own URL
+@@ -557,7 +837,7 @@ final class CbeEngine {
+ 				}
+ 				case "failed": {
+ 					int s2 = arg.indexOf(' ');
+-					v.internalLoadFailed(s2 > 0 ? arg.substring(s2 + 1) : url, WebViewClient.ERROR_UNKNOWN,
++					v.internalLoadFailed(s2 > 0 ? toAppUrl(arg.substring(s2 + 1)) : url, WebViewClient.ERROR_UNKNOWN,
+ 					                     "net error " + (s2 > 0 ? arg.substring(0, s2) : arg));
+ 					break;
+ 				}
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index fcf1ef0c..fbd16ce1 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -318,6 +318,15 @@ public class WebView extends ViewGroup {
+ 		return host.equals("localhost") || host.endsWith(".localhost") || host.equals("appassets.androidplatform.net");
+ 	}
+ 
++	/* CbeEngine: whether the app answers requests itself, and the main-frame URL its requests are compared with */
++	boolean cbeInterceptsRequests() {
++		return clientInterceptsRequests();
++	}
++
++	void cbeMainFrame(String url) {
++		mainFrameUrl = url;
++	}
++
+ 	private boolean clientInterceptsRequests() {
+ 		if (webViewClient == null)
+ 			return false;
+-- 
+2.43.0
+
