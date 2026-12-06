@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.156
+
+- Diagnostics: `ENV_ATL_VIEW_DUMP_AT=40,80` in an app's settings writes its screen's view tree to the app log at
+  those seconds (positions, sizes, visibility, what is shown; for text only the length), for screens that stay
+  empty on the TV.
+
 ## 0.2.155
 
 - Rounded images show: image views that round their corners by painting the background colour around the image
