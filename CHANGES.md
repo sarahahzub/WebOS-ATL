@@ -4,14 +4,17 @@ Release notes: the section of a version is the text of its GitHub release.
 
 ## 0.2.151
 
-- Apps whose screen stayed blank now draw their text (Instagram): two of Android's text direction
-  settings were missing from the runtime, so an app that asked for one got nothing back and every
-  piece of text it tried to lay out failed.
-- Apps that check the server's certificate themselves work again (most apps that pin certificates,
-  Instagram among them): the certificate chain reached the app's check in the wrong order, the app
-  read the certificate authority as if it were the server's own certificate, and every HTTPS request
-  failed ("verify problem on certificate") although the connection was good. Such an app showed its
-  "check your connection" screen on a working network.
+- Apps whose screen stayed blank now draw their text: two of Android's text direction settings were
+  missing from the runtime, so an app that asked for one got nothing back and every piece of text it
+  tried to lay out failed.
+- Apps that check the server's certificate themselves work again: the certificate chain reached the
+  app's check in the wrong order (the certificate authority first), the app read it as the server's own
+  certificate, and every HTTPS request failed ("verify problem on certificate") although the connection
+  was good.
+- Apps that pin certificate authorities (most large apps do) connect: Android hands such an app the
+  validated chain up to and including the trusted root, and a pin on a root only matches with it there.
+  The runtime returned the chain it was given, without the root, so every pin failed and the app
+  showed its "check your connection" screen on a working network.
 
 ## 0.2.150
 

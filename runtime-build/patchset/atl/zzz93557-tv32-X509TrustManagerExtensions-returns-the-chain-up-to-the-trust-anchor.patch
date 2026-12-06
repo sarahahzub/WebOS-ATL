@@ -1,0 +1,110 @@
+From 2a9d598ea951367961967aa7a13b5b4907602ac5 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 15:46:17 +0530
+Subject: [PATCH] tv32: X509TrustManagerExtensions.checkServerTrusted checks
+ the chain with the trust manager and returns it up to the trust anchor, as
+ Android does (a pin on a root authority never matched)
+
+---
+ .../net/http/X509TrustManagerExtensions.java  | 78 ++++++++++++++++++-
+ 1 file changed, 75 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl/android/net/http/X509TrustManagerExtensions.java b/src/api-impl/android/net/http/X509TrustManagerExtensions.java
+index b17db4e3..a7f7b59a 100644
+--- a/src/api-impl/android/net/http/X509TrustManagerExtensions.java
++++ b/src/api-impl/android/net/http/X509TrustManagerExtensions.java
+@@ -1,16 +1,88 @@
+ package android.net.http;
+ 
++import java.security.cert.CertificateException;
+ import java.security.cert.X509Certificate;
++import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.List;
+ import javax.net.ssl.X509TrustManager;
++import javax.security.auth.x500.X500Principal;
+ 
++/**
++ * Android's X509TrustManagerExtensions: checks a server chain with the trust manager and returns the
++ * chain the platform validated, which runs from the server certificate up to and including the trust
++ * anchor.
++ *
++ * Apps that pin certificates read that returned chain (OkHttp's CertificatePinner and apps' own
++ * pinners): a pin on a root certificate authority only matches once the root is in the list. This class
++ * used to return the chain it was given, so the root never was: an app pinning a root saw only the
++ * server certificate and one intermediate, every pin failed and every request of the app ended in
++ * "Certificate pinning failure!" on a connection that was fine.
++ */
+ public class X509TrustManagerExtensions {
+ 
+-	public X509TrustManagerExtensions(X509TrustManager tm) {}
++	private final X509TrustManager tm;
++
++	public X509TrustManagerExtensions(X509TrustManager tm) {
++		this.tm = tm;
++	}
+ 
+ 	public List<X509Certificate> checkServerTrusted(X509Certificate[] chain,
+-	                                                String authType, String host) {
+-		return Arrays.asList(chain);
++	                                                String authType, String host) throws CertificateException {
++		if (chain == null || chain.length == 0) {
++			throw new IllegalArgumentException("Certificate chain is empty");
++		}
++		if (tm != null) {
++			/* throws CertificateException when the chain is not trusted, as on Android */
++			tm.checkServerTrusted(chain, authType);
++		}
++
++		List<X509Certificate> out = new ArrayList<X509Certificate>(Arrays.asList(chain));
++		X509Certificate last = out.get(out.size() - 1);
++
++		/* the server sent its chain without the root (usual): add the authority that issued the last
++		 * certificate, the trust anchor */
++		if (tm != null && !isSelfIssued(last)) {
++			X509Certificate anchor = findAnchor(last);
++			if (anchor != null) {
++				out.add(anchor);
++			}
++		}
++		return out;
++	}
++
++	/** True if the certificate was issued by itself (a root). */
++	private static boolean isSelfIssued(X509Certificate c) {
++		return c.getSubjectX500Principal().equals(c.getIssuerX500Principal());
++	}
++
++	/** The trusted authority whose key signed {@code cert}, or null if there is none. */
++	private X509Certificate findAnchor(X509Certificate cert) {
++		X509Certificate[] anchors;
++		try {
++			anchors = tm.getAcceptedIssuers();
++		} catch (RuntimeException e) {
++			return null;
++		}
++		if (anchors == null) {
++			return null;
++		}
++		X500Principal issuer = cert.getIssuerX500Principal();
++		for (X509Certificate cand : anchors) {
++			if (cand == null || !cand.getSubjectX500Principal().equals(issuer)) {
++				continue;
++			}
++			try {
++				cert.verify(cand.getPublicKey());
++				return cand;
++			} catch (Exception e) {
++				/* same name, other key: keep looking (cross-signed roots) */
++			}
++		}
++		return null;
++	}
++
++	public boolean isUserAddedCertificate(X509Certificate cert) {
++		return false;
+ 	}
+ }
+-- 
+2.43.0
+
