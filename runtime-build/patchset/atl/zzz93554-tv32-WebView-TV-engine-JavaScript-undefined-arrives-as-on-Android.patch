@@ -1,0 +1,63 @@
+From 7d216f4091952cbfee824ef605024dac4f1cc651 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 06:27:36 +0530
+Subject: [PATCH] tv32: WebView on the TV engine: a JavaScript undefined passed
+ to a JavaScript interface arrives as on Android ("undefined" for a String)
+
+Android's Java bridge turns a JavaScript undefined argument into the String "undefined" (0, false or null
+for other parameter types). The TV engine's bridge (CbeEngine) sent the arguments as JSON, which has no
+undefined: JSON.stringify made it null. SmarterPurpleTV starts its player with
+StartScreensPlayer(StreamData.url, playlist, ...), where url is undefined (Gson leaves the null field out),
+and the app's Uri.parse(null) threw "NullPointerException: uriString" on the main thread: no stream ever
+started and the video stayed black (webOS 11.2, issue #10). On Android it parses "undefined" and plays the
+playlist it was given.
+
+The page side marks undefined arguments with a one-key object ("\u0001atlUndefined"); WebView.jsToJava
+turns the marker into "undefined" for String parameters and null/0/false for the others.
+---
+ src/api-impl/android/webkit/CbeEngine.java |  3 ++-
+ src/api-impl/android/webkit/WebView.java   | 13 +++++++++++++
+ 2 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/webkit/CbeEngine.java b/src/api-impl/android/webkit/CbeEngine.java
+index 29221f86..741b3fce 100644
+--- a/src/api-impl/android/webkit/CbeEngine.java
++++ b/src/api-impl/android/webkit/CbeEngine.java
+@@ -362,7 +362,8 @@ final class CbeEngine {
+ 		for (int i = 0; i < methods.size(); i++)
+ 			js.append(i > 0 ? "," : "").append(JSONObject.quote(methods.get(i)));
+ 		js.append("].forEach(function(m){o[m]=function(){if(!window.atlBridge)return undefined;" +
+-		          "var r=atlBridge.call('__jsi',{o:n,m:m,a:Array.prototype.slice.call(arguments)});" +
++		          "var a=Array.prototype.slice.call(arguments).map(function(x){return x===undefined?{'\u0001atlUndefined':1}:x;});" +
++		          "var r=atlBridge.call('__jsi',{o:n,m:m,a:a});" +
+ 		          "if(r==null||r==='')return undefined;r=JSON.parse(r);if(r.e!==undefined)throw new Error(r.e);return r.v;};});" +
+ 		          "try{Object.defineProperty(window,n,{value:o,configurable:true,writable:true});}catch(e){window[n]=o;}})()");
+ 		synchronized (scripts) {
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index a7b3f65e..b5760ab9 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -698,7 +698,20 @@ public class WebView extends ViewGroup {
+ 		}
+ 	}
+ 
++	/* Android's Java bridge turns a JavaScript undefined into the String "undefined" (other types: 0, false, null).
++	 * JSON has no undefined, so the TV engine's bridge (CbeEngine) sends it as this marker; it became null, and
++	 * SmarterPurpleTV's StartScreensPlayer(undefined url, playlist, ...) died in Uri.parse(null) with
++	 * "NullPointerException: uriString": no stream ever started (issue #10). On Android the app parses "undefined"
++	 * and plays the playlist it was given. */
++	private static final String JS_UNDEFINED = "\u0001atlUndefined";
++
++	private static boolean isUndefined(Object v) {
++		return v instanceof JSONObject && ((JSONObject)v).length() == 1 && ((JSONObject)v).has(JS_UNDEFINED);
++	}
++
+ 	private static Object jsToJava(Object v, Class<?> t) {
++		if (isUndefined(v))
++			v = t == String.class ? "undefined" : null;
+ 		if (t == String.class)
+ 			return v == null ? null : String.valueOf(v);
+ 		if (t == boolean.class || t == Boolean.class)
+-- 
+2.43.0
+

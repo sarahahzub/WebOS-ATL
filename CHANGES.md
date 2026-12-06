@@ -2,6 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.149
+
+- Video in SmarterPurpleTV (and other web page apps that start the app's player from the page) plays on the TV
+  engine (issue #10): a JavaScript `undefined` handed to the app now arrives as on Android (the text "undefined"),
+  not as nothing, which made the app's player start fail ("NullPointerException: uriString") and the stream stay
+  black. Press **Reinstall** on the app after the update.
+
 ## 0.2.148
 
 - Compose apps that read the remote in their Activity (Klangbild, issue #15): OK and a long OK work. With nothing
