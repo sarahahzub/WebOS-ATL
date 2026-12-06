@@ -2,6 +2,14 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.159
+
+- Hardware video after a seek (SmartTube, CloudStream and other ExoPlayer apps): the frames a player decodes only to
+  reach the seek target (up to a whole keyframe interval, often 2-5 s) were shown like normal frames, so after each
+  seek the picture ran seconds behind and caught up over 10-20 s with dropped frames and stutter. They are now
+  decoded without being shown, the first frame the player shows lands on its time, and the decoder is fed at most
+  1 s ahead, so what it still holds from before the seek is short.
+
 ## 0.2.157
 
 - React Native apps show their lists and scrolling pages: items a list keeps out of view until they scroll in

@@ -51,6 +51,8 @@ void *SDL_webOSSetExportedWindow(const char *id, const int *src, const int *dst)
 #define DEADBAND_NS 5000000LL   /* sync errors below this are left alone */
 #define RESYNC_NS 250000000LL   /* video this far early: hold the clock and restart in step */
 #define RING 256
+#define LEAD_US 1000000LL        /* while playing, AUs are fed at most this far ahead of the clock (ATLVDEC_SF_LEAD_MS) */
+#define POST_SEEK_WAIT_NS 3000000000LL /* after a seek, AUs wait this long at most for the first frame the app shows */
 
 typedef void (*sf_event_cb)(int type, long long num, const char *str, void *ctx);
 
@@ -263,7 +265,15 @@ static int64_t c_guess_ns;   /* when timeline 0 is presented, until FRAMEREADY s
 
 static int have_shift, splice_pending, realign;
 static int64_t hold_at_us; /* after a seek: hold the clock when it reaches this (where the new content starts) */
-static int64_t shift_us, max_out_us;
+static int64_t shift_us, max_out_us, fed_max_out_us;
+/* after a seek: the AUs wait (in atlvdec's queue) until the app shows its first frame. Players decode from the key
+ * frame before the seek target and show nothing before the target (released with render=false); those AUs went on
+ * the pipeline's timeline like shown ones, a GOP of up to 5 s that the pipeline then played out after the seek, so
+ * the new content came seconds late and caught up over the next 10-20 s with dropped frames. Now they are fed
+ * behind the clock (decoded, never shown) and the first shown frame is placed on its due time. */
+static int post_seek;
+static int64_t post_seek_ns, seek_first_pts = INT64_MIN;
+static unsigned long seek_dropped;
 static int64_t corr_left_us, corr_step_us, corr_until_pts; /* pending timeline correction, applied per AU */
 /* clock drift between the app (its audio) and the pipeline: corrections per second, fed in continuously */
 static double drift;               /* timeline us per content us */
@@ -281,7 +291,7 @@ static int64_t err_f_ns;
 static int err_n;
 
 static struct {
-	unsigned long dues, timed, corrections, holds, resyncs, feeds, full, errors;
+	unsigned long dues, timed, corrections, holds, resyncs, feeds, full, errors, lead;
 	int64_t err_abs_sum, err_max;
 	int64_t last_ns;
 } st;
@@ -360,6 +370,17 @@ static int64_t map_pts(int64_t pts)
 	int64_t out = ring_find(pts); /* a retried AU (BufferFull) keeps its place */
 	if (out != INT64_MIN)
 		return out;
+	if (seek_first_pts != INT64_MIN && pts < seek_first_pts) {
+		/* before the first frame shown after the seek: decoded (later frames need it), behind the clock (not shown) */
+		int64_t late = (playing ? pos_out_us(mono_ns()) : hold_k_us) - 1000000;
+		out = late > 0 ? late : 0;
+		ring[ring_i].pts = pts;
+		ring[ring_i].out = out;
+		ring_i = (ring_i + 1) % RING;
+		if (ring_n < RING)
+			ring_n++;
+		return out;
+	}
 	if (!have_shift) {
 		have_shift = 1;
 		const char *st0 = getenv("ATLVDEC_SF_START_MS");
@@ -368,7 +389,7 @@ static int64_t map_pts(int64_t pts)
 		/* after the last AU fed (the pipeline keeps what it has: no flush) and never closer than FEED_LEAD to its clock */
 		splice_pending = 0;
 		int64_t floor_us = playing ? pos_out_us(mono_ns()) + FEED_LEAD_US : hold_k_us;
-		int64_t base = (max_out_us > floor_us ? max_out_us : floor_us) + SPLICE_GAP_US;
+		int64_t base = (fed_max_out_us > floor_us ? fed_max_out_us : floor_us) + SPLICE_GAP_US;
 		shift_us = base - pts;
 		if (playing)
 			hold_at_us = base - SPLICE_GAP_US / 2; /* what was fed before plays out, then the clock waits for the app */
@@ -417,7 +438,9 @@ static void state_reset(void)
 	hold_at_us = 0;
 	play_at_ns = hold_k_us = c_guess_ns = 0;
 	have_shift = splice_pending = 0;
-	shift_us = max_out_us = 0;
+	shift_us = max_out_us = fed_max_out_us = 0;
+	post_seek = 0;
+	seek_first_pts = INT64_MIN;
 	corr_left_us = corr_until_pts = 0;
 	corr_step_us = 2000;
 	drift = 0;
@@ -650,7 +673,20 @@ int sf_feed(const void *buf, uint32_t len, int64_t pts_us)
 {
 	if (!loaded)
 		return -1;
+	if (post_seek) {
+		if (mono_ns() - post_seek_ns < POST_SEEK_WAIT_NS)
+			return 1; /* waits in atlvdec's queue for the app's first shown frame (sf_due) */
+		post_seek = 0;
+		LOG("after the seek: no frame shown within %.0f s, the timeline is spliced as it comes", POST_SEEK_WAIT_NS / 1e9);
+	}
 	int64_t out = map_pts(pts_us);
+	static int64_t lead_us = -1;
+	if (lead_us < 0)
+		lead_us = getenv("ATLVDEC_SF_LEAD_MS") ? atoll(getenv("ATLVDEC_SF_LEAD_MS")) * 1000 : LEAD_US;
+	if (playing && lead_us > 0 && out - pos_out_us(mono_ns()) > lead_us) {
+		st.lead++; /* far enough ahead: it waits in atlvdec's queue (what the pipeline holds plays out after a seek) */
+		return 1;
+	}
 	char json[160];
 	snprintf(json, sizeof(json), "{\"bufferAddr\":\"%p\",\"bufferSize\":%u,\"pts\":%lld,\"esData\":1}", buf, len, (long long)out * 1000);
 	_Alignas(8) unsigned char reply[32];
@@ -663,6 +699,8 @@ int sf_feed(const void *buf, uint32_t len, int64_t pts_us)
 	}
 	if (s && strstr(s, "Ok")) {
 		st.feeds++;
+		if (out > fed_max_out_us)
+			fed_max_out_us = out;
 		if (++feeds_total <= 3)
 			LOG("Feed #%lu: %u bytes, pts %.3f s -> %.3f s", feeds_total, len, pts_us / 1e6, out / 1e6);
 		return 0;
@@ -701,11 +739,39 @@ void sf_due(int64_t due, int64_t pts)
 		corr_step_us = frame_us / 8 > 500 ? frame_us / 8 : 500;
 	}
 	last_due_pts = pts;
-	rel_pts = pts, rel_out = out, rel_ns = now;
 	st.dues++;
+	if (post_seek && !due) {
+		seek_dropped++; /* decoded only (before the seek target): its AU waits, it will not be shown */
+		return;
+	}
+	int64_t sync = getenv("ATLVDEC_SF_SYNC_MS") ? atoll(getenv("ATLVDEC_SF_SYNC_MS")) * 1000000LL : 0;
+	if (post_seek) {
+		/* the first frame the app shows after the seek: the new content starts here, at its due time if what the
+		 * pipeline still holds allows, else right after that */
+		int64_t d = due + sync, want = playing ? (d - clock_c_ns()) / 1000 : 0, base;
+		if (playing) {
+			int64_t floor_us = pos_out_us(now) + FEED_LEAD_US, after = fed_max_out_us + SPLICE_GAP_US;
+			base = want > floor_us ? want : floor_us;
+			if (after > base)
+				base = after;
+		} else {
+			base = (fed_max_out_us > hold_k_us ? fed_max_out_us : hold_k_us) + SPLICE_GAP_US;
+		}
+		post_seek = 0;
+		splice_pending = realign = 0;
+		hold_at_us = 0;
+		corr_left_us = corr_until_pts = 0;
+		err_n = 0;
+		have_shift = 1;
+		shift_us = base - pts;
+		seek_first_pts = pts;
+		out = base;
+		LOG("after the seek: %lu frames before the first shown one decoded only; it goes to %.3f s%s (%+.1f ms off its due time)",
+		    seek_dropped, base / 1e6, playing ? "" : ", the clock starts on its due time", playing ? (base - want) / 1e3 : 0.0);
+	}
+	rel_pts = pts, rel_out = out, rel_ns = now;
 	if (!due)
 		return; /* not rendered (the app was late): the pipeline shows it anyway */
-	int64_t sync = getenv("ATLVDEC_SF_SYNC_MS") ? atoll(getenv("ATLVDEC_SF_SYNC_MS")) * 1000000LL : 0;
 	due += sync;
 	if (!playing) {
 		plan_play(due, out, now);
@@ -770,6 +836,10 @@ void sf_flush(void)
 		return;
 	splice_pending = 1;
 	realign = playing;
+	post_seek = 1;
+	post_seek_ns = mono_ns();
+	seek_first_pts = INT64_MIN;
+	seek_dropped = 0;
 	hold_at_us = 0;
 	play_at_ns = 0;
 	ring_n = ring_i = 0; /* pts after a seek may repeat old ones */
@@ -795,11 +865,11 @@ static void stats(int64_t now, int force)
 	disp = ev_displayed, drop = ev_dropped, fr = ev_frameready;
 	ev_displayed = ev_dropped = ev_frameready = 0;
 	pthread_mutex_unlock(&mu);
-	LOG("%.0f s: %lu feeds (%lu BufferFull, %lu errors), %lu dues, sync error avg %.1f max %.1f ms, %lu corrections, %lu holds, "
+	LOG("%.0f s: %lu feeds (%lu BufferFull, %lu held ahead, %lu errors), %lu dues, sync error avg %.1f max %.1f ms, %lu corrections, %lu holds, "
 	    "%lu resyncs; sink %lld displayed %lld dropped, %lld FRAMEREADY; frame %.1f ms",
-	    (now - st.last_ns) / 1e9, st.feeds, st.full, st.errors, st.dues, st.timed ? st.err_abs_sum / 1e6 / st.timed : 0.0,
+	    (now - st.last_ns) / 1e9, st.feeds, st.full, st.lead, st.errors, st.dues, st.timed ? st.err_abs_sum / 1e6 / st.timed : 0.0,
 	    st.err_max / 1e6, st.corrections, st.holds, st.resyncs, disp, drop, fr, frame_us / 1e3);
-	st.feeds = st.full = st.errors = st.dues = st.timed = st.corrections = st.holds = st.resyncs = 0;
+	st.feeds = st.full = st.errors = st.dues = st.timed = st.corrections = st.holds = st.resyncs = st.lead = 0;
 	st.err_abs_sum = st.err_max = 0;
 	st.last_ns = now;
 }
