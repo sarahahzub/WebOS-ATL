@@ -2,7 +2,14 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
-## 0.2.154
+## 0.2.155
+
+- Rounded images show: image views that round their corners by painting the background colour around the image
+  (React Native and many other apps) covered the whole image with that colour, so thumbnails showed as empty boxes
+  and round pictures as black discs. Shapes now use the fill rule the app asks for, holes drawn the other way round
+  stay open, and circles are drawn.
+
+## 0.2.154 (not released: its manager build stopped at the display bridge check)
 
 - Typing works in every text field of apps that draw their fields themselves (Compose apps such as mpvEx): after
   the first field, the TV keyboard opened and the cursor was in the next field, but no letter appeared.
