@@ -2,6 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.152
+
+- Text drawn by an app's own text layouts keeps the colours, sizes, bold, italic, underline and strikethrough the
+  app gives parts of it. The runtime drew the whole text in one colour, so apps that set the text colour that way
+  (all React Native apps do) showed black text, often unreadable on a dark background.
+- Text an app lays out off its main thread uses the same font as the rest of the app, not a serif font.
+
 ## 0.2.151
 
 - Apps whose screen stayed blank now draw their text: two of Android's text direction settings were

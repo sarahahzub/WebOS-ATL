@@ -1,0 +1,259 @@
+From d6e521c41a56a9fa93d1ddf4f5e2529ddeab7ff1 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 16:42:11 +0530
+Subject: [PATCH] tv32: Layout draws the colour, size, bold, italic, underline
+ and strikethrough spans of its text, and text laid out off the main thread
+ uses GTK's font instead of serif
+
+Only ReplacementSpans reached the native layout, so text whose colour came from a ForegroundColorSpan (React Native puts every colour there and leaves the TextPaint black) was drawn black. A PangoContext made for another thread has the font "serif 12", so text measured and laid out off the main thread came out in a serif font; those contexts now take the main context's font. RelativeSizeSpan keeps its proportion.
+---
+ src/api-impl-jni/text/android_text_Layout.c   | 54 +++++++++++++++
+ src/api-impl-jni/util.c                       | 25 +++++++
+ src/api-impl/android/text/Layout.java         | 67 +++++++++++++++++++
+ .../android/text/style/RelativeSizeSpan.java  | 21 +++++-
+ 4 files changed, 166 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index d1ac3592..4a006729 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -81,6 +81,60 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1replacements(JNIEnv
+ 	(*env)->ReleaseIntArrayElements(env, ranges, r, JNI_ABORT);
+ }
+ 
++/* Character spans from Layout.spanAttributes: {start, end, kind, value} per span, UTF-16 offsets. Kinds: 0 colour
++ * (ARGB), 1 absolute size (Pango units), 2 bold, 3 italic, 4 underline, 5 strikethrough. A span colour sets its
++ * own alpha too, because GTK's renderer otherwise takes the alpha of the colour the layout is drawn with. */
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1spans(JNIEnv *env, jclass class, jlong layout, jintArray spans)
++{
++	PangoLayout *pango_layout = PANGO_LAYOUT(_PTR(layout));
++	jsize n = (*env)->GetArrayLength(env, spans);
++	jint *s = (*env)->GetIntArrayElements(env, spans, NULL);
++	PangoAttrList *old = pango_layout_get_attributes(pango_layout);
++	PangoAttrList *attrs = old ? pango_attr_list_copy(old) : pango_attr_list_new();
++	for (int i = 0; i + 3 < n; i += 4) {
++		int start = atl_offset_to_index(pango_layout, s[i]);
++		int end = atl_offset_to_index(pango_layout, s[i + 1]);
++		if (end <= start)
++			continue;
++		guint32 v = (guint32)s[i + 3];
++		PangoAttribute *a[2] = {NULL, NULL};
++		switch (s[i + 2]) {
++			case 0: {
++				guint16 alpha = ((v >> 24) & 0xFF) * 257;
++				a[0] = pango_attr_foreground_new(((v >> 16) & 0xFF) * 257, ((v >> 8) & 0xFF) * 257, (v & 0xFF) * 257);
++				a[1] = pango_attr_foreground_alpha_new(alpha ? alpha : 1); /* 0 would mean "not set" */
++				break;
++			}
++			case 1:
++				if (s[i + 3] > 0)
++					a[0] = pango_attr_size_new_absolute(s[i + 3]);
++				break;
++			case 2:
++				a[0] = pango_attr_weight_new(PANGO_WEIGHT_BOLD);
++				break;
++			case 3:
++				a[0] = pango_attr_style_new(PANGO_STYLE_ITALIC);
++				break;
++			case 4:
++				a[0] = pango_attr_underline_new(PANGO_UNDERLINE_SINGLE);
++				break;
++			case 5:
++				a[0] = pango_attr_strikethrough_new(TRUE);
++				break;
++		}
++		for (int k = 0; k < 2; k++) {
++			if (!a[k])
++				continue;
++			a[k]->start_index = start;
++			a[k]->end_index = end;
++			pango_attr_list_insert(attrs, a[k]);
++		}
++	}
++	pango_layout_set_attributes(pango_layout, attrs);
++	pango_attr_list_unref(attrs);
++	(*env)->ReleaseIntArrayElements(env, spans, s, JNI_ABORT);
++}
++
+ static gboolean atl_run_is_shape(PangoLayoutRun *run)
+ {
+ 	for (GSList *l = run->item->analysis.extra_attrs; l; l = l->next)
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index 2ccfe193..d57d2d31 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -492,12 +492,23 @@ extern GtkWidget *window;
+ extern GThread *main_thread_id;
+ static double atl_pango_main_resolution = -1;
+ static GPrivate atl_pango_thread_context = G_PRIVATE_INIT(g_object_unref);
++/* the main context's font (GTK's font setting), copied for the contexts of other threads */
++static GMutex atl_pango_main_font_lock;
++static PangoFontDescription *atl_pango_main_font;
+ 
+ PangoContext *atl_pango_context(void)
+ {
+ 	if (!main_thread_id || g_thread_self() == main_thread_id) {
+ 		PangoContext *context = gtk_widget_get_pango_context(window);
+ 		atl_pango_main_resolution = pango_cairo_context_get_resolution(context);
++		const PangoFontDescription *font = pango_context_get_font_description(context);
++		if (font && (!atl_pango_main_font || !pango_font_description_equal(font, atl_pango_main_font))) {
++			g_mutex_lock(&atl_pango_main_font_lock);
++			if (atl_pango_main_font)
++				pango_font_description_free(atl_pango_main_font);
++			atl_pango_main_font = pango_font_description_copy(font);
++			g_mutex_unlock(&atl_pango_main_font_lock);
++		}
+ 		return context;
+ 	}
+ 	PangoContext *context = g_private_get(&atl_pango_thread_context);
+@@ -507,5 +518,19 @@ PangoContext *atl_pango_context(void)
+ 	}
+ 	if (atl_pango_main_resolution > 0 && pango_cairo_context_get_resolution(context) != atl_pango_main_resolution)
+ 		pango_cairo_context_set_resolution(context, atl_pango_main_resolution);
++	/* A new PangoContext's font is "serif 12": text laid out off the main thread (React Native measures and builds
++	 * its layouts on its own thread) came out in a serif font while the same text from the main thread used GTK's
++	 * font. Give these contexts the main context's font; before the main thread made one, GTK's default "Sans 10". */
++	g_mutex_lock(&atl_pango_main_font_lock);
++	const PangoFontDescription *current = pango_context_get_font_description(context);
++	if (atl_pango_main_font) {
++		if (!current || !pango_font_description_equal(current, atl_pango_main_font))
++			pango_context_set_font_description(context, atl_pango_main_font);
++	} else if (!current || g_strcmp0(pango_font_description_get_family(current), "serif") == 0) {
++		PangoFontDescription *fallback = pango_font_description_from_string("Sans 10");
++		pango_context_set_font_description(context, fallback);
++		pango_font_description_free(fallback);
++	}
++	g_mutex_unlock(&atl_pango_main_font_lock);
+ 	return context;
+ }
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index 688bac9e..35ac81af 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -4,7 +4,14 @@ import android.atl.GskCanvas;
+ import android.graphics.Canvas;
+ import android.graphics.Paint;
+ import android.graphics.Path;
++import android.text.style.AbsoluteSizeSpan;
++import android.text.style.CharacterStyle;
++import android.text.style.ForegroundColorSpan;
++import android.text.style.RelativeSizeSpan;
+ import android.text.style.ReplacementSpan;
++import android.text.style.StrikethroughSpan;
++import android.text.style.StyleSpan;
++import android.text.style.UnderlineSpan;
+ 
+ public class Layout {
+ 
+@@ -60,11 +67,70 @@ public class Layout {
+ 		layout = native_constructor(str, paint.paint, width);
+ 		if (repl != null && repl.length > 0)
+ 			native_set_replacements(layout, repl);
++		if (text instanceof Spanned) {
++			int[] attrs = spanAttributes((Spanned)text, paint);
++			if (attrs.length > 0)
++				native_set_spans(layout, attrs);
++		}
+ 		/* Pango aligns inside the layout width like Android (normal = start, opposite = end) */
+ 		if (align != null && width > 0)
+ 			native_set_alignment(layout, align == Alignment.ALIGN_CENTER ? 1 : (align == Alignment.ALIGN_OPPOSITE || align == Alignment.ALIGN_RIGHT) ? 2 : 0);
+ 	}
+ 
++	/* Span kinds for native_set_spans; the native side turns each into a Pango attribute */
++	private static final int SPAN_COLOR = 0; // value: ARGB
++	private static final int SPAN_SIZE = 1; // value: text size in px * 1024 (Pango units)
++	private static final int SPAN_BOLD = 2;
++	private static final int SPAN_ITALIC = 3;
++	private static final int SPAN_UNDERLINE = 4;
++	private static final int SPAN_STRIKE = 5;
++
++	/*
++	 * The character spans Android applies to a run of text, as {start, end, kind, value} (UTF-16 offsets), in the
++	 * order getSpans returns them (later ones win, as on Android). Before this only ReplacementSpans reached the
++	 * native layout, so a text whose colour came from a ForegroundColorSpan (React Native puts every colour there,
++	 * the TextPaint stays black) was drawn in the paint's colour.
++	 */
++	private static int[] spanAttributes(Spanned spanned, TextPaint paint) {
++		CharacterStyle[] spans = spanned.getSpans(0, spanned.length(), CharacterStyle.class);
++		if (spans == null || spans.length == 0)
++			return new int[0];
++		int[] out = new int[spans.length * 8];
++		int n = 0;
++		for (CharacterStyle span : spans) {
++			int start = spanned.getSpanStart(span), end = spanned.getSpanEnd(span);
++			if (start < 0 || end <= start)
++				continue;
++			if (span instanceof ForegroundColorSpan) {
++				out[n++] = start; out[n++] = end; out[n++] = SPAN_COLOR; out[n++] = ((ForegroundColorSpan)span).getForegroundColor();
++			} else if (span instanceof AbsoluteSizeSpan) {
++				AbsoluteSizeSpan s = (AbsoluteSizeSpan)span;
++				float px = s.getDip() ? s.getSize() * paint.density : s.getSize();
++				if (px > 0) {
++					out[n++] = start; out[n++] = end; out[n++] = SPAN_SIZE; out[n++] = Math.round(px * 1024);
++				}
++			} else if (span instanceof RelativeSizeSpan) {
++				float px = paint.getTextSize() * ((RelativeSizeSpan)span).getSizeChange();
++				if (px > 0) {
++					out[n++] = start; out[n++] = end; out[n++] = SPAN_SIZE; out[n++] = Math.round(px * 1024);
++				}
++			} else if (span instanceof StyleSpan) {
++				int style = ((StyleSpan)span).getStyle();
++				if ((style & 1) != 0) { // Typeface.BOLD
++					out[n++] = start; out[n++] = end; out[n++] = SPAN_BOLD; out[n++] = 0;
++				}
++				if ((style & 2) != 0) { // Typeface.ITALIC
++					out[n++] = start; out[n++] = end; out[n++] = SPAN_ITALIC; out[n++] = 0;
++				}
++			} else if (span instanceof UnderlineSpan) {
++				out[n++] = start; out[n++] = end; out[n++] = SPAN_UNDERLINE; out[n++] = 0;
++			} else if (span instanceof StrikethroughSpan) {
++				out[n++] = start; out[n++] = end; out[n++] = SPAN_STRIKE; out[n++] = 0;
++			}
++		}
++		return n < out.length ? java.util.Arrays.copyOf(out, n) : out;
++	}
++
+ 	/** at most maxLines lines (Pango: negative height = line count), ellipsized if the layout has an ellipsize mode */
+ 	protected void applyMaxLines(int maxLines, boolean ellipsized) {
+ 		native_set_max_lines(layout, maxLines, ellipsized);
+@@ -308,6 +374,7 @@ public class Layout {
+ 
+ 	protected static native long native_constructor(String text, long paint, int width);
+ 	protected static native void native_set_replacements(long layout, int[] ranges);
++	protected static native void native_set_spans(long layout, int[] spans);
+ 	protected native void native_set_width(long layout, int width);
+ 	protected native void native_set_alignment(long layout, int alignment);
+ 	protected native void native_set_max_lines(long layout, int maxLines, boolean ellipsized);
+diff --git a/src/api-impl/android/text/style/RelativeSizeSpan.java b/src/api-impl/android/text/style/RelativeSizeSpan.java
+index a758c750..2c7e54ae 100644
+--- a/src/api-impl/android/text/style/RelativeSizeSpan.java
++++ b/src/api-impl/android/text/style/RelativeSizeSpan.java
+@@ -1,5 +1,24 @@
+ package android.text.style;
+ 
++import android.text.TextPaint;
++
+ public class RelativeSizeSpan extends MetricAffectingSpan {
+-	public RelativeSizeSpan(float proportion) {}
++	private final float mProportion;
++
++	public RelativeSizeSpan(float proportion) {
++		mProportion = proportion;
++	}
++
++	public float getSizeChange() {
++		return mProportion;
++	}
++
++	public void updateDrawState(TextPaint ds) {
++		ds.setTextSize(ds.getTextSize() * mProportion);
++	}
++
++	@Override
++	public void updateMeasureState(TextPaint ds) {
++		ds.setTextSize(ds.getTextSize() * mProportion);
++	}
+ }
+-- 
+2.43.0
+
