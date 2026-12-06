@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.157
+
+- React Native apps show their lists and scrolling pages: items a list keeps out of view until they scroll in
+  (Android's default for React Native lists) were never put back, so pages stayed empty apart from fixed parts such
+  as a side bar.
+
 ## 0.2.156
 
 - Diagnostics: `ENV_ATL_VIEW_DUMP_AT=40,80` in an app's settings writes its screen's view tree to the app log at
