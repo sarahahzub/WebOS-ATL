@@ -1,0 +1,159 @@
+From 7bc6a8cdaf69a247f29cf54e03bbd1875fe24822 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 19:32:20 +0530
+Subject: [PATCH] tv32: InputMethodManager.restartInput gives the keyboard the
+ view's new InputConnection; typing without a connection, odd deletes and
+ 4-byte characters are handled
+
+A view that draws several text fields (Compose) asks for restartInput when the focus moves to another field. It was a no-op, so the typing went on to the first field's closed connection and nothing appeared in the next field. Commits are made Java strings from real UTF-8 (NewStringUTF wants modified UTF-8), deletes are clamped to the text around the cursor, and the log names each connection and the length and kind (ASCII, other, invalid) of each commit, not the text.
+---
+ ...roid_view_inputmethod_InputMethodManager.c | 62 ++++++++++++++++++-
+ .../view/inputmethod/InputMethodManager.java  | 15 ++++-
+ 2 files changed, 74 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c b/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
+index 1a8aba6d..8639303c 100644
+--- a/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
++++ b/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
+@@ -1,3 +1,4 @@
++#include <stdio.h>
+ #include <gtk/gtk.h>
+ 
+ #include "../defines.h"
+@@ -13,18 +14,50 @@ static jmethodID deleteSurroundingText;
+ static jmethodID toString;
+ 
+ static jobject connection;
++static int commits_logged; /* per connection */
++
++/* what reaches the app, without the text itself (people type passwords): its length and whether it is plain
++ * ASCII, other characters, or invalid UTF-8 / U+FFFD (drawn as a diamond with a question mark) */
++static void log_commit(const gchar *str)
++{
++	if (commits_logged >= 20)
++		return;
++	commits_logged++;
++	gboolean valid = g_utf8_validate(str, -1, NULL);
++	gboolean ascii = TRUE, fffd = FALSE;
++	for (const unsigned char *p = (const unsigned char *)str; *p; p++)
++		if (*p >= 0x80)
++			ascii = FALSE;
++	if (valid)
++		for (const gchar *p = str; *p; p = g_utf8_next_char(p))
++			if (g_utf8_get_char(p) == 0xfffd)
++				fffd = TRUE;
++	printf("IME: commit of %ld characters (%s%s) to %p%s\n", valid ? g_utf8_strlen(str, -1) : (long)strlen(str),
++	       !valid ? "invalid UTF-8" : ascii ? "ASCII" : "not only ASCII", fffd ? ", contains U+FFFD" : "", (void *)connection,
++	       commits_logged == 20 ? " (more commits are not logged)" : "");
++}
+ 
+ static void commit_cb(GtkIMContext *context, gchar *str, gpointer user_data)
+ {
+ 	JNIEnv *env = get_jni_env();
+-	(*env)->CallBooleanMethod(env, connection, commitText, _JSTRING(str), 1);
++	log_commit(str);
++	if (!connection) {
++		printf("IME: commit with no input connection, dropped\n");
++		return;
++	}
++	/* NewStringUTF wants modified UTF-8: a 4-byte character (emoji) was not that */
++	jstring s = atl_jstring_from_utf8(env, str);
++	(*env)->CallBooleanMethod(env, connection, commitText, s, 1);
+ 	if ((*env)->ExceptionCheck(env))
+ 		atl_describe_exception(env, __func__);
++	(*env)->DeleteLocalRef(env, s);
+ }
+ 
+ static void retrieve_surrounding_cb(GtkIMContext *context, gpointer user_data)
+ {
+ 	JNIEnv *env = get_jni_env();
++	if (!connection)
++		return;
+ 	jobject before = (*env)->CallObjectMethod(env, connection, getTextBeforeCursor, 100, 0);
+ 	if ((*env)->ExceptionCheck(env))
+ 		atl_describe_exception(env, __func__);
+@@ -45,10 +78,19 @@ static void retrieve_surrounding_cb(GtkIMContext *context, gpointer user_data)
+ 		(*env)->ReleaseStringUTFChars(env, after_str, after_cstr);
+ }
+ 
++/* GTK: delete n_chars from offset (relative to the cursor); Android: before and after the cursor. A range that does not
++ * touch the cursor, a negative count or an absurd one (a keyboard's "to the end" sent as -1) is clamped, not passed on */
+ static void delete_surrounding_cb(GtkIMContext *context, gint offset, gint n_chars, gpointer user_data)
+ {
+ 	JNIEnv *env = get_jni_env();
+-	(*env)->CallBooleanMethod(env, connection, deleteSurroundingText, -offset, offset + n_chars);
++	if (!connection || n_chars <= 0)
++		return;
++	gint64 start = offset, end = (gint64)offset + n_chars;
++	jint before = start < 0 ? (jint)MIN(-start, 100000) : 0;
++	jint after = end > 0 ? (jint)MIN(end, 100000) : 0;
++	if (commits_logged < 20 && (start > 0 || end < 0 || -start > 100000 || end > 100000))
++		printf("IME: delete of %d characters at %d clamped to %d before, %d after the cursor\n", n_chars, offset, before, after);
++	(*env)->CallBooleanMethod(env, connection, deleteSurroundingText, before, after);
+ 	if ((*env)->ExceptionCheck(env))
+ 		atl_describe_exception(env, __func__);
+ }
+@@ -165,11 +207,27 @@ JNIEXPORT jboolean JNICALL Java_android_view_inputmethod_InputMethodManager_nati
+ 		else // GtkIMContext needs a few Wayland cycles to become functional after setting the initial client widget, so schedule a retry after 10ms.
+ 			g_timeout_add(10, activate_osk, context);
+ 		connection = _REF(new_connection);
++		commits_logged = 0;
++		printf("IME: input connection %p (%s), input type 0x%x\n", (void *)connection, "showSoftInput", input_type);
+ 	}
+ 	gtk_im_context_focus_in(context);
+ 	return gtk_im_context_activate_osk(context, NULL);
+ }
+ 
++/* restartInput: the focused view's new InputConnection (another text field) replaces the old one; the keyboard stays */
++JNIEXPORT void JNICALL Java_android_view_inputmethod_InputMethodManager_nativeSetConnection(JNIEnv *env, jobject this, jlong context_ptr, jobject new_connection, jint input_type)
++{
++	GtkIMContext *context = GTK_IM_CONTEXT(_PTR(context_ptr));
++	gtk_im_context_reset(context);
++	if (connection)
++		_UNREF(connection);
++	connection = new_connection ? _REF(new_connection) : NULL;
++	commits_logged = 0;
++	if (new_connection)
++		set_input_type(context, input_type);
++	printf("IME: input connection %p (%s), input type 0x%x\n", (void *)connection, "restartInput", input_type);
++}
++
+ JNIEXPORT void JNICALL Java_android_view_inputmethod_InputMethodManager_nativeHideSoftInput(JNIEnv *env, jobject this, jlong context_ptr)
+ {
+ 	GtkIMContext *context = GTK_IM_CONTEXT(_PTR(context_ptr));
+diff --git a/src/api-impl/android/view/inputmethod/InputMethodManager.java b/src/api-impl/android/view/inputmethod/InputMethodManager.java
+index e326b2cd..0edb68e4 100644
+--- a/src/api-impl/android/view/inputmethod/InputMethodManager.java
++++ b/src/api-impl/android/view/inputmethod/InputMethodManager.java
+@@ -59,7 +59,19 @@ public class InputMethodManager {
+ 		return input_method_list;
+ 	}
+ 
+-	public void restartInput(View view) {}
++	/* AOSP: the view's editor changed (the focus moved to another text field it draws), so the keyboard gets the new
++	 * field's InputConnection. Compose draws all text fields of a window in one view and asks for this on every
++	 * field change; it was a no-op, so after the first field the typing still went to that field's connection,
++	 * which Compose had closed: the keyboard was open, the cursor in the next field, and no letter appeared. */
++	public void restartInput(View view) {
++		if (view == null || view != activeView || view instanceof android.widget.EditText)
++			return;
++		EditorInfo outAttrs = new EditorInfo();
++		InputConnection ic = view.onCreateInputConnection(outAttrs);
++		nativeSetConnection(im_context, ic, outAttrs.inputType);
++		if (ic == null)
++			activeView = null;
++	}
+ 
+ 	public void updateSelection(View view, int selStart, int selEnd, int candidatesStart, int candidatesEnd) {}
+ 
+@@ -79,6 +91,7 @@ public class InputMethodManager {
+ 	private static native long nativeInit();
+ 	private native boolean nativeShowSoftInput(long im_context, long widget, InputConnection ic, int inputType);
+ 	private native void nativeHideSoftInput(long im_context);
++	private native void nativeSetConnection(long im_context, InputConnection ic, int inputType);
+ 	// Samsung One UI (sem*) API: present on Samsung firmware, called unguarded by Samsung apps (e.g. TV Plus)
+ 	public boolean semMinimizeSoftInput(android.os.IBinder token, int height) { return false; }
+ 
+-- 
+2.43.0
+

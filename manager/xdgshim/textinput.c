@@ -245,7 +245,14 @@ void tm_event(uint32_t op, const uint32_t *a)
 		int32_t idx = (int32_t)a[1];
 		uint32_t len = a[2];
 		uint32_t before = idx < 0 ? (uint32_t)-idx : 0, after = len > before ? len - before : 0;
-		D("text: delete_surrounding %d %u\n", idx, len);
+		/* LG's keyboard sends length 0xffffffff (-1) for "to the end of the text": as bytes after the cursor GTK
+		   counted 4 GB of text past its buffer. Use the bytes after the cursor of the text the app reported. */
+		if ((int32_t)len < 0) {
+			size_t tl = strlen(ime.ti_text), cur = ime.ti_cursor > tl ? tl : ime.ti_cursor;
+			after = (uint32_t)(tl - cur);
+			D("text: delete_surrounding %d %u: to the end of the text, %u bytes after the cursor\n", idx, len, after);
+		} else
+			D("text: delete_surrounding %d %u\n", idx, len);
 		mb_start(&b, ime.ti_id, ZWP_TEXT_INPUT_V3_DELETE_SURROUNDING_TEXT);
 		mb_u(&b, before);
 		mb_u(&b, after);

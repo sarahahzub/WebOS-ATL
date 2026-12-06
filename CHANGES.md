@@ -2,6 +2,15 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.154
+
+- Typing works in every text field of apps that draw their fields themselves (Compose apps such as mpvEx): after
+  the first field, the TV keyboard opened and the cursor was in the next field, but no letter appeared.
+- The TV keyboard's "delete to the end" no longer reaches the app as a delete of 4 GB of text, and characters
+  outside the basic set (emoji) arrive intact.
+- The app log notes each typing session and, for each piece of typed text, its length and whether it was plain
+  text, other characters or broken characters (never the text itself), to find where odd characters come from.
+
 ## 0.2.153
 
 - Web page apps on the TV's web engine: keys an app sends to its page arrive as a key press again, not only as a
