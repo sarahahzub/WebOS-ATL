@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.162
+
+- React Native TV apps follow the remote: moving with the arrows now moves the app's own focus too, so OK opens the
+  item that is shown as selected. The app was never told that the focus moved, so it kept its focus on the first
+  item and OK did nothing.
+
 ## 0.2.161
 
 - React Native apps show the content of their scrolling pages (a black page with only the side bar): a scroll view
