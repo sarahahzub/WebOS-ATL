@@ -2,6 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.150
+
+- webOS 4.x: the manager's uninstall marker and the cleanup helper run there too. Their services used JavaScript
+  that webOS 4's Node.js (0.12) cannot read, so removing the manager left its Android apps behind on those TVs.
+- The IPK's files are stored the way webOS's own packager stores them (without a leading `./`), so tools that read
+  an IPK by its file names find them.
+
 ## 0.2.149
 
 - Video in SmarterPurpleTV (and other web page apps that start the app's player from the page) plays on the TV

@@ -26,8 +26,8 @@ def add(tf, name, data=None, mode=0o644):
     tf.addfile(ti, io.BytesIO(data))
 
 
-a = "./usr/palm/applications/" + ID
-s = "./usr/palm/services/" + SVC
+a = "usr/palm/applications/" + ID
+s = "usr/palm/services/" + SVC
 files = {
     a + "/appinfo.json": json.dumps({"id": ID, "version": VER, "vendor": "ATL WebOS", "type": "web", "main": "index.html",
                                      "title": "ATL WebOS cleanup", "icon": "icon.png", "visible": False}, indent=1).encode(),
@@ -37,7 +37,7 @@ files = {
     s + "/package.json": json.dumps({"name": SVC, "main": "service.js"}).encode(),
     s + "/services.json": json.dumps({"id": SVC, "description": "ATL WebOS uninstall cleanup",
                                       "services": [{"name": SVC, "description": "ATL WebOS uninstall cleanup"}]}).encode(),
-    "./usr/palm/packages/%s/packageinfo.json" % ID: json.dumps({"app": ID, "id": ID, "loc_name": "ATL WebOS cleanup",
+    "usr/palm/packages/%s/packageinfo.json" % ID: json.dumps({"app": ID, "id": ID, "loc_name": "ATL WebOS cleanup",
                                                                  "package_format_version": 2, "vendor": "ATL WebOS",
                                                                  "version": VER, "services": [SVC]}).encode(),
 }
@@ -59,7 +59,7 @@ control = ("Package: %s\nVersion: %s\nSection: misc\nPriority: optional\nArchite
            "webOS-Packager-Version: 1.0.0\n" % (ID, VER, max(1, size // 1024))).encode()
 ctl = io.BytesIO()
 with tarfile.open(fileobj=ctl, mode="w:gz") as tf:
-    add(tf, "./control", control)
+    add(tf, "control", control)
 
 
 def member(name, b):

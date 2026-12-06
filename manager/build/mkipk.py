@@ -7,7 +7,7 @@ ID = "io.github.sarahahzub.webosatl"
 SRC = os.path.expanduser("~/nr")
 STAGE = os.environ.get("NR_STAGE", f"{SRC}/stage/{ID}")
 OUT = os.path.join(os.environ.get("NR_OUT", SRC), f"{ID}_{VER}_arm.ipk")
-BASE = f"./usr/palm/applications/{ID}"
+BASE = f"usr/palm/applications/{ID}"
 
 appinfo = {"id": ID, "version": VER, "vendor": "ATL WebOS", "type": "native", "main": "bin/run",
            "title": "ATL WebOS", "icon": "icon.png", "largeIcon": "icon.png", "iconColor": "#1b1d22",
@@ -38,7 +38,7 @@ def add_bytes(tf, name, data, mode=0o644):
 data = io.BytesIO()
 size = 0
 with tarfile.open(fileobj=data, mode="w:gz", compresslevel=6) as tf:
-    for d in ("./usr", "./usr/palm", "./usr/palm/applications", BASE):
+    for d in ("usr", "usr/palm", "usr/palm/applications", BASE):
         ti = tarfile.TarInfo(d); ti.type = tarfile.DIRTYPE; ti.mode = 0o755; norm(ti); tf.addfile(ti)
     add_bytes(tf, f"{BASE}/appinfo.json", json.dumps(appinfo, indent=1).encode())
     # the apps repo checker can't open an IPK without usr/palm/packages/<id>/packageinfo.json
@@ -49,18 +49,18 @@ with tarfile.open(fileobj=data, mode="w:gz", compresslevel=6) as tf:
     if svc_root:
         svcs = sorted(n for n in os.listdir(svc_root) if os.path.isdir(os.path.join(svc_root, n)))
         pkg["services"] = svcs
-        for d in ("./usr/palm/services",):
+        for d in ("usr/palm/services",):
             ti = tarfile.TarInfo(d); ti.type = tarfile.DIRTYPE; ti.mode = 0o755; norm(ti); tf.addfile(ti)
         for svc in svcs:
-            ti = tarfile.TarInfo(f"./usr/palm/services/{svc}"); ti.type = tarfile.DIRTYPE; ti.mode = 0o755; norm(ti); tf.addfile(ti)
+            ti = tarfile.TarInfo(f"usr/palm/services/{svc}"); ti.type = tarfile.DIRTYPE; ti.mode = 0o755; norm(ti); tf.addfile(ti)
             for n in sorted(os.listdir(os.path.join(svc_root, svc))):
                 b = open(os.path.join(svc_root, svc, n), "rb").read()
-                add_bytes(tf, f"./usr/palm/services/{svc}/{n}", b)
+                add_bytes(tf, f"usr/palm/services/{svc}/{n}", b)
                 size += len(b)
     pkginfo = json.dumps(pkg, indent=1).encode()
-    for d in ("./usr/palm/packages", f"./usr/palm/packages/{ID}"):
+    for d in ("usr/palm/packages", f"usr/palm/packages/{ID}"):
         ti = tarfile.TarInfo(d); ti.type = tarfile.DIRTYPE; ti.mode = 0o755; norm(ti); tf.addfile(ti)
-    add_bytes(tf, f"./usr/palm/packages/{ID}/packageinfo.json", pkginfo)
+    add_bytes(tf, f"usr/palm/packages/{ID}/packageinfo.json", pkginfo)
     size += len(pkginfo)
     for root, dirs, files in os.walk(STAGE):
         dirs.sort()
@@ -83,7 +83,7 @@ control = (f"Package: {ID}\nVersion: {VER}\nSection: misc\nPriority: optional\nA
            f"webOS-Package-Format-Version: 2\nwebOS-Packager-Version: {PACKAGER_VERSION}\n").encode()
 ctl = io.BytesIO()
 with tarfile.open(fileobj=ctl, mode="w:gz") as tf:
-    add_bytes(tf, "./control", control)
+    add_bytes(tf, "control", control)
 
 
 def ar_member(name, b):
