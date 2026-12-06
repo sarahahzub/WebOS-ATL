@@ -1,0 +1,116 @@
+From 292bec616db5c297d036c45a69be0fe1cd314b2d Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:58:15 +0530
+Subject: [PATCH] tv32: ScrollView gets onSizeChanged from layout() and follows
+ GTK's scrolling (scroll position, onScrollChanged); View.scrollTo calls
+ onScrollChanged
+
+A ScrollView is a GtkScrolledWindow outside ATL's layout manager and never got onSizeChanged; React Native's scroll views compute the rect their clipped children must intersect from it, so it stayed empty and the page stayed blank. Scrolling done by GTK did not reach the Java scroll position or onScrollChanged, and View.scrollTo never called onScrollChanged.
+---
+ .../widgets/android_widget_ScrollView.c       | 28 +++++++++++++++++++
+ src/api-impl/android/view/View.java           |  3 ++
+ src/api-impl/android/widget/ScrollView.java   | 26 +++++++++++++++++
+ 3 files changed, 57 insertions(+)
+
+diff --git a/src/api-impl-jni/widgets/android_widget_ScrollView.c b/src/api-impl-jni/widgets/android_widget_ScrollView.c
+index 52b67247..87064c40 100644
+--- a/src/api-impl-jni/widgets/android_widget_ScrollView.c
++++ b/src/api-impl-jni/widgets/android_widget_ScrollView.c
+@@ -7,6 +7,31 @@
+ 
+ #include "../generated_headers/android_widget_ScrollView.h"
+ 
++/* the vertical adjustment moved: ScrollView.atlScrolledNatively (scroll position, onScrollChanged) */
++static void on_vscroll(GtkAdjustment *a, gpointer weak)
++{
++	JNIEnv *env = get_jni_env();
++	jobject view = (*env)->NewLocalRef(env, (jweak)weak);
++	if (!view)
++		return;
++	static jmethodID m;
++	if (!m) {
++		jclass c = (*env)->FindClass(env, "android/widget/ScrollView");
++		if (c) {
++			m = (*env)->GetMethodID(env, c, "atlScrolledNatively", "(I)V");
++			(*env)->DeleteLocalRef(env, c);
++		}
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_and_clear_exception(env, __func__);
++	}
++	if (m) {
++		(*env)->CallVoidMethod(env, view, m, (jint)(gtk_adjustment_get_value(a) - gtk_adjustment_get_lower(a)));
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_and_clear_exception(env, __func__);
++	}
++	(*env)->DeleteLocalRef(env, view);
++}
++
+ JNIEXPORT jlong JNICALL Java_android_widget_ScrollView_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+ 	GtkWidget *wrapper = g_object_ref(wrapper_widget_new());
+@@ -16,6 +41,9 @@ JNIEXPORT jlong JNICALL Java_android_widget_ScrollView_native_1constructor(JNIEn
+ 	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), scrolled_window);
+ 	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled_window), viewport);
+ 	gtk_widget_set_name(scrolled_window, "ScrollView");
++	GtkAdjustment *va = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scrolled_window));
++	if (va)
++		g_signal_connect(va, "value-changed", G_CALLBACK(on_vscroll), (*env)->NewWeakGlobalRef(env, this));
+ 	return _INTPTR(scrolled_window);
+ }
+ 
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 117e458a..98402926 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1607,8 +1607,11 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public void scrollTo(int x, int y) {
++		int oldX = scrollX, oldY = scrollY;
+ 		scrollX = x;
+ 		scrollY = y;
++		if (oldX != x || oldY != y) /* AOSP: onScrollChanged follows every change of the scroll position */
++			onScrollChanged(x, y, oldX, oldY);
+ 		invalidate();
+ 	}
+ 
+diff --git a/src/api-impl/android/widget/ScrollView.java b/src/api-impl/android/widget/ScrollView.java
+index 6deedc3c..f7db5947 100644
+--- a/src/api-impl/android/widget/ScrollView.java
++++ b/src/api-impl/android/widget/ScrollView.java
+@@ -49,6 +49,32 @@ public class ScrollView extends FrameLayout {
+ 
+ 	public void setFillViewport(boolean fillViewport) {}
+ 
++	/* A ScrollView is a GtkScrolledWindow, not laid out through ATL's layout manager, so it never got onSizeChanged.
++	 * React Native's scroll views compute the rect they keep children in from it (removeClippedSubviews): it stayed
++	 * empty, every child counted as clipped and the page stayed blank. layout() now reports a new size, as on
++	 * Android. */
++	private int atl_sized_w = -1, atl_sized_h = -1;
++
++	@Override
++	public void layout(int l, int t, int r, int b) {
++		super.layout(l, t, r, b);
++		int w = r - l, h = b - t;
++		if (w != atl_sized_w || h != atl_sized_h) {
++			int ow = atl_sized_w < 0 ? 0 : atl_sized_w, oh = atl_sized_h < 0 ? 0 : atl_sized_h;
++			atl_sized_w = w;
++			atl_sized_h = h;
++			atl_size_changes++;
++			onSizeChanged(w, h, ow, oh);
++		}
++	}
++
++	/* native: GTK moved the vertical adjustment (D-pad focus scrolled into view, kinetic scrolling): the Java scroll
++	 * position follows and onScrollChanged runs, as on Android (React Native brings children back as they scroll in) */
++	private void atlScrolledNatively(int y) {
++		if (y != getScrollY())
++			super.scrollTo(getScrollX(), y);
++	}
++
+ 	/* ATL's ScrollView scrolls natively (a GtkScrolledWindow); its vertical adjustment is the scroll position. The Java
+ 	 * side never saw it: canScrollVertically was always false and scrollTo/smoothScrollTo/fullScroll did nothing, so
+ 	 * the D-pad focus could not get past the last visible view and nothing scrolled the focused one into view. */
+-- 
+2.43.0
+

@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.161
+
+- React Native apps show the content of their scrolling pages (a black page with only the side bar): a scroll view
+  never learned its size, so the area it keeps its items in stayed empty and every item was left out. Scroll views
+  also report scrolling to the app now, so items further down appear as they scroll in.
+
 ## 0.2.160
 
 - Pictures drawn in perspective (cover flows, tilted cards) show: `Matrix.setPolyToPoly` was missing, so such
