@@ -1,8 +1,9 @@
 name: Retry on a runner without 32-bit ARM
 # GitHub's arm64 runners (ubuntu-24.04-arm) come from a mix of hosts, and some of them cannot run 32-bit ARM code
-# at all ("exec format error"); there is no runner label for the ones that can. The build jobs check this first and
-# stop at once with "This runner cannot run 32-bit ARM programs". This workflow then re-runs the failed jobs, which
-# usually land on another host, up to 4 times per build. Builds that failed for any other reason are left alone.
+# at all ("exec format error"); there is no runner label for the ones that can. The build jobs check this in their
+# step "Run 32-bit ARM natively (no QEMU handlers)" and stop at once. This workflow then re-runs the failed jobs,
+# which usually land on another host, up to 4 times per build. A job that failed in any other step is left alone.
+# (It reads the failed step's name from the jobs API: reading job logs with this token did not work.)
 on:
   workflow_run:
     workflows: ["Build ATL WebOS", "atl-build32"]
@@ -21,18 +22,17 @@ jobs:
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
           set -euo pipefail
-          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
-                 --jq '.jobs[] | select(.conclusion == "failure") | .id')
-          [ -n "$jobs" ] || { echo "no failed jobs"; exit 0; }
-          for j in $jobs; do
-            # the whole log first: grep -q stops reading at the first match, and with pipefail the cut-off download
-            # made every match look like a miss
-            gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$j/logs" > job.log || true
-            if ! grep -q "##\[error\]This runner cannot run 32-bit ARM programs" job.log; then
-              echo "job $j failed for another reason: not re-running"
+          CHECK="Run 32-bit ARM natively (no QEMU handlers)"
+          failed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
+                   --jq '.jobs[] | select(.conclusion == "failure") | "\(.id)\t\([.steps[] | select(.conclusion == "failure") | .name] | join(", "))"')
+          [ -n "$failed" ] || { echo "no failed jobs"; exit 0; }
+          echo "$failed"
+          while IFS=$'\t' read -r id steps; do
+            if [ "$steps" != "$CHECK" ]; then
+              echo "job $id failed in \"$steps\": not re-running"
               exit 0
             fi
-          done
-          echo "run $RUN attempt $ATTEMPT: every failed job was on a runner without 32-bit ARM; re-running them"
+          done <<< "$failed"
+          echo "run $RUN attempt $ATTEMPT: every failed job stopped at the 32-bit ARM check; re-running them"
           gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/rerun-failed-jobs"
           echo "Re-ran the failed jobs of run $RUN (attempt $ATTEMPT had no 32-bit ARM runner)" >> "$GITHUB_STEP_SUMMARY"
