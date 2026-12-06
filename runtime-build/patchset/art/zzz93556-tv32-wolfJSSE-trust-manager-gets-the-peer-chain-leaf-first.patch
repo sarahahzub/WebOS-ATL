@@ -1,0 +1,103 @@
+From 444ddf554d5486676b14a590e5c6306c71240b33 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 15:16:45 +0530
+Subject: [PATCH] wolfJSSE: a trust manager gets the peer certificate chain
+ leaf first, as JSSE defines it
+
+---
+ .../jsse/WolfSSLInternalVerifyCb.java         | 73 ++++++++++++++++++-
+ 1 file changed, 71 insertions(+), 2 deletions(-)
+
+diff --git a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLInternalVerifyCb.java b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLInternalVerifyCb.java
+index 9a147b44..8c2a0ef0 100644
+--- a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLInternalVerifyCb.java
++++ b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLInternalVerifyCb.java
+@@ -117,8 +117,21 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
+                 x509certs = null;
+             }
+ 
+-            /* get authType, use first cert */
+-            String sigType = certs[0].getSignatureType();
++            /* tv32: a trust manager is handed the peer certificate first and the certificate
++             * authorities after it (X509TrustManager.checkServerTrusted). wolfSSL's store keeps the
++             * chain the other way round, root first, so an app that installs its own
++             * X509TrustManager (certificate pinning, Conscrypt-style wrappers) was given the root as
++             * the peer: wolfJSSE's own manager, which starts at the leaf, then verified the real
++             * peer certificate as an intermediate and rejected a chain native wolfSSL had just
++             * accepted ("verify problem on certificate (error code: -329)" for every request of
++             * Instagram, which installs its own manager). */
++            if (x509certs != null && x509certs.length > 1) {
++                x509certs = orderLeafFirst(x509certs);
++            }
++
++            /* get authType from the peer certificate */
++            String sigType = (x509certs != null) ? x509certs[0].getSigAlgName()
++                                                 : certs[0].getSignatureType();
+             if (sigType.contains("RSA")) {
+                 authType = "RSA";
+             } else if (sigType.contains("ECDSA")) {
+@@ -162,5 +175,61 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
+         /* continue handshake, verification succeeded */
+         return 1;
+     }
++
++    /**
++     * Order a peer certificate chain with the peer certificate first.
++     *
++     * The peer is the certificate that issued none of the others; the rest follow it by issuer.
++     * Certificates that are not part of that chain keep their order at the end, so none is lost.
++     *
++     * @param certs peer certificate chain, in any order
++     *
++     * @return the same certificates, peer first
++     */
++    private static X509Certificate[] orderLeafFirst(X509Certificate[] certs) {
++
++        java.util.List<X509Certificate> left =
++            new java.util.ArrayList<X509Certificate>(java.util.Arrays.asList(certs));
++        X509Certificate leaf = null;
++
++        for (X509Certificate cand : left) {
++            boolean issuedAnother = false;
++            for (X509Certificate other : left) {
++                if (other != cand && other.getIssuerX500Principal().equals(
++                        cand.getSubjectX500Principal())) {
++                    issuedAnother = true;
++                    break;
++                }
++            }
++            if (!issuedAnother) {
++                leaf = cand;
++                break;
++            }
++        }
++        /* every certificate issued another one (a loop, or one certificate repeated): leave it */
++        if (leaf == null) {
++            return certs;
++        }
++
++        java.util.List<X509Certificate> out =
++            new java.util.ArrayList<X509Certificate>(left.size());
++        X509Certificate curr = leaf;
++        while (curr != null) {
++            out.add(curr);
++            left.remove(curr);
++            X509Certificate next = null;
++            for (X509Certificate cand : left) {
++                if (cand.getSubjectX500Principal().equals(curr.getIssuerX500Principal())) {
++                    next = cand;
++                    break;
++                }
++            }
++            curr = next;
++        }
++        out.addAll(left);
++
++        return out.toArray(new X509Certificate[out.size()]);
++    }
++
+ }
+ 
+-- 
+2.43.0
+

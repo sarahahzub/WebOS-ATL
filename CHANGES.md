@@ -2,6 +2,17 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.151
+
+- Apps whose screen stayed blank now draw their text (Instagram): two of Android's text direction
+  settings were missing from the runtime, so an app that asked for one got nothing back and every
+  piece of text it tried to lay out failed.
+- Apps that check the server's certificate themselves work again (most apps that pin certificates,
+  Instagram among them): the certificate chain reached the app's check in the wrong order, the app
+  read the certificate authority as if it were the server's own certificate, and every HTTPS request
+  failed ("verify problem on certificate") although the connection was good. Such an app showed its
+  "check your connection" screen on a working network.
+
 ## 0.2.150
 
 - webOS 4.x: the manager's uninstall marker and the cleanup helper run there too. Their services used JavaScript
