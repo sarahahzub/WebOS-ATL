@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.163
+
+- OK on an item that has no click handler of its own now taps it the way a finger would, through the whole screen.
+  React Native apps handle every tap at the top of the screen and find the item from where it was touched, so OK on
+  their cards and buttons did nothing.
+
 ## 0.2.162
 
 - React Native TV apps follow the remote: moving with the arrows now moves the app's own focus too, so OK opens the
