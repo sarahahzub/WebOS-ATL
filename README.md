@@ -94,7 +94,7 @@ Developer Mode and is much lighter and faster:
 | First start | No start screen | A splash screen; code compiled at install |
 | Bug reports | Logs over SSH | "Get report" with a QR code |
 | Uninstall | Press "Uninstall" in the manager first, then remove it | Remove the manager like any app; its Android apps go with it |
-| Runtime patches | 44 (42 ATL, 2 ART) | 875 (ATL, ART, bionic, OpenSLES, wolfSSL and build fixes) |
+| Runtime patches | 44 (42 ATL, 2 ART) | 876 (ATL, ART, bionic, OpenSLES, wolfSSL and build fixes) |
 
 ## App compatibility
 

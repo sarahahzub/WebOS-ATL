@@ -1,0 +1,246 @@
+From afa273d34919f2a8768637e83690a136f343f5d9 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:45:05 +0530
+Subject: [PATCH] tv32: Matrix.setPolyToPoly, perspective drawBitmap(Bitmap,
+ Matrix, Paint) on every renderer, and an exception from a draw no longer
+ stays pending into the next call from GTK
+
+setPolyToPoly had no native (UnsatisfiedLinkError on every frame, a blank screen). It now maps 0-4 points as Skia does (identity, translation, rotation with scale, affine, perspective). A bitmap drawn through a perspective matrix is drawn in 24 strips with affine maps: GSK's 3D transform is solid pink on the cairo renderer. An exception thrown from a View's draw was re-thrown into GTK and left pending; the next key then aborted the app in NewObject (JNI DETECTED ERROR: java_object == null).
+---
+ src/api-impl-jni/app/android_app_Activity.c   |   2 +-
+ .../graphics/android_graphics_Matrix.c        | 114 ++++++++++++++++++
+ src/api-impl-jni/widgets/WrapperWidget.c      |   4 +-
+ src/api-impl/android/graphics/Canvas.java     |  52 ++++++++
+ 4 files changed, 170 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 6bfa7164..09191f5c 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -853,7 +853,7 @@ static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state,
+ 		repeat = 0;
+ 	}
+ 	if ((*env)->ExceptionCheck(env)) /* left pending by an earlier call: CheckJNI aborts at NewObject below */
+-		atl_describe_exception(env, "activity_key: pending from an earlier call");
++		atl_describe_and_clear_exception(env, "activity_key: pending from an earlier call"); /* re-thrown, NewObject aborted */
+ 	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, down_time, now, action, code, action == 0 ? repeat : 0, atl_map_meta_state(state));
+ 	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
+ 	if (action == 0 && repeat == 1)
+diff --git a/src/api-impl-jni/graphics/android_graphics_Matrix.c b/src/api-impl-jni/graphics/android_graphics_Matrix.c
+index 262dad1d..80dc6f7e 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Matrix.c
++++ b/src/api-impl-jni/graphics/android_graphics_Matrix.c
+@@ -1,4 +1,6 @@
+ #include <graphene.h>
++#include <math.h>
++#include <string.h>
+ #include <stdint.h>
+ 
+ #include "../defines.h"
+@@ -300,6 +302,118 @@ JNIEXPORT void JNICALL Java_android_graphics_Matrix_native_1setValues(JNIEnv *en
+ 	(*env)->ReleaseFloatArrayElements(env, values_ref, values, 0);
+ }
+ 
++/* Android's 3x3 values (MSCALE_X, MSKEW_X, MTRANS_X, MSKEW_Y, MSCALE_Y, MTRANS_Y, MPERSP_0..2) as the 4x4 matrix the
++ * other natives use (native_setValues' layout) */
++static void atl_matrix_set_3x3(graphene_matrix_t *matrix, const double v[9])
++{
++	float values4x4[4][4] = {
++		{v[0], v[3], 0, v[6]},
++		{v[1], v[4], 0, v[7]},
++		{0, 0, 1, 0},
++		{v[2], v[5], 0, v[8]},
++	};
++	graphene_matrix_init_from_float(matrix, *values4x4);
++}
++
++/* solve the n x n system a x = b in place (partial pivoting); 0 if singular */
++static int atl_solve(int n, double a[8][8], double b[8])
++{
++	for (int c = 0; c < n; c++) {
++		int p = c;
++		for (int r = c + 1; r < n; r++)
++			if (fabs(a[r][c]) > fabs(a[p][c]))
++				p = r;
++		if (fabs(a[p][c]) < 1e-12)
++			return 0;
++		if (p != c) {
++			for (int k = 0; k < n; k++) {
++				double t = a[c][k];
++				a[c][k] = a[p][k];
++				a[p][k] = t;
++			}
++			double t = b[c];
++			b[c] = b[p];
++			b[p] = t;
++		}
++		for (int r = 0; r < n; r++) {
++			if (r == c)
++				continue;
++			double f = a[r][c] / a[c][c];
++			for (int k = c; k < n; k++)
++				a[r][k] -= f * a[c][k];
++			b[r] -= f * b[c];
++		}
++	}
++	for (int c = 0; c < n; c++)
++		b[c] /= a[c][c];
++	return 1;
++}
++
++/* Matrix.setPolyToPoly (Skia SkMatrix::setPolyToPoly): 0 points identity, 1 a translation, 2 a rotation with uniform
++ * scale, 3 an affine map, 4 a perspective map of the 4 src points onto the 4 dst points. It had no native, so every
++ * call threw UnsatisfiedLinkError (Klangbild's Cover Flow: a blank screen, then the app aborted, issue #17). */
++JNIEXPORT jboolean JNICALL Java_android_graphics_Matrix_native_1setPolyToPoly(JNIEnv *env, jclass class, jlong matrix_ptr, jfloatArray src_ref, jint src_idx, jfloatArray dst_ref, jint dst_idx, jint count)
++{
++	graphene_matrix_t *matrix = (graphene_matrix_t *)_PTR(matrix_ptr);
++	if (count < 0 || count > 4)
++		return JNI_FALSE;
++	if (count == 0) {
++		graphene_matrix_init_identity(matrix);
++		return JNI_TRUE;
++	}
++	jfloat s[8], d[8];
++	(*env)->GetFloatArrayRegion(env, src_ref, src_idx, count * 2, s);
++	(*env)->GetFloatArrayRegion(env, dst_ref, dst_idx, count * 2, d);
++	if ((*env)->ExceptionCheck(env))
++		return JNI_FALSE;
++	double v[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
++	if (count == 1) {
++		v[2] = d[0] - s[0];
++		v[5] = d[1] - s[1];
++	} else if (count == 2) {
++		/* the complex ratio (d1 - d0) / (s1 - s0): rotation and scale, then the translation that maps s0 to d0 */
++		double sx = s[2] - s[0], sy = s[3] - s[1], dx = d[2] - d[0], dy = d[3] - d[1], q = sx * sx + sy * sy;
++		if (q < 1e-12)
++			return JNI_FALSE;
++		double a = (dx * sx + dy * sy) / q, b = (dy * sx - dx * sy) / q;
++		v[0] = a, v[1] = -b, v[3] = b, v[4] = a;
++		v[2] = d[0] - (a * s[0] - b * s[1]);
++		v[5] = d[1] - (b * s[0] + a * s[1]);
++	} else if (count == 3) {
++		double a[8][8] = {{0}}, x[8];
++		for (int i = 0; i < 3; i++) {
++			a[i][0] = s[2 * i], a[i][1] = s[2 * i + 1], a[i][2] = 1;
++			x[i] = d[2 * i];
++		}
++		double a2[8][8] = {{0}}, y[8];
++		memcpy(a2, a, sizeof(a));
++		for (int i = 0; i < 3; i++)
++			y[i] = d[2 * i + 1];
++		if (!atl_solve(3, a, x) || !atl_solve(3, a2, y))
++			return JNI_FALSE;
++		v[0] = x[0], v[1] = x[1], v[2] = x[2];
++		v[3] = y[0], v[4] = y[1], v[5] = y[2];
++	} else {
++		/* x' = (h0 x + h1 y + h2) / (h6 x + h7 y + 1), y' = (h3 x + h4 y + h5) / (h6 x + h7 y + 1) */
++		double a[8][8] = {{0}}, h[8];
++		for (int i = 0; i < 4; i++) {
++			double X = s[2 * i], Y = s[2 * i + 1], u = d[2 * i], w = d[2 * i + 1];
++			double *r0 = a[2 * i], *r1 = a[2 * i + 1];
++			r0[0] = X, r0[1] = Y, r0[2] = 1, r0[6] = -X * u, r0[7] = -Y * u;
++			r1[3] = X, r1[4] = Y, r1[5] = 1, r1[6] = -X * w, r1[7] = -Y * w;
++			h[2 * i] = u;
++			h[2 * i + 1] = w;
++		}
++		if (!atl_solve(8, a, h))
++			return JNI_FALSE;
++		for (int i = 0; i < 8; i++)
++			v[i] = h[i];
++		v[8] = 1;
++	}
++	atl_matrix_set_3x3(matrix, v);
++	return JNI_TRUE;
++}
++
+ JNIEXPORT void JNICALL Java_android_graphics_Matrix_native_1setRotate__JFFF(JNIEnv *env, jclass class, jlong matrix_ptr, jfloat degrees, jfloat px, jfloat py)
+ {
+ 	graphene_matrix_t *matrix = (graphene_matrix_t *)_PTR(matrix_ptr);
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index cb4323d9..800ecda7 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -244,9 +244,11 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 			(*env)->ExceptionClear(env);
+ 		_SET_LONG_FIELD(wrapper->canvas, "snapshot", outer_snapshot);
+ 		if (exception) {
++			/* logged and cleared: GTK called us, nobody up the stack can handle it, and left pending it made the next
++			 * JNI call abort the app (activity_key: "JNI DETECTED ERROR ... java_object == null", issue #17) */
+ 			(*env)->Throw(env, exception);
+ 			(*env)->DeleteLocalRef(env, exception);
+-			atl_describe_exception(env, __func__);
++			atl_describe_and_clear_exception(env, __func__);
+ 		}
+ 	} else {
+ 		GtkWidget *widget = &wrapper->parent_instance;
+diff --git a/src/api-impl/android/graphics/Canvas.java b/src/api-impl/android/graphics/Canvas.java
+index ccef63c2..6ac1d0f7 100644
+--- a/src/api-impl/android/graphics/Canvas.java
++++ b/src/api-impl/android/graphics/Canvas.java
+@@ -410,11 +410,63 @@ public class Canvas {
+ 	 * @param paint  May be null. The paint used to draw the bitmap
+ 	 */
+ 	public void drawBitmap(Bitmap bitmap, Matrix matrix, Paint paint) {
++		if (matrix != null && bitmap != null && atlDrawPerspective(bitmap, matrix, paint))
++			return;
+ 		save();
+ 		concat(matrix);
+ 		drawBitmap(bitmap, 0, 0, paint);
+ 		restore();
+ 	}
++
++	/* A perspective matrix (setPolyToPoly with 4 points: cover flows, card tilts) has no 2D transform. GSK takes it as
++	 * a 3D one, which the cairo renderer (the CPU path, and Bitmaps drawn off the main thread) paints as solid pink.
++	 * The bitmap is drawn in 24 strips across the direction the depth changes, each with the affine map of its own
++	 * corners: the same picture to within a pixel or two, on every renderer. */
++	private boolean atlDrawPerspective(Bitmap bitmap, Matrix matrix, Paint paint) {
++		float[] v = new float[9];
++		matrix.getValues(v);
++		if (v[Matrix.MPERSP_0] == 0 && v[Matrix.MPERSP_1] == 0 && v[Matrix.MPERSP_2] == 1)
++			return false;
++		int w = bitmap.getWidth(), h = bitmap.getHeight();
++		if (w <= 0 || h <= 0)
++			return true;
++		boolean vertical = Math.abs(v[Matrix.MPERSP_0]) * w >= Math.abs(v[Matrix.MPERSP_1]) * h; /* strips across x */
++		int n = Math.min(24, vertical ? w : h);
++		float[] q = new float[8];
++		Matrix strip = new Matrix();
++		for (int i = 0; i < n; i++) {
++			int a0 = (vertical ? w : h) * i / n, a1 = (vertical ? w : h) * (i + 1) / n;
++			if (a1 <= a0)
++				continue;
++			float x0 = vertical ? a0 : 0, x1 = vertical ? a1 : w, y0 = vertical ? 0 : a0, y1 = vertical ? h : a1;
++			float[] src = {x0, y0, x1, y0, x0, y1, x1, y1};
++			boolean behind = false;
++			for (int k = 0; k < 4; k++) {
++				float x = src[2 * k], y = src[2 * k + 1];
++				float z = v[Matrix.MPERSP_0] * x + v[Matrix.MPERSP_1] * y + v[Matrix.MPERSP_2];
++				if (z <= 1e-6f) {
++					behind = true;
++					break;
++				}
++				q[2 * k] = (v[Matrix.MSCALE_X] * x + v[Matrix.MSKEW_X] * y + v[Matrix.MTRANS_X]) / z;
++				q[2 * k + 1] = (v[Matrix.MSKEW_Y] * x + v[Matrix.MSCALE_Y] * y + v[Matrix.MTRANS_Y]) / z;
++			}
++			if (behind)
++				continue;
++			/* affine map of the strip: the averages of its opposite edges, centred on the mean of its corners */
++			float sx = (x1 - x0), sy = (y1 - y0);
++			float ux = ((q[2] - q[0]) + (q[6] - q[4])) / 2 / sx, uy = ((q[3] - q[1]) + (q[7] - q[5])) / 2 / sx;
++			float vx = ((q[4] - q[0]) + (q[6] - q[2])) / 2 / sy, vy = ((q[5] - q[1]) + (q[7] - q[3])) / 2 / sy;
++			float cx = (q[0] + q[2] + q[4] + q[6]) / 4, cy = (q[1] + q[3] + q[5] + q[7]) / 4;
++			float mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
++			strip.setValues(new float[] {ux, vx, cx - ux * mx - vx * my, uy, vy, cy - uy * mx - vy * my, 0, 0, 1});
++			save();
++			concat(strip);
++			drawBitmap(bitmap, new Rect((int)x0, (int)y0, (int)x1, (int)y1), new RectF(x0, y0, x1, y1), paint);
++			restore();
++		}
++		return true;
++	}
+ 	// ---
+ 	/**
+ 	 * Draw a line segment with the specified start and stop x,y coordinates,
+-- 
+2.43.0
+

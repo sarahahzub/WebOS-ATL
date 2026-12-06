@@ -2,6 +2,14 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.160
+
+- Pictures drawn in perspective (cover flows, tilted cards) show: `Matrix.setPolyToPoly` was missing, so such
+  screens stayed blank and the app ended after a while (issue #17). They look the same on the GPU and on the CPU.
+- An error while an app draws a frame is logged and no longer ends the app at the next key press.
+- Reinstall turns the GPU back on for an app that was moved to the CPU, and an app that ends because of such an
+  error (a missing runtime function, a JNI error) is no longer moved to the CPU for it.
+
 ## 0.2.159
 
 - Hardware video after a seek (SmartTube, CloudStream and other ExoPlayer apps): the frames a player decodes only to

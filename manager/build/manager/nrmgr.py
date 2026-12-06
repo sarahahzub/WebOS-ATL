@@ -293,6 +293,15 @@ def rebuild_app(appid):
         if not good:
             return False, "cannot rebuild: the app's data could not be moved back from USB (%s)" % msg
     os.makedirs(WORK, exist_ok=True)
+    # Reinstall gives the GPU another try: run/gpu-off (set when the app ended within a minute on the GPU) stayed
+    # after a reinstall, and only removing the app (and its data) cleared it (issue #17)
+    gpu_off = os.path.join(APPS, appid, "run", "gpu-off")
+    if os.path.exists(gpu_off):
+        try:
+            os.remove(gpu_off)
+            log("rebuild %s: GPU on again (run/gpu-off removed)" % appid)
+        except OSError:
+            pass
     return install_apk(apk, appid)
 
 
@@ -2090,10 +2099,12 @@ if [ -f "$AT" ]; then
 		fi
 	fi
 fi
-# a crash or failure within a minute on the GPU: the next start draws on the CPU (run/gpu-off; adding the app again
-# clears it). The Wayland-window GPU path (Mali), or any GPU start where GTK lost the display at its first
-# GL flush (LG C1, webOS 6.5.3: "Error flushing display: Invalid argument")
+# a crash or failure within a minute on the GPU: the next start draws on the CPU (run/gpu-off; Reinstall or adding
+# the app again clears it). The Wayland-window GPU path (Mali), or any GPU start where GTK lost the display at its
+# first GL flush (LG C1, webOS 6.5.3: "Error flushing display: Invalid argument"). Not when the app's own code failed:
+# a missing ATL native (UnsatisfiedLinkError) or a JNI abort ends the app on the CPU too (issue #17)
 if [ -n "${BADEND:-}" ] && [ ! -f "$R/gpu-off" ] && grep -a -q -E "GPU through the Wayland window|Error flushing display" "$R/app.log" 2>/dev/null &&
+   ! grep -a -q -E "ATL: root cause .*UnsatisfiedLinkError|JNI DETECTED ERROR" "$R/app.log" 2>/dev/null &&
    awk -v a="$GT0" -v b="$(up)" 'BEGIN { exit !(b - a < 60) }'; then
 	: > "$R/gpu-off"
 	o "ended within a minute on the GPU: GPU off for this app, starting it again on the CPU"
