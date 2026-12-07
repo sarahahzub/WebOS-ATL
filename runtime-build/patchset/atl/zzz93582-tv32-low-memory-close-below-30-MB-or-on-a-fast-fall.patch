@@ -1,0 +1,79 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 23:00:19 +0530
+Subject: [PATCH] tv32: the low-memory close acts below 30 MB, or below the
+ critical level only while free memory falls by 20 MB or more within a second
+ (apps that sat at 45-50 MB while their pictures loaded were closed)
+
+---
+ src/api-impl/android/atl/ATLMemoryGuard.java | 37 +++++++++++++++-----
+ 1 file changed, 28 insertions(+), 9 deletions(-)
+
+diff --git a/src/api-impl/android/atl/ATLMemoryGuard.java b/src/api-impl/android/atl/ATLMemoryGuard.java
+index 03ab7147..652886e3 100644
+--- a/src/api-impl/android/atl/ATLMemoryGuard.java
++++ b/src/api-impl/android/atl/ATLMemoryGuard.java
+@@ -2,13 +2,21 @@ package android.atl;
+ 
+ /* The TV's last line of defence: LG TVs run with vm.panic_on_oom=1, so when the memory runs out the kernel does not
+  * end the app, it restarts the whole TV (a 1.2 GB TV has ~240 MB free with only Home open; a React Native app with
+- * image rows takes ~200 MB of it, and loading a screen of pictures uses up the rest in about a second). The
+- * ATLMemory thread polls through here: 4 times a second while memory is short (every 3 s otherwise), and when less
+- * than the stop level stays free for two polls in a row the app is closed, with a line in its log (the launcher
+- * shows a toast). Stop level: the critical level, at least 48 MB (~50 MB on a 1.2 GB TV; 35 MB was too late);
+- * ATL_LOWMEM_EXIT_MB=<MB> sets it, 0 turns the stop off. */
++ * image rows takes ~200 MB of it, and starting a video takes ~50 MB more within 1-2 s). The ATLMemory thread polls
++ * through here: 4 times a second while memory is short (every 3 s otherwise). The app is closed, with a line in its
++ * log (the launcher shows a toast), when for two polls in a row
++ *   - less than the hard level stays free (30 MB), or
++ *   - less than the stop level stays free (the critical level, at least 48 MB) while free memory fell by 20 MB or
++ *     more within the last second (a burst the TV would not survive).
++ * Closing at the stop level whatever the trend (0.2.169-0.2.172) closed apps that sat at 45-50 MB for minutes
++ * while their pictures loaded, which the TV survives. ATL_LOWMEM_EXIT_MB=<MB> sets the stop level, 0 turns the
++ * close off. */
+ final class ATLMemoryGuard {
++	private static final long HARD = 30L << 20;
++	private static final long FALL = 20L << 20;
+ 	private static int lowPolls;
++	private static final long[] hist = new long[5]; /* free memory at the last polls, 250 ms apart */
++	private static int histN;
+ 
+ 	static long stopLevel(long threshold) {
+ 		String e = System.getenv("ATL_LOWMEM_EXIT_MB");
+@@ -24,19 +32,30 @@ final class ATLMemoryGuard {
+ 	static void sleep() throws InterruptedException {
+ 		long[] m = ATLMemory.read();
+ 		long th = m != null ? ATLMemory.threshold(m[0]) : 0;
+-		Thread.sleep(m != null && m[1] < th * 2 ? 250 : 3000);
++		boolean fast = m != null && m[1] < th * 2;
++		Thread.sleep(fast ? 250 : 3000);
+ 		m = ATLMemory.read();
+ 		if (m == null)
+ 			return;
++		if (!fast)
++			histN = 0;
++		/* the highest free memory of the last second, for the fall */
++		long top = m[1];
++		for (int i = 0; i < Math.min(histN, hist.length - 1); i++)
++			top = Math.max(top, hist[(histN - 1 - i) % hist.length]);
++		hist[histN % hist.length] = m[1];
++		histN++;
+ 		long stop = stopLevel(ATLMemory.threshold(m[0]));
+-		if (stop <= 0 || m[1] >= stop) {
++		boolean low = stop > 0 && (m[1] < Math.min(stop, HARD) || (m[1] < stop && top - m[1] >= FALL));
++		if (!low) {
+ 			lowPolls = 0;
+ 			return;
+ 		}
+ 		if (++lowPolls < 2)
+ 			return;
+-		System.err.println("ATLMemory: closing the app: " + (m[1] >> 20) + " MB of memory left on the TV (below " +
+-		                   (stop >> 20) + " MB for 0.5 s); webOS restarts the TV when memory runs out");
++		System.err.println("ATLMemory: closing the app: " + (m[1] >> 20) + " MB of memory left on the TV (" +
++		                   (m[1] < HARD ? "below " + (HARD >> 20) + " MB" : "fell " + ((top - m[1]) >> 20) + " MB within a second") +
++		                   "); webOS restarts the TV when memory runs out");
+ 		System.err.flush();
+ 		Runtime.getRuntime().halt(0);
+ 	}
+-- 
+2.43.0
+

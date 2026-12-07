@@ -2,6 +2,15 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.174
+
+- The low-memory close of 0.2.169-0.2.173 closed big apps while their screen of pictures loaded: free memory sat at
+  45-50 MB for a while, which the TV survives (NetMirrorTV closed after about 10 posters, 0.2.168 showed them all).
+  ATL now closes the app below 30 MB, or below the critical level (about 50 MB) only while free memory falls by
+  20 MB or more within a second, the kind of burst after which the TV restarted. Tested: the catalogue loads and
+  stays open at 46-50 MB free; pressing Play with too little memory still closes the app (71 MB gone within a
+  second) and the TV stays on.
+
 ## 0.2.173
 
 - 0.2.172 could make a 1.2 GB TV restart during a big app's video start: close to the low-memory close level it
