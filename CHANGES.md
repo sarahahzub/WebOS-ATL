@@ -2,6 +2,16 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.175
+
+- Players that change quality or stream no longer close (Smarter Purple TV on webOS 11.2, picking 1080p60): ALSA
+  plays through a SIGIO handler, and when the player released its audio track the TV still sent a SIGIO, whose
+  default action ended the app (signal 29). The launcher then took that for a GPU failure and turned the GPU off for
+  the app (Reinstall turns it on again). Stray SIGIOs are now ignored.
+- Sound on TVs where the PulseAudio socket is not at /var/run/pulse/native: the launcher looks for it in the other
+  usual places and logs where it found it (`sound:` in the launcher log of a report). Without it, ALSA falls back to
+  a hardware device that takes the audio without playing it: no sound and an underrun at every write (webOS 11.2).
+
 ## 0.2.174
 
 - The low-memory close of 0.2.169-0.2.173 closed big apps while their screen of pictures loaded: free memory sat at

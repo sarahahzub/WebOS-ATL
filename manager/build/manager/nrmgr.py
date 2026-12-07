@@ -2032,12 +2032,25 @@ if [ -f "$M/bin/atlfix32.so" ] && LD_PRELOAD="$M/bin/atlfix32.so" /bin/true 2>/d
 else
 	o "atlfix32.so does not load under this TV's loader; starting without the preload (LG PulseAudio fix + crash backtrace off)"
 fi
+# sound goes to the TV's PulseAudio; without its socket ALSA's default falls back to a hardware device that takes the
+# audio without playing it (no sound, an underrun at every write). Where the socket is differs between webOS versions.
+PS=
+for ps_s in /var/run/pulse/native /run/pulse/native /tmp/pulse/native /var/run/pulse-system/native /tmp/pulseaudio/native \
+	/var/run/user/*/pulse/native /run/user/*/pulse/native; do
+	[ -S "$ps_s" ] && { PS=$ps_s; break; }
+done
+if [ -n "$PS" ]; then
+	o "sound: PulseAudio at $PS"
+else
+	o "sound: no PulseAudio socket found ($(ls -d /var/run/pulse* /run/pulse* /tmp/pulse* /var/run/user/*/pulse* 2>/dev/null | tr '\n' ' ')); ALSA plays on the hardware device"
+	PS=/var/run/pulse/native
+fi
 # the GPU through the Wayland window (Mali TVs, see AppRun): off for this app after it ended within a minute on it
 GPUENV=ATL_GPU_WL=1
 [ -f "$R/gpu-off" ] && GPUENV=ATL_GPU_WL=0
 GT0=$(up)
 env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$R/home" ANDROID_APP_DATA_DIR="$R/data" $GPUENV \
-	GSK_RENDERER=cairo PULSE_SERVER=unix:/var/run/pulse/native \
+	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
 	ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
 	GIO_EXTRA_MODULES= $HWENV $CBEENV $SPENV $LIBENV $EXTRA \

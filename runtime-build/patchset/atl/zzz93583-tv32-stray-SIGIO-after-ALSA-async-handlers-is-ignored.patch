@@ -1,0 +1,54 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 23:54:54 +0530
+Subject: [PATCH] tv32: a SIGIO after the last ALSA async handler is gone is
+ ignored (the default action killed the app when a player released its
+ AudioTrack, signal 29)
+
+---
+ .../audio/android_media_AudioTrack.c          | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+index 5a456bf3..daf8778a 100644
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -1,3 +1,5 @@
++#include <string.h>
++#include <signal.h>
+ #include <stdlib.h>
+ #include <gtk/gtk.h>
+ 
+@@ -345,6 +347,22 @@ struct jni_callback_data {
+ 	jobject listener;
+ 	jint period_time;
+ };
++/* ALSA's async handlers run on SIGIO: alsa-lib installs its handler with the first one and puts the previous action
++ * back when the last one goes (snd_pcm_close at AudioTrack.release). With the default action back, a SIGIO the
++ * device still sends kills the app (signal 29): a player that changed quality (one track released, the next made)
++ * ended at once, and the launcher then took it for a GPU failure and turned the GPU off for the app. Stray SIGIOs are
++ * ignored instead; alsa-lib restores that. */
++static void ignore_stray_sigio(void)
++{
++	struct sigaction sa;
++	if (sigaction(SIGIO, NULL, &sa) == 0 && sa.sa_handler == SIG_DFL && !(sa.sa_flags & SA_SIGINFO)) {
++		memset(&sa, 0, sizeof(sa));
++		sa.sa_handler = SIG_IGN;
++		sigemptyset(&sa.sa_mask);
++		sigaction(SIGIO, &sa, NULL);
++	}
++}
++
+ void periodic_update_callback(snd_async_handler_t *pcm_callback)
+ {
+ 	struct jni_callback_data *d = snd_async_handler_get_callback_private(pcm_callback);
+@@ -405,6 +423,7 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play(JNIEnv *env, j
+ 
+ 	/* once per track: every play() after a pause added another handler (and leaked its callback data) */
+ 	if (!_GET_INT_FIELD(this, "async_handler_added")) {
++		ignore_stray_sigio();
+ 		snd_async_add_pcm_handler(&pcm_callback, pcm_handle, periodic_update_callback, callback_data);
+ 		_SET_INT_FIELD(this, "async_handler_added", 1);
+ 	} else {
+-- 
+2.43.0
+
