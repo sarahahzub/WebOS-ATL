@@ -1,0 +1,381 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 21:25:48 +0530
+Subject: [PATCH] tv32: an H.264 format without frame-rate gets the rate of its
+ SPS timing information (the TV pipeline guessed one and the picture fell
+ behind the sound); idle app memory goes to swap before a video decoder opens,
+ all of it close to the low-memory close level
+
+---
+ src/api-impl-jni/atl_pageout.c                |  65 +++++--
+ .../media/android_media_MediaCodec.c          |   4 +
+ src/api-impl/android/media/AtlVideoRate.java  | 164 ++++++++++++++++++
+ src/api-impl/android/media/MediaCodec.java    |  13 +-
+ src/api-impl/meson.build                      |   1 +
+ 5 files changed, 234 insertions(+), 13 deletions(-)
+ create mode 100644 src/api-impl/android/media/AtlVideoRate.java
+
+diff --git a/src/api-impl-jni/atl_pageout.c b/src/api-impl-jni/atl_pageout.c
+index 2711ba45..0895f278 100644
+--- a/src/api-impl-jni/atl_pageout.c
++++ b/src/api-impl-jni/atl_pageout.c
+@@ -11,6 +11,8 @@
+  * has room (a player start takes ~50 MB within 1.5 s, too fast to react to, so the room has to be there before), it clears the accessed bits of the process's pages (/proc/self/clear_refs), and on the next check pages
+  * out (MADV_PAGEOUT, Linux 5.4) the private anonymous mappings that were barely touched since then (less than a
+  * quarter of their resident pages referenced). Pages that are used again come back from zram on the next access.
++ * Below 1/10 of RAM it checks 5 times a second, below 1/18 (~65 MB) all of the app's private memory goes to swap at
++ * once, and before a video decoder opens the idle memory goes first.
+  * ATL_PAGEOUT=0 turns it off. */
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -70,9 +72,9 @@ static void clear_refs(void)
+ 	}
+ }
+ 
+-/* pages out the private anonymous mappings with less than a quarter of their resident pages referenced; returns
+- * kB of resident memory advised, or -1 when the kernel has no MADV_PAGEOUT */
+-static long page_out_cold(void)
++/* pages out the private anonymous mappings with less than a quarter of their resident pages referenced (all of them
++ * with `all`); returns kB of resident memory advised, or -1 when the kernel has no MADV_PAGEOUT */
++static long page_out(int all)
+ {
+ 	FILE *f = fopen("/proc/self/smaps", "r");
+ 	if (!f)
+@@ -111,7 +113,7 @@ static long page_out_cold(void)
+ 			rss = v;
+ 		else if (sscanf(line, "Referenced: %ld kB", &v) == 1) {
+ 			candidate = 0;
+-			if (rss >= 256 && v * 4 < rss) {
++			if (rss >= 256 && (all || v * 4 < rss)) {
+ 				if (madvise((void *)start, end - start, MADV_PAGEOUT) == 0)
+ 					total += rss;
+ 				else if (errno == EINVAL) {
+@@ -125,6 +127,33 @@ static long page_out_cold(void)
+ 	return total;
+ }
+ 
++static int pageout_off;
++static long last_emergency;
++
++static long now_s(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return ts.tv_sec;
++}
++
++/* a video decoder is about to open: the TV's media pipeline then takes ~50 MB within a second or two, faster than
++ * the thread below reacts, so the app's idle memory goes to swap first (android_media_MediaCodec.c) */
++void atl_pageout_before_video(void)
++{
++	long total, avail, swap_free;
++	if (pageout_off)
++		return;
++	meminfo(&total, &avail, &swap_free);
++	if (!total || avail >= total / 4 || swap_free < 64 * 1024)
++		return;
++	long before = vm_swap();
++	if (page_out(0) < 0)
++		return;
++	meminfo(&total, &avail, &swap_free);
++	fprintf(stderr, "ATLMemory: a video decoder opens: %ld MB of idle app memory moved to swap, %ld MB free\n", (vm_swap() - before) / 1024, avail / 1024);
++}
++
+ static void *pageout_thread(void *arg)
+ {
+ 	int armed = 0;
+@@ -138,28 +167,38 @@ static void *pageout_thread(void *arg)
+ 			sleep(1);
+ 			continue;
+ 		}
++		/* close to the level where the app is closed (ATLMemoryGuard, ~50 MB on a 1.2 GB TV): everything the app has
++		 * in private memory goes to swap, used pages come back as they are touched; at most once a second */
++		if (avail < total / 18 && now_s() != last_emergency) {
++			last_emergency = now_s();
++			long before = vm_swap();
++			if (page_out(1) >= 0)
++				fprintf(stderr, "ATLMemory: %ld MB free: %ld MB of app memory moved to swap at once\n", avail / 1024, (vm_swap() - before) / 1024);
++			usleep(200000);
++			continue;
++		}
+ 		if (!armed) {
+ 			/* start the measuring window: pages touched from now on are "used" */
+ 			clear_refs();
+ 			armed = 1;
+-			sleep(1);
++			usleep(avail < total / 10 ? 300000 : 1000000);
+ 			continue;
+ 		}
+ 		long before = vm_swap();
+-		long advised = page_out_cold();
++		long advised = page_out(0);
+ 		if (advised < 0) {
+ 			fprintf(stderr, "ATLMemory: the kernel has no MADV_PAGEOUT, idle memory is not moved to swap\n");
++			pageout_off = 1;
+ 			return NULL;
+ 		}
+ 		long after = vm_swap();
+-		struct timespec ts;
+-		clock_gettime(CLOCK_MONOTONIC, &ts);
+-		if (ts.tv_sec - last_log >= 10 && advised > 0) {
++		if (now_s() - last_log >= 10 && advised > 0) {
+ 			fprintf(stderr, "ATLMemory: %ld MB free: %ld MB of idle app memory moved to swap (%ld MB swapped in all)\n", avail / 1024, (after - before) / 1024, after / 1024);
+-			last_log = ts.tv_sec;
++			last_log = now_s();
+ 		}
+ 		clear_refs();
+-		sleep(avail < mark / 2 ? 1 : 3);
++		/* while memory is short, check often: a screen or a video start can take tens of MB within a second */
++		usleep(avail < total / 10 ? 200000 : avail < mark / 2 ? 1000000 : 3000000);
+ 	}
+ 	return NULL;
+ }
+@@ -167,8 +206,10 @@ static void *pageout_thread(void *arg)
+ __attribute__((constructor)) static void pageout_start(void)
+ {
+ 	const char *env = getenv("ATL_PAGEOUT");
+-	if (env && !strcmp(env, "0"))
++	if (env && !strcmp(env, "0")) {
++		pageout_off = 1;
+ 		return;
++	}
+ 	pthread_t thread;
+ 	pthread_attr_t attr;
+ 	pthread_attr_init(&attr);
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index 1ca2996f..c2020157 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -970,6 +970,8 @@ static jint video_discard_dequeue(JNIEnv *env, struct ATL_codec_context *ctx, jo
+ 	return 0;
+ }
+ 
++void atl_pageout_before_video(void);
++
+ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1video(JNIEnv *env, jobject this, jlong codec, jobject csd0, jobject csd1, jobject surface_obj)
+ {
+ 	struct ATL_codec_context *ctx = _PTR(codec);
+@@ -1006,6 +1008,8 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1video(JN
+ 	ctx->video.extradata = extradata;
+ 	ctx->video.extradata_size = extradata_size;
+ 
++	if (surface_obj)
++		atl_pageout_before_video(); /* ../atl_pageout.c: room for the TV's media pipeline */
+ 	if (surface_obj && hwdec_open(ctx, extradata, extradata_size,
+ 	                              SURFACE_VIEW_WIDGET(gtk_widget_get_first_child(_PTR(_GET_LONG_FIELD(surface_obj, "widget")))))) {
+ 		ctx->video.surface_view_widget = ctx->hw->widget;
+diff --git a/src/api-impl/android/media/AtlVideoRate.java b/src/api-impl/android/media/AtlVideoRate.java
+new file mode 100644
+index 00000000..8b935a83
+--- /dev/null
++++ b/src/api-impl/android/media/AtlVideoRate.java
+@@ -0,0 +1,164 @@
++package android.media;
++
++import java.nio.ByteBuffer;
++
++/* The frame rate of an H.264 stream from the timing information of its sequence parameter set (csd-0), for a video
++ * format without "frame-rate". The TV's pipeline paces frames by the rate it is given; with none it guessed one from
++ * the timestamps of the frames as they came in and changed its mind as they did (60, 30, 24, 15 fps in one minute):
++ * the picture ran slower than the sound and fell seconds behind (12 s after 90 s of a 24 fps film). Returns 0 when
++ * the stream does not say (no VUI or no timing information) or cannot be read. */
++final class AtlVideoRate {
++	private final byte[] b; /* RBSP: emulation prevention bytes removed */
++	private final int len;
++	private int pos; /* in bits */
++
++	private AtlVideoRate(byte[] b, int len) {
++		this.b = b;
++		this.len = len;
++	}
++
++	private int bit() {
++		if (pos >= len * 8)
++			throw new IndexOutOfBoundsException();
++		int v = (b[pos >> 3] >> (7 - (pos & 7))) & 1;
++		pos++;
++		return v;
++	}
++
++	private long bits(int n) {
++		long v = 0;
++		for (int i = 0; i < n; i++)
++			v = (v << 1) | bit();
++		return v;
++	}
++
++	private int ue() {
++		int zeros = 0;
++		while (bit() == 0) {
++			if (++zeros > 31)
++				throw new IndexOutOfBoundsException();
++		}
++		return (int)((1L << zeros) - 1 + bits(zeros));
++	}
++
++	private int se() {
++		int v = ue();
++		return (v & 1) != 0 ? (v + 1) / 2 : -(v / 2);
++	}
++
++	private void scalingList(int size) {
++		int last = 8, next = 8;
++		for (int j = 0; j < size; j++) {
++			if (next != 0)
++				next = (last + se() + 256) % 256;
++			last = next == 0 ? last : next;
++		}
++	}
++
++	/* frames per second, or 0 */
++	static float h264(ByteBuffer csd) {
++		if (csd == null)
++			return 0;
++		try {
++			ByteBuffer d = csd.duplicate();
++			d.position(0);
++			byte[] a = new byte[d.remaining()];
++			d.get(a);
++			/* the SPS NAL unit (type 7), after a start code or at the start (no start code) */
++			int start = -1;
++			for (int i = 0; i + 3 < a.length; i++) {
++				if (a[i] == 0 && a[i + 1] == 0 && a[i + 2] == 1 && (a[i + 3] & 0x1f) == 7) {
++					start = i + 4;
++					break;
++				}
++			}
++			if (start < 0 && a.length > 1 && (a[0] & 0x1f) == 7)
++				start = 1;
++			if (start < 0)
++				return 0;
++			byte[] r = new byte[a.length - start];
++			int n = 0, zeros = 0;
++			for (int i = start; i < a.length; i++) {
++				if (zeros >= 2 && a[i] == 3) {
++					zeros = 0;
++					continue;
++				}
++				if (zeros >= 2 && a[i] == 0 && i + 2 < a.length && a[i + 1] == 0 && a[i + 2] == 1)
++					break; /* next start code */
++				zeros = a[i] == 0 ? zeros + 1 : 0;
++				r[n++] = a[i];
++			}
++			return new AtlVideoRate(r, n).spsRate();
++		} catch (RuntimeException e) {
++			return 0;
++		}
++	}
++
++	private float spsRate() {
++		int profile = (int)bits(8);
++		bits(16); /* constraint flags, level */
++		ue(); /* seq_parameter_set_id */
++		if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83 ||
++		    profile == 86 || profile == 118 || profile == 128 || profile == 138 || profile == 139 || profile == 134 ||
++		    profile == 135) {
++			int chroma = ue();
++			if (chroma == 3)
++				bit();
++			ue();
++			ue();
++			bit();
++			if (bit() != 0) {
++				for (int i = 0; i < (chroma != 3 ? 8 : 12); i++)
++					if (bit() != 0)
++						scalingList(i < 6 ? 16 : 64);
++			}
++		}
++		ue(); /* log2_max_frame_num_minus4 */
++		int pocType = ue();
++		if (pocType == 0) {
++			ue();
++		} else if (pocType == 1) {
++			bit();
++			se();
++			se();
++			int cycle = ue();
++			for (int i = 0; i < cycle; i++)
++				se();
++		}
++		ue(); /* max_num_ref_frames */
++		bit();
++		ue();
++		ue();
++		if (bit() == 0) /* frame_mbs_only_flag */
++			bit();
++		bit();
++		if (bit() != 0) { /* frame_cropping_flag */
++			ue();
++			ue();
++			ue();
++			ue();
++		}
++		if (bit() == 0) /* vui_parameters_present_flag */
++			return 0;
++		if (bit() != 0 && bits(8) == 255) /* aspect ratio, extended SAR */
++			bits(32);
++		if (bit() != 0) /* overscan */
++			bit();
++		if (bit() != 0) { /* video signal type */
++			bits(4);
++			if (bit() != 0)
++				bits(24);
++		}
++		if (bit() != 0) { /* chroma location */
++			ue();
++			ue();
++		}
++		if (bit() == 0) /* timing_info_present_flag */
++			return 0;
++		long units = bits(32), scale = bits(32);
++		if (units == 0 || scale == 0)
++			return 0;
++		float fps = scale / (2f * units);
++		return fps >= 5 && fps <= 121 ? fps : 0;
++	}
++}
+diff --git a/src/api-impl/android/media/MediaCodec.java b/src/api-impl/android/media/MediaCodec.java
+index 42eefbe8..69a31cc7 100644
+--- a/src/api-impl/android/media/MediaCodec.java
++++ b/src/api-impl/android/media/MediaCodec.java
+@@ -92,7 +92,7 @@ public class MediaCodec {
+ 		} else if ("h264".equals(codecName) || "hevc".equals(codecName) || "vp8".equals(codecName) || "vp9".equals(codecName)) {
+ 			native_set_video_size(native_codec, format.containsKey("width") ? format.getInteger("width") : 0,
+ 			                      format.containsKey("height") ? format.getInteger("height") : 0);
+-			native_set_video_info(native_codec, Math.round(number(format, "frame-rate") * 1000), (int)number(format, "color-standard"),
++			native_set_video_info(native_codec, Math.round(frameRate(format) * 1000), (int)number(format, "color-standard"),
+ 			                      (int)number(format, "color-transfer"), (int)number(format, "color-range"),
+ 			                      format.containsKey("hdr-static-info") ? format.getByteBuffer("hdr-static-info") : null);
+ 			native_configure_video(native_codec, format.getByteBuffer("csd-0"), format.getByteBuffer("csd-1"), surface);
+@@ -104,6 +104,17 @@ public class MediaCodec {
+ 	}
+ 
+ 	/* a numeric MediaFormat entry (apps set frame-rate as int or float), 0 when absent or not a number */
++	/* "frame-rate", or for H.264 without one the rate its sequence parameter set gives (AtlVideoRate): the TV's
++	 * pipeline paces the picture by it */
++	private float frameRate(MediaFormat format) {
++		float fps = number(format, "frame-rate");
++		if (fps <= 0 && "h264".equals(codecName) && format.containsKey("csd-0")) {
++			fps = AtlVideoRate.h264(format.getByteBuffer("csd-0"));
++			System.out.println("MediaCodec: no frame-rate in the format; " + (fps > 0 ? fps + " fps from the stream" : "the stream gives none"));
++		}
++		return fps;
++	}
++
+ 	private static float number(MediaFormat format, String key) {
+ 		try {
+ 			return format.containsKey(key) ? format.getFloat(key) : 0;
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index d20bacda..e061170f 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -398,6 +398,7 @@ srcs = [
+ 	'android/media/ExifInterface.java',
+ 	'android/media/ImageReader.java',
+ 	'android/media/MediaCodec.java',
++	'android/media/AtlVideoRate.java',
+ 	'android/media/MediaCodecAsync.java',
+ 	'android/media/MediaCodecInfo.java',
+ 	'android/media/MediaCodecList.java',
+-- 
+2.43.0
+

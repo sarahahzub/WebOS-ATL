@@ -10,6 +10,15 @@ Release notes: the section of a version is the text of its GitHub release.
   ATL (1.23) leaves those objects with no queue, older versions did not. ATL now moves such objects to the default
   queue first, in the apps and in the GPU check. Tested with a program that does what the driver does: it crashed in
   the same place before and runs now.
+- Video in sync with the sound in players that give no frame rate (NetMirrorTV, Media3): the TV's pipeline guessed
+  one from the frame times and changed it during playback (60, 30, 24, 15 fps), and the picture fell up to 17 s
+  behind the sound. An H.264 stream without a frame rate in its format now gets the one its stream header gives.
+  When the picture still falls more than 1 s behind (the TV short of memory), the video helper catches up as after
+  a seek instead of staying behind for the rest of the film. Tested: the error stayed under about 2 s and came back
+  each time, before it grew to 13-17 s. The video helper is part of each app: Rebuild the app in the manager.
+- Fewer low-memory closes when a video starts: ATL moves the app's idle memory to swap just before the video
+  decoder opens (the TV's media pipeline then takes about 50 MB within a second or two), checks 5 times a second
+  while memory is short, and moves all of the app's memory to swap at once close to the close level.
 
 ## 0.2.171
 

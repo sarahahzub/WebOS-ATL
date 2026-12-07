@@ -287,6 +287,15 @@ static struct {
 static int ring_n, ring_i;
 
 static int64_t rel_pts, rel_out, rel_ns; /* the last frame the app released */
+/* video late by more than LATE_RESYNC_NS (the pipeline fell behind the app's clock, e.g. while the TV was short of
+ * memory): the pipeline shows frames at the stream's frame rate and the corrections cannot pull the timeline in past
+ * its clock, so the picture stayed seconds behind the sound for the rest of the film (13 s after a minute of memory
+ * pressure). It now catches up like after a seek: the frames still queued are decoded behind the clock (not shown)
+ * and the next frame the app shows goes on its due time. At most every LATE_RESYNC_GAP_NS; ATLVDEC_SF_CATCHUP=0
+ * turns it off. */
+#define LATE_RESYNC_NS 1000000000LL
+#define LATE_RESYNC_GAP_NS 10000000000LL
+static int64_t last_catchup_ns;
 static unsigned long feeds_total;
 static int64_t err_f_ns;
 static int err_n;
@@ -727,6 +736,8 @@ static void plan_play(int64_t due, int64_t out, int64_t now)
 	}
 }
 
+void sf_flush(void);
+
 void sf_due(int64_t due, int64_t pts)
 {
 	if (!loaded)
@@ -801,6 +812,14 @@ void sf_due(int64_t due, int64_t pts)
 		return; /* fed before the last correction took effect: says nothing about it */
 	err_f_ns = err_n ? err_f_ns + (err - err_f_ns) / 8 : err;
 	err_n++;
+	if (err_n >= 8 && err_f_ns > LATE_RESYNC_NS && now - last_catchup_ns > LATE_RESYNC_GAP_NS &&
+	    !(getenv("ATLVDEC_SF_CATCHUP") && !strcmp(getenv("ATLVDEC_SF_CATCHUP"), "0"))) {
+		last_catchup_ns = now;
+		st.resyncs++;
+		LOG("video %.1f s behind the app: catching up as after a seek", err_f_ns / 1e9);
+		sf_flush();
+		return;
+	}
 	if (env_on("ATLVDEC_SF_DEBUG"))
 		LOG("due pts %.3f s: error %+.1f ms (filtered %+.1f)", pts / 1e6, err / 1e6, err_f_ns / 1e6);
 	if (err_f_ns < -RESYNC_NS && clock_samples() >= 2) { /* far ahead of the app (it stalled without stopping): hold and restart in step */
