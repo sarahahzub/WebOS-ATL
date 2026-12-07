@@ -2,6 +2,11 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.165
+
+- Typing with the TV's on-screen keyboard: some of its keys send codes that are no characters, and they were typed
+  into the field as "����" (seen in mpvEx and SmartTube). They are now ignored.
+
 ## 0.2.164
 
 - Hardware video after a seek while playing: the new picture comes about 0.2 s after its time instead of about 1 s,

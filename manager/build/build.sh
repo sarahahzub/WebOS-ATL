@@ -139,7 +139,7 @@ docker exec "$C" sh -c 'cd /tmp/nrb-x && mkdir -p /tmp/nrb-out && arm-linux-gnue
 docker cp "$C":/tmp/nrb-out/xdgshim "$B/xdgshim"
 # Fail if xdgshim doesn't match the tested binary: a source or toolchain change must not ship unnoticed.
 XSHA=$(sha256sum "$B/xdgshim" | cut -d' ' -f1)
-[ "$XSHA" = "36342f32171635381844ef835edb5632caf38b6583d5a6f9a347329f8f87fd90" ] || { echo "xdgshim sha mismatch: $XSHA (expected 36342f32…: the keyboard's delete-to-end clamped)"; exit 1; }
+[ "$XSHA" = "f15c63f68fed779e776bd3e2ff13746bcb648d85c82fe7f5bada1966d30a605e" ] || { echo "xdgshim sha mismatch: $XSHA (expected f15c63f6…: LG keyboard keysyms that are no characters ignored)"; exit 1; }
 docker cp "$Z/manager/nrui.c" "$C":/tmp/nrb-out/nrui.c
 docker exec "$C" sh -c 'cd /tmp/nrb-out && gcc -O2 -Wall -o nrui nrui.c $(pkg-config --cflags --libs gtk4)'   # manager window
 docker cp "$C":/tmp/nrb-out/nrui "$B/nrui"

@@ -299,6 +299,12 @@ void tm_event(uint32_t op, const uint32_t *a)
 			return;
 		}
 		uint32_t u = (sym >= 0x20 && sym <= 0xff) ? sym : (sym & 0xff000000) == 0x01000000 ? sym & 0xffffff : 0;
+		/* LG's keyboard also sends keysyms of its own in 0x012xxxxx (0x1200201, 0x1200202 seen): they are no
+		   Unicode code points, and committed as text they became 4 bytes of invalid UTF-8 ("����" in the field) */
+		if (u > 0x10ffff || (u >= 0xd800 && u <= 0xdfff)) {
+			D("text: keysym 0x%x is no character: ignored\n", sym);
+			return;
+		}
 		if (u && st) {
 			char s[8] = {0};
 			utf8_put(s, u);
