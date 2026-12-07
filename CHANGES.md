@@ -2,6 +2,15 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.168
+
+- mpv-based players (mpvEx) decode video on the TV's hardware decoder: a video decoder's output format now has a
+  colour format, as on Android; FFmpeg's MediaCodec decoder needs it and closed the hardware decoder right after
+  starting it, so mpv decoded in software. In mpvEx set Settings > Advanced > mpv.conf to
+  `vo=mediacodec_embed` and `hwdec=mediacodec` (mpv's default GPU output cannot show the TV's video plane). Tested:
+  720p H.264 on the hardware decoder, about 30 frames per second, with sound.
+- The picture-in-picture parameters of 0.2.167 are compiled in now (0.2.167 still had the generated stub).
+
 ## 0.2.167
 
 - Buttons and check boxes in dialogs often needed several clicks (mpvEx's "Save" in Add Network Connection): while a
