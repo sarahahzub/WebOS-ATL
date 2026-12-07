@@ -1,0 +1,157 @@
+From 7b62f381141f5f72d77f8f16f0ecb5633ec737b5 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:24:54 +0530
+Subject: [PATCH] tv32: no hover events while a pointer is down; MotionEvent
+ time 0 replaced by the uptime; AudioTrack.getLatency and
+ getBufferSizeInFrames; PictureInPictureParams and its Builder
+
+---
+ src/api-impl-jni/views/android_view_View.c    | 16 ++++++-
+ .../android/app/PictureInPictureParams.java   | 44 +++++++++++++++++++
+ src/api-impl/android/media/AudioTrack.java    | 11 +++++
+ src/api-impl/android/view/MotionEvent.java    |  3 +-
+ 4 files changed, 72 insertions(+), 2 deletions(-)
+ create mode 100644 src/api-impl/android/app/PictureInPictureParams.java
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index b40b138a..fa21ea78 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -50,6 +50,7 @@ struct pointer {
+ };
+ 
+ GPtrArray *pointer_indices = NULL;
++static bool pointer_down(void);
+ 
+ gpointer canceled_event = NULL;
+ WrapperWidget *cancel_triggerer = NULL;
+@@ -817,12 +818,21 @@ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdou
+ 	}
+ 
+ 	// HACK: replay last hover event to work around scrolling issues in composeUI apps
+-	if (wrapper->hover_x && wrapper->hover_y)
++	if (wrapper->hover_x && wrapper->hover_y && !pointer_down())
+ 		call_hover_callback(this, ACTION_HOVER_MOVE, wrapper->hover_x, wrapper->hover_y, wrapper->hover_x, wrapper->hover_y);
+ 
+ 	return ret;
+ }
+ 
++/* Android sends no hover events while a pointer is down. GTK does (a synthesized motion when the widgets under the
++ * pointer change, e.g. a pressed button's ripple), and a hover arriving between ACTION_DOWN and ACTION_UP comes from
++ * another source (SOURCE_CLASS_POINTER, the touch is SOURCE_TOUCHSCREEN): Compose takes that as a device change and
++ * cancels the press, so buttons in dialogs often needed several clicks. The position is kept for later. */
++static bool pointer_down(void)
++{
++	return pointer_indices && pointer_indices->len;
++}
++
+ static void hover_enter_cb(GtkEventControllerMotion *controller, double x, double y, WrapperWidget *wrapper)
+ {
+ 	double raw_x;
+@@ -834,6 +844,8 @@ static void hover_enter_cb(GtkEventControllerMotion *controller, double x, doubl
+ 	wrapper->hover_exit_pending = FALSE;
+ 	wrapper->hover_x = x;
+ 	wrapper->hover_y = y;
++	if (pointer_down())
++		return;
+ 	hover_result(wrapper, call_hover_callback(wrapper->jobj, ACTION_HOVER_ENTER, x, y, raw_x, raw_y), x, y);
+ }
+ 
+@@ -855,6 +867,8 @@ static void hover_motion_cb(GtkEventControllerMotion *controller, double x, doub
+ 		gdk_event_get_position(event, &raw_x, &raw_y);
+ 	wrapper->hover_x = x;
+ 	wrapper->hover_y = y;
++	if (pointer_down())
++		return;
+ 	hover_result(wrapper, call_hover_callback(wrapper->jobj, ACTION_HOVER_MOVE, x, y, raw_x, raw_y), x, y);
+ }
+ 
+diff --git a/src/api-impl/android/app/PictureInPictureParams.java b/src/api-impl/android/app/PictureInPictureParams.java
+new file mode 100644
+index 00000000..36513321
+--- /dev/null
++++ b/src/api-impl/android/app/PictureInPictureParams.java
+@@ -0,0 +1,44 @@
++package android.app;
++
++import android.graphics.Rect;
++import android.util.Rational;
++import java.util.List;
++
++/* Picture-in-picture is not offered on the TV, but players build these parameters on every start. The generated stub
++ * returned null from Builder.build(), and Kotlin code that needs a non-null value threw there: the rest of the
++ * player's start-up was skipped. */
++public final class PictureInPictureParams {
++	private final Rational aspectRatio;
++	private final Rect sourceRectHint;
++	private final List actions;
++
++	PictureInPictureParams(Rational aspectRatio, Rect sourceRectHint, List actions) {
++		this.aspectRatio = aspectRatio;
++		this.sourceRectHint = sourceRectHint;
++		this.actions = actions;
++	}
++
++	public Rational getAspectRatio() { return aspectRatio; }
++	public Rect getSourceRectHint() { return sourceRectHint; }
++	public List getActions() { return actions; }
++	public boolean isAutoEnterEnabled() { return false; }
++	public boolean isSeamlessResizeEnabled() { return true; }
++
++	public static class Builder {
++		private Rational aspectRatio;
++		private Rect sourceRectHint;
++		private List actions;
++
++		public Builder() {}
++
++		public Builder setAspectRatio(Rational aspectRatio) { this.aspectRatio = aspectRatio; return this; }
++		public Builder setExpandedAspectRatio(Rational aspectRatio) { return this; }
++		public Builder setSourceRectHint(Rect launchBounds) { this.sourceRectHint = launchBounds; return this; }
++		public Builder setActions(List actions) { this.actions = actions; return this; }
++		public Builder setAutoEnterEnabled(boolean autoEnterEnabled) { return this; }
++		public Builder setSeamlessResizeEnabled(boolean seamlessResizeEnabled) { return this; }
++		public Builder setTitle(CharSequence title) { return this; }
++		public Builder setSubtitle(CharSequence subtitle) { return this; }
++		public PictureInPictureParams build() { return new PictureInPictureParams(aspectRatio, sourceRectHint, actions); }
++	}
++}
+diff --git a/src/api-impl/android/media/AudioTrack.java b/src/api-impl/android/media/AudioTrack.java
+index 425e7a00..5fa4cf65 100644
+--- a/src/api-impl/android/media/AudioTrack.java
++++ b/src/api-impl/android/media/AudioTrack.java
+@@ -369,6 +369,17 @@ public class AudioTrack {
+ 		return pos;
+ 	}
+ 
++	/* hidden API that players read through JNI (mpv's audio output needs it to start): the audio queued in ALSA in ms */
++	public int getLatency() {
++		int queued = playbackHeadPosition - getPlaybackHeadPosition();
++		return queued > 0 && sampleRateInHz > 0 ? (int)(queued * 1000L / sampleRateInHz) : 0;
++	}
++
++	public int getBufferSizeInFrames() {
++		int frameBytes = (inChannels > 0 ? inChannels : 1) * bytesPerSample(audioFormat);
++		return bufferSizeInBytes / frameBytes;
++	}
++
+ 	public int setVolume(float volume) {
+ 		this.volume = volume;
+ 		return 0;
+diff --git a/src/api-impl/android/view/MotionEvent.java b/src/api-impl/android/view/MotionEvent.java
+index 572e3143..f34d6052 100644
+--- a/src/api-impl/android/view/MotionEvent.java
++++ b/src/api-impl/android/view/MotionEvent.java
+@@ -1398,7 +1398,8 @@ public final class MotionEvent extends InputEvent {
+ 		if (TOUCH_DEBUG) System.out.println("ATLTOUCH action=" + action + " t=" + eventTime + " n=" + ids.length + " xy=" + (coords.length >= 2 ? coords[0] + "," + coords[1] : "-") + " raw=" + (coords.length >= 4 ? coords[2] + "," + coords[3] : "-") + " len=" + coords.length);
+ 		this.source = source;
+ 		this.action = action;
+-		this.eventTime = eventTime;
++		/* hover and some synthesized events came with time 0: an event older than the press before it */
++		this.eventTime = eventTime != 0 ? eventTime : android.os.SystemClock.uptimeMillis();
+ 
+ 		this.ids = ids;
+ 		this.coords = coords;
+-- 
+2.43.0
+

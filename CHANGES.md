@@ -2,6 +2,18 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.167
+
+- Buttons and check boxes in dialogs often needed several clicks (mpvEx's "Save" in Add Network Connection): while a
+  button was held, a hover event from the pointer arrived and the app took it as another input device and dropped
+  the click. No hover events are sent while a button is held now, as on Android. Events that had time 0 get the
+  current time.
+- mpvEx and other mpv-based players had no sound: mpv's Android audio output needs `AudioTrack.getLatency`, which was
+  missing, and the fallback output (OpenSL ES) refused float samples. `getLatency` and `getBufferSizeInFrames` are
+  there now; together with the float and 5.1 support of 0.2.166 the audio plays.
+- Players that prepare picture-in-picture on start (mpvEx) stopped part of their start-up there: the parameters'
+  builder returned nothing. It returns them now (picture-in-picture itself stays off on the TV).
+
 ## 0.2.166
 
 - Live TV in HDHomeRun (#14): choosing a station gave a blank screen. Three things stood in the way, all fixed:
