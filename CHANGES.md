@@ -2,6 +2,17 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.173
+
+- 0.2.172 could make a 1.2 GB TV restart during a big app's video start: close to the low-memory close level it
+  moved all of the app's memory to swap at once, the app took it straight back, and the TV thrashed (partly on its
+  flash swap) for minutes until it restarted. That step is gone, and idle memory now goes only to the fast
+  compressed swap (zram), not to the flash swap partitions. Tested: the app is closed at the low-memory level as in
+  0.2.171 and the TV stays on.
+- Apps that read `Application.mLoadedApk` by reflection work (WATCHED): the common WebView proxy helper walks
+  `mLoadedApk.mReceivers`; it threw NoSuchFieldException, and the React Native app showed an error screen instead of
+  its UI (the app then closed on Back).
+
 ## 0.2.172
 
 - GPU drawing on TVs whose driver destroys its Wayland event queue too early (ARM Mali-G31 r17p0, webOS 8): the GPU

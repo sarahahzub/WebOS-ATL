@@ -1,0 +1,170 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 22:16:07 +0530
+Subject: [PATCH] tv32: idle memory goes only to fast (zram) swap and no longer
+ all at once near the close level (the TV thrashed until it restarted);
+ Application.mLoadedApk and LoadedApk.mReceivers for code that reflects on
+ them
+
+---
+ src/api-impl-jni/atl_pageout.c            | 43 +++++++++++++----------
+ src/api-impl/android/app/Application.java | 15 ++++++++
+ src/api-impl/android/app/ContextImpl.java |  4 +++
+ src/api-impl/android/app/LoadedApk.java   |  4 +++
+ 4 files changed, 48 insertions(+), 18 deletions(-)
+
+diff --git a/src/api-impl-jni/atl_pageout.c b/src/api-impl-jni/atl_pageout.c
+index 0895f278..a999a4b7 100644
+--- a/src/api-impl-jni/atl_pageout.c
++++ b/src/api-impl-jni/atl_pageout.c
+@@ -11,8 +11,9 @@
+  * has room (a player start takes ~50 MB within 1.5 s, too fast to react to, so the room has to be there before), it clears the accessed bits of the process's pages (/proc/self/clear_refs), and on the next check pages
+  * out (MADV_PAGEOUT, Linux 5.4) the private anonymous mappings that were barely touched since then (less than a
+  * quarter of their resident pages referenced). Pages that are used again come back from zram on the next access.
+- * Below 1/10 of RAM it checks 5 times a second, below 1/18 (~65 MB) all of the app's private memory goes to swap at
+- * once, and before a video decoder opens the idle memory goes first.
++ * Before a video decoder opens the idle memory goes first. Only the fast swap counts (zram, priority > 0 in
++ * /proc/swaps): webOS also swaps to flash partitions, and paging out to them stalled the whole TV. Paging out all of
++ * the app's memory at once near the close level (an earlier version) made the TV thrash until it restarted.
+  * ATL_PAGEOUT=0 turns it off. */
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -48,6 +49,24 @@ static void meminfo(long *total, long *avail, long *swap_free)
+ 	fclose(f);
+ }
+ 
++/* kB free on swap devices with a positive priority (zram); webOS's flash swap partitions have negative ones */
++static long fast_swap_free(void)
++{
++	FILE *f = fopen("/proc/swaps", "r");
++	if (!f)
++		return 0;
++	char line[256];
++	long free_kb = 0;
++	while (fgets(line, sizeof(line), f)) {
++		long size, used;
++		int prio;
++		if (sscanf(line, "%*s %*s %ld %ld %d", &size, &used, &prio) == 3 && prio > 0)
++			free_kb += size - used;
++	}
++	fclose(f);
++	return free_kb;
++}
++
+ static long vm_swap(void)
+ {
+ 	FILE *f = fopen("/proc/self/status", "r");
+@@ -128,7 +147,6 @@ static long page_out(int all)
+ }
+ 
+ static int pageout_off;
+-static long last_emergency;
+ 
+ static long now_s(void)
+ {
+@@ -145,7 +163,7 @@ void atl_pageout_before_video(void)
+ 	if (pageout_off)
+ 		return;
+ 	meminfo(&total, &avail, &swap_free);
+-	if (!total || avail >= total / 4 || swap_free < 64 * 1024)
++	if (!total || avail >= total / 4 || swap_free < 64 * 1024 || fast_swap_free() < 64 * 1024)
+ 		return;
+ 	long before = vm_swap();
+ 	if (page_out(0) < 0)
+@@ -162,26 +180,16 @@ static void *pageout_thread(void *arg)
+ 		long total, avail, swap_free;
+ 		meminfo(&total, &avail, &swap_free);
+ 		long mark = total / 6;
+-		if (!total || avail >= mark || swap_free < 64 * 1024) {
++		if (!total || avail >= mark || swap_free < 64 * 1024 || fast_swap_free() < 64 * 1024) {
+ 			armed = 0;
+ 			sleep(1);
+ 			continue;
+ 		}
+-		/* close to the level where the app is closed (ATLMemoryGuard, ~50 MB on a 1.2 GB TV): everything the app has
+-		 * in private memory goes to swap, used pages come back as they are touched; at most once a second */
+-		if (avail < total / 18 && now_s() != last_emergency) {
+-			last_emergency = now_s();
+-			long before = vm_swap();
+-			if (page_out(1) >= 0)
+-				fprintf(stderr, "ATLMemory: %ld MB free: %ld MB of app memory moved to swap at once\n", avail / 1024, (vm_swap() - before) / 1024);
+-			usleep(200000);
+-			continue;
+-		}
+ 		if (!armed) {
+ 			/* start the measuring window: pages touched from now on are "used" */
+ 			clear_refs();
+ 			armed = 1;
+-			usleep(avail < total / 10 ? 300000 : 1000000);
++			sleep(1);
+ 			continue;
+ 		}
+ 		long before = vm_swap();
+@@ -197,8 +205,7 @@ static void *pageout_thread(void *arg)
+ 			last_log = now_s();
+ 		}
+ 		clear_refs();
+-		/* while memory is short, check often: a screen or a video start can take tens of MB within a second */
+-		usleep(avail < total / 10 ? 200000 : avail < mark / 2 ? 1000000 : 3000000);
++		sleep(avail < mark / 2 ? 1 : 3);
+ 	}
+ 	return NULL;
+ }
+diff --git a/src/api-impl/android/app/Application.java b/src/api-impl/android/app/Application.java
+index e87380e7..18e8f6f1 100644
+--- a/src/api-impl/android/app/Application.java
++++ b/src/api-impl/android/app/Application.java
+@@ -11,6 +11,21 @@ import android.os.Bundle;
+ public class Application extends ContextWrapper {
+ 	public long native_window;
+ 
++	/* AOSP Application.mLoadedApk (a hidden public field). Apps read it by reflection: the common WebView proxy helper
++	 * (Application.mLoadedApk -> LoadedApk.mReceivers) threw NoSuchFieldException, a React Native app rejected the
++	 * call and its JavaScript showed an error screen instead of its UI. */
++	public LoadedApk mLoadedApk;
++
++	@Override
++	public void atl_attach_base_context(Context baseContext) {
++		super.atl_attach_base_context(baseContext);
++		if (baseContext instanceof ContextImpl) {
++			mLoadedApk = ((ContextImpl)baseContext).atl_loaded_apk();
++			if (mLoadedApk != null)
++				mLoadedApk.setApplication(this);
++		}
++	}
++
+ 	private String get_app_icon_path() {
+ 		String icon_path = null;
+ 		try {
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index 50f4b4dc..c7081c72 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -285,6 +285,10 @@ public final class ContextImpl extends Context {
+ 		return resources;
+ 	}
+ 
++	LoadedApk atl_loaded_apk() {
++		return mPackageInfo;
++	}
++
+ 	@Override
+ 	public ClassLoader getClassLoader() {
+ 		if ((this.atl_flags & ATL_FLAG_NO_CODE) != 0) {
+diff --git a/src/api-impl/android/app/LoadedApk.java b/src/api-impl/android/app/LoadedApk.java
+index a592cfc3..500a9fc4 100644
+--- a/src/api-impl/android/app/LoadedApk.java
++++ b/src/api-impl/android/app/LoadedApk.java
+@@ -26,6 +26,10 @@ public final class LoadedApk {
+ 	Resources mResources;
+ 	String mAppDir;
+ 	String mResDir;
++	/* AOSP: the receivers registered through each Context (ArrayMap<Context, ArrayMap<BroadcastReceiver,
++	 * ReceiverDispatcher>>). ATL keeps receivers elsewhere; this stays empty, for code that reflects on it (the
++	 * common WebView proxy helper walks it looking for the WebView's proxy-change receiver). */
++	final android.util.ArrayMap<android.content.Context, android.util.ArrayMap<android.content.BroadcastReceiver, Object>> mReceivers = new android.util.ArrayMap<>();
+ 
+ 	LoadedApk(ATLLoadedApp app, Resources res) {
+ 		this.mClassLoader = app.class_loader;
+-- 
+2.43.0
+
