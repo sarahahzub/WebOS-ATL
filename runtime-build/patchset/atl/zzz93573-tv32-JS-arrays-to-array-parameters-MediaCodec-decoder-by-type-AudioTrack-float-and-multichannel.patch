@@ -1,0 +1,329 @@
+From fb4854c8abf7e7e386d1ab3f19ea0807578b4923 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:50:24 +0530
+Subject: [PATCH] tv32: JavaScript arrays reach array parameters of page
+ interfaces; MediaCodec decoder lookup by type and its name/info; AudioTrack
+ float samples and 5.1/7.1 downmixed to stereo
+
+---
+ src/api-impl/android/media/AudioTrack.java    | 176 +++++++++++++++++-
+ src/api-impl/android/media/MediaCodec.java    |  20 ++
+ .../android/media/MediaCodecList.java         |  22 +++
+ src/api-impl/android/webkit/WebView.java      |  13 ++
+ 4 files changed, 230 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/media/AudioTrack.java b/src/api-impl/android/media/AudioTrack.java
+index 1b9ef2e7..425e7a00 100644
+--- a/src/api-impl/android/media/AudioTrack.java
++++ b/src/api-impl/android/media/AudioTrack.java
+@@ -9,6 +9,23 @@ public class AudioTrack {
+ 	}
+ 
+ 	public static final int ERROR_BAD_VALUE = -2; // basically EINVAL
++	public static final int ERROR_INVALID_OPERATION = -3;
++	/* AudioFormat values (ATL's AudioFormat class does not declare them) */
++	private static final int ENCODING_PCM_8BIT = 0x3;
++	private static final int ENCODING_PCM_FLOAT = 0x4;
++	private static final int CHANNEL_OUT_DEFAULT = 0x1;
++	private static final int CHANNEL_OUT_MONO = 0x4;
++	private static final int CHANNEL_OUT_STEREO = 0xc;
++	private static final int CHANNEL_OUT_FRONT_LEFT = 0x4;
++	private static final int CHANNEL_OUT_FRONT_RIGHT = 0x8;
++	private static final int CHANNEL_OUT_FRONT_CENTER = 0x10;
++	private static final int CHANNEL_OUT_LOW_FREQUENCY = 0x20;
++	private static final int CHANNEL_OUT_BACK_LEFT = 0x40;
++	private static final int CHANNEL_OUT_BACK_RIGHT = 0x80;
++	private static final int CHANNEL_OUT_FRONT_LEFT_OF_CENTER = 0x100;
++	private static final int CHANNEL_OUT_FRONT_RIGHT_OF_CENTER = 0x200;
++	private static final int CHANNEL_OUT_SIDE_LEFT = 0x800;
++	private static final int CHANNEL_OUT_SIDE_RIGHT = 0x1000;
+ 
+ 	public static final int PLAYSTATE_STOPPED = 1;
+ 	public static final int PLAYSTATE_PAUSED = 2;
+@@ -45,7 +62,128 @@ public class AudioTrack {
+ 		this.mode = mode;
+ 
+ 		System.out.println("\n\n\nAudioTrack(" + streamType + ", " + sampleRateInHz + ", " + channelConfig + ", " + audioFormat + ", " + bufferSizeInBytes + ", " + mode + "); called\n\n\n\n");
+-		native_constructor(streamType, sampleRateInHz, channelConfig, audioFormat, bufferSizeInBytes, mode);
++		/* ALSA is opened for 16-bit mono or stereo only. Float samples (ENCODING_PCM_FLOAT) and 5.1/7.1 channel masks
++		 * are converted here: the track is opened as 16-bit stereo and the writes are downmixed. Before, a float track
++		 * wrote nothing (write(float[]) was a stub) and a 5.1 mask opened a mono track, so players that send float 5.1
++		 * on a TV, as Android TVs accept, had no sound and their audio clock never moved (no video either). */
++		inChannels = channelCount(channelConfig);
++		convert = audioFormat == ENCODING_PCM_FLOAT || inChannels > 2;
++		int nativeConfig = channelConfig, nativeBytes = bufferSizeInBytes;
++		if (convert) {
++			int out = Math.min(inChannels, 2);
++			nativeConfig = out == 1 ? CHANNEL_OUT_MONO : CHANNEL_OUT_STEREO;
++			nativeBytes = bufferSizeInBytes / (inChannels * bytesPerSample(audioFormat)) * out * 2;
++			gains = downmixGains(channelConfig, inChannels);
++		}
++		native_constructor(streamType, sampleRateInHz, nativeConfig, audioFormat, nativeBytes, mode);
++	}
++
++	private int inChannels;
++	private boolean convert;
++	private float[][] gains;
++
++	/* the number of channels of an AudioFormat channel mask (or of the old CHANNEL_CONFIGURATION_* values) */
++	static int channelCount(int mask) {
++		switch (mask) {
++			case 0: case CHANNEL_OUT_DEFAULT: case 3 /* CHANNEL_CONFIGURATION_STEREO */:
++			case CHANNEL_OUT_STEREO:
++				return 2;
++			case 2 /* CHANNEL_CONFIGURATION_MONO */: case CHANNEL_OUT_MONO:
++				return 1;
++		}
++		return Math.max(1, Integer.bitCount(mask & ~3));
++	}
++
++	private static int bytesPerSample(int format) {
++		return format == ENCODING_PCM_FLOAT ? 4 : format == ENCODING_PCM_8BIT ? 1 : 2;
++	}
++
++	/* left/right gain of each channel, in the sample order of the mask: centre and surround at -3 dB, LFE dropped,
++	 * scaled so that a full-scale signal on every channel does not clip */
++	private static float[][] downmixGains(int mask, int n) {
++		float[][] g = new float[n][2];
++		if (n <= 2 || Integer.bitCount(mask & ~3) != n) {
++			for (int i = 0; i < n; i++)
++				g[i][i % 2] = 1;
++			return g;
++		}
++		final float c = 0.7071f;
++		int i = 0;
++		for (int bit = CHANNEL_OUT_FRONT_LEFT; bit != 0 && i < n; bit <<= 1) {
++			if ((mask & bit) == 0)
++				continue;
++			float l, r;
++			switch (bit) {
++				case CHANNEL_OUT_FRONT_LEFT: case CHANNEL_OUT_FRONT_LEFT_OF_CENTER:
++					l = 1; r = 0; break;
++				case CHANNEL_OUT_FRONT_RIGHT: case CHANNEL_OUT_FRONT_RIGHT_OF_CENTER:
++					l = 0; r = 1; break;
++				case CHANNEL_OUT_FRONT_CENTER:
++					l = c; r = c; break;
++				case CHANNEL_OUT_LOW_FREQUENCY:
++					l = 0; r = 0; break;
++				case CHANNEL_OUT_BACK_LEFT: case CHANNEL_OUT_SIDE_LEFT:
++					l = c; r = 0; break;
++				case CHANNEL_OUT_BACK_RIGHT: case CHANNEL_OUT_SIDE_RIGHT:
++					l = 0; r = c; break;
++				default:
++					l = 0.5f; r = 0.5f;
++			}
++			g[i][0] = l;
++			g[i][1] = r;
++			i++;
++		}
++		float sl = 0, sr = 0;
++		for (float[] x : g) {
++			sl += x[0];
++			sr += x[1];
++		}
++		float norm = Math.max(1f, Math.max(sl, sr));
++		for (float[] x : g) {
++			x[0] /= norm;
++			x[1] /= norm;
++		}
++		return g;
++	}
++
++	private static short toPcm16(float v) {
++		int x = Math.round(v * 32767f);
++		return (short)(x > 32767 ? 32767 : x < -32768 ? -32768 : x);
++	}
++
++	/* frames of interleaved samples (float, or 16-bit when f is null) to what the native track takes */
++	private short[] convertFrames(float[] f, short[] s, int off, int frames) {
++		int out = Math.min(inChannels, 2);
++		short[] o = new short[frames * out];
++		for (int fr = 0; fr < frames; fr++) {
++			int b = off + fr * inChannels;
++			if (inChannels <= 2) {
++				for (int ch = 0; ch < out; ch++)
++					o[fr * out + ch] = f != null ? toPcm16(f[b + ch]) : s[b + ch];
++				continue;
++			}
++			float l = 0, r = 0;
++			for (int ch = 0; ch < inChannels; ch++) {
++				float v = f != null ? f[b + ch] : s[b + ch] / 32768f;
++				l += v * gains[ch][0];
++				r += v * gains[ch][1];
++			}
++			o[fr * 2] = toPcm16(l);
++			o[fr * 2 + 1] = toPcm16(r);
++		}
++		return o;
++	}
++
++	public int write(float[] audioData, int offsetInFloats, int sizeInFloats, int writeMode) {
++		if (audioData == null || offsetInFloats < 0 || sizeInFloats < 0 || offsetInFloats + sizeInFloats < 0
++		    || offsetInFloats + sizeInFloats > audioData.length)
++			return ERROR_BAD_VALUE;
++		if (audioFormat != ENCODING_PCM_FLOAT)
++			return ERROR_INVALID_OPERATION;
++		int frames = sizeInFloats / inChannels;
++		short[] o = convertFrames(audioData, null, offsetInFloats, frames);
++		int ret = writeNative(o, o.length);
++		return ret < 0 ? ret : ret / Math.min(inChannels, 2) * inChannels;
+ 	}
+ 
+ 	public AudioTrack(int streamType, int sampleRateInHz, int channelConfig, int audioFormat, int bufferSizeInBytes, int mode, int sessionId) {
+@@ -118,6 +256,20 @@ public class AudioTrack {
+ 			return ERROR_BAD_VALUE;
+ 		}
+ 
++		if (convert) {
++			if (audioFormat == ENCODING_PCM_FLOAT) {
++				int floats = sizeInBytes / 4;
++				float[] f = new float[floats];
++				ByteBuffer.wrap(audioData, offsetInBytes, floats * 4).order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer().get(f);
++				int ret = write(f, 0, floats, 0);
++				return ret < 0 ? ret : ret * 4;
++			}
++			int shorts = sizeInBytes / 2;
++			short[] s = new short[shorts];
++			ByteBuffer.wrap(audioData, offsetInBytes, shorts * 2).order(java.nio.ByteOrder.nativeOrder()).asShortBuffer().get(s);
++			int ret = write(s, 0, shorts);
++			return ret < 0 ? ret : ret * 2;
++		}
+ 		int framesToWrite = sizeInBytes / channels / 2; // 2 means PCM16
+ 		int ret = native_write(audioData, offsetInBytes, framesToWrite, volume);
+ 		if (ret > 0) {
+@@ -126,6 +278,14 @@ public class AudioTrack {
+ 		return ret * channels * 2; // 2 means PCM16
+ 	}
+ 
++	/* 16-bit samples as the native track takes them; returns the samples written */
++	private int writeNative(short[] o, int size) {
++		int ret = native_write(o, 0, size / channels, volume);
++		if (ret > 0)
++			playbackHeadPosition += ret;
++		return ret < 0 ? ret : ret * channels;
++	}
++
+ 	// API 23 overloads: the native write blocks until the frames fit, so both write modes behave as blocking
+ 	public int write(byte[] audioData, int offsetInBytes, int sizeInBytes, int writeMode) {
+ 		return write(audioData, offsetInBytes, sizeInBytes);
+@@ -136,6 +296,14 @@ public class AudioTrack {
+ 	}
+ 
+ 	public int write(ByteBuffer audioData, int sizeInBytes, int writeMode) {
++		if (!audioData.hasArray()) { /* a direct buffer has no array(): copy the bytes out */
++			byte[] b = new byte[sizeInBytes];
++			audioData.duplicate().get(b);
++			int ret = write(b, 0, sizeInBytes);
++			if (ret > 0)
++				audioData.position(audioData.position() + ret);
++			return ret;
++		}
+ 		int ret = write(audioData.array(), audioData.arrayOffset() + audioData.position(), sizeInBytes);
+ 		audioData.position(audioData.position() + ret);
+ 		return ret;
+@@ -150,6 +318,12 @@ public class AudioTrack {
+ 			return ERROR_BAD_VALUE;
+ 		}
+ 
++		if (convert) {
++			int frames = sizeInShorts / inChannels;
++			short[] o = convertFrames(null, audioData, offsetInShorts, frames);
++			int ret = writeNative(o, o.length);
++			return ret < 0 ? ret : ret / Math.min(inChannels, 2) * inChannels;
++		}
+ 		int framesToWrite = sizeInShorts / channels;
+ 		int ret = native_write(audioData, offsetInShorts, framesToWrite, volume);
+ 		if (ret > 0) {
+diff --git a/src/api-impl/android/media/MediaCodec.java b/src/api-impl/android/media/MediaCodec.java
+index 8048d06d..0d87bd55 100644
+--- a/src/api-impl/android/media/MediaCodec.java
++++ b/src/api-impl/android/media/MediaCodec.java
+@@ -37,6 +37,26 @@ public class MediaCodec {
+ 		return new MediaCodec(codecName);
+ 	}
+ 
++	/* These three were stubs that returned null: players that pick their decoder by type, or read the name of the
++	 * one they got, threw, marked the codec as broken and tried again in a loop, and never played video. */
++	public static MediaCodec createDecoderByType(String type) throws IOException {
++		String name = MediaCodecList.decoderFor(type);
++		if (name == null)
++			throw new IllegalArgumentException("no decoder for " + type);
++		return createByCodecName(name);
++	}
++
++	public String getName() {
++		return codecName;
++	}
++
++	public MediaCodecInfo getCodecInfo() {
++		for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.ALL_CODECS).getCodecInfos())
++			if (info != null && info.getName().equals(codecName))
++				return info;
++		return new MediaCodecInfo(codecName, "");
++	}
++
+ 	public void configure(MediaFormat format, Surface surface, MediaCrypto crypto, int flags) {
+ 		System.out.println("MediaCodec.configure(" + format + ", " + surface + ", " + crypto + ", " + flags + "): codecName=" + codecName);
+ 		this.mediaFormat = format;
+diff --git a/src/api-impl/android/media/MediaCodecList.java b/src/api-impl/android/media/MediaCodecList.java
+index ef27a98e..fa3544e3 100644
+--- a/src/api-impl/android/media/MediaCodecList.java
++++ b/src/api-impl/android/media/MediaCodecList.java
+@@ -2,8 +2,30 @@ package android.media;
+ 
+ public class MediaCodecList {
+ 
++	public static final int REGULAR_CODECS = 0;
++	public static final int ALL_CODECS = 1;
++
+ 	public MediaCodecList(int kind) {}
+ 
++	/* the name of a decoder for a MIME type, or null (findDecoderForFormat was a stub that returned null) */
++	static String decoderFor(String mime) {
++		if (mime == null)
++			return null;
++		for (int i = 0; i < getCodecCount(); i++) {
++			MediaCodecInfo info = getCodecInfoAt(i);
++			if (info == null || info.isEncoder())
++				continue;
++			for (String t : info.getSupportedTypes())
++				if (mime.equalsIgnoreCase(t))
++					return info.getName();
++		}
++		return null;
++	}
++
++	public String findDecoderForFormat(MediaFormat format) {
++		return format == null ? null : decoderFor(format.getString(MediaFormat.KEY_MIME));
++	}
++
+ 	static boolean hwdec() {
+ 		return "1".equals(System.getenv("ATL_HWDEC"));
+ 	}
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index fbd16ce1..16a2128e 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -744,6 +744,19 @@ public class WebView extends ViewGroup {
+ 			if (t == char.class) return (char)n.intValue();
+ 			return n;
+ 		}
++		/* As on Android, a JavaScript array passed for an array parameter (String[], int[], ...) arrives as a Java
++		 * array of that component type. It arrived as null, so a method given a list of stream URLs got none. */
++		if (t.isArray() && v instanceof JSONArray) {
++			JSONArray ja = (JSONArray)v;
++			Class<?> ct = t.getComponentType();
++			Object arr = java.lang.reflect.Array.newInstance(ct, ja.length());
++			for (int i = 0; i < ja.length(); i++) {
++				Object e = jsToJava(ja.isNull(i) ? null : ja.opt(i), ct);
++				if (e != null)
++					java.lang.reflect.Array.set(arr, i, e);
++			}
++			return arr;
++		}
+ 		return t.isInstance(v) ? v : null;
+ 	}
+ 
+-- 
+2.43.0
+

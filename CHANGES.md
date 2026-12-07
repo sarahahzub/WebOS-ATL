@@ -2,6 +2,17 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.166
+
+- Live TV in HDHomeRun (#14): choosing a station gave a blank screen. Three things stood in the way, all fixed:
+  - Web pages that call the app with a list (a JavaScript array, such as a station's stream URLs) now pass the list
+    on. It arrived empty, so the player had nothing to play.
+  - Players that ask for "a decoder for this video type" or read the name of the decoder they got now get one.
+    Before, they got nothing, marked the decoder as broken and tried again for ever.
+  - Sound in float samples and in 5.1/7.1 (what such players send on a TV) now plays, mixed down to stereo. It was
+    silent before, and with no sound the picture never started either.
+  Tested with a station stream: hardware video at about 29 fps, sound without underruns.
+
 ## 0.2.165
 
 - Typing with the TV's on-screen keyboard: some of its keys send codes that are no characters, and they were typed
