@@ -33,6 +33,7 @@ app, with its real icon in the TV's app list.
 - [Install](#install)
 - [Using Android apps](#using-android-apps)
 - [Known issues](#known-issues)
+- [Roadmap](#roadmap)
 - [Building from source](#building-from-source)
 - [Project layout](#project-layout)
 - [Contributing](#contributing)
@@ -174,6 +175,13 @@ manager takes about 245 MB), and a phone or PC on the same network.
 - Keep the manager open while it installs: webOS stops developer apps that are not in front.
 - No boot start and no closing of LG's preloaded apps to free memory (both need root).
 - An app that goes Home is closed after 3 seconds, because nothing tells it to pause.
+
+## Roadmap
+
+- **Better video and audio pipeline.** While an app plays video on the TV's hardware decoder, its sound goes to the
+  same LG media player as the picture, instead of through ALSA and PulseAudio. LG's player then keeps sound and
+  picture in sync, and sound works on TVs where PulseAudio can't be reached. Apps that play several sounds at once,
+  or sound without video, keep the current path.
 
 ## Building from source
 
