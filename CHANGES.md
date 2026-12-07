@@ -2,6 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.170
+
+- The low-memory close of 0.2.169 came too late on a 1.2 GB TV: loading a screen of pictures used up the last
+  35 MB in under a second and the TV restarted anyway (LG TVs restart when the memory runs out). ATL now closes the
+  app below the critical level (about 50 MB, at least 48 MB) and checks 4 times a second while memory is short.
+  Tested: the app was closed at 44 MB and the TV stayed on.
+
 ## 0.2.169
 
 - Big apps on TVs with little free memory (a 1.2 GB TV has about 240 MB free with only Home open):
