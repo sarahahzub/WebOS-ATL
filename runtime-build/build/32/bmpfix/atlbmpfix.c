@@ -61,6 +61,8 @@ static gpointer (*p_texture_for_pixbuf)(gpointer pixbuf);
 static gpointer (*p_memory_texture_new)(int w, int h, int fmt, gpointer bytes, size_t stride);
 static gpointer (*p_bytes_new_with_free_func)(const void *data, size_t size, void (*free_func)(void *), void *user_data);
 static void (*p_bytes_unref)(gpointer bytes);
+/* optional (libtranslation_layer_main.so): moves a decoded image to a GL texture and frees the memory copy */
+static gpointer (*p_texture_to_gpu)(gpointer texture);
 
 static int resolve_syms(int need_gtk)
 {
@@ -83,6 +85,7 @@ static int resolve_syms(int need_gtk)
 		R(p_memory_texture_new, "gdk_memory_texture_new");
 		R(p_bytes_new_with_free_func, "g_bytes_new_with_free_func");
 		R(p_bytes_unref, "g_bytes_unref");
+		*(void **)&p_texture_to_gpu = dlsym(RTLD_DEFAULT, "atl_bitmap_texture_to_gpu");
 	}
 #undef R
 	return 1;
@@ -497,6 +500,8 @@ static gpointer decoded_to_texture(Decoded *d)
 		p_object_unref(d->pixbuf);
 		d->pixbuf = NULL;
 	}
+	if (tex && p_texture_to_gpu)
+		tex = p_texture_to_gpu(tex);
 	return tex;
 }
 

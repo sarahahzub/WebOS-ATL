@@ -2,6 +2,22 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.171
+
+- Big apps fit in the memory of a 1.2 GB TV (NetMirrorTV now plays):
+  - Each picture an app decoded was held twice: its pixels in memory and a GPU copy made by the renderer. Decoded
+    pictures now live only on the GPU (about 15-20 MB more free memory with a screen of posters).
+    `ENV_ATL_BITMAP_GL=0` turns this off.
+  - Android TVs with 1-1.5 GB of RAM run these apps because Android moves the memory an app is not using into
+    compressed swap long before it runs out. webOS has that swap too (zram, almost all free) but only uses it at the
+    last moment, and starting a video took about 50 MB in 1.5 seconds, too fast for it, so ATL closed the app. ATL
+    now moves the app's idle memory into swap while free memory is below 1/6 of the RAM. Tested: NetMirrorTV went
+    from the catalogue to its player and played sound and hardware video to the end of the test, with 150-200 MB of
+    its memory in swap and at least 64 MB always free (the video still falls behind the sound). `ENV_ATL_PAGEOUT=0` turns this off.
+- `MediaCodec.setCallback` (asynchronous mode, used by ExoPlayer/Media3 on Android 12+) works: the player was stuck
+  on its spinner and the video stayed black.
+- The low-memory close message has clearer wording.
+
 ## 0.2.170
 
 - The low-memory close of 0.2.169 came too late on a 1.2 GB TV: loading a screen of pictures used up the last

@@ -1,0 +1,790 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 20:26:30 +0530
+Subject: [PATCH] tv32: decoded images are kept only as GL textures (the GL
+ renderer held a second copy of every picture); idle app memory moves to zram
+ swap while free memory is short (MADV_PAGEOUT); MediaCodec.setCallback
+ (asynchronous mode); low-memory close message wording
+
+---
+ meson.build                                   |   1 +
+ src/api-impl-jni/atl_pageout.c                | 179 +++++++++++++
+ .../graphics/android_graphics_Bitmap.c        | 243 ++++++++++++++++++
+ .../graphics/android_graphics_BitmapFactory.c |   4 +-
+ src/api-impl/android/atl/ATLMemoryGuard.java  |   2 +-
+ src/api-impl/android/media/MediaCodec.java    |  66 ++++-
+ .../android/media/MediaCodecAsync.java        | 141 ++++++++++
+ src/api-impl/meson.build                      |   1 +
+ 8 files changed, 628 insertions(+), 9 deletions(-)
+ create mode 100644 src/api-impl-jni/atl_pageout.c
+ create mode 100644 src/api-impl/android/media/MediaCodecAsync.java
+
+diff --git a/meson.build b/meson.build
+index f15f0074..bc437a36 100644
+--- a/meson.build
++++ b/meson.build
+@@ -132,6 +132,7 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/android_opengl_GLES20.c',
+                                                                   	'src/api-impl-jni/android_opengl_GLES20_gen.c',
+ 	'src/api-impl-jni/android_opengl_GLES30.c',
++	'src/api-impl-jni/atl_pageout.c',
+                                                                   	'src/api-impl-jni/android_opengl_GLUtils.c',
+                                                                   	'src/api-impl-jni/android_os_Environment.c',
+                                                                   	'src/api-impl-jni/android_os_MemoryFile.c',
+diff --git a/src/api-impl-jni/atl_pageout.c b/src/api-impl-jni/atl_pageout.c
+new file mode 100644
+index 00000000..2711ba45
+--- /dev/null
++++ b/src/api-impl-jni/atl_pageout.c
+@@ -0,0 +1,179 @@
++/* Idle app memory to swap when the TV runs short of memory.
++ *
++ * An Android TV with 1-1.5 GB of RAM fits these apps because Android moves the memory a process is not using into
++ * compressed swap (zram) long before it runs out; its kernel reclaims early and lmkd kills background apps. webOS
++ * keeps zram swap too (512 MB on a 1.2 GB TV, almost all free while an app runs), but its kernel starts swapping only
++ * near the minimum free-memory watermark, and webOS restarts the TV when memory runs out (vm.panic_on_oom=1). An ATL
++ * app's ~160 MB of anonymous memory was never swapped (VmSwap 0) while free memory fell to the point where the TV
++ * restarted. Capping the app's memory with a cgroup (root only) moved ~120 MB of it to swap and the app kept working.
++ *
++ * This thread does the same without root: while MemAvailable is below 1/6 of RAM (~200 MB on a 1.2 GB TV) and swap
++ * has room (a player start takes ~50 MB within 1.5 s, too fast to react to, so the room has to be there before), it clears the accessed bits of the process's pages (/proc/self/clear_refs), and on the next check pages
++ * out (MADV_PAGEOUT, Linux 5.4) the private anonymous mappings that were barely touched since then (less than a
++ * quarter of their resident pages referenced). Pages that are used again come back from zram on the next access.
++ * ATL_PAGEOUT=0 turns it off. */
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/time.h>
++#include <time.h>
++#include <unistd.h>
++
++#ifndef MADV_PAGEOUT
++#define MADV_PAGEOUT 21
++#endif
++
++static void meminfo(long *total, long *avail, long *swap_free)
++{
++	*total = *avail = *swap_free = 0;
++	FILE *f = fopen("/proc/meminfo", "r");
++	if (!f)
++		return;
++	char line[128];
++	long v;
++	while (fgets(line, sizeof(line), f)) {
++		if (sscanf(line, "MemTotal: %ld", &v) == 1)
++			*total = v;
++		else if (sscanf(line, "MemAvailable: %ld", &v) == 1)
++			*avail = v;
++		else if (sscanf(line, "SwapFree: %ld", &v) == 1)
++			*swap_free = v;
++	}
++	fclose(f);
++}
++
++static long vm_swap(void)
++{
++	FILE *f = fopen("/proc/self/status", "r");
++	long v = 0;
++	if (!f)
++		return 0;
++	char line[128];
++	while (fgets(line, sizeof(line), f))
++		if (sscanf(line, "VmSwap: %ld", &v) == 1)
++			break;
++	fclose(f);
++	return v;
++}
++
++static void clear_refs(void)
++{
++	int fd = open("/proc/self/clear_refs", O_WRONLY);
++	if (fd >= 0) {
++		if (write(fd, "1", 1) < 0) {
++		}
++		close(fd);
++	}
++}
++
++/* pages out the private anonymous mappings with less than a quarter of their resident pages referenced; returns
++ * kB of resident memory advised, or -1 when the kernel has no MADV_PAGEOUT */
++static long page_out_cold(void)
++{
++	FILE *f = fopen("/proc/self/smaps", "r");
++	if (!f)
++		return 0;
++	char line[512];
++	unsigned long start = 0, end = 0;
++	int candidate = 0;
++	long rss = 0, total = 0;
++	while (fgets(line, sizeof(line), f)) {
++		unsigned long s, e;
++		char perms[8];
++		if (sscanf(line, "%lx-%lx %7s", &s, &e, perms) == 3) {
++			/* header: address perms offset dev inode [name] */
++			char *name = line;
++			for (int field = 0; field < 5 && name; field++) {
++				name = strchr(name, ' ');
++				while (name && *name == ' ')
++					name++;
++			}
++			static char none[1];
++			if (!name)
++				name = none;
++			else
++				name[strcspn(name, "\n")] = 0;
++			start = s;
++			end = e;
++			/* private writable memory with no file behind it: heap, malloc arenas, Java and JS heaps */
++			candidate = perms[0] == 'r' && perms[1] == 'w' && perms[3] == 'p' && (name[0] == 0 || !strcmp(name, "[heap]") || !strncmp(name, "[anon:", 6));
++			rss = 0;
++			continue;
++		}
++		long v;
++		if (!candidate)
++			continue;
++		if (sscanf(line, "Rss: %ld kB", &v) == 1)
++			rss = v;
++		else if (sscanf(line, "Referenced: %ld kB", &v) == 1) {
++			candidate = 0;
++			if (rss >= 256 && v * 4 < rss) {
++				if (madvise((void *)start, end - start, MADV_PAGEOUT) == 0)
++					total += rss;
++				else if (errno == EINVAL) {
++					fclose(f);
++					return -1;
++				}
++			}
++		}
++	}
++	fclose(f);
++	return total;
++}
++
++static void *pageout_thread(void *arg)
++{
++	int armed = 0;
++	long last_log = 0;
++	while (1) {
++		long total, avail, swap_free;
++		meminfo(&total, &avail, &swap_free);
++		long mark = total / 6;
++		if (!total || avail >= mark || swap_free < 64 * 1024) {
++			armed = 0;
++			sleep(1);
++			continue;
++		}
++		if (!armed) {
++			/* start the measuring window: pages touched from now on are "used" */
++			clear_refs();
++			armed = 1;
++			sleep(1);
++			continue;
++		}
++		long before = vm_swap();
++		long advised = page_out_cold();
++		if (advised < 0) {
++			fprintf(stderr, "ATLMemory: the kernel has no MADV_PAGEOUT, idle memory is not moved to swap\n");
++			return NULL;
++		}
++		long after = vm_swap();
++		struct timespec ts;
++		clock_gettime(CLOCK_MONOTONIC, &ts);
++		if (ts.tv_sec - last_log >= 10 && advised > 0) {
++			fprintf(stderr, "ATLMemory: %ld MB free: %ld MB of idle app memory moved to swap (%ld MB swapped in all)\n", avail / 1024, (after - before) / 1024, after / 1024);
++			last_log = ts.tv_sec;
++		}
++		clear_refs();
++		sleep(avail < mark / 2 ? 1 : 3);
++	}
++	return NULL;
++}
++
++__attribute__((constructor)) static void pageout_start(void)
++{
++	const char *env = getenv("ATL_PAGEOUT");
++	if (env && !strcmp(env, "0"))
++		return;
++	pthread_t thread;
++	pthread_attr_t attr;
++	pthread_attr_init(&attr);
++	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++	pthread_attr_setstacksize(&attr, 64 * 1024);
++	pthread_create(&thread, &attr, pageout_thread, NULL);
++	pthread_attr_destroy(&attr);
++}
+diff --git a/src/api-impl-jni/graphics/android_graphics_Bitmap.c b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+index 0649511f..a2f57b36 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Bitmap.c
++++ b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+@@ -9,6 +9,249 @@
+ 
+ #include "../generated_headers/android_graphics_Bitmap.h"
+ 
++#include <EGL/egl.h>
++#include <GLES3/gl3.h>
++#include <stdio.h>
++
++/* Decoded images are kept on the GPU only. GTK's GL renderer uploads a memory texture into a GL texture of its own
++ * and keeps it cached while the memory texture lives, so every decoded picture was held twice: its pixels in the
++ * Bitmap and the GL copy (an image-heavy catalogue, ~150 posters, had ~40 MB of pictures twice over on a 1.2 GB TV,
++ * where webOS restarts the TV when memory runs out). atl_bitmap_texture_to_gpu() uploads a decoded image once into a
++ * GL texture shared with GTK's GL contexts and drops the memory copy; GTK draws that GL texture as it is, and reads
++ * (getPixels, compress, drawing into another bitmap) download it. The upload runs on the main thread (GDK's GL
++ * contexts belong to it): a decode on another thread waits for it at most 250 ms and otherwise keeps the memory
++ * texture. Images under 64 KB, a missing GL context (cairo renderer) and ATL_BITMAP_GL=0 keep memory textures. */
++static GdkGLContext *upload_context;
++static int upload_state; /* 0 unknown, 1 working, -1 off */
++static GLint upload_max_size;
++static int upload_fence = -1;
++static PFNGLFENCESYNCPROC p_glFenceSync;
++static PFNGLDELETESYNCPROC p_glDeleteSync;
++
++struct saved_egl {
++	EGLDisplay display;
++	EGLContext context;
++	EGLSurface draw, read;
++};
++
++static void upload_end(struct saved_egl *saved)
++{
++	if (gdk_gl_context_get_current())
++		gdk_gl_context_clear_current();
++	if (saved->context != EGL_NO_CONTEXT)
++		eglMakeCurrent(saved->display, saved->draw, saved->read, saved->context);
++}
++
++/* make the upload context current, keeping the caller's EGL state in `saved` (restored by upload_end) */
++static gboolean upload_begin(struct saved_egl *saved)
++{
++	saved->display = eglGetCurrentDisplay();
++	saved->context = eglGetCurrentContext();
++	saved->draw = eglGetCurrentSurface(EGL_DRAW);
++	saved->read = eglGetCurrentSurface(EGL_READ);
++	if (upload_state < 0)
++		return FALSE;
++	if (!upload_context) {
++		GdkDisplay *display = gdk_display_get_default();
++		GError *error = NULL;
++		upload_context = display ? gdk_display_create_gl_context(display, &error) : NULL;
++		if (upload_context && !gdk_gl_context_realize(upload_context, &error))
++			g_clear_object(&upload_context);
++		if (!upload_context) {
++			fprintf(stderr, "Bitmap: no GL context for image uploads (%s), images stay in memory\n", error ? error->message : "no display");
++			g_clear_error(&error);
++			upload_state = -1;
++			return FALSE;
++		}
++	}
++	gdk_gl_context_make_current(upload_context);
++	if (gdk_gl_context_get_current() != upload_context) {
++		fprintf(stderr, "Bitmap: the image upload GL context cannot be made current, images stay in memory\n");
++		upload_state = -1;
++		upload_end(saved);
++		return FALSE;
++	}
++	if (upload_fence < 0) {
++		int major = 0, minor = 0;
++		gdk_gl_context_get_version(upload_context, &major, &minor);
++		gboolean es = gdk_gl_context_get_use_es(upload_context);
++		p_glFenceSync = (PFNGLFENCESYNCPROC)eglGetProcAddress("glFenceSync");
++		p_glDeleteSync = (PFNGLDELETESYNCPROC)eglGetProcAddress("glDeleteSync");
++		upload_fence = (es ? major >= 3 : (major > 3 || (major == 3 && minor >= 2))) && p_glFenceSync && p_glDeleteSync;
++		glGetIntegerv(GL_MAX_TEXTURE_SIZE, &upload_max_size);
++		fprintf(stderr, "Bitmap: decoded images are uploaded to GL textures (%s %d.%d, max %d, %s)\n", es ? "GLES" : "GL", major, minor, upload_max_size, upload_fence ? "fence" : "finish");
++	}
++	upload_state = 1;
++	return TRUE;
++}
++
++struct gl_image {
++	GLuint id;
++	GLsync sync;
++};
++
++static gboolean gl_image_delete(gpointer data)
++{
++	struct gl_image *image = data;
++	struct saved_egl saved;
++	if (upload_begin(&saved)) {
++		glDeleteTextures(1, &image->id);
++		if (image->sync)
++			p_glDeleteSync(image->sync);
++	}
++	upload_end(&saved);
++	g_free(image);
++	return G_SOURCE_REMOVE;
++}
++
++/* the last reference can go on any thread and in the middle of a frame: delete the GL texture from an idle callback */
++static void gl_image_released(gpointer data)
++{
++	g_idle_add(gl_image_delete, data);
++}
++
++/* main thread: a GL texture with the pixels of `texture`, or NULL */
++static GdkTexture *upload_texture(GdkTexture *texture)
++{
++	int width = gdk_texture_get_width(texture);
++	int height = gdk_texture_get_height(texture);
++	struct saved_egl saved;
++	GdkTexture *result = NULL;
++	if (!upload_begin(&saved) || width > upload_max_size || height > upload_max_size) {
++		upload_end(&saved);
++		return NULL;
++	}
++	guchar *pixels = g_try_malloc((gsize)width * height * 4);
++	if (!pixels) {
++		upload_end(&saved);
++		return NULL;
++	}
++	GdkTextureDownloader *downloader = gdk_texture_downloader_new(texture);
++	gdk_texture_downloader_set_format(downloader, GDK_MEMORY_R8G8B8A8_PREMULTIPLIED);
++	gdk_texture_downloader_download_into(downloader, pixels, (gsize)width * 4);
++	gdk_texture_downloader_free(downloader);
++	while (glGetError() != GL_NO_ERROR)
++		;
++	GLuint id;
++	glGenTextures(1, &id);
++	glBindTexture(GL_TEXTURE_2D, id);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
++	GLenum error = glGetError();
++	glBindTexture(GL_TEXTURE_2D, 0);
++	g_free(pixels);
++	if (error != GL_NO_ERROR) {
++		/* out of GL memory: keep the memory texture */
++		glDeleteTextures(1, &id);
++		upload_end(&saved);
++		return NULL;
++	}
++	struct gl_image *image = g_new0(struct gl_image, 1);
++	image->id = id;
++	if (upload_fence)
++		image->sync = p_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++	if (image->sync)
++		glFlush();
++	else
++		glFinish();
++	GdkGLTextureBuilder *builder = gdk_gl_texture_builder_new();
++	gdk_gl_texture_builder_set_context(builder, upload_context);
++	gdk_gl_texture_builder_set_id(builder, id);
++	gdk_gl_texture_builder_set_width(builder, width);
++	gdk_gl_texture_builder_set_height(builder, height);
++	gdk_gl_texture_builder_set_format(builder, GDK_MEMORY_R8G8B8A8_PREMULTIPLIED);
++	if (image->sync)
++		gdk_gl_texture_builder_set_sync(builder, image->sync);
++	result = gdk_gl_texture_builder_build(builder, gl_image_released, image);
++	g_object_unref(builder);
++	upload_end(&saved);
++	return result;
++}
++
++struct upload_job {
++	gatomicrefcount ref;
++	GMutex lock;
++	GCond cond;
++	GdkTexture *texture;
++	GdkTexture *result;
++	gboolean done, abandoned;
++};
++
++static void upload_job_unref(gpointer data)
++{
++	struct upload_job *job = data;
++	if (!g_atomic_ref_count_dec(&job->ref))
++		return;
++	g_clear_object(&job->texture);
++	g_clear_object(&job->result);
++	g_mutex_clear(&job->lock);
++	g_cond_clear(&job->cond);
++	g_free(job);
++}
++
++static gboolean upload_job_run(gpointer data)
++{
++	struct upload_job *job = data;
++	g_mutex_lock(&job->lock);
++	gboolean abandoned = job->abandoned;
++	g_mutex_unlock(&job->lock);
++	GdkTexture *result = abandoned ? NULL : upload_texture(job->texture);
++	g_mutex_lock(&job->lock);
++	if (job->abandoned)
++		g_clear_object(&result);
++	job->result = result;
++	job->done = TRUE;
++	g_cond_signal(&job->cond);
++	g_mutex_unlock(&job->lock);
++	return G_SOURCE_REMOVE;
++}
++
++/* takes the reference to `texture` and returns one to the texture to use */
++GdkTexture *atl_bitmap_texture_to_gpu(GdkTexture *texture)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		const char *env = getenv("ATL_BITMAP_GL");
++		enabled = !(env && !strcmp(env, "0"));
++	}
++	if (!enabled || upload_state < 0 || !texture || !GDK_IS_MEMORY_TEXTURE(texture))
++		return texture;
++	if ((gint64)gdk_texture_get_width(texture) * gdk_texture_get_height(texture) * 4 < 64 * 1024)
++		return texture;
++	GdkTexture *gpu = NULL;
++	if (g_main_context_is_owner(g_main_context_default())) {
++		gpu = upload_texture(texture);
++	} else {
++		struct upload_job *job = g_new0(struct upload_job, 1);
++		g_atomic_ref_count_init(&job->ref);
++		g_atomic_ref_count_inc(&job->ref);
++		g_mutex_init(&job->lock);
++		g_cond_init(&job->cond);
++		job->texture = g_object_ref(texture);
++		g_main_context_invoke_full(NULL, G_PRIORITY_DEFAULT, upload_job_run, job, upload_job_unref);
++		gint64 end = g_get_monotonic_time() + 250 * G_TIME_SPAN_MILLISECOND;
++		g_mutex_lock(&job->lock);
++		while (!job->done)
++			if (!g_cond_wait_until(&job->cond, &job->lock, end))
++				break;
++		if (job->done)
++			gpu = g_steal_pointer(&job->result);
++		else
++			job->abandoned = TRUE;
++		g_mutex_unlock(&job->lock);
++		upload_job_unref(job);
++	}
++	if (!gpu)
++		return texture;
++	g_object_unref(texture);
++	return gpu;
++}
++
+ /* Bitmap.getPixels/setPixels exchange 0xAARRGGBB ints with straight (not premultiplied) alpha, like Android. One
+  * jint per pixel in native byte order: B,G,R,A bytes on little endian. setPixels used GDK_MEMORY_R8G8B8A8, which
+  * swapped red and blue (BitChord's blurred cover drew blue as red), and getPixels returned premultiplied values
+diff --git a/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c b/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c
+index c7ae559a..d9b2f776 100644
+--- a/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c
++++ b/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c
+@@ -6,6 +6,8 @@
+ 
+ #include "../generated_headers/android_graphics_BitmapFactory.h"
+ 
++GdkTexture *atl_bitmap_texture_to_gpu(GdkTexture *texture); /* android_graphics_Bitmap.c */
++
+ struct _JavaInputStream {
+ 	GInputStream parent_instance;
+ 
+@@ -62,5 +64,5 @@ JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(J
+ 	g_object_unref(stream);
+ 	GdkTexture *texture = gdk_texture_new_for_pixbuf(pixbuf);
+ 	g_object_unref(pixbuf);
+-	return _INTPTR(texture);
++	return _INTPTR(atl_bitmap_texture_to_gpu(texture));
+ }
+diff --git a/src/api-impl/android/atl/ATLMemoryGuard.java b/src/api-impl/android/atl/ATLMemoryGuard.java
+index 65eb625d..03ab7147 100644
+--- a/src/api-impl/android/atl/ATLMemoryGuard.java
++++ b/src/api-impl/android/atl/ATLMemoryGuard.java
+@@ -36,7 +36,7 @@ final class ATLMemoryGuard {
+ 		if (++lowPolls < 2)
+ 			return;
+ 		System.err.println("ATLMemory: closing the app: " + (m[1] >> 20) + " MB of memory left on the TV (below " +
+-		                   (stop >> 20) + " MB for 0.5 s); the TV restarts the TV when the memory runs out");
++		                   (stop >> 20) + " MB for 0.5 s); webOS restarts the TV when memory runs out");
+ 		System.err.flush();
+ 		Runtime.getRuntime().halt(0);
+ 	}
+diff --git a/src/api-impl/android/media/MediaCodec.java b/src/api-impl/android/media/MediaCodec.java
+index 12d1e335..42eefbe8 100644
+--- a/src/api-impl/android/media/MediaCodec.java
++++ b/src/api-impl/android/media/MediaCodec.java
+@@ -17,13 +17,15 @@ public class MediaCodec {
+ 	private ByteBuffer[] inputBuffers;
+ 	private ByteBuffer[] outputBuffers;
+ 	private long[] inputBufferTimestamps;
+-	private long native_codec;
++	long native_codec; /* package: MediaCodecAsync */
+ 	private boolean outputFormatSet = false;
+ 	private MediaFormat mediaFormat;
+ 
+-	private Queue<Integer> freeOutputBuffers;
++	Queue<Integer> freeOutputBuffers;
+ 	private Queue<Integer> queuedInputBuffers;
+-	private Queue<Integer> freeInputBuffers;
++	Queue<Integer> freeInputBuffers;
++	private MediaCodecAsync async; /* setCallback: the asynchronous mode */
++	private boolean nativeStarted;
+ 
+ 	private MediaCodec(String codecName) throws IOException {
+ 		this.codecName = codecName;
+@@ -111,8 +113,42 @@ public class MediaCodec {
+ 	}
+ 
+ 	public synchronized void start() {
+-		System.out.println("MediaCodec.start(): codecName=" + codecName);
+-		native_start(native_codec);
++		System.out.println("MediaCodec.start(): codecName=" + codecName + (async != null ? " (asynchronous)" : ""));
++		/* in the asynchronous mode start() also resumes after a flush; the decoder is opened only once */
++		if (!nativeStarted) {
++			native_start(native_codec);
++			nativeStarted = true;
++		}
++		if (async != null)
++			async.start();
++	}
++
++	public void setCallback(Callback cb) {
++		setCallback(cb, null);
++	}
++
++	public synchronized void setCallback(Callback cb, android.os.Handler handler) {
++		if (async != null)
++			async.release();
++		async = cb != null ? new MediaCodecAsync(this, cb, handler) : null;
++	}
++
++	public static abstract class Callback {
++		public abstract void onInputBufferAvailable(MediaCodec codec, int index);
++		public abstract void onOutputBufferAvailable(MediaCodec codec, int index, BufferInfo info);
++		public abstract void onError(MediaCodec codec, CodecException e);
++		public abstract void onOutputFormatChanged(MediaCodec codec, MediaFormat format);
++	}
++
++	public final static class CodecException extends IllegalStateException {
++		CodecException(String message) {
++			super(message);
++		}
++
++		public boolean isTransient() { return false; }
++		public boolean isRecoverable() { return false; }
++		public String getDiagnosticInfo() { return getMessage(); }
++		public int getErrorCode() { return 0; }
+ 	}
+ 
+ 	public ByteBuffer[] getInputBuffers() {
+@@ -159,7 +195,7 @@ public class MediaCodec {
+ 		}
+ 	}
+ 
+-	private int dequeueOutputBufferOnce(BufferInfo info) {
++	int dequeueOutputBufferOnce(BufferInfo info) {
+ 		if (native_codec == 0)
+ 			return /*INFO_TRY_AGAIN_LATER*/ -1;
+ 		if (!outputFormatSet) {
+@@ -230,9 +266,11 @@ public class MediaCodec {
+ 		for (int i = 0; i < outputBuffers.length; i++)
+ 			freeOutputBuffers.add(i);
+ 		outputFormatSet = false;
++		if (async != null)
++			async.pause();
+ 	}
+ 
+-	private void tryProcessInputBuffer() {
++	void tryProcessInputBuffer() {
+ 		Integer index = queuedInputBuffers.peek();
+ 		if (index != null) {
+ 			int ret;
+@@ -301,12 +339,18 @@ public class MediaCodec {
+ 	public synchronized void stop() {
+ 		waitGeneration++;
+ 		notifyAll();
++		if (async != null)
++			async.pause();
+ 	}
+ 
+ 	public synchronized void release() {
+ 		System.out.println("MediaCodec.release(): codecName=" + codecName);
+ 		waitGeneration++;
+ 		notifyAll();
++		if (async != null) {
++			async.release();
++			async = null;
++		}
+ 		if (native_codec != 0) {
+ 			if (outputBuffers != null) {
+ 				for (int i = 0; i < outputBuffers.length; i++) {
+@@ -384,6 +428,14 @@ public class MediaCodec {
+ 		public int flags;
+ 		public int offset;
+ 		public long presentationTimeUs;
++
++		/* players in the asynchronous mode copy the info they were given with set() */
++		public void set(int newOffset, int newSize, long newTimeUs, int newFlags) {
++			offset = newOffset;
++			size = newSize;
++			presentationTimeUs = newTimeUs;
++			flags = newFlags;
++		}
+ 	}
+ 
+ 	public static interface OnFrameRenderedListener {}
+diff --git a/src/api-impl/android/media/MediaCodecAsync.java b/src/api-impl/android/media/MediaCodecAsync.java
+new file mode 100644
+index 00000000..d522a086
+--- /dev/null
++++ b/src/api-impl/android/media/MediaCodecAsync.java
+@@ -0,0 +1,141 @@
++package android.media;
++
++import android.os.Handler;
++import android.os.HandlerThread;
++
++/* MediaCodec's asynchronous mode (setCallback, API 21), as on Android: after start() the codec offers every free
++ * input buffer through onInputBufferAvailable and every decoded output through onOutputBufferAvailable /
++ * onOutputFormatChanged, on the Handler's thread (a thread of its own for a null Handler). The app fills and queues
++ * input with queueInputBuffer and gives output back with releaseOutputBuffer, as in the synchronous mode. After
++ * flush() nothing is offered until start() is called again. setCallback was a stub, so players in this mode (newer
++ * ExoPlayer/Media3 use it on Android 12+) waited for buffers that never came: the player stayed on its spinner and
++ * the decoder got no data at all. A pump thread runs the synchronous calls under the codec's lock and posts the
++ * callbacks; a callback posted before a flush, stop or release is dropped. */
++final class MediaCodecAsync {
++	private final MediaCodec codec;
++	private final MediaCodec.Callback callback;
++	private final Handler handler;
++	private HandlerThread ownThread;
++	private Thread pump;
++	private boolean running;
++	private int generation;
++
++	MediaCodecAsync(MediaCodec codec, MediaCodec.Callback callback, Handler handler) {
++		this.codec = codec;
++		this.callback = callback;
++		if (handler == null) {
++			ownThread = new HandlerThread("MediaCodec callbacks");
++			ownThread.start();
++			handler = new Handler(ownThread.getLooper());
++		}
++		this.handler = handler;
++	}
++
++	/* called with the codec's lock held */
++	void start() {
++		generation++;
++		running = true;
++		if (pump == null) {
++			pump = new Thread(new Runnable() {
++				public void run() {
++					loop();
++				}
++			}, "MediaCodec async");
++			pump.setDaemon(true);
++			pump.start();
++		}
++		codec.notifyAll();
++	}
++
++	/* flush, stop: nothing more is offered until the next start(); callbacks already posted are dropped */
++	void pause() {
++		generation++;
++		running = false;
++		codec.notifyAll();
++	}
++
++	void release() {
++		pause();
++		pump = null;
++		if (ownThread != null) {
++			ownThread.quitSafely();
++			ownThread = null;
++		}
++	}
++
++	private void loop() {
++		Thread me = Thread.currentThread();
++		synchronized (codec) {
++			while (pump == me && codec.native_codec != 0) {
++				if (!running) {
++					try {
++						codec.wait(50);
++					} catch (InterruptedException e) {
++						return;
++					}
++					continue;
++				}
++				final int gen = generation;
++				boolean posted = false;
++				codec.tryProcessInputBuffer();
++				Integer in;
++				while ((in = codec.freeInputBuffers.poll()) != null) {
++					final int index = in;
++					post(gen, new Runnable() {
++						public void run() {
++							callback.onInputBufferAvailable(codec, index);
++						}
++					});
++					posted = true;
++				}
++				final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
++				final int out = codec.dequeueOutputBufferOnce(info);
++				if (out == -2) {
++					final MediaFormat format = codec.getOutputFormat();
++					post(gen, new Runnable() {
++						public void run() {
++							callback.onOutputFormatChanged(codec, format);
++						}
++					});
++					posted = true;
++				} else if (out >= 0) {
++					post(gen, new Runnable() {
++						public void run() {
++							callback.onOutputBufferAvailable(codec, out, info);
++						}
++					});
++					posted = true;
++				}
++				if (!posted) {
++					try {
++						codec.wait(4);
++					} catch (InterruptedException e) {
++						return;
++					}
++				}
++			}
++		}
++	}
++
++	private void post(final int gen, final Runnable r) {
++		handler.post(new Runnable() {
++			public void run() {
++				synchronized (codec) {
++					if (gen != generation || !running)
++						return;
++				}
++				try {
++					r.run();
++				} catch (RuntimeException e) {
++					/* an app callback that throws: on Android the codec goes to the error state; report it */
++					MediaCodec.CodecException ce = new MediaCodec.CodecException(String.valueOf(e));
++					try {
++						callback.onError(codec, ce);
++					} catch (RuntimeException e2) {
++					}
++					throw e;
++				}
++			}
++		});
++	}
++}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 92ee1056..d20bacda 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -398,6 +398,7 @@ srcs = [
+ 	'android/media/ExifInterface.java',
+ 	'android/media/ImageReader.java',
+ 	'android/media/MediaCodec.java',
++	'android/media/MediaCodecAsync.java',
+ 	'android/media/MediaCodecInfo.java',
+ 	'android/media/MediaCodecList.java',
+ 	'android/media/MediaCrypto.java',
+-- 
+2.43.0
+
