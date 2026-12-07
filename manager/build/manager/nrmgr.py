@@ -2074,6 +2074,12 @@ else
 fi
 kill $TRIM 2>/dev/null
 vstop
+# ATL closed the app itself because the TV was about to run out of memory (ATLMemoryGuard): webOS would have restarted
+# the whole TV. Say so, the app just disappeared otherwise
+if tail -n 200 "$R/app.log" 2>/dev/null | grep -a -q "ATLMemory: closing the app"; then
+	o "closed by ATL: the TV was out of memory"
+	toast "ATL WebOS: $(title) was closed because the TV ran out of memory. Closing other apps leaves it more room."
+fi
 # the web engine's automatic window test (webOS 11.2 hides the app when the page's window joins it; native/atlcbe
 # autotry): the helper wrote "shown <n> <uptime> <name>" to run/cbe/autotry.txt. Hidden by webOS within 8 s of that
 # -> "result <n> hidden" and the app starts again with the next setting (up to 8 times per open); on screen for

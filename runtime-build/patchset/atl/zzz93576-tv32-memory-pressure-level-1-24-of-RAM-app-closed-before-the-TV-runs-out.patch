@@ -1,0 +1,110 @@
+From 75169f0eece6e97fc0c3a602c64821212e918636 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 17:36:37 +0530
+Subject: [PATCH] tv32: memory-pressure level 1/24 of RAM (was 1/12); the app
+ is closed when less than ~35 MB stays free (webOS restarts the TV when it
+ runs out)
+
+---
+ src/api-impl/android/atl/ATLMemory.java      |  8 ++--
+ src/api-impl/android/atl/ATLMemoryGuard.java | 42 ++++++++++++++++++++
+ src/api-impl/meson.build                     |  1 +
+ 3 files changed, 48 insertions(+), 3 deletions(-)
+ create mode 100644 src/api-impl/android/atl/ATLMemoryGuard.java
+
+diff --git a/src/api-impl/android/atl/ATLMemory.java b/src/api-impl/android/atl/ATLMemory.java
+index 80773538..0af1990b 100644
+--- a/src/api-impl/android/atl/ATLMemory.java
++++ b/src/api-impl/android/atl/ATLMemory.java
+@@ -24,7 +24,9 @@ import java.util.Set;
+  *   TRIM_MEMORY_UI_HIDDEN when the app's last activity stops. Image loaders (Glide, Coil, Fresco, Compose), WebView
+  *   and media libraries free their caches on these calls; without them a TV with 1.2 GB keeps swapping.
+  *
+- * Levels follow MemAvailable against a threshold of 1/12 of RAM (48-160 MB; ~100 MB on a 1.2 GB TV):
++ * Levels follow MemAvailable against a threshold of 1/24 of RAM (32-80 MB; ~50 MB on a 1.2 GB TV; it was 1/12,
++ * and a TV with ~240 MB free sat below it with any big app open: image loaders (Fresco) dropped their images at
++ * every CRITICAL and the screen stayed blank):
+  * below 2x RUNNING_MODERATE, below 1.5x RUNNING_LOW, below 1x RUNNING_CRITICAL (+ onLowMemory). A level is sent when
+  * it rises, and again every 60 s while it lasts; the state resets once free memory is back above 2.5x. */
+ public final class ATLMemory {
+@@ -75,7 +77,7 @@ public final class ATLMemory {
+ 	}
+ 
+ 	static long threshold(long total) {
+-		return Math.max(48L << 20, Math.min(160L << 20, total / 12));
++		return Math.max(32L << 20, Math.min(80L << 20, total / 24));
+ 	}
+ 
+ 	public static void fill(ActivityManager.MemoryInfo out) {
+@@ -173,7 +175,7 @@ public final class ATLMemory {
+ 			public void run() {
+ 				while (true) {
+ 					try {
+-						Thread.sleep(3000);
++						ATLMemoryGuard.sleep();
+ 					} catch (InterruptedException e) {
+ 						return;
+ 					}
+diff --git a/src/api-impl/android/atl/ATLMemoryGuard.java b/src/api-impl/android/atl/ATLMemoryGuard.java
+new file mode 100644
+index 00000000..4dbb833b
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLMemoryGuard.java
+@@ -0,0 +1,42 @@
++package android.atl;
++
++/* The TV's last line of defence: webOS does not end an app that uses up the memory, it restarts the whole TV (a
++ * 1.2 GB TV has ~240 MB free with only Home open; a React Native app with image rows takes ~200 MB of it). The
++ * ATLMemory thread polls through here: every second while memory is short (every 3 s otherwise), and when less
++ * than the stop level stays free for two polls in a row the app is closed, with a line in its log (the launcher
++ * shows a toast). Stop level: max(24 MB, 70% of the critical level), 35 MB on a 1.2 GB TV;
++ * ATL_LOWMEM_EXIT_MB=<MB> sets it, 0 turns the stop off. */
++final class ATLMemoryGuard {
++	private static int lowPolls;
++
++	static long stopLevel(long threshold) {
++		String e = System.getenv("ATL_LOWMEM_EXIT_MB");
++		if (e != null) {
++			try {
++				return Long.parseLong(e.trim()) << 20;
++			} catch (NumberFormatException x) {
++			}
++		}
++		return Math.max(24L << 20, threshold * 7 / 10);
++	}
++
++	static void sleep() throws InterruptedException {
++		long[] m = ATLMemory.read();
++		long th = m != null ? ATLMemory.threshold(m[0]) : 0;
++		Thread.sleep(m != null && m[1] < th * 2 ? 1000 : 3000);
++		m = ATLMemory.read();
++		if (m == null)
++			return;
++		long stop = stopLevel(ATLMemory.threshold(m[0]));
++		if (stop <= 0 || m[1] >= stop) {
++			lowPolls = 0;
++			return;
++		}
++		if (++lowPolls < 2)
++			return;
++		System.err.println("ATLMemory: closing the app: " + (m[1] >> 20) + " MB of memory left on the TV (below " +
++		                   (stop >> 20) + " MB for 2 s); webOS restarts the TV when the memory runs out");
++		System.err.flush();
++		Runtime.getRuntime().halt(0);
++	}
++}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index a472dfae..92ee1056 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -111,6 +111,7 @@ srcs = [
+ 	'android/atl/ATLMediaContentProvider.java',
+ 	'android/atl/ATLPathClassLoader.java',
+ 	'android/atl/ATLMemory.java',
++	'android/atl/ATLMemoryGuard.java',
+ 	'android/atl/ATLTimeZone.java',
+ 	'android/atl/ATLPaths.java',
+ 	'android/atl/ATLProvider.java',
+-- 
+2.43.0
+

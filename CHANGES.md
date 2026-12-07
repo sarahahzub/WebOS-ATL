@@ -2,6 +2,17 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.169
+
+- Big apps on TVs with little free memory (a 1.2 GB TV has about 240 MB free with only Home open):
+  - ATL told apps that memory was critical below about 100 MB free (1/12 of the RAM). A React Native app with rows
+    of pictures sat below that all the time, its image loader dropped its pictures at every warning and the screen
+    stayed blank or flickered (NetMirrorTV). The levels are now based on 1/24 of the RAM: critical below about
+    50 MB on a 1.2 GB TV.
+  - When the memory runs out, webOS restarts the whole TV. ATL now closes the app first, when less than about 35 MB
+    stays free for 2 seconds, and shows a message. `ENV_ATL_LOWMEM_EXIT_MB=<MB>` in the app's settings changes the
+    level, `0` turns it off.
+
 ## 0.2.168
 
 - mpv-based players (mpvEx) decode video on the TV's hardware decoder: a video decoder's output format now has a
