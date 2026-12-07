@@ -13,9 +13,12 @@ O=$(mkdir -p "${1:-$S/out}" && cd "${1:-$S/out}" && pwd)
 [ "$(dpkg --print-architecture 2>/dev/null)" = armel ] || { echo "build32.sh: run in a Debian trixie armel system" >&2; exit 1; }
 W=$(mktemp -d)
 # same file names as in the release build (the source file name is recorded in the binary)
-cp "$S/atlimg/atlimg.c" "$S/atlglprobe/atlglprobe.c" "$W/"
+cp "$S/atlimg/atlimg.c" "$S/atlglprobe/atlglprobe.c" "$S/atlglprobe/wl_queue_fix.c" "$W/"
 cd "$W"
 gcc -O2 -Wall -o "$O/atlimg" atlimg.c $(pkg-config --cflags --libs gdk-pixbuf-2.0 libwebp)
-gcc -O2 -Wall -s -o "$O/atlglprobe" atlglprobe.c -lEGL -lGLESv2 -lwayland-client -ldl
+# wl_queue_fix.c: wl_event_queue_destroy for GPU drivers that destroy a queue with proxies still attached (exported,
+# so the TV's driver calls it instead of libwayland-client's)
+gcc -O2 -Wall -s -Wl,--export-dynamic-symbol=wl_event_queue_destroy -o "$O/atlglprobe" atlglprobe.c wl_queue_fix.c \
+	-lEGL -lGLESv2 -lwayland-client -ldl
 cd / && rm -rf "$W"
 sha256sum "$O/atlimg" "$O/atlglprobe"

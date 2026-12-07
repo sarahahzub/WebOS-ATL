@@ -2,6 +2,15 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.172
+
+- GPU drawing on TVs whose driver destroys its Wayland event queue too early (ARM Mali-G31 r17p0, webOS 8): the GPU
+  check crashed in `wl_list_insert` (address 0xc, step glClear) and apps were drawn on the CPU. The driver destroys
+  its queue while some of its objects are still on it and later creates new objects from them; the libwayland in
+  ATL (1.23) leaves those objects with no queue, older versions did not. ATL now moves such objects to the default
+  queue first, in the apps and in the GPU check. Tested with a program that does what the driver does: it crashed in
+  the same place before and runs now.
+
 ## 0.2.171
 
 - Big apps fit in the memory of a 1.2 GB TV (NetMirrorTV now plays):
