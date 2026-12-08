@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.178
+
+- MPEG-2 video (HDHomeRun channels) is decoded by ATL in software: 0.2.176 sent it to the TV's media pipeline, which
+  accepts an MPEG-2 stream but then refuses every frame of it, so the picture stayed black. Press Rebuild on the app in
+  the manager (the video helper is part of each app).
+
 ## 0.2.177
 
 - Apps start on TVs where the Java heap could not be reserved (webOS 4.4, LG C8): ART reserves 512 MB at start,

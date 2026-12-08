@@ -90,7 +90,9 @@ static struct {
 
 static const char *codec_name(uint32_t c)
 {
-	return c == AVD_CODEC_HEVC ? "H265" : c == AVD_CODEC_VP9 ? "VP9" : c == AVD_CODEC_AV1 ? "AV1" : c == AVD_CODEC_MPEG2 ? "MPEG2" : "H264";
+	if (c == AVD_CODEC_MPEG2) /* ATLVDEC_SF_MPEG2_CODEC: the name the pipeline is given (tests) */
+		return getenv("ATLVDEC_SF_MPEG2_CODEC") && *getenv("ATLVDEC_SF_MPEG2_CODEC") ? getenv("ATLVDEC_SF_MPEG2_CODEC") : "MPEG2";
+	return c == AVD_CODEC_HEVC ? "H265" : c == AVD_CODEC_VP9 ? "VP9" : c == AVD_CODEC_AV1 ? "AV1" : "H264";
 }
 
 /* an answer larger than the default it gives for any name (1920x1088) names a real decoder */
@@ -151,8 +153,12 @@ int sf_available(char *why, size_t n)
 			strcat(codecs, " vp9");
 		if (listed(AVD_CODEC_AV1))
 			strcat(codecs, " av1");
-		/* every LG TV decodes MPEG-2 (its broadcast tuner); the Starfish answer for it can not tell more */
-		strcat(codecs, " mpeg2");
+		/* MPEG-2: LG's buffer-stream pipeline takes the name "MPEG2" (other names: Resource Allocation Error) but
+		 * acquires no decoder for it and answers every Feed with "Error" (webOS 10.3 and 11.2, 720x480 test stream
+		 * and HDHomeRun's channels), so the picture stayed black. Not offered: ATL decodes MPEG-2 with FFmpeg.
+		 * ATLVDEC_SF_MPEG2=1 offers it again (tests). */
+		if (getenv("ATLVDEC_SF_MPEG2") && !strcmp(getenv("ATLVDEC_SF_MPEG2"), "1"))
+			strcat(codecs, " mpeg2");
 		LOG("libplayerAPIs ready (%s; setHdrInfo %s)", codecs, A.set_hdr ? "yes" : "no");
 	}
 out:
@@ -168,7 +174,8 @@ const char *sf_codecs(void)
 
 int sf_codec_ok(uint32_t c)
 {
-	return api_ok && (c == AVD_CODEC_H264 || c == AVD_CODEC_HEVC || c == AVD_CODEC_MPEG2 ||
+	return api_ok && (c == AVD_CODEC_H264 || c == AVD_CODEC_HEVC ||
+	                  (c == AVD_CODEC_MPEG2 && getenv("ATLVDEC_SF_MPEG2") && !strcmp(getenv("ATLVDEC_SF_MPEG2"), "1")) ||
 	                  ((c == AVD_CODEC_VP9 || c == AVD_CODEC_AV1) && listed(c)));
 }
 
