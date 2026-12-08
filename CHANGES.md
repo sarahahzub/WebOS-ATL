@@ -2,6 +2,17 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.179
+
+- Sound on webOS 11.2 (HDHomeRun, Smarter Purple TV): 0.2.176 asked ALSA for its "pulse" output, but ALSA defines
+  that only in configuration files webOS 11.2 does not have ("Unknown PCM pulse"), so the sound still went to the
+  hardware device that plays nothing. ATL now defines the PulseAudio output itself. Without sound the player's clock
+  stalled and it dropped video frames, which made the picture stutter too.
+- Folder and file pickers no longer close the app: webOS minimizes the app's window under a picker, and that was
+  taken for Home, so the app closed 3 s after the picker opened (mpvEx's folder choice).
+- Apps can save through `ContentResolver.openOutputStream(uri, mode)`: it returned nothing, so mpvEx said "mpv.conf
+  saved" but nothing was written.
+
 ## 0.2.178
 
 - MPEG-2 video (HDHomeRun channels) is decoded by ATL in software: 0.2.176 sent it to the TV's media pipeline, which

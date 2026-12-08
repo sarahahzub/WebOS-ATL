@@ -5,6 +5,12 @@
 
 struct side cli, srv;
 static struct { double since, closed_at; uint32_t obj; } home; /* close on Home (home_check) */
+/* the app's first toplevel (its card) and the dialogs open over it (GTK's file and folder pickers for Android's
+ * OPEN_DOCUMENT and OPEN_DOCUMENT_TREE). webOS minimizes the card when a dialog goes full screen over it, and that
+ * was taken for Home: the app was closed 3 s after a picker opened (mpvEx). While a dialog is open the card's
+ * minimize is not Home; when the last dialog goes, the card is put back full screen. */
+static uint32_t card_top;
+static int n_dialogs, card_under_dialog;
 struct proxy_state wl; /* zero-filled (.bss: its id tables are 3.4 MB); main() sets the non-zero start values */
 
 static void make_toplevel(uint32_t top, uint32_t xs);
@@ -17,6 +23,10 @@ static void make_toplevel(uint32_t top, uint32_t xs)
 	uint32_t surf = wl.surf_of[xs];
 	wl.surf_of[top] = surf;
 	wl.xsurf_of[top] = xs;
+	if (!card_top)
+		card_top = top;
+	else
+		n_dialogs++;
 	{
 		struct scs *ns = sc_add(surf);
 		if (cfg.soft_cursor && ns)
@@ -366,6 +376,15 @@ static int on_request(const uint32_t *m, uint32_t size, const int *fds, int nfds
 		return 0;
 	case T_XTOP:
 		if (op != XDG_TOPLEVEL_SET_TITLE) D("%.2f xdg_toplevel %u request %u (dropped)\n", now_s(), obj, op);
+		if (op == XDG_TOPLEVEL_DESTROY && obj == card_top) {
+			card_top = 0;
+		} else if (op == XDG_TOPLEVEL_DESTROY && n_dialogs > 0 && --n_dialogs == 0 && card_under_dialog && card_top) {
+			card_under_dialog = 0;
+			D("%.2f last dialog closed: card %u full screen again\n", now_s(), card_top);
+			mb_start(&b, card_top, WL_WEBOS_SHELL_SURFACE_SET_STATE);
+			mb_u(&b, WL_WEBOS_SHELL_SURFACE_STATE_FULLSCREEN);
+			mb_send(&b, &srv);
+		}
 		if (op == XDG_TOPLEVEL_SET_TITLE && size > 12) {
 			uint32_t w;
 			mb_start(&b, wl.xsurf_of[obj], WL_SHELL_SURFACE_SET_TITLE);
@@ -629,7 +648,12 @@ static int on_event(const uint32_t *m, uint32_t size, const int *fds, int nfds)
 	case T_XTOP: /* real object: wl_webos_shell_surface */
 		D("%.2f webos surface %u event %u (%u)\n", now_s(), obj, op, op < 2 ? a[0] : 0);
 		if (op == WL_WEBOS_SHELL_SURFACE_STATE_CHANGED) {
-			if (a[0] == WL_WEBOS_SHELL_SURFACE_STATE_MINIMIZED) {
+			if (a[0] == WL_WEBOS_SHELL_SURFACE_STATE_MINIMIZED && card_top && obj != card_top) {
+				D("%.2f dialog window %u minimized (closing): not Home\n", now_s(), obj);
+			} else if (a[0] == WL_WEBOS_SHELL_SURFACE_STATE_MINIMIZED && obj == card_top && n_dialogs > 0) {
+				card_under_dialog = 1;
+				fprintf(stderr, "xdgshim: %.2f window under a dialog (picker): not Home\n", now_s());
+			} else if (a[0] == WL_WEBOS_SHELL_SURFACE_STATE_MINIMIZED) {
 				if (!home.since)
 					fprintf(stderr, "xdgshim: %.2f window minimized (Home or another app)%s\n", now_s(),
 					        cfg.home_close > 0 ? ": the app closes if it stays hidden" : "");
