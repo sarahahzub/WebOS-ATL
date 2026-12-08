@@ -2,6 +2,14 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.177
+
+- Apps start on TVs where the Java heap could not be reserved (webOS 4.4, LG C8): ART reserves 512 MB at start,
+  which failed there ("Failed anonymous mmap ... 536870912: Cannot allocate memory"), so every app ended within
+  3 s. ATL now uses the largest of 512, 384, 256 and 192 MB that fits; `ENV_ATL_HEAP_MB=<MB>` sets it.
+- That start failure is no longer taken for a GPU failure: the launcher turned the GPU off for every such app
+  ("can't use the GPU, using the CPU"). Press Reinstall on apps it turned off to turn the GPU on again.
+
 ## 0.2.176
 
 - MPEG-2 video (broadcast TV: ATSC, DVB): apps get an MPEG-2 decoder (`video/mpeg2`), on the TV's hardware decoder

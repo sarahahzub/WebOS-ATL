@@ -2123,7 +2123,7 @@ fi
 # first GL flush (LG C1, webOS 6.5.3: "Error flushing display: Invalid argument"). Not when the app's own code failed:
 # a missing ATL native (UnsatisfiedLinkError) or a JNI abort ends the app on the CPU too (issue #17)
 if [ -n "${BADEND:-}" ] && [ ! -f "$R/gpu-off" ] && grep -a -q -E "GPU through the Wayland window|Error flushing display" "$R/app.log" 2>/dev/null &&
-   ! grep -a -q -E "ATL: root cause .*UnsatisfiedLinkError|JNI DETECTED ERROR" "$R/app.log" 2>/dev/null &&
+   ! grep -a -q -E "ATL: root cause .*UnsatisfiedLinkError|JNI DETECTED ERROR|Failed anonymous mmap|heap.cc:[0-9]+\] Check failed" "$R/app.log" 2>/dev/null &&
    awk -v a="$GT0" -v b="$(up)" 'BEGIN { exit !(b - a < 60) }'; then
 	: > "$R/gpu-off"
 	o "ended within a minute on the GPU: GPU off for this app, starting it again on the CPU"
