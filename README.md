@@ -185,6 +185,11 @@ manager takes about 245 MB), and a phone or PC on the same network.
 - **webOS 3 support.** webOS 3.x's installer skips files whose path needs a pax tar header (most of the manager and
   of each app), and apps stop before they reach the screen. webOS 3.9 also has an older C library (glibc 2.19),
   C++ runtime, Wayland compositor and sound server than anything ATL has been tested on.
+- **Android's own drawing engine (Skia).** ATL draws app screens (views and Jetpack Compose) through GTK, which
+  copies Android's blend modes, colour filters and layers only in part, so some apps show wrong colours or miss parts
+  of their interface (53 of the 395 Android CTS UI rendering tests that ran passed). Android's `Canvas` is a thin layer
+  over Skia: drawing it with Skia makes those match Android, while GTK keeps the windows, input, keyboard and video.
+  First as a per-app switch, measured against the same tests and for memory on 1.2 GB TVs.
 
 ## Building from source
 
