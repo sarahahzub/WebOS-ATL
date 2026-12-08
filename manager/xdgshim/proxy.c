@@ -786,6 +786,7 @@ void serve(int cfd, const char *target)
 	for (;;) {
 		if (poll(p, ime.ti_fifo >= 0 ? 3 : 2,
 		         dpad_active()     ? 16
+		         : ime.enter_hide_at ? 50
 		         : ime.tm_idle_at  ? 100
 		         : home.since      ? 250
 		         : cfg.export_path ? 250

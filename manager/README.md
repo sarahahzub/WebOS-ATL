@@ -29,7 +29,7 @@ a "Starting <app>" splash; all apps share the runtime.
   written by the page, read by `run.sh`. `build/manager/app-env.conf`: per-package switches the runtime cannot detect
   (empty now).
 - Logs per app in `<app>/run/` (`nr.log`, `app.log`, `shim.log`, `vdec.log`, `cbe/`; the last 3 runs are kept). The
-  page's "Get report" packs them with a summary; "Extra logging next run" turns on debug logs for one start.
+  page's "Get report" packs them with a summary; the "Extra logging" switch turns on debug logs for every start until it is turned off.
 
 ## Bundles
 

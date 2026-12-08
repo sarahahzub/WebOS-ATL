@@ -7,7 +7,7 @@ webOS developer app (io.github.sarahahzub.webosatl.app.<name>): the APK, its ico
 runtime (<manager>/rt). The IPK is built here and installed with appInstallService/dev/install through luna-send-pub
 (a developer app may install and remove developer apps). Status lines for the TV window go to run/status.txt.
 Problem reports (report.py): each app's card has "Get report" (a zip of its last 3 runs' logs, private details
-blanked), "Copy summary" and "Extra logging next run"; the TV window shows a QR code of the page (run/qr.png).
+blanked), "Copy summary" and an "Extra logging" switch (stays on until turned off); the TV window shows a QR code of the page (run/qr.png).
 """
 import glob
 import hashlib
@@ -229,7 +229,8 @@ def installed():
                     "cursor": st.get("SOFTCURSOR", "1") != "0", "hw": st.get("HWDEC", "1") != "0",
                     "mb": round(size / 1048576.0, 1),
                     "ver": app_version(d) or "",
-                    "xl": os.path.exists(os.path.join(APPS, d, "run", report.EXTRA_FLAG)),
+                    "xl": report.extra_requested(os.path.join(APPS, d, "run")),
+                    "xl_once": not launcher_keeps_extra(d),
                     "usb": app_usb_state(d),
                     "usb_cache_bad": _usb_cache_has_zero_bytes(os.path.join(APPS, d))})
     return out
@@ -1827,14 +1828,73 @@ def webview_files(rundir, prefix=""):
     return [(n, b) for n, b in out if b]
 
 
-def extra_logging(appid):
+# the extra logging lines of the app launcher (RUN_SH) before 0.2.180, and since: the switch file keeps it on
+XL_RUN_OLD = b'''if [ -f "$R/extra-logging-next" ]; then
+	mv -f "$R/extra-logging-next" "$R/extra-logging"; LIM=2097152; XL=true
+'''
+XL_RUN_NEW = b'''if [ -f "$R/extra-logging-on" ] || [ -f "$R/extra-logging-next" ]; then
+	rm -f "$R/extra-logging-next"; : > "$R/extra-logging"; LIM=2097152; XL=true
+'''
+
+
+def _launcher(appid):
+    """path and text of the app's launcher script (bin/run.sh; bin/run when it is the script, not the video helper)"""
+    for name in ("bin/run.sh", "bin/run"):
+        p = os.path.join(APPS, appid, name)
+        try:
+            with open(p, "rb") as f:
+                data = f.read(1 << 20)
+        except OSError:
+            continue
+        if not data.startswith(b"\x7fELF"):
+            return p, data
+    return None, b""
+
+
+def launcher_keeps_extra(appid):
+    """the app's launcher knows the extra logging switch (made from 0.2.180 on, or updated by upgrade_launcher_extra)"""
+    return report.EXTRA_KEEP.encode() in _launcher(appid)[1]
+
+
+def upgrade_launcher_extra(appid):
+    """apps installed before 0.2.180: their launcher logged more only at the start after the request. Where the
+    app's files are writable (webOS installed them so on the test TV; elsewhere the page asks for Reinstall), its
+    extra logging lines are replaced by those of RUN_SH and the rest of the script stays as it is. A new file
+    replaces the old one, so a launcher that is running keeps reading the old one."""
+    p, data = _launcher(appid)
+    if not p or XL_RUN_NEW in data or XL_RUN_OLD not in data or XL_RUN_NEW.decode() not in RUN_SH:
+        return False
+    tmp = p + ".atl-tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data.replace(XL_RUN_OLD, XL_RUN_NEW, 1))
+        os.chmod(tmp, os.stat(p).st_mode & 0o7777)
+        os.replace(tmp, p)
+        return True
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def extra_logging(appid, on=True):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid, "run")):
         return False, "unknown app"
     try:
-        report.request_extra(os.path.join(APPS, appid, "run"))
+        report.request_extra(os.path.join(APPS, appid, "run"), on)
     except OSError as e:
         return False, "cannot save (%s)" % e
-    return True, "extra logging is on for the next start: open the app on the TV, make the problem happen, then tap Get report"
+    if not on:
+        return True, "extra logging is off from the next start of the app"
+    if not launcher_keeps_extra(appid):
+        upgrade_launcher_extra(appid)
+    if not launcher_keeps_extra(appid):
+        return True, ("extra logging is on for the next start only: this app was installed by an older ATL WebOS, "
+                      "tap Reinstall once so it stays on. Open the app on the TV, make the problem happen, then tap Get report")
+    return True, ("extra logging is on for every start of the app until you turn it off: open the app on the TV, make "
+                  "the problem happen, then tap Get report")
 
 
 def app_id_for(pkg):
@@ -1887,11 +1947,11 @@ cbetrim() { for f in "$R/cbe/cbe.log" "$R/cbe/atlcbe.log"; do
 done; }
 up() { cut -d' ' -f1 /proc/uptime; }
 rec() { [ -f "$R/runs.log" ] && tail -n 29 "$R/runs.log" > "$R/runs.log.tmp" && mv -f "$R/runs.log.tmp" "$R/runs.log"; echo "$1" >> "$R/runs.log"; }
-# extra logging for this one run (page: "Extra logging next run"): debug logs only, no behaviour change; logs may
-# grow 4x before they are trimmed
+# extra logging (the page's switch: extra-logging-on stays until it is turned off; extra-logging-next is an older
+# page's request for one start): debug logs only, no behaviour change; logs may grow 4x before they are trimmed
 LIM=524288; XENV=; XL=false
-if [ -f "$R/extra-logging-next" ]; then
-	mv -f "$R/extra-logging-next" "$R/extra-logging"; LIM=2097152; XL=true
+if [ -f "$R/extra-logging-on" ] || [ -f "$R/extra-logging-next" ]; then
+	rm -f "$R/extra-logging-next"; : > "$R/extra-logging"; LIM=2097152; XL=true
 	XENV="XDGSHIM_DEBUG=1 ATL_KEY_TRACE=4000 ATL_TOUCH_DEBUG=1 ATL_HWDEC_DEBUG=1 ATLVDEC_SF_DEBUG=1 ATL_SWAPDIAG=1 ATLCBE_DEBUG=1"
 else
 	rm -f "$R/extra-logging"
@@ -2812,7 +2872,7 @@ function copyText(t,title){$('sumbox').value=t;$('sumtitle').textContent='Summar
  return clip(t).then(ok=>ok?'Summary copied: paste it into your bug report. It is also shown below.':'Tap Copy below to copy the summary, then paste it into your bug report.')}
 function sum(id){const a=(window._apps||[]).find(x=>x.id==id);fetch('/api/summary?id='+id,{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.text()})
  .then(t=>copyText(t,a&&a.title)).then(m=>rmsg(m,'ok')).catch(()=>rmsg('Could not get the summary','err'))}
-async function xl(id){const j=await api('/api/extra',JSON.stringify({id:id}));rmsg(j.msg,j.ok?'ok':'err');refresh()}
+async function xl(id,on){const j=await api('/api/extra',JSON.stringify({id:id,on:on}));rmsg(j.msg,j.ok?'ok':'err');refresh()}
 function sm(t,c){const m=$('smsg');m.textContent=t;m.className='msg '+(c||'')}
 async function useDrive(m){const j=await api('/api/storage/use',JSON.stringify({mount:m}));sm(j.msg,j.ok?'ok':'err');refresh()}
 async function mv(id,to){if(busy)return;sm('');prog(true,to=='usb'?'Moving to the USB drive...':'Moving back to internal storage...');try{const j=await api('/api/storage/move',JSON.stringify({id:id,to:to}));sm(j.msg,j.ok?'ok':'err')}catch(e){sm('Lost the connection: is ATL WebOS still open on the TV?','err')}prog(false);refresh()}
@@ -2848,9 +2908,11 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  '<div class=row2><span class=lbl>Storage</span><span class=seg><button class="'+(a.usb[0]?'':'sel')+'"'+(a.usb[0]?'':' disabled')+' onclick="mv(\\''+a.id+'\\',\\'internal\\')">Internal</button><button class="'+(a.usb[0]?'sel':'')+'"'+(a.usb[0]?' disabled':'')+' onclick="mv(\\''+a.id+'\\',\\'usb\\')">USB</button></span>'+(a.usb[0]&&!a.usb[1]?' <b style="color:var(--bad)">USB drive missing</b>':'')+(a.usb_cache_bad?' <b style="color:var(--bad)">USB copy damaged: move it back to Internal</b>':'')+'</div>'+
  '<div class=btns><button class=ghost onclick="rb(\\''+a.id+'\\',\\''+q+'\\')">Reinstall</button><button class=bad onclick="rm(\\''+a.id+'\\',\\''+q+'\\')">Uninstall</button></div>'+
  '<div class=sec>Logging</div>'+
+ '<div class=row2><span class=lbl>Extra logging</span><span class=seg><button class="'+(a.xl?'':'sel')+'" onclick="xl(\\''+a.id+'\\',false)">Off</button>'+
+ '<button class="'+(a.xl?'sel':'')+'" onclick="xl(\\''+a.id+'\\',true)">On</button></span></div>'+
+ (a.xl&&a.xl_once?'<div class=hint>Installed by an older ATL WebOS: extra logging covers only the next start. Tap Reinstall once so it stays on.</div>':'')+
  '<div class=btns><a class="btn wide" href="/api/report?id='+a.id+'">Get report</a>'+
- '<button class=ghost onclick="sum(\\''+a.id+'\\')">Copy summary</button>'+
- (a.xl?'<button class=ghost disabled>Extra logging: on</button>':'<button class=ghost onclick="xl(\\''+a.id+'\\')">Extra logging</button>')+'</div></div></div>'}
+ '<button class=ghost onclick="sum(\\''+a.id+'\\')">Copy summary</button></div></div></div>'}
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){return}
  if(s.auth===false){location.reload();return}
  $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
@@ -2995,7 +3057,7 @@ class H(http.server.BaseHTTPRequestHandler):
             elif path.path == "/api/rebuild":
                 ok, msg = work(rebuild_app, str(body.get("id", "")))
             elif path.path == "/api/extra":
-                ok, msg = extra_logging(str(body.get("id", "")))
+                ok, msg = extra_logging(str(body.get("id", "")), body.get("on", True) not in (False, 0, "0", "off", "false"))
             elif path.path == "/api/storage/use":
                 ok, msg = work(claim_usb_drive, str(body.get("mount", "")))
             elif path.path == "/api/storage/move":

@@ -303,6 +303,8 @@ struct ime_state {
 	int tm_active, tm_shown;
 	double tm_closed_at;                /* BACK that closed the keyboard is not passed on */
 	double tm_idle_at;                  /* panel hidden by the compositor (BACK): deactivate then */
+	double enter_at, enter_hide_at;     /* the keyboard's Enter: when, and when it closes the keyboard */
+	int enter_keep;                     /* the app asked for the keyboard again after that Enter (a new line) */
 	uint32_t ti_id, ti_seat, ti_serial; /* client: newest zwp_text_input_v3, its seat, commits so far */
 	int ti_entered, ti_on, ti_pend_on, ti_dirty;
 	char ti_text[4100];

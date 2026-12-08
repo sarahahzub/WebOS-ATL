@@ -12,5 +12,5 @@ labels: app
 
 **What you expected:**
 
-**Report:** on the manager page, open the app's card, tap "Extra logging", start the app and repeat the problem,
+**Report:** on the manager page, open the app's card, set "Extra logging" to On, start the app and repeat the problem,
 then tap "Get report" and attach the zip (or paste "Copy summary"). Step by step: REPORTING.md.

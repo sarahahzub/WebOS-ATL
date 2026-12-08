@@ -1,0 +1,407 @@
+From d962ffa34508eedf246f3990c310cebfe40cead3 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 17:12:43 +0530
+Subject: [PATCH] tv32: SurfaceViews lose their surfaces before onDestroy (Back
+ from a player ended the app); a render thread waiting for the SurfaceView
+ size sleeps and gives up after 1 s (spun at full CPU, deadlocked);
+ Activity.finishAndRemoveTask (NoSuchMethodError at the end of a video); the
+ TV keyboard Enter is a new line in a multi-line field and the editor action
+ in others; InputConnection.sendKeyEvent reaches the view (was a no-op)
+
+---
+ src/api-impl-jni/app/android_app_Activity.c   | 13 ++++
+ ...roid_view_inputmethod_InputMethodManager.c | 35 +++++++++++
+ src/api-impl-jni/widgets/WrapperWidget.c      |  7 +++
+ src/api-impl/android/app/Activity.java        | 17 +++++
+ src/api-impl/android/view/SurfaceView.java    | 20 ++++++
+ .../view/inputmethod/BaseInputConnection.java | 11 +++-
+ .../view/inputmethod/InputMethodManager.java  | 63 ++++++++++++++++++-
+ src/libandroid/native_window.c                | 31 ++++++++-
+ 8 files changed, 192 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 09191f5c..004cf8e2 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -54,6 +54,14 @@ static void activity_close(JNIEnv *env, jobject activity)
+ 	GtkStack *stack = atl_main_stack();
+ 	gtk_stack_remove(stack, decor_view);
+ 
++	/* SurfaceViews lose their surfaces before onDestroy (Activity.atlDestroySurfaces) */
++	{
++		jmethodID m = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, activity), "atlDestroySurfaces", "()V");
++		if (m)
++			(*env)->CallVoidMethod(env, activity, m);
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_and_clear_exception(env, "atlDestroySurfaces");
++	}
+ 	/* -- run the activity's onDestroy -- */
+ 	lifecycle_pre_post(env, activity, LC_DESTROY, JNI_FALSE);
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onDestroy);
+@@ -1080,10 +1088,15 @@ static gboolean capture_offered(guint keyval, guint keycode, int action)
+  * Residual risk: if the Android-focused view itself has an onClick, the
+  * DpadFocus click and the GTK activation can both fire; for 912 the inner
+  * view has no onClick, so the DpadFocus half is a no-op. */
++gboolean atl_ime_keyboard_enter(guint keycode, gboolean down);
++
+ static gboolean on_window_key_capture(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, int action)
+ {
+ 	if (atl_filechooser_dialog)
+ 		return FALSE;
++	/* the TV keyboard's Enter in a text field: a new line or the field's action, before it can become an OK */
++	if (atl_ime_keyboard_enter(keycode, action == 0))
++		return TRUE;
+ 	GtkWidget *w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
+ 	GtkWidget *gf = w ? gtk_root_get_focus(GTK_ROOT(w)) : NULL;
+ 	if (!gf || gf == w || gtk_focus_takes_arrows(gf))
+diff --git a/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c b/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
+index 8639303c..4a0321ff 100644
+--- a/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
++++ b/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
+@@ -95,6 +95,41 @@ static void delete_surrounding_cb(GtkIMContext *context, gint offset, gint n_cha
+ 		atl_describe_exception(env, __func__);
+ }
+ 
++/* The TV keyboard's Enter: xdgshim sends it as KEY_KPENTER (evdev 96, GDK keycode 104), apart from the remote's OK
++ * (KEY_ENTER on some models). While an Android view holds the input connection it is handled the way an Android
++ * keyboard handles Enter (InputMethodManager.atlKeyboardEnter): a new line in a multi-line field, the editor action in
++ * any other. TRUE: handled, the key goes no further. Without a connection it stays a key (an OK, as before). */
++gboolean atl_ime_keyboard_enter(guint keycode, gboolean down)
++{
++	static jclass imm;
++	static jmethodID enter;
++	if (keycode != 96 + 8 || !connection)
++		return FALSE;
++	JNIEnv *env = get_jni_env();
++	if (!enter) {
++		jclass c = (*env)->FindClass(env, "android/view/inputmethod/InputMethodManager");
++		if (!c) {
++			(*env)->ExceptionClear(env);
++			return FALSE;
++		}
++		imm = _REF(c);
++		enter = (*env)->GetStaticMethodID(env, imm, "atlKeyboardEnter", "(Z)Z");
++		if (!enter) {
++			(*env)->ExceptionClear(env);
++			return FALSE;
++		}
++	}
++	jboolean ret = (*env)->CallStaticBooleanMethod(env, imm, enter, down);
++	if ((*env)->ExceptionCheck(env)) {
++		atl_describe_exception(env, __func__);
++		(*env)->ExceptionClear(env);
++		ret = JNI_FALSE;
++	}
++	if (ret && down)
++		printf("IME: the keyboard's Enter went to the input connection %p\n", (void *)connection);
++	return ret;
++}
++
+ JNIEXPORT jlong JNICALL Java_android_view_inputmethod_InputMethodManager_nativeInit(JNIEnv *env, jclass class)
+ {
+ 	GtkIMContext *context = gtk_im_multicontext_new();
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 800ecda7..65fd5eca 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -513,6 +513,7 @@ static int map_tv_evdev(guint evdev)
+ 			return 4;   /* KEYCODE_BACK */
+ 		case 352: /* KEY_OK */
+ 		case 353: /* KEY_SELECT */
++		case 96:  /* KEY_KPENTER: the TV keyboard's Enter (xdgshim) when no input connection takes it, an OK as before */
+ 			return 23;  /* KEYCODE_DPAD_CENTER */
+ 		case 139: /* KEY_MENU */
+ 		case 127: /* KEY_COMPOSE */
+@@ -679,9 +680,13 @@ gboolean atl_wrapper_dpad_focus_inside(GtkWidget *widget)
+ 	return dpad_focus_inside(get_jni_env(), WRAPPER_WIDGET(widget)->jobj);
+ }
+ 
++gboolean atl_ime_keyboard_enter(guint keycode, gboolean down);
++
+ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, WrapperWidget *wrapper)
+ {
+ 	JNIEnv *env = get_jni_env();
++	if (atl_ime_keyboard_enter(keycode, TRUE))
++		return TRUE;
+ 	if (atl_inline_dialog_blocks(GTK_WIDGET(wrapper))) /* behind a shown dialog; the window passes the key to the dialog */
+ 		return FALSE;
+ 	if (dpad_focus_inside(env, wrapper->jobj)) /* the window's dispatch brings it here in order */
+@@ -704,6 +709,8 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval,
+ static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, WrapperWidget *wrapper)
+ {
+ 	JNIEnv *env = get_jni_env();
++	if (atl_ime_keyboard_enter(keycode, FALSE))
++		return TRUE;
+ 	if (atl_inline_dialog_blocks(GTK_WIDGET(wrapper))) /* behind a shown dialog; the window passes the key to the dialog */
+ 		return FALSE;
+ 	if (dpad_focus_inside(env, wrapper->jobj))
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 61b8e285..5338993f 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -593,6 +593,16 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		}
+ 	}
+ 
++	/* android_app_Activity.c, before onDestroy: the window's SurfaceViews lose their surfaces first, as on Android */
++	void atlDestroySurfaces() {
++		try {
++			if (getWindow() != null && getWindow().peekDecorView() != null)
++				android.view.SurfaceView.atlDestroySurfacesOf(getWindow().peekDecorView());
++		} catch (RuntimeException e) {
++			e.printStackTrace();
++		}
++	}
++
+ 	protected void onDestroy() {
+ 		Slog.i(TAG, "- onDestroy - yay!");
+ 		// never pending once destroyed
+@@ -1312,6 +1322,13 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		return true;
+ 	}
+ 
++	/* API 21, called by players when the video ends or the user stops it: with no such method in ATL the call threw
++	 * NoSuchMethodError and the activity stayed open. ATL runs a single task, so this finishes the activity, as AOSP
++	 * does for an activity that is not the root of its task; finishing the root activity closes the app as before. */
++	public void finishAndRemoveTask() {
++		finish();
++	}
++
+ 	public void setFinishOnTouchOutside(boolean finish) {
+ 	}
+ 
+diff --git a/src/api-impl/android/view/SurfaceView.java b/src/api-impl/android/view/SurfaceView.java
+index 16b1e28a..a834a35c 100644
+--- a/src/api-impl/android/view/SurfaceView.java
++++ b/src/api-impl/android/view/SurfaceView.java
+@@ -59,7 +59,24 @@ public class SurfaceView extends View {
+ 		}
+ 	}
+ 
++	private boolean atlSurfaceAlive;
++
++	/* an activity closes: its SurfaceViews' surfaces go first, as on Android (window gone, then onDestroy). ATL
++	 * delivered surfaceDestroyed only when GTK unrealized the widget, after onDestroy: a player that shuts its video
++	 * library down in onDestroy then got surfaceDestroyed for a library already gone, which ended the whole app (exit 1)
++	 * when Back left the player. Called from android_app_Activity.c before onDestroy. */
++	public static void atlDestroySurfacesOf(View v) {
++		if (v instanceof SurfaceView)
++			((SurfaceView)v).surfaceDestroyed();
++		if (v instanceof ViewGroup) {
++			ViewGroup g = (ViewGroup)v;
++			for (int i = 0; i < g.getChildCount(); i++)
++				atlDestroySurfacesOf(g.getChildAt(i));
++		}
++	}
++
+ 	private void surfaceCreated() {
++		atlSurfaceAlive = true;
+ 		for (SurfaceHolder.Callback c : mCallbacks) {
+ 			c.surfaceCreated(mSurfaceHolder);
+ 		}
+@@ -71,6 +88,9 @@ public class SurfaceView extends View {
+ 	 * was never closed. Delivered from the GTK unrealize path
+ 	 * (android_view_SurfaceView.c), mirroring surfaceCreated. */
+ 	private void surfaceDestroyed() {
++		if (!atlSurfaceAlive)
++			return; /* already delivered (the activity closed) or never created */
++		atlSurfaceAlive = false;
+ 		for (SurfaceHolder.Callback c : mCallbacks) {
+ 			c.surfaceDestroyed(mSurfaceHolder);
+ 		}
+diff --git a/src/api-impl/android/view/inputmethod/BaseInputConnection.java b/src/api-impl/android/view/inputmethod/BaseInputConnection.java
+index 433b2370..9bfba8d9 100644
+--- a/src/api-impl/android/view/inputmethod/BaseInputConnection.java
++++ b/src/api-impl/android/view/inputmethod/BaseInputConnection.java
+@@ -43,7 +43,10 @@ public class BaseInputConnection implements InputConnection {
+ 	BaseInputConnection(InputMethodManager mgr, boolean fullEditor) {
+ 	}
+ 
++	private View mTargetView;
++
+ 	public BaseInputConnection(View targetView, boolean fullEditor) {
++		mTargetView = targetView;
+ 	}
+ 
+ 	public static final void removeComposingSpans(Spannable text) {
+@@ -215,8 +218,14 @@ public class BaseInputConnection implements InputConnection {
+ 	 * Provides standard implementation for sending a key event to the window
+ 	 * attached to the input connection's view.
+ 	 */
++	/* AOSP hands the key to the target view's window (InputMethodManager.dispatchKeyEventFromInputMethod). It was a
++	 * no-op, so editors that take keyboard keys as key events (Compose text fields: Enter for a new line) never got
++	 * them. The key goes to the target view on the main thread after this returns, as ViewRootImpl queues it. */
+ 	public boolean sendKeyEvent(KeyEvent event) {
+-		return false;
++		if (mTargetView == null || event == null)
++			return false;
++		InputMethodManager.atlDispatchKey(mTargetView, event);
++		return true;
+ 	}
+ 
+ 	/**
+diff --git a/src/api-impl/android/view/inputmethod/InputMethodManager.java b/src/api-impl/android/view/inputmethod/InputMethodManager.java
+index 0edb68e4..9feb5550 100644
+--- a/src/api-impl/android/view/inputmethod/InputMethodManager.java
++++ b/src/api-impl/android/view/inputmethod/InputMethodManager.java
+@@ -10,12 +10,19 @@ public class InputMethodManager {
+ 
+ 	private static long im_context = nativeInit();
+ 	private static View activeView = null;
++	/* the active view's editor and connection, and the manager that opened the keyboard: for atlKeyboardEnter */
++	private static EditorInfo activeInfo;
++	private static InputConnection activeConnection;
++	private static InputMethodManager activeManager;
++	private static boolean enterTaken;
+ 
+ 	private ArrayList<InputMethodInfo> input_method_list = new ArrayList<InputMethodInfo>();
+ 
+ 	public boolean hideSoftInputFromWindow(IBinder windowToken, int flags) {
+ 		nativeHideSoftInput(im_context);
+ 		activeView = null;
++		activeInfo = null;
++		activeConnection = null;
+ 		return false;
+ 	}
+ 
+@@ -31,6 +38,9 @@ public class InputMethodManager {
+ 		InputConnection ic = view.onCreateInputConnection(outAttrs);
+ 		if (ic != null) {
+ 			activeView = view;
++			activeInfo = outAttrs;
++			activeConnection = ic;
++			activeManager = this;
+ 			return nativeShowSoftInput(im_context, view.widget, ic, outAttrs.inputType);
+ 		}
+ 		return false;
+@@ -69,10 +79,47 @@ public class InputMethodManager {
+ 		EditorInfo outAttrs = new EditorInfo();
+ 		InputConnection ic = view.onCreateInputConnection(outAttrs);
+ 		nativeSetConnection(im_context, ic, outAttrs.inputType);
++		activeInfo = outAttrs;
++		activeConnection = ic;
+ 		if (ic == null)
+ 			activeView = null;
+ 	}
+ 
++	/* The TV keyboard's Enter (atl_ime_keyboard_enter: xdgshim sends it apart from the remote's OK), handled as
++	 * Android's InputMethodService.sendKeyChar('\n') does: a field that wants no Enter action (multi-line text: TextView
++	 * and Compose set IME_FLAG_NO_ENTER_ACTION there) or has none gets KEYCODE_ENTER through its InputConnection, which
++	 * its editor turns into a new line, and the keyboard stays open; any other field gets its editor action (Done, Go,
++	 * Search, Next). ATL passed this Enter on as DPAD_CENTER, which editors ignore: a multi-line field got no second
++	 * line. down: the key press does the work, its release is consumed with it. */
++	static boolean atlKeyboardEnter(boolean down) {
++		if (!down) {
++			boolean taken = enterTaken;
++			enterTaken = false;
++			return taken;
++		}
++		enterTaken = false;
++		InputConnection ic = activeConnection;
++		EditorInfo ei = activeInfo;
++		if (activeView == null || ic == null || ei == null)
++			return false;
++		int action = ei.imeOptions & 0xff; /* IME_MASK_ACTION */
++		boolean multiLine = (ei.inputType & 0xf) == 1 /* TYPE_CLASS_TEXT */ && (ei.inputType & 0x20000) != 0; /* TYPE_TEXT_FLAG_MULTI_LINE */
++		boolean noEnterAction = (ei.imeOptions & 0x40000000) != 0; /* IME_FLAG_NO_ENTER_ACTION */
++		if (!noEnterAction && action != 1 /* IME_ACTION_NONE */ && !(multiLine && action == 0 /* IME_ACTION_UNSPECIFIED */)) {
++			ic.performEditorAction(action);
++		} else {
++			long t = android.os.SystemClock.uptimeMillis();
++			int flags = KeyEvent.FLAG_SOFT_KEYBOARD | KeyEvent.FLAG_KEEP_TOUCH_MODE;
++			ic.sendKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0, 0, -1 /* VIRTUAL_KEYBOARD */, 0, flags, 0x101 /* SOURCE_KEYBOARD */));
++			ic.sendKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, 0, 0, -1, 0, flags, 0x101));
++			/* xdgshim closes the keyboard after its Enter unless it is asked for again right away */
++			if (activeManager != null && activeView != null)
++				activeManager.nativeShowSoftInput(im_context, activeView.widget, null, 0);
++		}
++		enterTaken = true;
++		return true;
++	}
++
+ 	public void updateSelection(View view, int selStart, int selEnd, int candidatesStart, int candidatesEnd) {}
+ 
+ 	/* ATL has no IME that consumes these reports; accept them as no-ops so editors do not NPE on a StubGen stub */
+@@ -82,7 +129,21 @@ public class InputMethodManager {
+ 
+ 	public void startStylusHandwriting(View view) {}
+ 
+-	public void dispatchKeyEventFromInputMethod(View targetView, KeyEvent event) {}
++	public void dispatchKeyEventFromInputMethod(View targetView, KeyEvent event) {
++		atlDispatchKey(targetView != null ? targetView : activeView, event);
++	}
++
++	/* a key from the keyboard side (InputConnection.sendKeyEvent) to the view that edits, posted like AOSP's queue */
++	static void atlDispatchKey(final View view, final KeyEvent event) {
++		if (view == null || event == null)
++			return;
++		new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
++			@Override
++			public void run() {
++				view.dispatchKeyEvent(event);
++			}
++		});
++	}
+ 
+ 	public InputMethodSubtype getCurrentInputMethodSubtype() {
+ 		return new InputMethodSubtype();
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index 0b02b973..4fa6ba3f 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -429,10 +429,23 @@ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
+ 	};
+ 
+ 	GtkWidget *surface_view_widget = gtk_widget_get_first_child(_PTR(_GET_LONG_FIELD(surface, "widget")));
+-	while ((width = gtk_widget_get_width(surface_view_widget)) == 0) {
+-		// FIXME: UGLY: this loop waits until the SurfaceView widget gets mapped
+-		if (g_thread_self() == main_thread_id)
++	/* wait until the SurfaceView widget is laid out. On another thread (a player's render thread) this spun at full
++	 * CPU without sleeping, and when the main thread was meanwhile waiting for that player (its surface attach
++	 * waits for its video thread) the widget was never laid out: the app hung on a black screen with one core busy.
++	 * Off the main thread the wait now sleeps and ends after 1 s; the window then gets the toplevel's size and
++	 * follows the widget's size when it is laid out (on_resize). */
++	gboolean unsized = FALSE;
++	for (int waited_ms = 0; (width = gtk_widget_get_width(surface_view_widget)) == 0;) {
++		if (g_thread_self() == main_thread_id) {
+ 			g_main_context_iteration(g_main_context_default(), false);
++			continue;
++		}
++		if (waited_ms >= 1000) {
++			unsized = TRUE;
++			break;
++		}
++		g_usleep(2000);
++		waited_ms += 2;
+ 	}
+ 	height = gtk_widget_get_height(surface_view_widget);
+ 
+@@ -445,6 +458,14 @@ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
+ 	 * ATL used to assert() here (native_window.c:296) and kill the whole process.
+ 	 * Return NULL instead so eglCreateWindowSurface reports EGL_NO_SURFACE. */
+ 	GtkWidget *window = GTK_WIDGET(gtk_widget_get_native(surface_view_widget));
++	if (unsized) {
++		width = window ? gtk_widget_get_width(window) : 0;
++		height = window ? gtk_widget_get_height(window) : 0;
++		if (width <= 0 || height <= 0)
++			width = 1920, height = 1080;
++		fprintf(stderr, "ANativeWindow_fromSurface: SurfaceView widget %p not laid out after 1 s (main thread busy): %dx%d until it is\n",
++		        (void *)surface_view_widget, width, height);
++	}
+ 	if (!window) {
+ 		fprintf(stderr, "fixer102: ANativeWindow_fromSurface: SurfaceView widget %p has no native (detached, %dx%d), returning NULL\n",
+ 		        (void *)surface_view_widget, width, height);
+@@ -453,6 +474,10 @@ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
+ 
+ 	// get position of the SurfaceView widget wrt the toplevel window
+ 	ret = gtk_widget_compute_point(surface_view_widget, window, &GRAPHENE_POINT_INIT(0, 0), &pos);
++	if (!ret && unsized) {
++		pos.x = pos.y = 0;
++		ret = TRUE;
++	}
+ 	if (!ret) {
+ 		fprintf(stderr, "fixer102: ANativeWindow_fromSurface: gtk_widget_compute_point failed for widget %p, returning NULL\n",
+ 		        (void *)surface_view_widget);
+-- 
+2.43.0
+

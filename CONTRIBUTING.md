@@ -62,7 +62,7 @@ in a runtime image on a TV.
 
 - Install the IPK on a TV in developer mode (Dev Manager or `appInstallService/dev/install`), install the app from
   the manager's page, reproduce the problem without your change and check it is gone with it.
-- On the manager page, "Extra logging next run" then "Get report" gives the logs of a run; attach the reports from
+- On the manager page, "Extra logging" set to On, then "Get report" gives the logs of a run; attach the reports from
   before and after to the PR.
 - Manager changes: run the page tests (`manager/build/tests/page/`) and `python3 manager/build/tests/test_report.py`.
 - xdgshim changes: `manager/xdgshim/lint.sh`, and update the pinned sha256 in `manager/build/build.sh` once tested.

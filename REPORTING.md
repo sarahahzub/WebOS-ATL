@@ -6,7 +6,9 @@ minute.
 ## 1. Make the problem happen with extra logging
 
 1. On your phone or PC, open the manager page (the address and PIN are on the TV in **ATL WebOS**).
-2. Under **Installed apps**, open the app's card and tap **Extra logging**. It applies to the app's next start only.
+2. Under **Installed apps**, open the app's card and set **Extra logging** to **On**. It stays on for every start of
+   the app, also after the TV restarts, until you set it to **Off**. Apps installed before 0.2.180 log only their next
+   start until you tap **Reinstall** once.
 3. Start the app on the TV and do what goes wrong (open the screen, play the video, press the key).
 4. Close the app, or wait until it crashes or freezes.
 

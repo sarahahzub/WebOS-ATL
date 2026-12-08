@@ -125,6 +125,14 @@ static void tm_show(void)
    keys (arrows/OK went to the hidden keyboard, OK reopened it): deactivate unless it came back within 0.4 s */
 void tm_idle_check(void)
 {
+	if (ime.enter_hide_at && now_s() >= ime.enter_hide_at) {
+		ime.enter_hide_at = 0;
+		if (!ime.enter_keep && ime.tm_shown) {
+			D("text: Enter: keyboard closed\n");
+			tm_hide();
+			ti_state();
+		}
+	}
 	if (!ime.tm_idle_at || now_s() < ime.tm_idle_at) return;
 	ime.tm_idle_at = 0;
 	if (ime.tm_active && !ime.tm_shown) {
@@ -144,8 +152,15 @@ static void ti_apply(void) /* client text_input.commit */
 		/* clicked on the field: open the keyboard (a click that only opened a dialog whose field takes the
 		   focus is elsewhere: the caret is more than 80 px above/below the click) */
 		int cy = ime.ti_rect[1] + ime.ti_rect[3] / 2;
-		if ((now_s() - ptr.last_click < 1.5 && (!ime.ti_rect[3] || abs(cy - ptr.click_y) < 80)) ||
-		    now_s() - ptr.last_ok < 1.5)
+		if (ime.enter_at && now_s() - ime.enter_at < 1.0) {
+			/* the app wants the keyboard again right after its Enter (ATL: a new line in a multi-line
+			   field, or the next field): it stays open */
+			D("text: Enter: the app keeps the keyboard\n");
+			ime.enter_keep = 1;
+			ime.enter_hide_at = 0;
+			if (!ime.tm_shown) tm_show();
+		} else if ((now_s() - ptr.last_click < 1.5 && (!ime.ti_rect[3] || abs(cy - ptr.click_y) < 80)) ||
+		           now_s() - ptr.last_ok < 1.5)
 			tm_show();
 	} else if (ime.ti_pend_on == 0) {
 		ime.ti_on = 0;
@@ -215,6 +230,67 @@ static int utf8_put(char *o, uint32_t u)
 	return 4;
 }
 
+/* a key of LG's on-screen keyboard (text_model keysym; "s SYM STATE" on the test fifo goes the same way) */
+static void tm_keysym(uint32_t sym, uint32_t st)
+{
+	uint32_t key = 0;
+	D("text: keysym 0x%x state %u\n", sym, st);
+	switch (sym) {
+	case 0xff08:
+		key = KEY_BACKSPACE;
+		break; /* XKB keysyms */
+	case 0xff0d:
+	case 0xff8d:
+		/* KEY_KPENTER, not KEY_ENTER: the remote's OK is KEY_ENTER on some models, and ATL gives the
+		   keyboard's Enter to the text field (a new line, or the field's action) */
+		key = KEY_KPENTER;
+		break;
+	case 0xff09:
+		key = KEY_TAB;
+		break;
+	case 0xff1b:
+		key = KEY_ESC;
+		break;
+	case 0xffff:
+		key = KEY_DELETE;
+		break;
+	case 0xff50:
+		key = KEY_HOME;
+		break;
+	case 0xff57:
+		key = KEY_END;
+		break;
+	case 0xff51:
+	case 0xff52:
+	case 0xff53:
+	case 0xff54:
+		return; /* arrows: the remote left the keyboard's edge */
+	}
+	if (key) {
+		if (key == KEY_KPENTER && st) {
+			ime.enter_at = now_s();
+			ime.enter_keep = 0;
+		}
+		ti_key(key, st);
+		/* the keyboard closes after Enter, 0.3 s later: a multi-line field asks for it again first */
+		if (key == KEY_KPENTER && !st && !ime.enter_keep) ime.enter_hide_at = now_s() + 0.3;
+		return;
+	}
+	uint32_t u = (sym >= 0x20 && sym <= 0xff) ? sym : (sym & 0xff000000) == 0x01000000 ? sym & 0xffffff : 0;
+	/* LG's keyboard also sends keysyms of its own in 0x012xxxxx (0x1200201, 0x1200202 seen): they are no
+	   Unicode code points, and committed as text they became 4 bytes of invalid UTF-8 ("����" in the field) */
+	if (u > 0x10ffff || (u >= 0xd800 && u <= 0xdfff)) {
+		D("text: keysym 0x%x is no character: ignored\n", sym);
+		return;
+	}
+	if (u && st) {
+		char s[8] = {0};
+		utf8_put(s, u);
+		ti_commit_str(s);
+		ti_done();
+	}
+}
+
 /* text_model events (keyboard -> app) */
 void tm_event(uint32_t op, const uint32_t *a)
 {
@@ -224,11 +300,9 @@ void tm_event(uint32_t op, const uint32_t *a)
 	if (op == TEXT_MODEL_COMMIT_STRING) { /* (serial, text) */
 		const char *s = str_arg(a + 1, &w);
 		D("text: commit_string '%s'\n", s);
-		if (!strcmp(s, "\n") || !strcmp(s, "\r")) {
-			ti_key(KEY_ENTER, 1);
-			ti_key(KEY_ENTER, 0);
-			tm_hide();
-			ti_state();
+		if (!strcmp(s, "\n") || !strcmp(s, "\r")) { /* the keyboard's Enter as text: as its Enter key */
+			tm_keysym(0xff0d, 1);
+			tm_keysym(0xff0d, 0);
 			return;
 		}
 		ti_commit_str(s);
@@ -259,58 +333,7 @@ void tm_event(uint32_t op, const uint32_t *a)
 		mb_send(&b, &cli);
 		ti_done();
 	} else if (op == TEXT_MODEL_KEYSYM) { /* (serial, time, sym, state, modifiers) */
-		uint32_t sym = a[2], st = a[3], key = 0;
-		D("text: keysym 0x%x state %u\n", sym, st);
-		switch (sym) {
-		case 0xff08:
-			key = KEY_BACKSPACE;
-			break; /* XKB keysyms */
-		case 0xff0d:
-		case 0xff8d:
-			key = KEY_ENTER;
-			break;
-		case 0xff09:
-			key = KEY_TAB;
-			break;
-		case 0xff1b:
-			key = KEY_ESC;
-			break;
-		case 0xffff:
-			key = KEY_DELETE;
-			break;
-		case 0xff50:
-			key = KEY_HOME;
-			break;
-		case 0xff57:
-			key = KEY_END;
-			break;
-		case 0xff51:
-		case 0xff52:
-		case 0xff53:
-		case 0xff54:
-			return; /* arrows: the remote left the keyboard's edge */
-		}
-		if (key) {
-			ti_key(key, st);
-			if (key == KEY_ENTER && !st) {
-				tm_hide();
-				ti_state();
-			}
-			return;
-		}
-		uint32_t u = (sym >= 0x20 && sym <= 0xff) ? sym : (sym & 0xff000000) == 0x01000000 ? sym & 0xffffff : 0;
-		/* LG's keyboard also sends keysyms of its own in 0x012xxxxx (0x1200201, 0x1200202 seen): they are no
-		   Unicode code points, and committed as text they became 4 bytes of invalid UTF-8 ("����" in the field) */
-		if (u > 0x10ffff || (u >= 0xd800 && u <= 0xdfff)) {
-			D("text: keysym 0x%x is no character: ignored\n", sym);
-			return;
-		}
-		if (u && st) {
-			char s[8] = {0};
-			utf8_put(s, u);
-			ti_commit_str(s);
-			ti_done();
-		}
+		tm_keysym(a[2], a[3]);
 	} else if (op == TEXT_MODEL_INPUT_PANEL_STATE) { /* (state) */
 		D("text: input_panel_state %u\n", a[0]);
 		if (!!a[0] != ime.tm_shown) {
@@ -354,6 +377,13 @@ void ti_fifo_read(void)
 				if (ks && (kc == KEY_ENTER || kc == KEY_OK || kc == KEY_KPENTER)) ti_ok();
 				ti_key(kc, ks);
 			}
+			continue;
+		}
+		unsigned sym;
+		/* test input: a key of the on-screen keyboard (XKB keysym) */
+		if (sscanf(line, "s %x %u", &sym, &ks) == 2) {
+			D("fifo keyboard keysym 0x%x %u\n", sym, ks);
+			tm_keysym(sym, ks);
 			continue;
 		}
 		int rep = 0, ent = 0, n = 0;

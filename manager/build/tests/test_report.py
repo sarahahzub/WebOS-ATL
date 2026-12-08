@@ -134,12 +134,20 @@ check("shell end with rc 139 -> SIGSEGV, ran 60 s", "SIGSEGV" in sh[1]["how"] an
 check("rc 137 (shell) = SIGKILL", "SIGKILL" in report.how_from_rc(137))
 check("rc 0 = exited by itself", report.how_from_rc(0).startswith("exited"))
 
-# --- extra logging: the page requests it, the launcher turns the request into the mark for one run
+# --- extra logging: the page's switch stays on until turned off; the launcher marks each run it covers
 report.request_extra(rd)
-check("request written", os.path.exists(os.path.join(rd, report.EXTRA_FLAG)))
+check("switch written, and the one-start request for older launchers",
+      os.path.exists(os.path.join(rd, report.EXTRA_KEEP)) and os.path.exists(os.path.join(rd, report.EXTRA_FLAG)))
+check("requested", report.extra_requested(rd))
 check("not on before the launcher takes it", not report.extra_on(rd))
-os.replace(os.path.join(rd, report.EXTRA_FLAG), os.path.join(rd, report.EXTRA_MARK))  # what run.sh does
+os.remove(os.path.join(rd, report.EXTRA_FLAG))  # what run.sh does at a start
+open(os.path.join(rd, report.EXTRA_MARK), "w").close()
 check("on for this run", report.extra_on(rd))
+check("still requested for the next starts", report.extra_requested(rd))
+report.request_extra(rd, on=False)
+check("switch off: nothing requested", not report.extra_requested(rd))
+report.request_extra(rd, on=False)
+check("switch off twice is fine", not report.extra_requested(rd))
 check("extra env is logging only", all(k.endswith(("DEBUG", "TRACE", "DIAG")) for k in report.EXTRA_ENV))
 
 # --- the zip

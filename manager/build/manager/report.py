@@ -9,9 +9,11 @@ Logs of the last 3 runs: each start rotates <log> -> <log>.run1 -> <log>.run2 (r
 the same for their own logs). run/runs.log records each start and how the run ended (run_start(), run_end()), so a
 report shows whether a run crashed, was closed, killed or never ended (TV turned off or restarted).
 
-Extra logging: the phone page writes <app>/run/extra-logging-next. The app's launcher (bin/run.sh) renames it to
-<app>/run/extra-logging at the next start (and removes that mark at any later start), turns on the debug logs in
-EXTRA_ENV (logging only, no behaviour change) and the log size limit is 4x for that one run.
+Extra logging: the phone page's switch writes <app>/run/extra-logging-on, which stays (across restarts of the app
+and the TV) until the switch is turned off. At each start while it is there, the app's launcher (bin/run.sh) writes
+the mark <app>/run/extra-logging (removed at a start without it), turns on the debug logs in EXTRA_ENV (logging
+only, no behaviour change) and the log size limit is 4x. The page also writes <app>/run/extra-logging-next, the
+one-start request that launchers made before extra-logging-on existed take (they log only their next start).
 Stdlib only, Python 3.7+.
 """
 import io, json, os, re, time, zipfile
@@ -19,7 +21,8 @@ import io, json, os, re, time, zipfile
 RUN_HEAD = 256 << 10   # a rotated log keeps its first 256 KB (start-up) ...
 RUN_TAIL = 768 << 10   # ... and its last 768 KB (where it failed)
 RUNS_KEEP = 2          # .run1, .run2: with the current log, the last 3 runs
-EXTRA_FLAG = "extra-logging-next"   # in <app>/run/: the next start logs more
+EXTRA_KEEP = "extra-logging-on"     # in <app>/run/: every start logs more, until the page turns it off
+EXTRA_FLAG = "extra-logging-next"   # in <app>/run/: the next start logs more (older launchers know only this)
 EXTRA_MARK = "extra-logging"        # in <app>/run/: the current run logs more (bigger log limit)
 EXTRA_ENV = {                       # all logging only
     "XDGSHIM_DEBUG": "1",      # window, surfaces, buffers, keys and pointer between the app and LG's compositor
@@ -147,11 +150,23 @@ def extra_on(rundir):
     return os.path.exists(os.path.join(rundir, EXTRA_MARK))
 
 
-def request_extra(rundir):
-    """the phone page: the next start of the app logs more"""
-    p = os.path.join(rundir, EXTRA_FLAG)
-    open(p, "w").close()
-    os.chmod(p, 0o666)
+def request_extra(rundir, on=True):
+    """the phone page's switch: every start of the app logs more until it is turned off (on=False)"""
+    for name in (EXTRA_KEEP, EXTRA_FLAG):
+        p = os.path.join(rundir, name)
+        if on:
+            open(p, "w").close()
+            os.chmod(p, 0o666)
+        else:
+            try:
+                os.remove(p)
+            except FileNotFoundError:
+                pass
+
+
+def extra_requested(rundir):
+    """the switch is on (or an older page asked for the next start)"""
+    return any(os.path.exists(os.path.join(rundir, n)) for n in (EXTRA_KEEP, EXTRA_FLAG))
 
 
 NO_END = ("no end recorded (while the app ran the TV was turned off or restarted, or its launcher was killed: "

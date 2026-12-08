@@ -10,7 +10,7 @@ STATE = {"auth": True, "status": "idle", "busy": "", "legacy": [],
          "storage": {"internal_free_mb": 221, "drives": [], "apps": [], "jail": {"ok": True}, "atl_drive": ""},
          "apps": [{"id": "io.github.sarahahzub.webosatl.app.comvixizoomi", "title": "Zoomi", "pkg": "com.vixi.zoomi",
                    "mb": 9, "ver": "1", "leanback": True, "dpad": "keys", "cursor": False, "hw": True,
-                   "usb": [False, False], "usb_cache_bad": False, "xl": False}]}
+                   "usb": [False, False], "usb_cache_bad": False, "xl": False, "xl_once": False}]}
 POSTS = []
 SUMMARY = "ATL WebOS 0.2.107 summary\napp: Zoomi (com.vixi.zoomi)\nlast run: exit 0 after 41 s\nline with <tags> & quotes \"x\"\n"
 class H(http.server.BaseHTTPRequestHandler):
@@ -32,6 +32,10 @@ class H(http.server.BaseHTTPRequestHandler):
             self.out(200, json.dumps({"ok": True, "msg": "installed (mock)"}), "application/json")
         elif self.path == "/api/settings":
             self.out(200, json.dumps({"ok": True, "msg": "saved: applies the next time the app starts"}), "application/json")
+        elif self.path == "/api/extra":
+            on = json.loads(body).get("on", True)
+            STATE["apps"][0]["xl"] = bool(on)
+            self.out(200, json.dumps({"ok": True, "msg": "extra logging %s (mock)" % ("on" if on else "off")}), "application/json")
         elif self.path == "/api/posts":
             self.out(200, json.dumps(POSTS), "application/json")
         else:

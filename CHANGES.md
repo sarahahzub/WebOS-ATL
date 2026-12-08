@@ -2,6 +2,20 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.180
+
+- Back from a video player no longer closes the app a few seconds later: ATL told the player that its video surface
+  was gone only after the player had shut down, and the player then ended the whole app (mpvEx). A player's render
+  thread that waits for its video area no longer spins at full CPU and hangs the app on a black screen.
+- When a video ends, players that close with `finishAndRemoveTask()` go back to their list (mpvEx stayed on the
+  finished video).
+- The LG keyboard's Enter adds a new line in multi-line fields (mpvEx's mpv.conf) and the keyboard stays open; in a
+  one-line field it runs the field's action (Search, Done, Go). Keys an editor gets through its keyboard connection
+  now reach it (they were dropped).
+- Extra logging is a switch on the manager page: it stays on for every start of the app, also after the TV restarts,
+  until it is turned off. Apps installed before 0.2.180 get the new launcher when the switch is turned on (or with
+  Reinstall).
+
 ## 0.2.179
 
 - Sound on webOS 11.2 (HDHomeRun, Smarter Purple TV): 0.2.176 asked ALSA for its "pulse" output, but ALSA defines
