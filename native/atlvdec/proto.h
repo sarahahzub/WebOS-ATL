@@ -33,7 +33,8 @@ enum {
 	AVD_EVENT = 17,  /* helper->ATL: int32 kind (async, informational) */
 };
 
-enum { AVD_CODEC_H264 = 1, AVD_CODEC_HEVC = 2, AVD_CODEC_VP9 = 3, AVD_CODEC_AV1 = 4 };
+/* MPEG-2 (5): Starfish only (NDL takes no MPEG-2); listed in the HELLO reply as "mpeg2" */
+enum { AVD_CODEC_H264 = 1, AVD_CODEC_HEVC = 2, AVD_CODEC_VP9 = 3, AVD_CODEC_AV1 = 4, AVD_CODEC_MPEG2 = 5 };
 enum { AVD_OPEN_AHEAD = 1 }; /* avd_open.flags: ATL can feed ahead (sends AUs at queue time, pts on AVD_DUE) */
 
 /* Protocol 1 stops after `height` (12 bytes). The rest is protocol 2; colour fields are ITU-T H.273 code points

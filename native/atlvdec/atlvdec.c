@@ -721,6 +721,11 @@ static void do_open(int fd, const struct avd_open *o)
 	sf_mode = 0;
 	sf_unload();
 	msg[0] = 0;
+	if (o->codec == AVD_CODEC_MPEG2) { /* NDL has no MPEG-2: ATL decodes it with FFmpeg instead */
+		LOG("MPEG-2 needs the Starfish pipeline; refused");
+		reply(fd, -5, "MPEG-2 only on Starfish");
+		return;
+	}
 	if (!p_Play && ndl_resolve(msg, sizeof(msg))) {
 		LOG("NDL unavailable: %s", msg);
 		reply(fd, -1, msg);
@@ -1263,9 +1268,9 @@ int main(int argc, char **argv)
 				struct avd_open o;
 				memset(&o, 0, sizeof(o));
 				memcpy(&o, buf, h.len < sizeof(o) ? h.len : sizeof(o));
-				static const char *cn[] = {"?", "h264", "hevc", "vp9", "av1"};
+				static const char *cn[] = {"?", "h264", "hevc", "vp9", "av1", "mpeg2"};
 				LOG("OPEN codec=%s %ux%u%s fps %.3f transfer %u primaries %u matrix %u%s%s (protocol %d)",
-				    cn[o.codec <= AVD_CODEC_AV1 ? o.codec : 0], o.width, o.height, o.flags & AVD_OPEN_AHEAD ? " ahead" : "",
+				    cn[o.codec <= AVD_CODEC_MPEG2 ? o.codec : 0], o.width, o.height, o.flags & AVD_OPEN_AHEAD ? " ahead" : "",
 				    o.fps_milli / 1000.0, o.transfer, o.primaries, o.matrix, o.full_range ? " full-range" : "",
 				    o.has_mastering ? " +mastering" : "", h.len > AVD_OPEN_V1_LEN ? 2 : 1);
 				pq_drop();

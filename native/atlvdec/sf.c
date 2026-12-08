@@ -86,17 +86,17 @@ static int api_tried, api_ok;
 static char api_why[160], codecs[48];
 static struct {
 	int known, w, h, fps;
-} lim[5]; /* by AVD_CODEC_* */
+} lim[6]; /* by AVD_CODEC_* */
 
 static const char *codec_name(uint32_t c)
 {
-	return c == AVD_CODEC_HEVC ? "H265" : c == AVD_CODEC_VP9 ? "VP9" : c == AVD_CODEC_AV1 ? "AV1" : "H264";
+	return c == AVD_CODEC_HEVC ? "H265" : c == AVD_CODEC_VP9 ? "VP9" : c == AVD_CODEC_AV1 ? "AV1" : c == AVD_CODEC_MPEG2 ? "MPEG2" : "H264";
 }
 
 /* an answer larger than the default it gives for any name (1920x1088) names a real decoder */
 static int listed(uint32_t c)
 {
-	return c < 5 && lim[c].known && (long long)lim[c].w * lim[c].h > 1920LL * 1088;
+	return c < 6 && lim[c].known && (long long)lim[c].w * lim[c].h > 1920LL * 1088;
 }
 
 int sf_available(char *why, size_t n)
@@ -151,6 +151,8 @@ int sf_available(char *why, size_t n)
 			strcat(codecs, " vp9");
 		if (listed(AVD_CODEC_AV1))
 			strcat(codecs, " av1");
+		/* every LG TV decodes MPEG-2 (its broadcast tuner); the Starfish answer for it can not tell more */
+		strcat(codecs, " mpeg2");
 		LOG("libplayerAPIs ready (%s; setHdrInfo %s)", codecs, A.set_hdr ? "yes" : "no");
 	}
 out:
@@ -166,7 +168,8 @@ const char *sf_codecs(void)
 
 int sf_codec_ok(uint32_t c)
 {
-	return api_ok && (c == AVD_CODEC_H264 || c == AVD_CODEC_HEVC || ((c == AVD_CODEC_VP9 || c == AVD_CODEC_AV1) && listed(c)));
+	return api_ok && (c == AVD_CODEC_H264 || c == AVD_CODEC_HEVC || c == AVD_CODEC_MPEG2 ||
+	                  ((c == AVD_CODEC_VP9 || c == AVD_CODEC_AV1) && listed(c)));
 }
 
 static int64_t mono_ns(void)
@@ -515,7 +518,8 @@ static void build_load(char *p, size_t n, const struct avd_open *o)
 	json_str(win, sizeof(win), wid);
 	/* webOS 10.3.1 refuses H.264 declared as 4K: an H.264 stream of unknown size (an app that gave none) is declared
 	 * full HD, like most H.264 is */
-	int fhd = o->codec == AVD_CODEC_H264 && (!o->width || !o->height || (o->width <= 1920 && o->height <= 1088));
+	int fhd = o->codec == AVD_CODEC_MPEG2 ||
+	          (o->codec == AVD_CODEC_H264 && (!o->width || !o->height || (o->width <= 1920 && o->height <= 1088)));
 	int mw = fhd ? 1920 : 3840, mh = fhd ? 1080 : 2160;
 	if (listed(o->codec)) {
 		if (lim[o->codec].w < mw)

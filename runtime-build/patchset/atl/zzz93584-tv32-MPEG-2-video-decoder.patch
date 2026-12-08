@@ -1,0 +1,242 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 07:42:24 +0530
+Subject: [PATCH] tv32: MPEG-2 video decoder (video/mpeg2): FFmpeg mpeg2video,
+ the TV hardware decoder through the helper when it lists mpeg2; frame rate
+ from the sequence header
+
+---
+ .../media/android_media_MediaCodec.c          | 32 +++++++++++++++----
+ src/api-impl/android/media/AtlVideoRate.java  | 31 ++++++++++++++++++
+ src/api-impl/android/media/MediaCodec.java    | 10 +++---
+ .../android/media/MediaCodecInfo.java         | 16 ++++++++++
+ .../android/media/MediaCodecList.java         |  8 +++--
+ 5 files changed, 84 insertions(+), 13 deletions(-)
+
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index c2020157..bb178a44 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -114,6 +114,7 @@ struct hwdec {
+ 	size_t prefix_len;
+ 	gboolean hevc;
+ 	gboolean vp9;   /* frames as they are: no Annex-B parsing, no csd */
++	gboolean mpeg2; /* MPEG-2 video: a picture start code (00 00 01 00) makes an AU a picture */
+ 	gboolean ahead; /* protocol-2 helper: AUs at queue time, AVD_DUE with the frame's pts at release */
+ 	SurfaceViewWidget *widget;
+ 	int area[4];
+@@ -197,6 +198,21 @@ static gboolean hw_has_vcl(const uint8_t *b, size_t n, gboolean hevc)
+ 	return !sc;
+ }
+ 
++/* an MPEG-2 access unit with a picture (picture start code 00 00 01 00); sequence/GOP headers alone are config */
++static gboolean hw_mpeg2_picture(const uint8_t *b, size_t n)
++{
++	gboolean sc = FALSE;
++	for (size_t i = 0; i + 3 < n; i++) {
++		if (b[i] || b[i + 1] || b[i + 2] != 1)
++			continue;
++		sc = TRUE;
++		if (b[i + 3] == 0x00)
++			return TRUE;
++		i += 2;
++	}
++	return !sc;
++}
++
+ /* main thread: hole punch on, and the video plane follows the SurfaceView rect */
+ static gboolean hwdec_area_idle(gpointer p)
+ {
+@@ -431,8 +447,8 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 	if (!gate || strcmp(gate, "1"))
+ 		return FALSE;
+ 	const char *name = ctx->codec->codec->name;
+-	gboolean hevc = !strcmp(name, "hevc"), vp9 = !strcmp(name, "vp9");
+-	if (!hevc && !vp9 && strcmp(name, "h264"))
++	gboolean hevc = !strcmp(name, "hevc"), vp9 = !strcmp(name, "vp9"), mpeg2 = !strcmp(name, "mpeg2video");
++	if (!hevc && !vp9 && !mpeg2 && strcmp(name, "h264"))
+ 		return FALSE;
+ 	const char *path = getenv("ATL_HWDEC_SOCK");
+ 	if (!widget || !path || !*path) {
+@@ -449,11 +465,12 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 		return FALSE;
+ 	}
+ 	char rmsg[64];
+-	if (vp9) { /* only a protocol-2 helper whose decoder takes VP9 (an old one would load an H.264 decoder for it) */
++	if (vp9 || mpeg2) { /* only a protocol-2 helper whose decoder takes it (an old one would load an H.264 decoder) */
+ 		struct avd_hdr hh = {AVD_HELLO, 0, 0};
+ 		int st = hw_write_all(fd, &hh, sizeof(hh)) ? -1000 : hw_result(fd, 300, rmsg, sizeof(rmsg));
+-		if (st != 0 || !strstr(rmsg, " starfish ") || !strstr(rmsg, "vp9")) {
+-			fprintf(stderr, "ATL_HWDEC: helper has no VP9 decoder (%s), using FFmpeg\n", st == -1000 ? "no reply: old helper" : rmsg);
++		if (st != 0 || !strstr(rmsg, " starfish ") || !strstr(rmsg, vp9 ? "vp9" : "mpeg2")) {
++			fprintf(stderr, "ATL_HWDEC: helper has no %s decoder (%s), using FFmpeg\n", vp9 ? "VP9" : "MPEG-2",
++			        st == -1000 ? "no reply: old helper" : rmsg);
+ 			close(fd);
+ 			return FALSE;
+ 		}
+@@ -466,7 +483,7 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 	memset(&o, 0, sizeof(o));
+ 	o.h.type = AVD_OPEN;
+ 	o.h.len = sizeof(o.o);
+-	o.o.codec = hevc ? 2 : vp9 ? 3 : 1;
++	o.o.codec = hevc ? 2 : vp9 ? 3 : mpeg2 ? 5 : 1;
+ 	o.o.width = ctx->hw_width;
+ 	o.o.height = ctx->hw_height;
+ 	o.o.flags = ah && !strcmp(ah, "0") ? 0 : 1 /* AVD_OPEN_AHEAD */;
+@@ -491,6 +508,7 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 	hw->fd = fd;
+ 	hw->hevc = hevc;
+ 	hw->vp9 = vp9;
++	hw->mpeg2 = mpeg2;
+ 	hw->ahead = strstr(rmsg, " ahead") != NULL;
+ 	hw->debug = getenv("ATL_HWDEC_DEBUG") && !strcmp(getenv("ATL_HWDEC_DEBUG"), "1");
+ 	if (csd_len) {
+@@ -538,7 +556,7 @@ static int hwdec_queue(JNIEnv *env, struct hwdec *hw, jobject buffer, jlong pts)
+ 	if (len)
+ 		memcpy(au + off, data, len);
+ 	release_nio_buffer(env, array_ref, array);
+-	if (!hw->vp9 && !hw_has_vcl(au + pre, len, hw->hevc)) { /* config only: goes in front of the next picture */
++	if (!hw->vp9 && !(hw->mpeg2 ? hw_mpeg2_picture(au + pre, len) : hw_has_vcl(au + pre, len, hw->hevc))) { /* config only: goes in front of the next picture */
+ 		free(hw->prefix);
+ 		hw->prefix = au;
+ 		hw->prefix_len = pre + len;
+diff --git a/src/api-impl/android/media/AtlVideoRate.java b/src/api-impl/android/media/AtlVideoRate.java
+index 8b935a83..f502efcf 100644
+--- a/src/api-impl/android/media/AtlVideoRate.java
++++ b/src/api-impl/android/media/AtlVideoRate.java
+@@ -55,6 +55,37 @@ final class AtlVideoRate {
+ 		}
+ 	}
+ 
++	/* MPEG-2 video: frame_rate_code of the sequence header (00 00 01 B3), with the sequence extension's
++	 * frame_rate_extension_n/d (00 00 01 B5, id 1) when present; frames per second, or 0 */
++	static float mpeg2(ByteBuffer csd) {
++		if (csd == null)
++			return 0;
++		try {
++			ByteBuffer d = csd.duplicate();
++			d.position(0);
++			byte[] a = new byte[d.remaining()];
++			d.get(a);
++			final float[] rates = {0, 24000f / 1001, 24, 25, 30000f / 1001, 30, 50, 60000f / 1001, 60};
++			float fps = 0;
++			for (int i = 0; i + 7 < a.length; i++) {
++				if (a[i] != 0 || a[i + 1] != 0 || a[i + 2] != 1)
++					continue;
++				int code = a[i + 3] & 0xff;
++				if (code == 0xb3) {
++					int fr = a[i + 7] & 0x0f;
++					fps = fr < rates.length ? rates[fr] : 0;
++				} else if (code == 0xb5 && fps > 0 && ((a[i + 4] >> 4) & 0x0f) == 1 && i + 9 < a.length) {
++					/* sequence extension: frame_rate_extension_n (2 bits) and _d (5 bits) at bits 70..76 */
++					int n = (a[i + 9] >> 5) & 0x03, dd = a[i + 9] & 0x1f;
++					fps = fps * (n + 1) / (dd + 1);
++				}
++			}
++			return fps >= 5 && fps <= 121 ? fps : 0;
++		} catch (RuntimeException e) {
++			return 0;
++		}
++	}
++
+ 	/* frames per second, or 0 */
+ 	static float h264(ByteBuffer csd) {
+ 		if (csd == null)
+diff --git a/src/api-impl/android/media/MediaCodec.java b/src/api-impl/android/media/MediaCodec.java
+index 69a31cc7..8f6aa3de 100644
+--- a/src/api-impl/android/media/MediaCodec.java
++++ b/src/api-impl/android/media/MediaCodec.java
+@@ -89,7 +89,8 @@ public class MediaCodec {
+ 		if (MediaCodecList.isAudioDecoder(codecName)) {
+ 			native_configure_audio(native_codec, format.containsKey("csd-0") ? format.getByteBuffer("csd-0") : null,
+ 			                       format.getInteger("sample-rate"), format.getInteger("channel-count"));
+-		} else if ("h264".equals(codecName) || "hevc".equals(codecName) || "vp8".equals(codecName) || "vp9".equals(codecName)) {
++		} else if ("h264".equals(codecName) || "hevc".equals(codecName) || "vp8".equals(codecName) || "vp9".equals(codecName)
++		           || "mpeg2video".equals(codecName)) {
+ 			native_set_video_size(native_codec, format.containsKey("width") ? format.getInteger("width") : 0,
+ 			                      format.containsKey("height") ? format.getInteger("height") : 0);
+ 			native_set_video_info(native_codec, Math.round(frameRate(format) * 1000), (int)number(format, "color-standard"),
+@@ -108,8 +109,9 @@ public class MediaCodec {
+ 	 * pipeline paces the picture by it */
+ 	private float frameRate(MediaFormat format) {
+ 		float fps = number(format, "frame-rate");
+-		if (fps <= 0 && "h264".equals(codecName) && format.containsKey("csd-0")) {
+-			fps = AtlVideoRate.h264(format.getByteBuffer("csd-0"));
++		if (fps <= 0 && ("h264".equals(codecName) || "mpeg2video".equals(codecName)) && format.containsKey("csd-0")) {
++			fps = "h264".equals(codecName) ? AtlVideoRate.h264(format.getByteBuffer("csd-0"))
++			                               : AtlVideoRate.mpeg2(format.getByteBuffer("csd-0"));
+ 			System.out.println("MediaCodec: no frame-rate in the format; " + (fps > 0 ? fps + " fps from the stream" : "the stream gives none"));
+ 		}
+ 		return fps;
+@@ -251,7 +253,7 @@ public class MediaCodec {
+ 		 * decoder (mpv, hwdec=mediacodec) requires one: it closed the hardware decoder right after start() and
+ 		 * decoded in software */
+ 		if (mediaFormat != null && !mediaFormat.containsKey("color-format") && ("h264".equals(codecName)
+-		    || "hevc".equals(codecName) || "vp8".equals(codecName) || "vp9".equals(codecName))) {
++		    || "hevc".equals(codecName) || "vp8".equals(codecName) || "vp9".equals(codecName) || "mpeg2video".equals(codecName))) {
+ 			MediaFormat out = new MediaFormat(mediaFormat);
+ 			out.setInteger("color-format", COLOR_FORMAT_SURFACE);
+ 			return out;
+diff --git a/src/api-impl/android/media/MediaCodecInfo.java b/src/api-impl/android/media/MediaCodecInfo.java
+index f46c432d..c3b0b0cb 100644
+--- a/src/api-impl/android/media/MediaCodecInfo.java
++++ b/src/api-impl/android/media/MediaCodecInfo.java
+@@ -58,6 +58,11 @@ public class MediaCodecInfo {
+ 					new CodecProfileLevel(CodecProfileLevel.AVCProfileMain, CodecProfileLevel.AVCLevel51),
+ 					new CodecProfileLevel(CodecProfileLevel.AVCProfileHigh, CodecProfileLevel.AVCLevel51),
+ 				};
++		} else if ("video/mpeg2".equals(type)) {
++			caps.profileLevels = new CodecProfileLevel[] {
++				new CodecProfileLevel(CodecProfileLevel.MPEG2ProfileMain, CodecProfileLevel.MPEG2LevelHL),
++				new CodecProfileLevel(CodecProfileLevel.MPEG2ProfileHigh, CodecProfileLevel.MPEG2LevelHL),
++			};
+ 		} else if ("video/hevc".equals(type)) {
+ 			caps.profileLevels = new CodecProfileLevel[] {
+ 				new CodecProfileLevel(CodecProfileLevel.HEVCProfileMain, CodecProfileLevel.HEVCMainTierLevel51),
+@@ -134,6 +139,17 @@ public class MediaCodecInfo {
+ 		}
+ 
+ 		// AVC profiles
++		public static final int MPEG2ProfileSimple = 0x00;
++		public static final int MPEG2ProfileMain = 0x01;
++		public static final int MPEG2Profile422 = 0x02;
++		public static final int MPEG2ProfileSNR = 0x03;
++		public static final int MPEG2ProfileSpatial = 0x04;
++		public static final int MPEG2ProfileHigh = 0x05;
++		public static final int MPEG2LevelLL = 0x00;
++		public static final int MPEG2LevelML = 0x01;
++		public static final int MPEG2LevelH14 = 0x02;
++		public static final int MPEG2LevelHL = 0x03;
++		public static final int MPEG2LevelHP = 0x04;
+ 		public static final int AVCProfileBaseline = 0x01;
+ 		public static final int AVCProfileMain = 0x02;
+ 		public static final int AVCProfileExtended = 0x04;
+diff --git a/src/api-impl/android/media/MediaCodecList.java b/src/api-impl/android/media/MediaCodecList.java
+index fa3544e3..3fd6e525 100644
+--- a/src/api-impl/android/media/MediaCodecList.java
++++ b/src/api-impl/android/media/MediaCodecList.java
+@@ -30,9 +30,10 @@ public class MediaCodecList {
+ 		return "1".equals(System.getenv("ATL_HWDEC"));
+ 	}
+ 
+-	/* the codecs the TV's hardware decodes through atlvdec (Starfish backend: AVC, HEVC, VP9) */
++	/* the codecs the TV's hardware decodes through atlvdec (Starfish backend: AVC, HEVC, VP9, MPEG-2) */
+ 	static boolean hwCodec(String mime) {
+-		return hwdec() && ("video/avc".equals(mime) || "video/hevc".equals(mime) || "video/x-vnd.on2.vp9".equals(mime));
++		return hwdec() && ("video/avc".equals(mime) || "video/hevc".equals(mime) || "video/x-vnd.on2.vp9".equals(mime)
++		                   || "video/mpeg2".equals(mime));
+ 	}
+ 
+ 	/* FFmpeg decoder name and the MIME type apps ask for. Audio is decoded by FFmpeg (multichannel downmixed to
+@@ -41,6 +42,9 @@ public class MediaCodecList {
+ 	private static final String[][] CODECS = {
+ 		{"aac", "audio/mp4a-latm"}, {"h264", "video/avc"}, {"mp3", "audio/mpeg"}, {"opus", "audio/opus"},
+ 		{"vp8", "video/x-vnd.on2.vp8"}, {"vp9", "video/x-vnd.on2.vp9"},
++		/* MPEG-2 video: broadcast TV (ATSC, DVB; HDHomeRun tuners). There was no decoder for it, so a tuner app played
++		 * the sound only ("audio only", black picture) */
++		{"mpeg2video", "video/mpeg2"},
+ 		{"ac3", "audio/ac3"}, {"eac3", "audio/eac3"}, {"eac3", "audio/eac3-joc"}, {"dca", "audio/vnd.dts"},
+ 		{"dca", "audio/vnd.dts.hd"}, {"truehd", "audio/true-hd"}, {"flac", "audio/flac"}, {"vorbis", "audio/vorbis"},
+ 		{"mp2", "audio/mpeg-L2"}, {"alac", "audio/alac"}, {"pcm_s16le", "audio/raw"},
+-- 
+2.43.0
+

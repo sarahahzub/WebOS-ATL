@@ -2,6 +2,15 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.176
+
+- MPEG-2 video (broadcast TV: ATSC, DVB): apps get an MPEG-2 decoder (`video/mpeg2`), on the TV's hardware decoder
+  when the video helper offers it, else in software. HDHomeRun played only the sound of MPEG-2 channels ("audio
+  only", black picture). The video helper is part of each app: press Rebuild on the app in the manager.
+- Sound on webOS 11.2: ATL opened ALSA's "default" output, which is PulseAudio on webOS 10 but the hardware device
+  on webOS 11.2, where the audio was taken without being played (no sound, an underrun at every write, the player
+  kept buffering). ATL now plays to PulseAudio directly when its socket is there.
+
 ## 0.2.175
 
 - Players that change quality or stream no longer close (Smarter Purple TV on webOS 11.2, picking 1080p60): ALSA
