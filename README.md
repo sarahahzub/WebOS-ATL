@@ -182,6 +182,9 @@ manager takes about 245 MB), and a phone or PC on the same network.
   same LG media player as the picture, instead of through ALSA and PulseAudio. LG's player then keeps sound and
   picture in sync, and sound works on TVs where PulseAudio can't be reached. Apps that play several sounds at once,
   or sound without video, keep the current path.
+- **webOS 3 support.** webOS 3.x's installer skips files whose path needs a pax tar header (most of the manager and
+  of each app), and apps stop before they reach the screen. webOS 3.9 also has an older C library (glibc 2.19),
+  C++ runtime, Wayland compositor and sound server than anything ATL has been tested on.
 
 ## Building from source
 
