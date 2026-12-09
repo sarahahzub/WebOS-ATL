@@ -1,0 +1,156 @@
+Date: Wed, 9 Dec 2026 08:30:20 +0530
+Subject: [PATCH] tv32: AudioTrack WRITE_NON_BLOCKING writes only what fits and
+ returns at once (every write blocked until all of it fit: up to 250 ms, and
+ players that release video frames from the same thread dropped them as late);
+ ALSA period at most 50 ms (ATL_AUDIO_PERIOD_MS)
+
+---
+ .../audio/android_media_AudioTrack.c          | 27 +++++++++++--
+ src/api-impl/android/media/AudioTrack.java    | 39 +++++++++++++++----
+ 2 files changed, 54 insertions(+), 12 deletions(-)
+
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+index 48a1ba82..527c429a 100644
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -249,9 +249,17 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv
+ 	snd_pcm_hw_params_set_buffer_size_near(pcm_handle, params, &buffer_size_as_uframes_t);
+ 	/*--↑*/
+ 
+-	/* set the period time to 1/4 of the buffer time */
++	/* period: 1/4 of the buffer, at most ATL_AUDIO_PERIOD_MS (default 50). PulseAudio asks for audio in period-sized
++	 * pieces, so with the 1000 ms buffer a write waited for 250 ms of room to open up at a time and the writer thread
++	 * (a player's playback thread, which also releases its video frames) stalled for that long. */
+ 	ret = snd_pcm_hw_params_get_buffer_time(params, &buffer_time, NULL);
+ 	period_time = buffer_time / 4;
++	{
++		const char *pe = getenv("ATL_AUDIO_PERIOD_MS");
++		long pms = pe ? strtol(pe, NULL, 10) : 50;
++		if (pms > 0 && period_time > (unsigned int)pms * 1000)
++			period_time = (unsigned int)pms * 1000;
++	}
+ 	ret = snd_pcm_hw_params_set_period_time_near(pcm_handle, params, &period_time, NULL);
+ 
+ 	/* Write parameters */
+@@ -591,8 +599,17 @@ static void track_stats_release(snd_pcm_t *pcm_handle)
+ 	g_mutex_unlock(&track_stats_lock);
+ }
+ 
+-static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume)
++static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume, gboolean nonblocking)
+ {
++	/* WRITE_NON_BLOCKING: only what fits now, and nothing when there is no room (the app tries again later). An
++	 * underrun (-EPIPE) goes on to the write below, which recovers the PCM. The "null" PCM keeps its own clock below. */
++	if (nonblocking && pcm_handle && snd_pcm_type(pcm_handle) != SND_PCM_TYPE_NULL) {
++		snd_pcm_sframes_t room = snd_pcm_avail(pcm_handle);
++		if (room >= 0 && room < frames_to_write)
++			frames_to_write = room;
++		if (frames_to_write <= 0)
++			return 0;
++	}
+ 	if (volume != 1.f) {
+ 		for (int i = 0; i < frames_to_write * 2; i++)
+ 			((jshort *)(buffer))[i] *= volume;
+@@ -623,8 +640,9 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1write___3BIIF(JNIEn
+ {
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
+ 
++	gboolean nonblocking = _GET_INT_FIELD(this, "write_nonblocking") != 0;
+ 	jbyte *buffer = _GET_BYTE_ARRAY_ELEMENTS(audio_data);
+-	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_bytes, frames_to_write, volume);
++	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_bytes, frames_to_write, volume, nonblocking);
+ 	_RELEASE_BYTE_ARRAY_ELEMENTS(audio_data, buffer);
+ 
+ 	return frames_written;
+@@ -634,8 +652,9 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1write___3SIIF(JNIEn
+ {
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
+ 
++	gboolean nonblocking = _GET_INT_FIELD(this, "write_nonblocking") != 0;
+ 	jshort *buffer = (*env)->GetShortArrayElements(env, audio_data, NULL);
+-	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_shorts, frames_to_write, volume);
++	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_shorts, frames_to_write, volume, nonblocking);
+ 	(*env)->ReleaseShortArrayElements(env, audio_data, buffer, 0);
+ 
+ 	return frames_written;
+diff --git a/src/api-impl/android/media/AudioTrack.java b/src/api-impl/android/media/AudioTrack.java
+index 5fa4cf65..3aed7b46 100644
+--- a/src/api-impl/android/media/AudioTrack.java
++++ b/src/api-impl/android/media/AudioTrack.java
+@@ -51,6 +51,7 @@ public class AudioTrack {
+ 	static int frames;
+ 	OnPlaybackPositionUpdateListener periodic_update_listener;
+ 	int async_handler_added; // native_play adds the ALSA period callback once per track
++	int write_nonblocking; // native_write takes only what fits now (WRITE_NON_BLOCKING), read by the native side
+ 
+ 	native void native_constructor(int streamType, int sampleRateInHz, int num_channels, int audioFormat, int bufferSizeInBytes, int mode);
+ 	public AudioTrack(int streamType, int sampleRateInHz, int channelConfig, int audioFormat, int bufferSizeInBytes, int mode) {
+@@ -182,8 +183,13 @@ public class AudioTrack {
+ 			return ERROR_INVALID_OPERATION;
+ 		int frames = sizeInFloats / inChannels;
+ 		short[] o = convertFrames(audioData, null, offsetInFloats, frames);
+-		int ret = writeNative(o, o.length);
+-		return ret < 0 ? ret : ret / Math.min(inChannels, 2) * inChannels;
++		write_nonblocking = writeMode == WRITE_NON_BLOCKING ? 1 : 0;
++		try {
++			int ret = writeNative(o, o.length);
++			return ret < 0 ? ret : ret / Math.min(inChannels, 2) * inChannels;
++		} finally {
++			write_nonblocking = 0;
++		}
+ 	}
+ 
+ 	public AudioTrack(int streamType, int sampleRateInHz, int channelConfig, int audioFormat, int bufferSizeInBytes, int mode, int sessionId) {
+@@ -286,26 +292,43 @@ public class AudioTrack {
+ 		return ret < 0 ? ret : ret * channels;
+ 	}
+ 
+-	// API 23 overloads: the native write blocks until the frames fit, so both write modes behave as blocking
++	/* API 21/23 overloads with a write mode. WRITE_NON_BLOCKING writes only what fits in the output now and returns at
++	 * once, as on Android. Every write used to block until all of it fit: with the output buffer nearly full that is up
++	 * to a period (250 ms), and players that drive audio and video from one thread (ExoPlayer/Media3) released no video
++	 * frames meanwhile, then dropped them as late (40% of a 60 fps stream) and the picture stuttered. */
++	public static final int WRITE_BLOCKING = 0;
++	public static final int WRITE_NON_BLOCKING = 1;
++
+ 	public int write(byte[] audioData, int offsetInBytes, int sizeInBytes, int writeMode) {
+-		return write(audioData, offsetInBytes, sizeInBytes);
++		write_nonblocking = writeMode == WRITE_NON_BLOCKING ? 1 : 0;
++		try {
++			return write(audioData, offsetInBytes, sizeInBytes);
++		} finally {
++			write_nonblocking = 0;
++		}
+ 	}
+ 
+ 	public int write(short[] audioData, int offsetInShorts, int sizeInShorts, int writeMode) {
+-		return write(audioData, offsetInShorts, sizeInShorts);
++		write_nonblocking = writeMode == WRITE_NON_BLOCKING ? 1 : 0;
++		try {
++			return write(audioData, offsetInShorts, sizeInShorts);
++		} finally {
++			write_nonblocking = 0;
++		}
+ 	}
+ 
+ 	public int write(ByteBuffer audioData, int sizeInBytes, int writeMode) {
+ 		if (!audioData.hasArray()) { /* a direct buffer has no array(): copy the bytes out */
+ 			byte[] b = new byte[sizeInBytes];
+ 			audioData.duplicate().get(b);
+-			int ret = write(b, 0, sizeInBytes);
++			int ret = write(b, 0, sizeInBytes, writeMode);
+ 			if (ret > 0)
+ 				audioData.position(audioData.position() + ret);
+ 			return ret;
+ 		}
+-		int ret = write(audioData.array(), audioData.arrayOffset() + audioData.position(), sizeInBytes);
+-		audioData.position(audioData.position() + ret);
++		int ret = write(audioData.array(), audioData.arrayOffset() + audioData.position(), sizeInBytes, writeMode);
++		if (ret > 0)
++			audioData.position(audioData.position() + ret);
+ 		return ret;
+ 	}
+ 
+-- 
+2.43.0
+

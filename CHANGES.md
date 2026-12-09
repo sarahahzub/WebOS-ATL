@@ -2,6 +2,16 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.181
+
+- Smoother video in players that play their sound and release their video frames from one thread (ExoPlayer/Media3
+  apps: Smarter Purple TV, SmartTube and others). Such players write their audio without waiting
+  (`WRITE_NON_BLOCKING`), but ATL's audio track made every write wait until all of it fit in the output, up to a quarter
+  of a second when the output was full. Meanwhile the player released no video frames, then dropped them as late (about
+  40% of a 1080p60 stream), and the TV's video pipeline was paused and restarted several times a second: the picture
+  stuttered. A non-blocking write now takes what fits and returns at once, as on Android, and the audio output asks for
+  sound in pieces of at most 50 ms instead of 250 ms (`ENV_ATL_AUDIO_PERIOD_MS=<ms>` sets it).
+
 ## 0.2.180
 
 - Back from a video player no longer closes the app a few seconds later: ATL told the player that its video surface
