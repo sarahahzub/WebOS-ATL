@@ -2,6 +2,15 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.183
+
+- The low-memory close comes later: below 20 MB free (was 30 MB), or during a fast fall (20 MB or more within a
+  second) only when free memory would pass 20 MB before the next check, half a second later. It closed apps at the
+  critical level (about 50 MB) on any such fall: a video start that left 43 MB, falling 23 MB a second, closed
+  SmartTube although the TV survives that. `ENV_ATL_LOWMEM_EXIT_MB=<MB>` sets the close level, 0 turns the close off.
+- Below 64 MB free, the app's idle memory goes to swap every quarter second (was every second), so more of it is in
+  swap by the time a burst such as a video start reaches the close level.
+
 ## 0.2.182
 
 - The smoother video of 0.2.181 also for players that write float audio as bytes (ExoPlayer's float output): that

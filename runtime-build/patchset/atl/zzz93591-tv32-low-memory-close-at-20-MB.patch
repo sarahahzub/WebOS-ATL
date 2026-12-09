@@ -1,0 +1,101 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 09:34:53 +0530
+Subject: [PATCH] tv32: low-memory close at 20 MB, or on a fast fall only when
+ it would pass 20 MB before the next look (closed at 43 MB on a 23 MB/s fall
+ the TV survives); idle memory to swap every 250 ms below 64 MB free
+
+---
+ src/api-impl-jni/atl_pageout.c               |  7 ++++-
+ src/api-impl/android/atl/ATLMemoryGuard.java | 33 +++++++++++---------
+ 2 files changed, 24 insertions(+), 16 deletions(-)
+
+diff --git a/src/api-impl-jni/atl_pageout.c b/src/api-impl-jni/atl_pageout.c
+index a999a4b7..550703d1 100644
+--- a/src/api-impl-jni/atl_pageout.c
++++ b/src/api-impl-jni/atl_pageout.c
+@@ -205,7 +205,12 @@ static void *pageout_thread(void *arg)
+ 			last_log = now_s();
+ 		}
+ 		clear_refs();
+-		sleep(avail < mark / 2 ? 1 : 3);
++		/* close to the guard's close level (20 MB) every quarter second: idle memory goes to swap while a burst (a
++		 * video start) is still under way, instead of the app being closed */
++		if (avail < 64 * 1024)
++			usleep(250000);
++		else
++			sleep(avail < mark / 2 ? 1 : 3);
+ 	}
+ 	return NULL;
+ }
+diff --git a/src/api-impl/android/atl/ATLMemoryGuard.java b/src/api-impl/android/atl/ATLMemoryGuard.java
+index 652886e3..13d60238 100644
+--- a/src/api-impl/android/atl/ATLMemoryGuard.java
++++ b/src/api-impl/android/atl/ATLMemoryGuard.java
+@@ -4,21 +4,21 @@ package android.atl;
+  * end the app, it restarts the whole TV (a 1.2 GB TV has ~240 MB free with only Home open; a React Native app with
+  * image rows takes ~200 MB of it, and starting a video takes ~50 MB more within 1-2 s). The ATLMemory thread polls
+  * through here: 4 times a second while memory is short (every 3 s otherwise). The app is closed, with a line in its
+- * log (the launcher shows a toast), when for two polls in a row
+- *   - less than the hard level stays free (30 MB), or
+- *   - less than the stop level stays free (the critical level, at least 48 MB) while free memory fell by 20 MB or
+- *     more within the last second (a burst the TV would not survive).
+- * Closing at the stop level whatever the trend (0.2.169-0.2.172) closed apps that sat at 45-50 MB for minutes
+- * while their pictures loaded, which the TV survives. ATL_LOWMEM_EXIT_MB=<MB> sets the stop level, 0 turns the
+- * close off. */
++ * log (the launcher shows a toast), when
++ *   - less than the close level stays free (20 MB) for two polls in a row, or
++ *   - free memory falls by 20 MB or more within a second and at that pace would be below the close level before the
++ *     guard looks again (half a second): a burst such as a video start (up to ~70 MB within a second).
++ * The close came at 30 MB, or at the critical level (~50 MB) on any fall of 20 MB a second: video starts that the TV
++ * survives (43 MB left, falling 23 MB a second) closed the app. ATL_LOWMEM_EXIT_MB=<MB> sets the close level, 0 turns
++ * the close off. */
+ final class ATLMemoryGuard {
+-	private static final long HARD = 30L << 20;
++	private static final long HARD = 20L << 20;
+ 	private static final long FALL = 20L << 20;
+ 	private static int lowPolls;
+ 	private static final long[] hist = new long[5]; /* free memory at the last polls, 250 ms apart */
+ 	private static int histN;
+ 
+-	static long stopLevel(long threshold) {
++	static long stopLevel() {
+ 		String e = System.getenv("ATL_LOWMEM_EXIT_MB");
+ 		if (e != null) {
+ 			try {
+@@ -26,7 +26,7 @@ final class ATLMemoryGuard {
+ 			} catch (NumberFormatException x) {
+ 			}
+ 		}
+-		return Math.max(48L << 20, threshold);
++		return HARD;
+ 	}
+ 
+ 	static void sleep() throws InterruptedException {
+@@ -45,16 +45,19 @@ final class ATLMemoryGuard {
+ 			top = Math.max(top, hist[(histN - 1 - i) % hist.length]);
+ 		hist[histN % hist.length] = m[1];
+ 		histN++;
+-		long stop = stopLevel(ATLMemory.threshold(m[0]));
+-		boolean low = stop > 0 && (m[1] < Math.min(stop, HARD) || (m[1] < stop && top - m[1] >= FALL));
+-		if (!low) {
++		long stop = stopLevel();
++		long fall = top - m[1];
++		/* falling fast: where it would be at the next look (2 polls = 0.5 s at the pace of the last second) */
++		boolean burst = stop > 0 && fall >= FALL && m[1] - fall / 2 < stop;
++		boolean low = stop > 0 && m[1] < stop;
++		if (!low && !burst) {
+ 			lowPolls = 0;
+ 			return;
+ 		}
+-		if (++lowPolls < 2)
++		if (!burst && ++lowPolls < 2)
+ 			return;
+ 		System.err.println("ATLMemory: closing the app: " + (m[1] >> 20) + " MB of memory left on the TV (" +
+-		                   (m[1] < HARD ? "below " + (HARD >> 20) + " MB" : "fell " + ((top - m[1]) >> 20) + " MB within a second") +
++		                   (low ? "below " + (stop >> 20) + " MB" : "fell " + (fall >> 20) + " MB within a second") +
+ 		                   "); webOS restarts the TV when memory runs out");
+ 		System.err.flush();
+ 		Runtime.getRuntime().halt(0);
+-- 
+2.43.0
+
