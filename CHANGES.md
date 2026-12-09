@@ -2,6 +2,11 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.182
+
+- The smoother video of 0.2.181 also for players that write float audio as bytes (ExoPlayer's float output): that
+  write still waited until all of it fit in the output, so the player's video frames could still come late and stutter.
+
 ## 0.2.181
 
 - Smoother video in players that play their sound and release their video frames from one thread (ExoPlayer/Media3
