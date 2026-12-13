@@ -1,0 +1,1460 @@
+/* ====================================================================================================================
+ * 4. whole-window drawing (ATL_SKIA_ROOT, on by default with ATL_SKIA=1; ATL_SKIA_ROOT=0 turns it off)
+ *
+ * Android draws a window into one buffer: every view, its background, its text and its children go through one Skia
+ * canvas, once per frame. ATL's views are GTK widgets, and before this each view that drew through Skia gave GTK a
+ * texture of its own (a Compose screen some 30 per frame), which GTK then composited: on the TV's GPU that was well
+ * over 100 MB of textures for one screen of a Compose app.
+ *
+ * Here the outermost view of a window (WrapperWidget.c calls atlskia_root_begin/render/end around its snapshot) has
+ * its whole widget tree snapshotted as usual, and the GSK render nodes GTK made are drawn by Skia into one surface,
+ * which goes to GTK as one texture:
+ *   - views that draw through SkiaCanvas record an SkPicture instead of drawing pixels (Ctx::pic): GTK gets a 1x1
+ *     placeholder texture that carries the picture, and the picture is played back here at its place in the tree;
+ *   - what GTK draws itself (labels, images, buttons, CSS backgrounds and borders, shadows) is drawn from its render
+ *     nodes: colors, gradients, borders, textures, Pango glyphs (the same font file and glyph ids Pango chose), paths,
+ *     clips, transforms, opacity, blend, masks, blur, shadows;
+ *   - a video hole (a composite node that clears) is cleared here too, and appended to GTK's own snapshot before the
+ *     texture, so the TV's video plane still shows through.
+ * On the GPU the surface is one of up to three GL textures of the window's size, reused once GTK gives one back: some
+ * 8 MB each at 1080p, whatever the number of views.
+ * ==================================================================================================================== */
+
+enum {
+	N_CONTAINER = 1, N_CAIRO, N_COLOR, N_LINEAR, N_REP_LINEAR, N_RADIAL, N_REP_RADIAL, N_CONIC, N_BORDER, N_TEXTURE,
+	N_INSET, N_OUTSET, N_TRANSFORM, N_OPACITY, N_COLOR_MATRIX, N_REPEAT, N_CLIP, N_ROUNDED_CLIP, N_SHADOW, N_BLEND,
+	N_CROSS_FADE, N_TEXT, N_BLUR, N_DEBUG, N_GL_SHADER, N_TEXTURE_SCALE, N_MASK, N_FILL, N_STROKE, N_SUBSURFACE,
+	N_COMPOSITE /* ATL's backport, appended after GSK_SUBSURFACE_NODE */
+};
+
+struct GRGBA { float r, g, b, a; };
+struct GSize { float w, h; };
+struct GRRect { GRect bounds; GSize corner[4]; };
+struct GStop { float offset; GRGBA color; };
+struct GShadow { GRGBA color; float dx, dy, radius; };
+struct PGlyph { uint32_t glyph; int32_t width, x_offset, y_offset; uint32_t attr; }; /* PangoGlyphInfo */
+
+typedef void *P;
+struct Gsk {
+	int state = 0; /* 0 not loaded, 1 ok, -1 missing functions */
+	int (*type)(P);
+	void (*bounds)(P, GRect *);
+	unsigned (*cont_n)(P);
+	P (*cont_child)(P, unsigned);
+	P (*cairo_surface)(P);
+	const GRGBA *(*color)(P);
+	const GPoint *(*lin_start)(P);
+	const GPoint *(*lin_end)(P);
+	const GStop *(*lin_stops)(P, gsize *);
+	const GPoint *(*rad_center)(P);
+	float (*rad_h)(P), (*rad_v)(P), (*rad_start)(P), (*rad_end)(P);
+	const GStop *(*rad_stops)(P, gsize *);
+	const GPoint *(*con_center)(P);
+	float (*con_rotation)(P);
+	const GStop *(*con_stops)(P, gsize *);
+	const GRRect *(*border_outline)(P);
+	const float *(*border_widths)(P);
+	const GRGBA *(*border_colors)(P);
+	P (*tex)(P);
+	P (*texs_tex)(P);
+	int (*texs_filter)(P);
+	const GRRect *(*in_outline)(P), *(*out_outline)(P);
+	const GRGBA *(*in_color)(P), *(*out_color)(P);
+	float (*in_dx)(P), (*in_dy)(P), (*in_spread)(P), (*in_blur)(P);
+	float (*out_dx)(P), (*out_dy)(P), (*out_spread)(P), (*out_blur)(P);
+	P (*tr_child)(P);
+	P (*tr_transform)(P);
+	void (*transform_to_matrix)(P, P);
+	void (*matrix_to_float)(P, float *);
+	void (*vec4_to_float)(P, float *);
+	P (*op_child)(P);
+	float (*op_opacity)(P);
+	P (*cm_child)(P);
+	P (*cm_matrix)(P);
+	P (*cm_offset)(P);
+	P (*rep_child)(P);
+	const GRect *(*rep_child_bounds)(P);
+	P (*clip_child)(P);
+	const GRect *(*clip_clip)(P);
+	P (*rclip_child)(P);
+	const GRRect *(*rclip_clip)(P);
+	P (*sh_child)(P);
+	const GShadow *(*sh_get)(P, gsize);
+	gsize (*sh_n)(P);
+	P (*bl_bottom)(P), (*bl_top)(P);
+	int (*bl_mode)(P);
+	P (*xf_start)(P), (*xf_end)(P);
+	float (*xf_progress)(P);
+	P (*text_font)(P);
+	const PGlyph *(*text_glyphs)(P, unsigned *);
+	const GRGBA *(*text_color)(P);
+	const GPoint *(*text_offset)(P);
+	P (*blur_child)(P);
+	float (*blur_radius)(P);
+	P (*debug_child)(P);
+	P (*mask_source)(P), (*mask_mask)(P);
+	int (*mask_mode)(P);
+	P (*fill_child)(P), (*fill_path)(P);
+	int (*fill_rule)(P);
+	P (*stroke_child)(P), (*stroke_path)(P), (*stroke_stroke)(P);
+	float (*stroke_width)(P), (*stroke_miter)(P), (*stroke_dash_offset)(P);
+	int (*stroke_cap)(P), (*stroke_join)(P);
+	const float *(*stroke_dash)(P, gsize *);
+	P (*sub_child)(P);
+	P (*comp_child)(P), (*comp_mask)(P);
+	int (*comp_op)(P);
+	/* cairo node surfaces */
+	unsigned char *(*ci_data)(P);
+	int (*ci_width)(P), (*ci_height)(P), (*ci_stride)(P), (*ci_format)(P);
+	P (*cs_reference)(P);
+	void (*cs_destroy)(P);
+	void (*cs_flush)(P);
+	/* Pango fonts */
+	P (*font_hb)(P);
+	P (*font_describe_abs)(P);
+	int (*desc_get_size)(P);
+	void (*desc_free)(P);
+	P (*hb_face)(P);
+	P (*hb_face_ref)(P);
+	P (*hb_face_blob)(P);
+	unsigned (*hb_face_index)(P);
+	const char *(*hb_blob_data)(P, unsigned *);
+	void (*hb_blob_destroy)(P);
+	/* GObject data, textures */
+	unsigned (*quark)(const char *);
+	P (*get_qdata)(P, unsigned);
+	void (*set_qdata_full)(P, unsigned, P, void (*)(P));
+	P (*bytes_new_static)(const void *, gsize);
+	const void *(*bytes_get_data)(P, gsize *);
+	int (*tex_format)(P);
+	P (*dl_new)(P);
+	void (*dl_set_format)(P, int);
+	P (*dl_download_bytes)(P, gsize *);
+	void (*dl_free)(P);
+	const char *(*type_name)(P);
+	/* the window's snapshot */
+	void (*append_node)(P, P);
+	P (*color_node_new)(const GRGBA *, const GRect *);
+	P (*composite_node_new)(P, P, int);
+	void (*node_unref)(P);
+	int (*opaque_rect)(P, GRect *);
+	unsigned q_pic = 0, q_font = 0;
+};
+Gsk gsk;
+void *g_color_states[4]; /* GDK's color states, see col() */
+
+bool gsk_ready()
+{
+	if (gsk.state)
+		return gsk.state > 0;
+	gsk.state = -1;
+	if (!gtk_ready())
+		return false;
+	int missing = 0;
+#define S(field, name) do { *(void **)&gsk.field = dlsym(RTLD_DEFAULT, name); if (!gsk.field) { missing++; fprintf(stderr, "atlskia: %s missing\n", name); } } while (0)
+#define O(field, name) *(void **)&gsk.field = dlsym(RTLD_DEFAULT, name) /* optional */
+	S(type, "gsk_render_node_get_node_type");
+	S(bounds, "gsk_render_node_get_bounds");
+	S(cont_n, "gsk_container_node_get_n_children");
+	S(cont_child, "gsk_container_node_get_child");
+	S(cairo_surface, "gsk_cairo_node_get_surface");
+	S(color, "gsk_color_node_get_color");
+	S(lin_start, "gsk_linear_gradient_node_get_start");
+	S(lin_end, "gsk_linear_gradient_node_get_end");
+	S(lin_stops, "gsk_linear_gradient_node_get_color_stops");
+	S(rad_center, "gsk_radial_gradient_node_get_center");
+	S(rad_h, "gsk_radial_gradient_node_get_hradius");
+	S(rad_v, "gsk_radial_gradient_node_get_vradius");
+	S(rad_start, "gsk_radial_gradient_node_get_start");
+	S(rad_end, "gsk_radial_gradient_node_get_end");
+	S(rad_stops, "gsk_radial_gradient_node_get_color_stops");
+	S(con_center, "gsk_conic_gradient_node_get_center");
+	S(con_rotation, "gsk_conic_gradient_node_get_rotation");
+	S(con_stops, "gsk_conic_gradient_node_get_color_stops");
+	S(border_outline, "gsk_border_node_get_outline");
+	S(border_widths, "gsk_border_node_get_widths");
+	S(border_colors, "gsk_border_node_get_colors");
+	S(tex, "gsk_texture_node_get_texture");
+	S(texs_tex, "gsk_texture_scale_node_get_texture");
+	S(texs_filter, "gsk_texture_scale_node_get_filter");
+	S(in_outline, "gsk_inset_shadow_node_get_outline");
+	S(in_color, "gsk_inset_shadow_node_get_color");
+	S(in_dx, "gsk_inset_shadow_node_get_dx");
+	S(in_dy, "gsk_inset_shadow_node_get_dy");
+	S(in_spread, "gsk_inset_shadow_node_get_spread");
+	S(in_blur, "gsk_inset_shadow_node_get_blur_radius");
+	S(out_outline, "gsk_outset_shadow_node_get_outline");
+	S(out_color, "gsk_outset_shadow_node_get_color");
+	S(out_dx, "gsk_outset_shadow_node_get_dx");
+	S(out_dy, "gsk_outset_shadow_node_get_dy");
+	S(out_spread, "gsk_outset_shadow_node_get_spread");
+	S(out_blur, "gsk_outset_shadow_node_get_blur_radius");
+	S(tr_child, "gsk_transform_node_get_child");
+	S(tr_transform, "gsk_transform_node_get_transform");
+	S(transform_to_matrix, "gsk_transform_to_matrix");
+	S(matrix_to_float, "graphene_matrix_to_float");
+	S(vec4_to_float, "graphene_vec4_to_float");
+	S(op_child, "gsk_opacity_node_get_child");
+	S(op_opacity, "gsk_opacity_node_get_opacity");
+	S(cm_child, "gsk_color_matrix_node_get_child");
+	S(cm_matrix, "gsk_color_matrix_node_get_color_matrix");
+	S(cm_offset, "gsk_color_matrix_node_get_color_offset");
+	S(rep_child, "gsk_repeat_node_get_child");
+	S(rep_child_bounds, "gsk_repeat_node_get_child_bounds");
+	S(clip_child, "gsk_clip_node_get_child");
+	S(clip_clip, "gsk_clip_node_get_clip");
+	S(rclip_child, "gsk_rounded_clip_node_get_child");
+	S(rclip_clip, "gsk_rounded_clip_node_get_clip");
+	S(sh_child, "gsk_shadow_node_get_child");
+	S(sh_get, "gsk_shadow_node_get_shadow");
+	S(sh_n, "gsk_shadow_node_get_n_shadows");
+	S(bl_bottom, "gsk_blend_node_get_bottom_child");
+	S(bl_top, "gsk_blend_node_get_top_child");
+	S(bl_mode, "gsk_blend_node_get_blend_mode");
+	S(xf_start, "gsk_cross_fade_node_get_start_child");
+	S(xf_end, "gsk_cross_fade_node_get_end_child");
+	S(xf_progress, "gsk_cross_fade_node_get_progress");
+	S(text_font, "gsk_text_node_get_font");
+	S(text_glyphs, "gsk_text_node_get_glyphs");
+	S(text_color, "gsk_text_node_get_color");
+	S(text_offset, "gsk_text_node_get_offset");
+	S(blur_child, "gsk_blur_node_get_child");
+	S(blur_radius, "gsk_blur_node_get_radius");
+	S(debug_child, "gsk_debug_node_get_child");
+	S(mask_source, "gsk_mask_node_get_source");
+	S(mask_mask, "gsk_mask_node_get_mask");
+	S(mask_mode, "gsk_mask_node_get_mask_mode");
+	S(fill_child, "gsk_fill_node_get_child");
+	S(fill_path, "gsk_fill_node_get_path");
+	S(fill_rule, "gsk_fill_node_get_fill_rule");
+	S(stroke_child, "gsk_stroke_node_get_child");
+	S(stroke_path, "gsk_stroke_node_get_path");
+	S(stroke_stroke, "gsk_stroke_node_get_stroke");
+	S(stroke_width, "gsk_stroke_get_line_width");
+	S(stroke_miter, "gsk_stroke_get_miter_limit");
+	S(stroke_dash_offset, "gsk_stroke_get_dash_offset");
+	S(stroke_cap, "gsk_stroke_get_line_cap");
+	S(stroke_join, "gsk_stroke_get_line_join");
+	S(stroke_dash, "gsk_stroke_get_dash");
+	S(sub_child, "gsk_subsurface_node_get_child");
+	O(comp_child, "gsk_composite_node_get_child");
+	O(comp_mask, "gsk_composite_node_get_mask");
+	O(comp_op, "gsk_composite_node_get_operator");
+	O(composite_node_new, "gsk_composite_node_new");
+	O(opaque_rect, "gsk_render_node_get_opaque_rect");
+	S(ci_data, "cairo_image_surface_get_data");
+	S(ci_width, "cairo_image_surface_get_width");
+	S(ci_height, "cairo_image_surface_get_height");
+	S(ci_stride, "cairo_image_surface_get_stride");
+	S(ci_format, "cairo_image_surface_get_format");
+	S(cs_reference, "cairo_surface_reference");
+	S(cs_destroy, "cairo_surface_destroy");
+	S(cs_flush, "cairo_surface_flush");
+	S(font_hb, "pango_font_get_hb_font");
+	S(font_describe_abs, "pango_font_describe_with_absolute_size");
+	S(desc_get_size, "pango_font_description_get_size");
+	S(desc_free, "pango_font_description_free");
+	S(hb_face, "hb_font_get_face");
+	S(hb_face_ref, "hb_face_reference");
+	S(hb_face_blob, "hb_face_reference_blob");
+	S(hb_face_index, "hb_face_get_index");
+	S(hb_blob_data, "hb_blob_get_data");
+	S(hb_blob_destroy, "hb_blob_destroy");
+	S(quark, "g_quark_from_static_string");
+	S(get_qdata, "g_object_get_qdata");
+	S(set_qdata_full, "g_object_set_qdata_full");
+	S(bytes_new_static, "g_bytes_new_static");
+	S(bytes_get_data, "g_bytes_get_data");
+	S(tex_format, "gdk_texture_get_format");
+	S(dl_new, "gdk_texture_downloader_new");
+	S(dl_set_format, "gdk_texture_downloader_set_format");
+	S(dl_download_bytes, "gdk_texture_downloader_download_bytes");
+	S(dl_free, "gdk_texture_downloader_free");
+	S(type_name, "g_type_name_from_instance");
+	S(append_node, "gtk_snapshot_append_node");
+	S(color_node_new, "gsk_color_node_new");
+	S(node_unref, "gsk_render_node_unref");
+#undef S
+#undef O
+	if (missing)
+		return false;
+	const char *states[4] = {"gdk_color_state_get_srgb", "gdk_color_state_get_srgb_linear", "gdk_color_state_get_rec2100_pq",
+	                         "gdk_color_state_get_rec2100_linear"};
+	for (int i = 0; i < 4; i++) {
+		P (*get)() = (P (*)())dlsym(RTLD_DEFAULT, states[i]);
+		g_color_states[i] = get ? get() : nullptr;
+	}
+	gsk.q_pic = gsk.quark("atlskia-picture");
+	gsk.q_font = gsk.quark("atlskia-font");
+	gsk.state = 1;
+	return true;
+}
+
+/* ---- GDK textures without a copy: a GdkMemoryTexture in a format Skia reads hands over its own bytes ---- */
+
+sk_sp<SkImage> shared_image(void *texture, int w, int h)
+{
+	if (gsk.state != 1 || w <= 0 || h <= 0)
+		return nullptr;
+	const char *tn = gsk.type_name(texture);
+	if (!tn || strcmp(tn, "GdkMemoryTexture"))
+		return nullptr; /* a GL or dmabuf texture: downloaded (copied) by the caller */
+	int fmt = gsk.tex_format(texture);
+	SkColorType ct;
+	SkAlphaType at;
+	switch (fmt) { /* GdkMemoryFormat */
+	case 0: ct = kBGRA_8888_SkColorType; at = kPremul_SkAlphaType; break;
+	case 2: ct = kRGBA_8888_SkColorType; at = kPremul_SkAlphaType; break;
+	case 3: ct = kBGRA_8888_SkColorType; at = kUnpremul_SkAlphaType; break;
+	case 5: ct = kRGBA_8888_SkColorType; at = kUnpremul_SkAlphaType; break;
+	default: return nullptr;
+	}
+	P dl = gsk.dl_new(texture);
+	if (!dl)
+		return nullptr;
+	gsk.dl_set_format(dl, fmt); /* the texture's own format: GTK returns its bytes, no conversion */
+	gsize stride = 0;
+	P bytes = gsk.dl_download_bytes(dl, &stride);
+	gsk.dl_free(dl);
+	if (!bytes)
+		return nullptr;
+	gsize size = 0;
+	const void *data = gsk.bytes_get_data(bytes, &size);
+	if (!data || size < stride * (gsize)h || stride < (gsize)w * 4) {
+		gtk.bytes_unref(bytes);
+		return nullptr;
+	}
+	SkPixmap pm(SkImageInfo::Make(w, h, ct, at), data, stride);
+	return SkImages::RasterFromPixmap(pm, [](const void *, void *b) { gtk.bytes_unref(b); }, bytes);
+}
+
+/* ---- views' pictures: a 1x1 texture GTK keeps in the view's render node, carrying the SkPicture ---- */
+
+void pic_unref(P p) { ((SkPicture *)p)->unref(); }
+
+void append_picture(Ctx *c, void *snapshot, sk_sp<SkPicture> pic, SkIRect at)
+{
+	static const uint32_t clear = 0;
+	P bytes = gsk.bytes_new_static(&clear, 4);
+	P tex = gtk.memory_texture_new(1, 1, G_MEMORY_B8G8R8A8_PREMULTIPLIED, bytes, 4);
+	gtk.bytes_unref(bytes);
+	if (!tex)
+		return;
+	gsk.set_qdata_full(tex, gsk.q_pic, pic.release(), pic_unref);
+	GRect r = {(float)at.fLeft, (float)at.fTop, (float)at.width(), (float)at.height()};
+	gtk.snapshot_append_texture(snapshot, tex, &r);
+	gtk.object_unref(tex);
+}
+
+/* ---- typefaces of Pango fonts: the font file Pango uses (its HarfBuzz face), at the size Pango uses ---- */
+
+struct FontInfo { sk_sp<SkTypeface> tf; float size; };
+std::unordered_map<void *, sk_sp<SkTypeface>> g_hb_faces; /* hb_face_t (one reference held) -> typeface */
+
+void font_info_free(P p) { delete (FontInfo *)p; }
+
+FontInfo *font_info(P font)
+{
+	FontInfo *fi = (FontInfo *)gsk.get_qdata(font, gsk.q_font);
+	if (fi)
+		return fi;
+	fi = new FontInfo{nullptr, 0};
+	P desc = gsk.font_describe_abs(font);
+	if (desc) {
+		fi->size = gsk.desc_get_size(desc) / 1024.0f; /* absolute size: device pixels in Pango units */
+		gsk.desc_free(desc);
+	}
+	P hbf = gsk.font_hb(font);
+	P face = hbf ? gsk.hb_face(hbf) : nullptr;
+	if (face) {
+		auto it = g_hb_faces.find(face);
+		if (it != g_hb_faces.end()) {
+			fi->tf = it->second;
+		} else {
+			P blob = gsk.hb_face_blob(face);
+			unsigned len = 0;
+			const char *data = blob ? gsk.hb_blob_data(blob, &len) : nullptr;
+			if (data && len && g_fontmgr) {
+				struct Rel { void (*destroy)(P); P blob; };
+				Rel *rel = new Rel{gsk.hb_blob_destroy, blob};
+				sk_sp<SkData> d = SkData::MakeWithProc(data, len, [](const void *, void *ctx) {
+					Rel *r = (Rel *)ctx;
+					r->destroy(r->blob);
+					delete r;
+				}, rel);
+				fi->tf = g_fontmgr->makeFromData(d, (int)gsk.hb_face_index(face));
+			} else if (blob) {
+				gsk.hb_blob_destroy(blob);
+			}
+			gsk.hb_face_ref(face);
+			g_hb_faces[face] = fi->tf;
+		}
+	}
+	if (!fi->tf)
+		fi->tf = g_typeface;
+	gsk.set_qdata_full(font, gsk.q_font, fi, font_info_free);
+	return fi;
+}
+
+/* ---- cairo node surfaces: wrapped without a copy, kept while they are drawn (GPU uploads are cached by image) ---- */
+
+struct CairoImage { sk_sp<SkImage> img; unsigned long frame; };
+std::unordered_map<void *, CairoImage> g_cairo_images;
+unsigned long g_root_frame = 0;
+
+sk_sp<SkImage> image_for_cairo(P surface)
+{
+	auto it = g_cairo_images.find(surface);
+	if (it != g_cairo_images.end()) {
+		it->second.frame = g_root_frame;
+		return it->second.img;
+	}
+	gsk.cs_flush(surface);
+	unsigned char *data = gsk.ci_data(surface);
+	int w = gsk.ci_width(surface), h = gsk.ci_height(surface), stride = gsk.ci_stride(surface);
+	if (!data || w <= 0 || h <= 0 || gsk.ci_format(surface) != 0 /* CAIRO_FORMAT_ARGB32 */)
+		return nullptr;
+	SkPixmap pm(SkImageInfo::Make(w, h, kBGRA_8888_SkColorType, kPremul_SkAlphaType), data, stride);
+	gsk.cs_reference(surface);
+	sk_sp<SkImage> img = SkImages::RasterFromPixmap(pm, [](const void *, void *s) { gsk.cs_destroy(s); }, surface);
+	if (img)
+		g_cairo_images[surface] = {img, g_root_frame};
+	return img;
+}
+
+void cairo_images_age()
+{
+	for (auto it = g_cairo_images.begin(); it != g_cairo_images.end();) {
+		if (g_root_frame - it->second.frame > 2)
+			it = g_cairo_images.erase(it);
+		else
+			++it;
+	}
+}
+
+/* ---- render nodes -> Skia ---- */
+
+struct Frame {
+	SkCanvas *k;
+	std::vector<SkIRect> holes; /* device rects a composite node cleared: video planes show through them */
+	int scale;
+	unsigned nodes = 0, pictures = 0, unknown = 0;
+};
+
+/* GTK 4.16+ keeps node colors as GdkColor (a GdkColorState pointer, then the four floats), and some getters (text
+ * nodes in 4.18) hand out a pointer to that instead of a GdkRGBA: black text read as transparent, white as cyan.
+ * A color that starts with one of GDK's color states is read as a GdkColor. */
+SkColor4f col(const GRGBA *c)
+{
+	if (!c)
+		return {0, 0, 0, 0};
+	void *cs = *(void *const *)c;
+	for (void *k : g_color_states) {
+		if (k && cs == k) {
+			const float *v = (const float *)((const char *)c + sizeof(void *));
+			return {v[0], v[1], v[2], v[3]};
+		}
+	}
+	return {c->r, c->g, c->b, c->a};
+}
+SkRect rect(const GRect *r) { return SkRect::MakeXYWH(r->x, r->y, r->w, r->h); }
+
+SkRRect rrect(const GRRect *r)
+{
+	SkVector radii[4];
+	for (int i = 0; i < 4; i++)
+		radii[i] = {r->corner[i].w, r->corner[i].h};
+	SkRRect rr;
+	rr.setRectRadii(rect(&r->bounds), radii);
+	return rr;
+}
+
+void draw_node(Frame &f, P node);
+
+SkGradient gradient(const GStop *stops, gsize n, bool repeat, float from = 0, float to = 1)
+{
+	static thread_local std::vector<SkColor4f> cs;
+	static thread_local std::vector<float> ps;
+	cs.resize(n);
+	ps.resize(n);
+	for (gsize i = 0; i < n; i++) {
+		cs[i] = col(&stops[i].color);
+		ps[i] = from + stops[i].offset * (to - from);
+	}
+	SkGradient::Interpolation in;
+	in.fInPremul = SkGradient::Interpolation::InPremul::kYes; /* CSS gradients mix premultiplied colors */
+	return SkGradient(SkGradient::Colors(SkSpan<const SkColor4f>(cs.data(), n), SkSpan<const float>(ps.data(), n),
+	                                     repeat ? SkTileMode::kRepeat : SkTileMode::kClamp), in);
+}
+
+SkBlendMode blend_mode(int m)
+{
+	static const SkBlendMode map[] = {SkBlendMode::kSrcOver, SkBlendMode::kMultiply, SkBlendMode::kScreen,
+	                                  SkBlendMode::kOverlay, SkBlendMode::kDarken, SkBlendMode::kLighten,
+	                                  SkBlendMode::kColorDodge, SkBlendMode::kColorBurn, SkBlendMode::kHardLight,
+	                                  SkBlendMode::kSoftLight, SkBlendMode::kDifference, SkBlendMode::kExclusion,
+	                                  SkBlendMode::kColor, SkBlendMode::kHue, SkBlendMode::kSaturation,
+	                                  SkBlendMode::kLuminosity};
+	return m >= 0 && m < 16 ? map[m] : SkBlendMode::kSrcOver;
+}
+
+SkBlendMode porter_duff(int op)
+{
+	static const SkBlendMode map[] = {SkBlendMode::kSrc, SkBlendMode::kDst, SkBlendMode::kSrcOver,
+	                                  SkBlendMode::kDstOver, SkBlendMode::kSrcIn, SkBlendMode::kDstIn,
+	                                  SkBlendMode::kSrcOut, SkBlendMode::kDstOut, SkBlendMode::kSrcATop,
+	                                  SkBlendMode::kDstATop, SkBlendMode::kXor, SkBlendMode::kClear};
+	return op >= 0 && op < 12 ? map[op] : SkBlendMode::kSrcOver;
+}
+
+float sigma(float blur_radius) { return blur_radius / 2.0f; } /* GSK's blur radius is twice the Gaussian's sigma */
+
+void draw_texture(Frame &f, P texture, const SkRect &dst, const SkSamplingOptions &so)
+{
+	SkPicture *pic = (SkPicture *)gsk.get_qdata(texture, gsk.q_pic);
+	if (pic) {
+		f.pictures++;
+		f.k->save();
+		f.k->clipRect(dst);
+		f.k->drawPicture(pic);
+		f.k->restore();
+		return;
+	}
+	sk_sp<SkImage> img = image_for_texture(texture);
+	if (img)
+		f.k->drawImageRect(img, dst, so);
+}
+
+void draw_border(Frame &f, P node)
+{
+	SkRRect outer = rrect(gsk.border_outline(node));
+	const float *w = gsk.border_widths(node); /* top, right, bottom, left */
+	const GRGBA *c = gsk.border_colors(node);
+	SkRect o = outer.rect();
+	SkRect i = SkRect::MakeLTRB(o.fLeft + w[3], o.fTop + w[0], o.fRight - w[1], o.fBottom - w[2]);
+	SkRRect inner;
+	if (i.isEmpty()) {
+		inner.setEmpty();
+	} else {
+		SkVector r[4] = {outer.radii(SkRRect::kUpperLeft_Corner), outer.radii(SkRRect::kUpperRight_Corner),
+		                 outer.radii(SkRRect::kLowerRight_Corner), outer.radii(SkRRect::kLowerLeft_Corner)};
+		r[0] = {std::max(0.f, r[0].fX - w[3]), std::max(0.f, r[0].fY - w[0])};
+		r[1] = {std::max(0.f, r[1].fX - w[1]), std::max(0.f, r[1].fY - w[0])};
+		r[2] = {std::max(0.f, r[2].fX - w[1]), std::max(0.f, r[2].fY - w[2])};
+		r[3] = {std::max(0.f, r[3].fX - w[3]), std::max(0.f, r[3].fY - w[2])};
+		inner.setRectRadii(i, r);
+	}
+	SkPaint p;
+	p.setAntiAlias(true);
+	bool same = true;
+	for (int s = 1; s < 4; s++)
+		same = same && !memcmp(&c[s], &c[0], sizeof(GRGBA));
+	if (same) {
+		if (c[0].a <= 0)
+			return;
+		p.setColor4f(col(&c[0]));
+		if (inner.isEmpty())
+			f.k->drawRRect(outer, p);
+		else
+			f.k->drawDRRect(outer, inner, p);
+		return;
+	}
+	/* sides of different colors: each side is the ring clipped to its trapezoid (outer edge to inner edge) */
+	SkRect in = inner.isEmpty() ? SkRect::MakeXYWH(o.centerX(), o.centerY(), 0, 0) : i;
+	SkPoint quads[4][4] = {
+	    {{o.fLeft, o.fTop}, {o.fRight, o.fTop}, {in.fRight, in.fTop}, {in.fLeft, in.fTop}},
+	    {{o.fRight, o.fTop}, {o.fRight, o.fBottom}, {in.fRight, in.fBottom}, {in.fRight, in.fTop}},
+	    {{o.fRight, o.fBottom}, {o.fLeft, o.fBottom}, {in.fLeft, in.fBottom}, {in.fRight, in.fBottom}},
+	    {{o.fLeft, o.fBottom}, {o.fLeft, o.fTop}, {in.fLeft, in.fTop}, {in.fLeft, in.fBottom}}};
+	for (int s = 0; s < 4; s++) {
+		if (w[s] <= 0 || c[s].a <= 0)
+			continue;
+		f.k->save();
+		f.k->clipPath(SkPath::Polygon(SkSpan<const SkPoint>(quads[s], 4), true), true);
+		p.setColor4f(col(&c[s]));
+		if (inner.isEmpty())
+			f.k->drawRRect(outer, p);
+		else
+			f.k->drawDRRect(outer, inner, p);
+		f.k->restore();
+	}
+}
+
+void draw_outset_shadow(Frame &f, P node)
+{
+	const GRRect *gr = gsk.out_outline(node);
+	SkRRect outline = rrect(gr);
+	float dx = gsk.out_dx(node), dy = gsk.out_dy(node), spread = gsk.out_spread(node), blur = gsk.out_blur(node);
+	SkRRect s = outline;
+	s.offset(dx, dy);
+	if (spread > 0)
+		s.outset(spread, spread);
+	else if (spread < 0)
+		s.inset(-spread, -spread);
+	SkPaint p;
+	p.setAntiAlias(true);
+	p.setColor4f(col(gsk.out_color(node)));
+	if (blur > 0)
+		p.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, sigma(blur)));
+	f.k->save();
+	f.k->clipRRect(outline, SkClipOp::kDifference, true);
+	f.k->drawRRect(s, p);
+	f.k->restore();
+}
+
+void draw_inset_shadow(Frame &f, P node)
+{
+	SkRRect outline = rrect(gsk.in_outline(node));
+	float dx = gsk.in_dx(node), dy = gsk.in_dy(node), spread = gsk.in_spread(node), blur = gsk.in_blur(node);
+	SkRRect hole = outline;
+	hole.offset(dx, dy);
+	if (spread > 0)
+		hole.inset(spread, spread);
+	else if (spread < 0)
+		hole.outset(-spread, -spread);
+	SkRect big = outline.rect();
+	float grow = 3 * blur + fabsf(dx) + fabsf(dy) + fabsf(spread) + 1;
+	big.outset(grow, grow);
+	SkPaint p;
+	p.setAntiAlias(true);
+	p.setColor4f(col(gsk.in_color(node)));
+	if (blur > 0)
+		p.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, sigma(blur)));
+	f.k->save();
+	f.k->clipRRect(outline, true);
+	if (hole.isEmpty())
+		f.k->drawRect(big, p);
+	else
+		f.k->drawDRRect(SkRRect::MakeRect(big), hole, p);
+	f.k->restore();
+}
+
+void draw_text(Frame &f, P node)
+{
+	unsigned n = 0;
+	const PGlyph *g = gsk.text_glyphs(node, &n);
+	P pfont = gsk.text_font(node);
+	if (!g || !n || !pfont)
+		return;
+	FontInfo *fi = font_info(pfont);
+	if (!fi->tf || fi->size <= 0)
+		return;
+	const GPoint *off = gsk.text_offset(node);
+	static thread_local std::vector<SkGlyphID> ids;
+	static thread_local std::vector<SkPoint> pos;
+	ids.clear();
+	pos.clear();
+	float x = off->x;
+	for (unsigned i = 0; i < n; i++) {
+		uint32_t id = g[i].glyph;
+		/* PANGO_GLYPH_EMPTY and PANGO_GLYPH_UNKNOWN_FLAG glyphs (hex boxes) draw nothing here */
+		if (id != 0x0FFFFFFF && !(id & 0x10000000) && id <= 0xFFFF) {
+			ids.push_back((SkGlyphID)id);
+			pos.push_back({x + g[i].x_offset / 1024.0f, off->y + g[i].y_offset / 1024.0f});
+		}
+		x += g[i].width / 1024.0f;
+	}
+	if (ids.empty())
+		return;
+	SkFont font(fi->tf, fi->size);
+	font.setSubpixel(true);
+	font.setEdging(SkFont::Edging::kAntiAlias);
+	font.setHinting(SkFontHinting::kSlight);
+	SkTextBlobBuilder b;
+	const auto &run = b.allocRunPos(font, (int)ids.size());
+	memcpy(run.glyphs, ids.data(), ids.size() * sizeof(SkGlyphID));
+	memcpy(run.points(), pos.data(), pos.size() * sizeof(SkPoint));
+	SkPaint p;
+	p.setAntiAlias(true);
+	p.setColor4f(col(gsk.text_color(node)));
+	f.k->drawTextBlob(b.make(), 0, 0, p);
+}
+
+bool is_color(P node, SkColor4f *c)
+{
+	if (gsk.type(node) != N_COLOR)
+		return false;
+	*c = col(gsk.color(node));
+	return true;
+}
+
+void draw_node(Frame &f, P node)
+{
+	if (!node)
+		return;
+	SkCanvas *k = f.k;
+	GRect gb;
+	gsk.bounds(node, &gb);
+	SkRect b = rect(&gb);
+	int type = gsk.type(node);
+	if (type != N_CONTAINER && k->quickReject(b))
+		return;
+	f.nodes++;
+	switch (type) {
+	case N_CONTAINER: {
+		unsigned n = gsk.cont_n(node);
+		for (unsigned i = 0; i < n; i++)
+			draw_node(f, gsk.cont_child(node, i));
+		break;
+	}
+	case N_COLOR: {
+		SkPaint p;
+		p.setColor4f(col(gsk.color(node)));
+		k->drawRect(b, p);
+		break;
+	}
+	case N_LINEAR:
+	case N_REP_LINEAR: {
+		gsize n = 0;
+		const GStop *st = gsk.lin_stops(node, &n);
+		const GPoint *s = gsk.lin_start(node), *e = gsk.lin_end(node);
+		if (n < 2)
+			break;
+		SkPoint pts[2] = {{s->x, s->y}, {e->x, e->y}};
+		SkPaint p;
+		p.setShader(SkShaders::LinearGradient(pts, gradient(st, n, type == N_REP_LINEAR), nullptr));
+		k->drawRect(b, p);
+		break;
+	}
+	case N_RADIAL:
+	case N_REP_RADIAL: {
+		gsize n = 0;
+		const GStop *st = gsk.rad_stops(node, &n);
+		const GPoint *c = gsk.rad_center(node);
+		float h = gsk.rad_h(node), v = gsk.rad_v(node);
+		if (n < 2 || h <= 0 || v <= 0)
+			break;
+		SkMatrix lm = SkMatrix::Translate(c->x, c->y) * SkMatrix::Scale(1, v / h) * SkMatrix::Translate(-c->x, -c->y);
+		SkPaint p;
+		p.setShader(SkShaders::RadialGradient({c->x, c->y}, h,
+		                                      gradient(st, n, type == N_REP_RADIAL, gsk.rad_start(node), gsk.rad_end(node)), &lm));
+		k->drawRect(b, p);
+		break;
+	}
+	case N_CONIC: {
+		gsize n = 0;
+		const GStop *st = gsk.con_stops(node, &n);
+		const GPoint *c = gsk.con_center(node);
+		if (n < 2)
+			break;
+		SkMatrix lm = SkMatrix::RotateDeg(gsk.con_rotation(node) - 90, {c->x, c->y}); /* GSK starts at 12 o'clock */
+		SkPaint p;
+		p.setShader(SkShaders::SweepGradient({c->x, c->y}, 0, 360, gradient(st, n, false), &lm));
+		k->drawRect(b, p);
+		break;
+	}
+	case N_BORDER:
+		draw_border(f, node);
+		break;
+	case N_TEXTURE:
+		draw_texture(f, gsk.tex(node), b, SkSamplingOptions(SkFilterMode::kLinear));
+		break;
+	case N_TEXTURE_SCALE: {
+		int fl = gsk.texs_filter(node); /* GskScalingFilter: linear, nearest, trilinear */
+		SkSamplingOptions so = fl == 1 ? SkSamplingOptions(SkFilterMode::kNearest)
+		                     : fl == 2 ? SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear)
+		                               : SkSamplingOptions(SkFilterMode::kLinear);
+		draw_texture(f, gsk.texs_tex(node), b, so);
+		break;
+	}
+	case N_INSET:
+		draw_inset_shadow(f, node);
+		break;
+	case N_OUTSET:
+		draw_outset_shadow(f, node);
+		break;
+	case N_TRANSFORM: {
+		alignas(16) unsigned char gm[64];
+		float m[16];
+		gsk.transform_to_matrix(gsk.tr_transform(node), gm);
+		gsk.matrix_to_float(gm, m);
+		k->save();
+		k->concat(SkM44::ColMajor(m));
+		draw_node(f, gsk.tr_child(node));
+		k->restore();
+		break;
+	}
+	case N_OPACITY: {
+		float a = gsk.op_opacity(node);
+		if (a <= 0)
+			break;
+		if (a >= 1) {
+			draw_node(f, gsk.op_child(node));
+			break;
+		}
+		k->saveLayerAlphaf(&b, a);
+		draw_node(f, gsk.op_child(node));
+		k->restore();
+		break;
+	}
+	case N_COLOR_MATRIX: {
+		alignas(16) float gm[16], go[4];
+		float m[16], o[4], cm[20];
+		memcpy(gm, gsk.cm_matrix(node), sizeof gm);
+		memcpy(go, gsk.cm_offset(node), sizeof go);
+		gsk.matrix_to_float(gm, m);
+		gsk.vec4_to_float(go, o);
+		/* GSK: out = M * in + offset with M read column-major (out_r = sum over c of m[c*4 + r] * in_c) */
+		for (int r = 0; r < 4; r++) {
+			for (int c = 0; c < 4; c++)
+				cm[r * 5 + c] = m[c * 4 + r];
+			cm[r * 5 + 4] = o[r];
+		}
+		SkPaint p;
+		p.setColorFilter(SkColorFilters::Matrix(cm));
+		k->saveLayer(&b, &p);
+		draw_node(f, gsk.cm_child(node));
+		k->restore();
+		break;
+	}
+	case N_REPEAT: {
+		SkRect cb = rect(gsk.rep_child_bounds(node));
+		if (cb.isEmpty())
+			break;
+		SkPictureRecorder rec;
+		Frame sub = f;
+		sub.k = rec.beginRecording(cb);
+		draw_node(sub, gsk.rep_child(node));
+		f.nodes = sub.nodes;
+		f.pictures = sub.pictures;
+		sk_sp<SkPicture> pic = rec.finishRecordingAsPicture();
+		SkPaint p;
+		p.setShader(pic->makeShader(SkTileMode::kRepeat, SkTileMode::kRepeat, SkFilterMode::kLinear, nullptr, &cb));
+		k->drawRect(b, p);
+		break;
+	}
+	case N_CLIP: {
+		k->save();
+		k->clipRect(rect(gsk.clip_clip(node)), true);
+		draw_node(f, gsk.clip_child(node));
+		k->restore();
+		break;
+	}
+	case N_ROUNDED_CLIP: {
+		k->save();
+		k->clipRRect(rrect(gsk.rclip_clip(node)), true);
+		draw_node(f, gsk.rclip_child(node));
+		k->restore();
+		break;
+	}
+	case N_SHADOW: {
+		P child = gsk.sh_child(node);
+		gsize n = gsk.sh_n(node);
+		for (gsize i = 0; i < n; i++) {
+			const GShadow *s = gsk.sh_get(node, i);
+			SkPaint p;
+			SkColor4f c = col(&s->color);
+			p.setImageFilter(SkImageFilters::DropShadowOnly(s->dx, s->dy, sigma(s->radius), sigma(s->radius), c, nullptr, nullptr));
+			k->saveLayer(&b, &p);
+			draw_node(f, child);
+			k->restore();
+		}
+		draw_node(f, child);
+		break;
+	}
+	case N_BLEND: {
+		k->saveLayer(&b, nullptr);
+		draw_node(f, gsk.bl_bottom(node));
+		SkPaint p;
+		p.setBlendMode(blend_mode(gsk.bl_mode(node)));
+		k->saveLayer(&b, &p);
+		draw_node(f, gsk.bl_top(node));
+		k->restore();
+		k->restore();
+		break;
+	}
+	case N_CROSS_FADE: {
+		float t = gsk.xf_progress(node);
+		k->saveLayer(&b, nullptr);
+		k->saveLayerAlphaf(&b, 1 - t);
+		draw_node(f, gsk.xf_start(node));
+		k->restore();
+		SkPaint p;
+		p.setAlphaf(t);
+		p.setBlendMode(SkBlendMode::kPlus);
+		k->saveLayer(&b, &p);
+		draw_node(f, gsk.xf_end(node));
+		k->restore();
+		k->restore();
+		break;
+	}
+	case N_TEXT:
+		draw_text(f, node);
+		break;
+	case N_BLUR: {
+		float r = gsk.blur_radius(node);
+		if (r <= 0) {
+			draw_node(f, gsk.blur_child(node));
+			break;
+		}
+		SkPaint p;
+		p.setImageFilter(SkImageFilters::Blur(sigma(r), sigma(r), SkTileMode::kDecal, nullptr));
+		k->saveLayer(&b, &p);
+		draw_node(f, gsk.blur_child(node));
+		k->restore();
+		break;
+	}
+	case N_DEBUG:
+		draw_node(f, gsk.debug_child(node));
+		break;
+	case N_MASK: {
+		int mode = gsk.mask_mode(node); /* alpha, inverted alpha, luminance, inverted luminance */
+		k->saveLayer(&b, nullptr);
+		draw_node(f, gsk.mask_source(node));
+		SkPaint p;
+		p.setBlendMode(mode == 1 || mode == 3 ? SkBlendMode::kDstOut : SkBlendMode::kDstIn);
+		if (mode >= 2)
+			p.setColorFilter(SkLumaColorFilter::Make());
+		k->saveLayer(&b, &p);
+		draw_node(f, gsk.mask_mask(node));
+		k->restore();
+		k->restore();
+		break;
+	}
+	case N_FILL: {
+		SkPath path;
+		if (!skpath_from_gsk(gsk.fill_path(node), gsk.fill_rule(node), &path))
+			break;
+		P child = gsk.fill_child(node);
+		SkColor4f c;
+		if (is_color(child, &c)) {
+			SkPaint p;
+			p.setAntiAlias(true);
+			p.setColor4f(c);
+			k->save();
+			GRect cb;
+			gsk.bounds(child, &cb);
+			k->clipRect(rect(&cb));
+			k->drawPath(path, p);
+			k->restore();
+		} else {
+			k->save();
+			k->clipPath(path, true);
+			draw_node(f, child);
+			k->restore();
+		}
+		break;
+	}
+	case N_STROKE: {
+		SkPath path;
+		if (!skpath_from_gsk(gsk.stroke_path(node), 0, &path))
+			break;
+		P st = gsk.stroke_stroke(node);
+		SkPaint p;
+		p.setAntiAlias(true);
+		p.setStyle(SkPaint::kStroke_Style);
+		p.setStrokeWidth(gsk.stroke_width(st));
+		p.setStrokeMiter(gsk.stroke_miter(st));
+		static const SkPaint::Cap caps[] = {SkPaint::kButt_Cap, SkPaint::kRound_Cap, SkPaint::kSquare_Cap};
+		static const SkPaint::Join joins[] = {SkPaint::kMiter_Join, SkPaint::kRound_Join, SkPaint::kBevel_Join};
+		int cap = gsk.stroke_cap(st), join = gsk.stroke_join(st);
+		p.setStrokeCap(caps[cap >= 0 && cap < 3 ? cap : 0]);
+		p.setStrokeJoin(joins[join >= 0 && join < 3 ? join : 0]);
+		gsize nd = 0;
+		const float *dash = gsk.stroke_dash(st, &nd);
+		if (dash && nd >= 2) {
+			std::vector<float> d(dash, dash + nd);
+			if (d.size() % 2)
+				d.insert(d.end(), dash, dash + nd);
+			p.setPathEffect(SkDashPathEffect::Make(SkSpan<const float>(d.data(), d.size()), gsk.stroke_dash_offset(st)));
+		}
+		P child = gsk.stroke_child(node);
+		SkColor4f c;
+		if (is_color(child, &c)) {
+			p.setColor4f(c);
+			k->drawPath(path, p);
+		} else {
+			SkPath outline = skpathutils::FillPathWithPaint(path, p);
+			k->save();
+			k->clipPath(outline, true);
+			draw_node(f, child);
+			k->restore();
+		}
+		break;
+	}
+	case N_SUBSURFACE: /* an offloaded texture (TextureView, SurfaceView): drawn in place */
+		draw_node(f, gsk.sub_child(node));
+		break;
+	case N_CAIRO: {
+		P s = gsk.cairo_surface(node);
+		sk_sp<SkImage> img = s ? image_for_cairo(s) : nullptr;
+		if (img)
+			k->drawImageRect(img, b, SkSamplingOptions(SkFilterMode::kLinear));
+		break;
+	}
+	case N_GL_SHADER: /* deprecated GL shaders: nothing to draw them with */
+		f.unknown++;
+		break;
+	case N_COMPOSITE: {
+		if (!gsk.comp_op) {
+			f.unknown++;
+			break;
+		}
+		int op = gsk.comp_op(node);
+		P mask = gsk.comp_mask(node);
+		GRect mb;
+		gsk.bounds(mask, &mb);
+		SkRect mr = rect(&mb);
+		if (op == 11 /* GSK_PORTER_DUFF_CLEAR */) {
+			/* a video hole: cleared here, and again in GTK's snapshot below the window's texture */
+			SkIRect dev = k->getTotalMatrix().mapRect(mr).roundOut();
+			if (dev.intersect(k->getDeviceClipBounds()))
+				f.holes.push_back(dev);
+			SkPaint p;
+			p.setBlendMode(SkBlendMode::kClear);
+			k->drawRect(mr, p);
+			break;
+		}
+		SkPaint p;
+		p.setBlendMode(porter_duff(op));
+		k->saveLayer(&mr, &p);
+		draw_node(f, gsk.comp_child(node));
+		SkPaint mp;
+		mp.setBlendMode(SkBlendMode::kDstIn);
+		k->saveLayer(&mr, &mp);
+		draw_node(f, mask);
+		k->restore();
+		k->restore();
+		break;
+	}
+	default:
+		f.unknown++;
+		break;
+	}
+}
+
+/* ---- the window's surface ---- */
+
+bool g_root_alpha = getenv("ATL_SKIA_ROOT_ALPHA") != nullptr; /* test: always hand the window with alpha */
+long g_last_gpu = 0; /* GPUTotal at the end of the last frame (memory probe) */
+int g_root_state = 0;   /* 0 not decided, 1 on, -1 off */
+bool g_root_stats = false;
+
+#ifdef ATL_SKIA_GPU
+/* a GL texture of a window's size, drawn into while GTK does not hold it */
+struct RootBuf {
+	sk_sp<SkSurface> surface;
+	int w, h;
+	int busy; /* textures of it that GTK holds */
+	unsigned long used; /* frame it was last drawn in */
+};
+std::vector<RootBuf *> g_rootbufs;
+/* one texture handed to GTK: its buffer and the fence of the frame drawn into it. The fence goes when GTK gives that
+ * texture back. (They used to go only once GTK held no texture of the buffer at all, which with one buffer and an app
+ * that keeps drawing never happens: a React Native app's spinner piled up fences, and with them what the PowerVR driver keeps
+ * for each fenced frame, 11-12 MB every few frames, until the TV was out of GPU memory.) */
+struct RootTex {
+	RootBuf *buf;
+	void *sync;
+};
+std::vector<RootTex *> g_root_back; /* given back by GTK (inside its render, its context current) */
+long g_root_fences = 0; /* fences of textures GTK still holds */
+
+void root_buf_released(void *p) { g_root_back.push_back((RootTex *)p); }
+
+void root_bufs_back()
+{
+	for (RootTex *t : g_root_back) {
+		if (t->buf->busy > 0)
+			t->buf->busy--;
+		if (t->sync) {
+			g_gpu.DeleteSync(t->sync);
+			g_root_fences--;
+		}
+		delete t;
+	}
+	g_root_back.clear();
+}
+
+/* a free buffer of w x h, or a new one. Buffers of another size (a resized window, a closed popup) that went unused for
+ * 30 frames are freed; several windows (an activity and its popup) each keep theirs. */
+RootBuf *root_buf(int w, int h)
+{
+	root_bufs_back();
+	RootBuf *pick = nullptr;
+	size_t busy = 0;
+	for (auto it = g_rootbufs.begin(); it != g_rootbufs.end();) {
+		RootBuf *b = *it;
+		if (b->busy) {
+			busy++;
+		} else if (b->w == w && b->h == h) {
+			if (!pick)
+				pick = b;
+		} else if (g_root_frame - b->used > 30) {
+			delete b;
+			it = g_rootbufs.erase(it);
+			continue;
+		}
+		++it;
+	}
+	/* One buffer per window, drawn into while GTK still holds its last frame: the default when Skia draws in GTK's GL
+	 * context, where GL runs Skia's drawing and GTK's in the order they were given, so GTK has finished with a frame
+	 * before the next is drawn into the same buffer (on the TV's PowerVR a second 1080p buffer cost 17 MB: 8 MB of
+	 * texture and as much again in the driver). GTK only samples it again if it redraws the window without a new frame,
+	 * which then shows the new one. ATL_SKIA_ROOT_BUFFERS=1: always one; =2: two (GTK's last frame never drawn into). */
+	static const char *nb = getenv("ATL_SKIA_ROOT_BUFFERS");
+	static const bool single = nb ? !strcmp(nb, "1") : g_gpu.shared_gtk;
+	if (!pick && single) {
+		for (RootBuf *b : g_rootbufs)
+			if (b->w == w && b->h == h) {
+				pick = b;
+				break;
+			}
+	}
+	if (!pick) {
+		sk_sp<SkSurface> s = SkSurfaces::RenderTarget(g_gpu.gr.get(), skgpu::Budgeted::kNo,
+		                                              SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kPremul_SkAlphaType),
+		                                              0, kTopLeft_GrSurfaceOrigin, nullptr);
+		if (!s)
+			return nullptr;
+		pick = new RootBuf{s, w, h, 0, 0};
+		g_rootbufs.push_back(pick);
+		if (busy >= 3)
+			fprintf(stderr, "atlskia: window buffers: %zu, GTK holds %zu\n", g_rootbufs.size(), busy);
+	}
+	pick->used = g_root_frame;
+	return pick;
+}
+
+/* memory low: buffers GTK does not hold are freed, but the one the next frame needs */
+/* After 2 s without a frame (a still window: most of a TV app's time) Skia's GPU cache goes: atlases of glyphs and
+ * paths, scratch textures of layers, images (each kept texture also costing the PowerVR driver memory of its own).
+ * The window's buffer stays. The next frame builds what it needs again. ATL_SKIA_IDLE_FREE=0: kept. */
+double g_root_last_ms = 0;
+bool g_idle_free_on = !(getenv("ATL_SKIA_IDLE_FREE") && !strcmp(getenv("ATL_SKIA_IDLE_FREE"), "0"));
+unsigned g_idle_free_src = 0;
+int idle_free(void *)
+{
+	if (now_ms() - g_root_last_ms < 2000)
+		return 1;
+	g_idle_free_src = 0;
+	if (g_gpu.state != 1 || !g_gpu.gr)
+		return 0;
+	gpu_current();
+	size_t bytes = 0;
+	g_gpu.gr->getResourceCacheUsage(nullptr, &bytes);
+	long g0 = meminfo_mb("GPUTotal");
+	g_gpu.gr->freeGpuResources();
+	g_gpu.Flush();
+	gpu_done();
+	static int told = 0;
+	if (g_root_stats || told++ < 3)
+		fprintf(stderr, "atlskia: window still: GPU cache of %zu KB freed, GPUTotal %ld -> %ld MB\n", bytes >> 10, g0,
+		        meminfo_mb("GPUTotal"));
+	return 0;
+}
+
+void idle_free_arm()
+{
+	g_root_last_ms = now_ms();
+	if (!g_idle_free_on || g_idle_free_src)
+		return;
+	static unsigned (*timeout_add)(unsigned, int (*)(void *), void *) =
+	    (unsigned (*)(unsigned, int (*)(void *), void *))dlsym(RTLD_DEFAULT, "g_timeout_add");
+	if (timeout_add)
+		g_idle_free_src = timeout_add(1000, idle_free, nullptr);
+}
+
+void root_trim()
+{
+	if (g_gpu.state != 1)
+		return;
+	gpu_current();
+	root_bufs_back();
+	bool kept = false;
+	for (auto it = g_rootbufs.begin(); it != g_rootbufs.end();) {
+		RootBuf *b = *it;
+		if (!b->busy && kept) {
+			delete b;
+			it = g_rootbufs.erase(it);
+			continue;
+		}
+		if (!b->busy)
+			kept = true;
+		++it;
+	}
+}
+#else
+void root_trim() {}
+#endif
+
+void append_holes(Frame &f, void *snapshot)
+{
+	if (f.holes.empty() || !gsk.composite_node_new)
+		return;
+	static const GRGBA clear = {0, 0, 0, 0}, white = {1, 1, 1, 1};
+	for (const SkIRect &h : f.holes) {
+		GRect r = {h.fLeft / (float)f.scale, h.fTop / (float)f.scale, h.width() / (float)f.scale, h.height() / (float)f.scale};
+		P hole = gsk.color_node_new(&clear, &r);
+		P mask = gsk.color_node_new(&white, &r);
+		P node = gsk.composite_node_new(hole, mask, 11 /* GSK_PORTER_DUFF_CLEAR */);
+		gsk.append_node(snapshot, node);
+		gsk.node_unref(node);
+		gsk.node_unref(mask);
+		gsk.node_unref(hole);
+	}
+}
+
+bool root_enabled()
+{
+	if (g_root_state)
+		return g_root_state > 0;
+	const char *e = getenv("ATL_SKIA_ROOT");
+	if (e && !strcmp(e, "0")) {
+		g_root_state = -1;
+		return false;
+	}
+	pthread_once(&g_skia_once, skia_init);
+	if (!gsk_ready()) {
+		g_root_state = -1;
+		fprintf(stderr, "atlskia: whole-window drawing off (GTK functions missing): views draw one by one\n");
+		return false;
+	}
+	g_root_stats = getenv("ATL_SKIA_ROOT_STATS") != nullptr;
+	g_root_state = 1;
+	return true;
+}
+
+#ifdef ATL_SKIA_GPU
+/* everything Skia's GPU context holds, budgeted or not, summed by kind (the memory probe of the 5th frame) */
+struct GpuDump : public SkTraceMemoryDump {
+	std::map<std::string, std::pair<uint64_t, uint64_t>> kinds; /* kind -> (bytes, budgeted bytes) */
+	std::map<std::string, bool> budgeted;
+	std::map<std::string, std::string> kind_of;
+	std::string big; /* each resource of 256 KB or more */
+	void dumpNumericValue(const char *name, const char *value, const char *, uint64_t v) override
+	{
+		if (strcmp(value, "size"))
+			return;
+		std::string n = name, k = n;
+		/* skia/gr_texture_0x.., skia/gr_buffer_.., skia/sk_glyph_cache: the kind is the part before the id */
+		size_t sl = k.rfind('/');
+		std::string leaf = sl == std::string::npos ? k : k.substr(sl + 1);
+		size_t us = leaf.find("_0x");
+		if (us == std::string::npos)
+			us = leaf.find_last_of("_");
+		if (us != std::string::npos && us > 0)
+			leaf = leaf.substr(0, us);
+		kind_of[n] = leaf;
+		kinds[leaf].first += v;
+		if (v >= (256u << 10))
+			big += " " + n.substr(n.rfind('/') + 1) + "=" + std::to_string(v >> 10) + "K";
+	}
+	void dumpBudgetedState(const char *name, bool b) override
+	{
+		if (b && kind_of.count(name))
+			budgeted[name] = true;
+	}
+	void setMemoryBacking(const char *, const char *, const char *) override {}
+	void setDiscardableMemoryBacking(const char *, const SkDiscardableMemory &) override {}
+	LevelOfDetail getRequestedDetails() const override { return SkTraceMemoryDump::kObjectsBreakdowns_LevelOfDetail; }
+};
+
+void gpu_dump()
+{
+	GpuDump d;
+	g_gpu.gr->dumpMemoryStatistics(&d);
+	std::string out;
+	uint64_t total = 0;
+	for (auto &kv : d.kinds) {
+		char b[96];
+		snprintf(b, sizeof b, " %s %llu KB;", kv.first.c_str(), (unsigned long long)(kv.second.first >> 10));
+		out += b;
+		total += kv.second.first;
+	}
+	fprintf(stderr, "atlskia: Skia GPU memory %llu KB:%s large:%s\n", (unsigned long long)(total >> 10), out.c_str(), d.big.c_str());
+}
+#endif
+
+bool root_draw(void *node, void *snapshot, int w, int h, int scale)
+{
+	double t0 = now_ms();
+	g_root_frame++;
+	/* ATL_SKIA_ROOT_DUMP=<file>: the window's render nodes of the last frame in GTK's text format (for finding what
+	 * draws differently from GTK) */
+	static const char *dump = getenv("ATL_SKIA_ROOT_DUMP");
+	if (dump) {
+		int (*write)(P, const char *, P *) = (int (*)(P, const char *, P *))dlsym(RTLD_DEFAULT, "gsk_render_node_write_to_file");
+		if (write)
+			write(node, dump, nullptr);
+	}
+	int pw = w * scale, ph = h * scale;
+	Frame f;
+	f.scale = scale;
+	GRect at = {0, 0, (float)w, (float)h};
+	bool done = false;
+#ifdef ATL_SKIA_GPU
+	if (gpu_ready()) {
+		gpu_current();
+		bool probe = g_root_stats || g_root_frame <= 8;
+		long g0 = probe ? meminfo_mb("GPUTotal") : 0;
+		RootBuf *rb = root_buf(pw, ph);
+		long g1 = probe ? meminfo_mb("GPUTotal") : 0;
+		if (rb) {
+			f.k = rb->surface->getCanvas();
+			f.k->clear(SK_ColorTRANSPARENT);
+			f.k->save();
+			f.k->scale(scale, scale);
+			draw_node(f, node);
+			f.k->restore();
+			g_gpu.gr->flushAndSubmit(rb->surface.get(), GrSyncCpu::kNo);
+			if (probe) {
+				g_gpu.Flush();
+				fprintf(stderr, "atlskia: frame %lu GPU memory: %ld MB at the start (%+ld since the last frame), %+ld for the "
+				        "buffer, %+ld drawing\n", g_root_frame, g0, g_last_gpu ? g0 - g_last_gpu : 0, g1 - g0,
+				        meminfo_mb("GPUTotal") - g1);
+				g_last_gpu = meminfo_mb("GPUTotal");
+				if (g_root_frame <= 2 || g_root_frame == 5)
+					gpu_dump();
+			}
+			GrBackendTexture bt = SkSurfaces::GetBackendTexture(rb->surface.get(), SkSurfaces::BackendHandleAccess::kFlushRead);
+			GrGLTextureInfo ti;
+			if (bt.isValid() && GrBackendTextures::GetGLTextureInfo(bt, &ti)) {
+				RootTex *rt = new RootTex{rb, g_gpu.FenceSync(0x9117 /* GL_SYNC_GPU_COMMANDS_COMPLETE */, 0)};
+				g_gpu.Flush();
+				void *bld = g_gpu.builder_new();
+				g_gpu.b_context(bld, g_gpu.glctx);
+				g_gpu.b_id(bld, ti.fID);
+				g_gpu.b_width(bld, pw);
+				g_gpu.b_height(bld, ph);
+				/* a window whose content covers it opaquely (most) goes to GTK as an opaque texture: GTK then knows the
+				 * window is opaque (occlusion, no blending of the whole window) */
+				GRect op;
+				bool opaque = f.holes.empty() && gsk.opaque_rect && gsk.opaque_rect(node, &op) && op.x <= 0 && op.y <= 0 &&
+				              op.x + op.w >= w && op.y + op.h >= h && !g_root_alpha;
+				g_gpu.b_format(bld, opaque ? 31 /* GDK_MEMORY_R8G8B8X8 */ : 2 /* GDK_MEMORY_R8G8B8A8_PREMULTIPLIED */);
+				if (g_root_frame <= 2)
+					fprintf(stderr, "atlskia: window texture %s\n", opaque ? "opaque (RGBX)" : "with alpha");
+				if (rt->sync)
+					g_gpu.b_sync(bld, rt->sync);
+				void *tex = g_gpu.b_build(bld, root_buf_released, rt);
+				gtk.object_unref(bld);
+				if (tex) {
+					rb->busy++;
+					if (rt->sync)
+						g_root_fences++;
+					append_holes(f, snapshot);
+					gtk.snapshot_append_texture(snapshot, tex, &at);
+					gtk.object_unref(tex);
+					done = true;
+				} else {
+					if (rt->sync)
+						g_gpu.DeleteSync(rt->sync);
+					delete rt;
+				}
+			}
+		}
+		gpu_done();
+		idle_free_arm();
+	}
+#endif
+	if (!done) {
+		tune_malloc_once();
+		size_t stride = (size_t)pw * 4;
+		TexBuf *tb = new TexBuf(texbuf_acquire(stride * ph));
+		if (!tb->data) {
+			delete tb;
+			return false;
+		}
+		sk_sp<SkSurface> s = SkSurfaces::WrapPixels(SkImageInfo::MakeN32Premul(pw, ph), tb->data, stride);
+		if (!s) {
+			texbuf_release(tb);
+			return false;
+		}
+		f.k = s->getCanvas();
+		f.k->clear(SK_ColorTRANSPARENT);
+		f.k->scale(scale, scale);
+		draw_node(f, node);
+		s.reset();
+		void *bytes = gtk.bytes_new_with_free_func(tb->data, stride * ph, texbuf_release, tb);
+		void *tex = gtk.memory_texture_new(pw, ph, G_MEMORY_B8G8R8A8_PREMULTIPLIED, bytes, stride);
+		gtk.bytes_unref(bytes);
+		append_holes(f, snapshot);
+		gtk.snapshot_append_texture(snapshot, tex, &at);
+		gtk.object_unref(tex);
+	}
+	cairo_images_age();
+	/* the first frames, then every 300th (every frame with ATL_SKIA_ROOT_STATS=1): what it cost, and the memory it holds */
+	if (g_root_stats || g_root_frame <= 5 || g_root_frame % 300 == 0) {
+		int bufs = 0, held = 0, cache_n = 0;
+		long fences = 0;
+		size_t cache_b = 0;
+#ifdef ATL_SKIA_GPU
+		bufs = (int)g_rootbufs.size();
+		fences = g_root_fences;
+		for (RootBuf *b : g_rootbufs)
+			held += b->busy;
+		if (g_gpu.state == 1)
+			g_gpu.gr->getResourceCacheUsage(&cache_n, &cache_b);
+#endif
+#ifdef ATL_SKIA_GPU
+		if (g_disk_cache && g_root_frame == 5)
+			fprintf(stderr, "atlskia: GPU programs: %u from the disk cache, %u stored (%s)\n", g_disk_cache->loaded,
+			        g_disk_cache->stored, g_disk_cache->dir.c_str());
+#endif
+		fprintf(stderr, "atlskia: window %dx%d frame %lu drawn by Skia%s: %u nodes, %u view pictures, %u not drawable, %zu holes, "
+		        "%.1f ms; buffers %d (GTK holds %d, fences %ld), GPU cache %d items %zu KB, images %zu KB, GPUTotal %ld MB\n",
+		        pw, ph, g_root_frame, done ? " on the GPU" : "", f.nodes, f.pictures, f.unknown, f.holes.size(),
+		        now_ms() - t0, bufs, held, fences, cache_n, cache_b >> 10, g_image_bytes >> 10, meminfo_mb("GPUTotal"));
+	}
+	return true;
+}
+
+} /* namespace */
+
+/* called by WrapperWidget.c (libtranslation_layer_main.so) through dlopen("libatlskia.so", RTLD_NOLOAD) */
+EXPORT int atlskia_root_begin(void)
+{
+	if (!root_enabled())
+		return 0;
+	g_root_depth++;
+	return 1;
+}
+
+EXPORT void atlskia_root_end(void)
+{
+	if (g_root_depth > 0)
+		g_root_depth--;
+}
+
+/* the window's render node drawn by Skia into `snapshot` as one texture (1); 0 if it could not be (the caller appends
+ * the node as it is) */
+EXPORT int atlskia_root_render(void *node, void *snapshot, int w, int h, int scale)
+{
+	if (!node || !snapshot || w <= 0 || h <= 0 || g_root_state != 1)
+		return 0;
+	if (scale < 1)
+		scale = 1;
+	if ((int64_t)w * scale * h * scale > MAX_VIEW_PIXELS)
+		return 0;
+	return root_draw(node, snapshot, w, h, scale) ? 1 : 0;
+}
+
+/* render nodes drawn by Skia into a new GdkMemoryTexture of w x h (one reference), for a Bitmap that views were drawn
+ * into (android.graphics.Bitmap's canvas): their nodes hold pictures only Skia can draw. 0 when it cannot be done here
+ * (the caller renders the node with GSK). Main thread only: the caches above are not shared between threads. */
+EXPORT void *atlskia_render_texture(void *node, int w, int h)
+{
+	if (!node || w <= 0 || h <= 0 || g_root_state != 1 || (int64_t)w * h > MAX_VIEW_PIXELS)
+		return nullptr;
+	size_t stride = (size_t)w * 4;
+	uint8_t *px = (uint8_t *)calloc(1, stride * h);
+	if (!px)
+		return nullptr;
+	sk_sp<SkSurface> s = SkSurfaces::WrapPixels(SkImageInfo::MakeN32Premul(w, h), px, stride);
+	if (!s) {
+		free(px);
+		return nullptr;
+	}
+	Frame f;
+	f.k = s->getCanvas();
+	f.scale = 1;
+	draw_node(f, node);
+	s.reset();
+	void *bytes = gtk.bytes_new_with_free_func(px, stride * h, free, px);
+	void *tex = gtk.memory_texture_new(w, h, G_MEMORY_B8G8R8A8_PREMULTIPLIED, bytes, stride);
+	gtk.bytes_unref(bytes);
+	return tex;
+}
+
+namespace {
