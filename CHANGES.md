@@ -2,6 +2,18 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.222
+
+- **The new A/V pipeline is the default for every app.** An app's sound now goes into the TV's video pipeline with
+  the picture, on one clock (Mode B), unless the app is set to Old on its card. Apps already set to Old or New keep
+  their choice.
+- **General settings on the manager page**, a section above the installed apps, closed until you open it with the
+  arrow on its right. It has the **memory guard**: when on, an app closes itself when the TV is about to run out of
+  memory (under 10 MB free, or falling fast towards it), before webOS restarts the TV. It is **on by default, at
+  10 MB** instead of the 20 MB before, so an app that needs a burst of memory (4K video in mpvex or VLC) has more room;
+  turn it off to never close apps for memory (webOS may then restart the TV). The settings apply to every app the next time it starts; installed apps' launchers
+  are updated in place when the manager opens.
+
 ## 0.2.221
 
 - **Video in a Compose app's player shows with Skia drawing.** Compose draws a view it embeds (a player's TextureView

@@ -229,7 +229,7 @@ def installed():
         out.append({"id": d, "title": title, "pkg": conf.get("PKG", ""), "leanback": conf.get("LEANBACK") == "1",
                     "dpad": st.get("DPAD") or ("keys" if conf.get("DPAD") == "keys" else "mouse"),
                     "cursor": st.get("SOFTCURSOR", "1") != "0", "hw": st.get("HWDEC", "1") != "0", "skia": {"0": "off", "1": "on"}.get(st.get("SKIA"), "gpu"),
-                    "av": "new" if st.get("ENV_ATL_AV_MODE") == "B" else "old",
+                    "av": "old" if st.get("ENV_ATL_AV_MODE", "B").upper() != "B" else "new",
                     "mb": round(size / 1048576.0, 1),
                     "ver": app_version(d) or "",
                     "xl": report.extra_requested(os.path.join(APPS, d, "run")),
@@ -271,11 +271,12 @@ def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None):
     if skia is not None:  # "off", "on" (Skia on the CPU), "gpu" (Skia on the GPU when GTK renders with GL); a bool from older pages
         st["SKIA"] = "gpu" if skia == "gpu" else ("1" if skia in (True, "on") else "0")
     # the A/V pipeline: "new" sends the app's sound into the hardware video's pipeline, one clock for both
-    # (ATL_AV_MODE=B, atlvdec's Mode B); "old" plays it through PulseAudio beside the video (Mode A)
+    # (ATL_AV_MODE=B, atlvdec's Mode B); "old" plays it through PulseAudio beside the video (Mode A). New is the
+    # default (general.conf); both are written out, so an app whose launcher predates general.conf gets its choice
     if av == "new":
         st["ENV_ATL_AV_MODE"] = "B"
     elif av == "old":
-        st.pop("ENV_ATL_AV_MODE", None)
+        st["ENV_ATL_AV_MODE"] = "A"
     st.pop("WEBVIEW", None)  # the old per-app WebView setting: WebViews always run on the TV's engine now
     p = os.path.join(APPS, appid, "run", "settings.conf")
     try:
@@ -287,6 +288,67 @@ def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None):
     except OSError as e:
         return False, "cannot save (%s)" % e
     return True, "saved: applies the next time the app starts"
+
+
+# ---------------------------------------------------------------- general settings (all apps)
+# run/general.conf: the page's General settings. Every app's launcher reads its ENV_ lines before those of the app's
+# apk.conf and settings.conf, so an app's own setting wins. Written at the manager's start (defaults) and by the page.
+GENERAL = os.path.join(RUN, "general.conf")
+# memguard: ATLMemoryGuard closes an app when the TV is about to run out of memory (below 10 MB free, or falling fast
+# towards it), before webOS restarts the TV. On by default, at 10 MB (the runtime's own level is 20 MB): low enough
+# that an app with a burst of memory (4K video) keeps running, still a margin before the TV restarts.
+MEMGUARD_MB = 10
+GENERAL_DEFAULTS = {"memguard": "on"}
+
+
+def read_general():
+    g = dict(GENERAL_DEFAULTS)
+    try:
+        for line in open(GENERAL):
+            if line.startswith("MEMGUARD="):
+                g["memguard"] = "on" if line.strip().endswith("=1") else "off"
+    except OSError:
+        pass
+    return g
+
+
+def _general_text(g):
+    on = g.get("memguard") == "on"
+    return ("# written by the ATL WebOS manager (General settings); every app's launcher reads the ENV_ lines\n"
+            "# before the app's own settings, so a setting made on an app wins\n"
+            "MEMGUARD=%d\n"
+            "# the new A/V pipeline (Mode B) for every app; an app set to Old has ENV_ATL_AV_MODE=A of its own\n"
+            "ENV_ATL_AV_MODE=B\n"
+            "# memory guard: close an app below this many MB free on the TV (0 = never)\n"
+            "ENV_ATL_LOWMEM_EXIT_MB=%d\n" % (1 if on else 0, MEMGUARD_MB if on else 0))
+
+
+def write_general(g):
+    text = _general_text(g)
+    try:
+        if open(GENERAL).read() == text:
+            return True
+    except OSError:
+        pass
+    try:
+        tmp = GENERAL + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)  # read by the apps (other users)
+        os.replace(tmp, GENERAL)
+        return True
+    except OSError as e:
+        log("general settings not saved:", repr(e))
+        return False
+
+
+def set_general(memguard=None):
+    g = read_general()
+    if memguard in ("on", "off"):
+        g["memguard"] = memguard
+    if not write_general(g):
+        return False, "cannot save the general settings"
+    return True, "saved: applies the next time each app starts"
 
 
 def rebuild_app(appid):
@@ -649,7 +711,7 @@ def refresh_stale_caches():
     try:
         up = [a["id"] for a in installed() if upgrade_launcher_stamp(a["id"])]
         if up:
-            log("launchers updated (boot image size check, decoder capabilities):", " ".join(up))
+            log("launchers updated (boot image size check, decoder capabilities, general settings):", " ".join(up))
     except Exception as e:  # noqa: BLE001 - never stops the cache refresh
         log("launchers:", repr(e))
     try:
@@ -1919,6 +1981,12 @@ CAPS_RUN = [
 ]
 
 
+# launchers made before 0.2.222 do not read the manager's General settings (run/general.conf): the line that collects
+# the app's ENV_ settings reads that file first. Rewritten like the stamp.
+GENERAL_RUN = (b"""EXTRA=$( (sed -n 's/^ENV_//p' "$D/apk.conf"; """,
+               b"""EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; """)
+
+
 def upgrade_launcher_stamp(appid):
     """replace the old size check (STAMP_RUN_OLD) and add the decoder capability file (CAPS_RUN) in the app's
     launcher; True if it was rewritten"""
@@ -1931,6 +1999,8 @@ def upgrade_launcher_stamp(appid):
     if all(o in new for o, _n in CAPS_RUN) and all(n.decode() in RUN_SH for _o, n in CAPS_RUN):
         for o, n in CAPS_RUN:
             new = new.replace(o, n, 1)
+    if GENERAL_RUN[0] in new and GENERAL_RUN[1].decode() in RUN_SH:
+        new = new.replace(GENERAL_RUN[0], GENERAL_RUN[1], 1)
     if new == data:
         return False
     tmp = p + ".atl-tmp"
@@ -2208,7 +2278,8 @@ SHIM=$!
 # 4 s this waited (the manager failed that way), and the app then started without a display: up to 20 s while it runs
 i=0; while [ ! -S "$S" ] && [ $i -lt 1000 ] && kill -0 $SHIM 2>/dev/null; do sleep 0.02; i=$((i+1)); done
 o "wayland socket $( [ -S "$S" ] && echo ok || echo missing) after $i polls"
-EXTRA=$( (sed -n 's/^ENV_//p' "$D/apk.conf"; sed -n 's/^ENV_//p' "$R/settings.conf" 2>/dev/null) | tr '\n' ' ')
+# the manager's General settings (run/general.conf) first: the app's own ENV_ lines, later, win
+EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; sed -n 's/^ENV_//p' "$R/settings.conf" 2>/dev/null) | tr '\n' ' ')
 # atlfix32.so is optional. If the TV's loader can't load a preload (e.g. a symbol version is missing),
 # the process dies at exec, so test it with /bin/true first and leave it out if it fails.
 PRELOAD=
@@ -3133,7 +3204,7 @@ button:disabled{opacity:.5;cursor:default}
 .card{min-width:0;overflow:hidden}
 .head{display:flex;align-items:center;gap:12px;cursor:pointer;user-select:none}.head .txt{flex:1;min-width:0}
 .chev{width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:var(--card2);border:1px solid var(--line);transition:transform .2s}
-.app.open .chev{transform:rotate(180deg)}.more{display:none;margin-top:12px;padding:12px;border-radius:12px;background:var(--card2)}.app.open .more{display:block}
+.app.open .chev,.gen.open .chev{transform:rotate(180deg)}.gen.open .more{display:block}#gmsg:empty{display:none}.more{display:none;margin-top:12px;padding:12px;border-radius:12px;background:var(--card2)}.app.open .more{display:block}
 .row2{display:grid;grid-template-columns:104px 1fr;align-items:center;gap:10px;margin:8px 0}.lbl{font-size:14px;color:var(--fg)}
 .drive{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;background:var(--card2);min-width:0}
 .drive-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
@@ -3171,6 +3242,8 @@ PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport con
 <div class=urlrow><input type=text id=url placeholder="https://example.com/app.apk"><button id=go>Install</button></div>
 <div class=prog id=prog><span id=pt>Working...</span><div class=bar><i></i></div><small style="color:var(--mut)">Keep ATL WebOS open on the TV.</small></div>
 <div class=msg id=msg></div></div>
+<div class="card gen" id=gen><div class=head onclick="$('gen').classList.toggle('open')"><div class=txt><h2 style="margin:0">General settings</h2></div><div class=chev id=genchev></div></div>
+<div class=more id=genbody></div><div class=msg id=gmsg></div></div>
 <div class=card><h2>Installed apps</h2><div id=apps><div class=empty>Loading...</div></div>
 <div id=legacy></div>
 <div class=foot><span class=hint>Problem with an app? Make it happen, then tap Get report.</span><a class="btn ghost" href="/api/report?id=all">Report for all apps</a> <button class=bad onclick="rmAll()">Remove all apps</button></div>
@@ -3241,6 +3314,11 @@ function storageCard(s){
 const open_={};let last='';
 function tog(id){open_[id]=!open_[id];const e=document.getElementById('a_'+id.replace(/\\./g,'_'));if(e)e.classList.toggle('open',!!open_[id])}
 const CHEV='<svg width=18 height=18 viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill=none stroke="#e8eaf0" stroke-width=2.4 stroke-linecap=round stroke-linejoin=round></path></svg>';
+$('genchev').innerHTML=CHEV;let lastGen='';
+function genCard(g){const b=(v,t)=>'<button class="'+(g.memguard==v?'sel':'')+'" data-v='+v+' onclick="gset(this)">'+t+'</button>';
+ return '<div class=row2><span class=lbl>Memory guard</span><span class=seg>'+b('off','Off')+b('on','On')+'</span></div>'+
+ '<div class=hint>On (the default): an app closes itself when the TV is about to run out of memory (under 10 MB free), before webOS restarts the TV. Off: apps keep running, and webOS may restart the TV if memory runs out. Applies to every app the next time it starts.</div>'}
+async function gset(e){const j=await api('/api/general',JSON.stringify({memguard:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+(open_[a.id]?' open':'')+'" id="a_'+a.id.replace(/\\./g,'_')+'">'+
  '<div class=head onclick="tog(\\''+a.id+'\\')"><img src="/icon?id='+a.id+'&v='+encodeURIComponent(a.ver)+'" alt="" width=56 height=56 style="border-radius:13px">'+
  '<div class=txt><div class=t>'+esc(a.title)+(a.leanback?'<span class=tag>TV app</span>':'')+'</div><div class=p>'+esc(a.pkg)+' &middot; '+a.mb+' MB</div></div>'+
@@ -3263,6 +3341,7 @@ async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-
  if(s.auth===false){location.reload();return}
  $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
  $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;
+ if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}
  const key=JSON.stringify(s.apps);if(key===last)return;last=key;
  $('apps').innerHTML=s.apps.length?s.apps.map(card).join(''):'<div class=empty>No apps yet. Add your first one above.</div>'
  $('legacy').innerHTML=legacyCard(s.legacy);}
@@ -3340,6 +3419,7 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(200, json.dumps({"apps": installed(), "busy": busy["what"],
                                               "status": "\n".join(reversed(lines)),
                                               "storage": storage_status(),
+                                              "general": read_general(),
                                               "legacy": legacy_items()}), "application/json")
         self.send(200, PAGE % {"css": CSS})
 
@@ -3401,6 +3481,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 ok, msg = work(claim_usb_drive, str(body.get("mount", "")))
             elif path.path == "/api/storage/move":
                 ok, msg = work(storage_move, str(body.get("id", "")), str(body.get("to", "")))
+            elif path.path == "/api/general":
+                ok, msg = set_general(body.get("memguard") if body.get("memguard") in ("on", "off") else None)
             elif path.path == "/api/settings":
                 ok, msg = set_settings(str(body.get("id", "")), body.get("dpad"),
                                        body.get("cursor") if isinstance(body.get("cursor"), bool) else None,
@@ -3424,6 +3506,7 @@ def main():
             os.remove(os.path.join(WORK, f))
         except OSError:
             pass
+    write_general(read_general())  # the General settings' file for the apps' launchers: the defaults, or kept as set
     srv = Server(("0.0.0.0", PORT), H)
     url = "http://%s:%d" % (tv_ip(), PORT)
     # the TV window shows the QR code next to the address (written before run/url: a new address makes the window
