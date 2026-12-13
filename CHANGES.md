@@ -2,6 +2,11 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.220
+
+- Uninstall cleanup: the helper's seven days for USB data count from the first pass that could list the installed
+  apps.
+
 ## 0.2.219
 
 - **Uninstall cleanup: a pass that could not list the installed apps is not the last one.** When neither the apps

@@ -224,7 +224,8 @@ function cleanup(st0) {
 }
 
 function cleanupPass(st) {
-	var since = st.since || Date.now();
+	// the 7 days count from the first pass that could list the installed apps
+	var since = st.since || (st.unknown ? 0 : Date.now());
 	log('cleanup pass: ' + st.apps.length + ' apps, USB data ' + (st.usb ? 'expected' : 'not expected'));
 	var failed = [], removed = [], i = 0;
 	var next = function () {
