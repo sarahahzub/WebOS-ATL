@@ -143,25 +143,28 @@ function removeTree(p) {
 	}
 }
 
-// <USB_ROOT>/<device>/<partition>/webosatl folders carrying the manager's drive marker
+// <USB_ROOT>/<device>/<partition>/webosatl folders carrying the manager's drive marker, and the paths that could not
+// be read. A missing USB_ROOT, device or marker is a confirmed absence; any other error is "not known yet".
 function usbDirs() {
-	var out = [];
-	var ls = function (p) { try { return fs.readdirSync(p); } catch (e) { return []; } };
+	var out = [], errors = [];
+	var ls = function (p) {
+		try { return fs.readdirSync(p); } catch (e) { if (e.code !== 'ENOENT') errors.push(p + ' (' + e.code + ')'); return []; }
+	};
 	ls(USB_ROOT).forEach(function (dev) {
 		ls(path.join(USB_ROOT, dev)).forEach(function (part) {
 			var d = path.join(USB_ROOT, dev, part, USB_DIR);
-			if (fs.existsSync(path.join(d, USB_ID_FILE)))
-				out.push(d);
+			try { fs.lstatSync(path.join(d, USB_ID_FILE)); out.push(d); }
+			catch (e) { if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') errors.push(d + ' (' + e.code + ')'); }
 		});
 	});
-	return out;
+	return { dirs: out, errors: errors };
 }
 
 // what the manager made in a marked webosatl folder: every app's folder, the runtime copy and the marker; the folder
 // itself if that empties it (anything else in it is the user's and stays). The manager is gone, so this is all of
 // its data, whichever pass removed the apps. Returns the number of drives found and what could not be deleted.
 function cleanUsb() {
-	var dirs = usbDirs(), left = [];
+	var found = usbDirs(), dirs = found.dirs, left = found.errors.slice();
 	dirs.forEach(function (d) {
 		var names = null, before = left.length;
 		try { names = fs.readdirSync(d); } catch (e) { left.push(d + ' (' + e.code + ')'); }
@@ -202,19 +205,21 @@ function cleanup(st) {
 		}
 		var usb = { drives: 0, left: [] };
 		try { usb = cleanUsb(); } catch (e) { log('USB cleanup: ' + e); }
+		// USB data is done once a marked drive was cleaned and nothing could not be read or deleted
 		var usbPending = st.usb && (usb.drives === 0 || usb.left.length > 0);
-		var usbUnplugged = usb.drives === 0;
 		if (!failed.length && !usbPending) {
 			log('all removed: the helper removes itself');
 			removeSelf();
 			return;
 		}
-		if (!failed.length && usbUnplugged && Date.now() - since > GIVE_UP_MS) {
-			log('USB data left on a drive that was not plugged in for 7 days: the helper removes itself');
+		// files on a USB drive harm nothing once the apps are gone, so after 7 days of trying (the drive unplugged, or
+		// unreadable from here) the helper stops; an app that is still installed is never given up
+		if (!failed.length && Date.now() - since > GIVE_UP_MS) {
+			log('USB data not removed after 7 days (' + (usb.left.join(', ') || 'no drive with the marker plugged in') + '): the helper removes itself');
 			removeSelf();
 			return;
 		}
-		log('left for the next try: apps ' + (failed.join(', ') || 'none') + (usbPending ? '; USB data (drive not plugged in or not fully deleted)' : ''));
+		log('left for the next try: apps ' + (failed.join(', ') || 'none') + (usbPending ? '; USB data (' + (usb.left.join(', ') || 'no drive with the marker plugged in') + ')' : ''));
 		saveState({ apps: failed, usb: usbPending, since: since }, function () { armRetry(function () {}); });
 	};
 	next();

@@ -2817,7 +2817,15 @@ def _cleanup_helper_sync():
             apps = sorted(a["id"] for a in installed())
             # USB data to clean up too: a drive was set up for ATL (its apps' files are on it, or may be)
             usb = bool(_usb_conf_id())
-            r2 = lunapub("luna://%s.service/arm" % CLEAN_ID, {"apps": apps, "usb": usb}, wait_ms=30000, timeout=40)
+            # the helper keeps the list it last saved: a failed save is tried again (here, then at the next start)
+            for attempt in range(5):
+                r2 = lunapub("luna://%s.service/arm" % CLEAN_ID, {"apps": apps, "usb": usb}, wait_ms=30000, timeout=40)
+                if re.search(r'"returnValue"\s*:\s*true', r2):
+                    break
+                log("cleanup helper: saving the app list failed (try %d): %s" % (attempt + 1, r2.strip()[-200:]))
+                time.sleep(30)
+                apps = sorted(a["id"] for a in installed())
+                usb = bool(_usb_conf_id())
             log("cleanup helper armed, %d apps: marker %s | helper %s" % (len(apps), r1.strip()[-200:], r2.strip()[-300:]))
         except Exception as e:
             log("cleanup helper:", repr(e))

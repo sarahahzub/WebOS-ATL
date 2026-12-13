@@ -2,6 +2,15 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.217
+
+- **Uninstall cleanup: a USB drive that cannot be read counts as not done.** Before, a drive the helper could not list
+  looked the same as no drive, so the helper could stop while that drive still held the manager's folders; now it tries
+  again. After seven days it stops trying for USB data in any case (files on a drive harm nothing once the apps are
+  gone); an app that is still installed is never given up.
+- **The manager saves its app list for the cleanup helper again when that fails**, up to five times, and at its next
+  start, so an app installed just before an uninstall is not left out.
+
 ## 0.2.216
 
 - **Uninstall cleanup: errors count as "not done yet".** An app counts as removed only when webOS confirms it (its
