@@ -887,6 +887,7 @@ def claim_usb_drive(mount):
     except OSError as e:
         return False, "cannot save (%s)" % e
     status("USB drive %s is now the app-data drive" % mount)
+    cleanup_helper_sync()  # the uninstall helper now expects USB data
     return True, "USB drive %s is now used for app data" % mount
 
 # LG's signed jail configs (developer.lge.com, the files Developer Mode apps use), per webOS major.minor release:
@@ -1568,6 +1569,7 @@ def move_app_to_usb(appid):
         except OSError:
             pass
         status("moved %s to the USB drive" % appid)
+        cleanup_helper_sync()
         return True, "moved to the USB drive (%s)" % "; ".join(msgs)
     return False, "; ".join(msgs)
 

@@ -2,6 +2,19 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.215
+
+- **Uninstall cleanup, safer in the cases a review found.**
+  - The USB drive's marker is deleted last, and only once the manager's folders on it are gone, so a later try still
+    finds a drive whose deletion failed halfway.
+  - The cleanup helper learns about USB data as soon as a drive is set up for ATL or an app moves to it (before, only
+    at the next install or removal).
+  - A retry does nothing unless webOS clearly says the manager is gone: a failed lookup no longer counts as an
+    uninstalled manager.
+  - An app that could not be removed is tried again every hour until it is gone; the helper no longer gives up on it
+    after seven days. (Installing the manager again also brings such an app back under it.) Only USB data on a drive
+    that stays unplugged is given up after seven days.
+
 ## 0.2.214
 
 - **No Google Play stand-in for licence checks.** ATL told every app it had been installed from Google Play and

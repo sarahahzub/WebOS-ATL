@@ -10,9 +10,10 @@
 // appInstallService directly ("Denied method call"); it runs luna-send-pub like the manager does.
 //
 // The cleanup removes each app (closed first, removal checked, three tries) and the apps' folders the manager made
-// on a USB drive (<drive>/webosatl/<app id>, its runtime copy rt/ and the drive marker). The helper removes itself
-// only when nothing is left. Otherwise (a removal that kept failing, or USB data expected on a drive that is not
-// plugged in) it stays and tries again every hour, for up to 7 days, then removes itself and logs what is left.
+// on a USB drive (<drive>/webosatl/<app id>, its runtime copy rt/ and, last, the drive marker). The helper removes
+// itself only when nothing is left. Otherwise it stays and tries again every hour: for an app that could not be
+// removed, until it is (its tile needs the manager; installing the manager again also brings it back under it); for
+// USB data on a drive that is not plugged in, for up to 7 days, since files on an unplugged drive harm nothing.
 // ES5 only: webOS 4.4's Node is 0.12.
 var Service = require('webos-service');
 var cp = require('child_process');
@@ -152,15 +153,20 @@ function cleanUsb() {
 	dirs.forEach(function (d) {
 		var names = [];
 		try { names = fs.readdirSync(d); } catch (e) {}
-		names.filter(function (n) { return n.indexOf(PREFIX) === 0 || n === 'rt'; }).concat([USB_ID_FILE]).forEach(function (n) {
+		var before = left.length;
+		names.filter(function (n) { return n.indexOf(PREFIX) === 0 || n === 'rt'; }).forEach(function (n) {
 			var p = path.join(d, n);
 			try { removeTree(p); } catch (e) { left.push(p + ' (' + e.code + ')'); }
 		});
-		try {
-			if (!fs.readdirSync(d).length)
-				fs.rmdirSync(d);
-		} catch (e) {}
-		log('USB ' + d + ': ' + (left.length ? 'left ' + left.join(', ') : 'cleaned'));
+		// the marker goes last, and only when its folders went: the next pass finds the drive by it
+		if (left.length === before) {
+			try { removeTree(path.join(d, USB_ID_FILE)); } catch (e) { left.push(path.join(d, USB_ID_FILE) + ' (' + e.code + ')'); }
+			try {
+				if (!fs.readdirSync(d).length)
+					fs.rmdirSync(d);
+			} catch (e) {}
+		}
+		log('USB ' + d + ': ' + (left.length > before ? 'left ' + left.slice(before).join(', ') : 'cleaned'));
 	});
 	return { drives: dirs.length, left: left };
 }
@@ -190,9 +196,8 @@ function cleanup(st) {
 			removeSelf();
 			return;
 		}
-		if (Date.now() - since > GIVE_UP_MS) {
-			log('giving up after 7 days: apps not removed: ' + (failed.join(', ') || 'none') + '; USB data ' +
-				(usbPending ? 'left on a drive that was not plugged in' : 'removed'));
+		if (!failed.length && Date.now() - since > GIVE_UP_MS) {
+			log('USB data left on a drive that was not plugged in for 7 days: the helper removes itself');
 			removeSelf();
 			return;
 		}
@@ -252,6 +257,10 @@ S.register('retry', function (m) {
 		if (p.returnValue) { // the manager is back (installed again): it owns its apps again
 			log('retry: the manager is installed again: retry stopped');
 			cancelRetry(function () {});
+			return;
+		}
+		if (p.errorCode !== -3970) { // not a clear "kind not registered": try again at the next hour
+			log('retry: the marker lookup failed (' + (p.errorCode || '?') + '): nothing done this time');
 			return;
 		}
 		loadState(function (st) {
