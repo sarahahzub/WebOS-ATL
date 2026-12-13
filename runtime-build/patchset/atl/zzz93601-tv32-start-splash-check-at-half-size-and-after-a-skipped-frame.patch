@@ -1,0 +1,119 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 00:14:05 +0530
+Subject: [PATCH] tv32: the start splash check renders at half size, and checks
+ a frame it skipped
+
+The check rendered the activity stack at 64x36 with the window's GL renderer every 200 ms until the app showed
+content. GTK mipmaps every texture drawn at less than half its size, into a copy it keeps while the texture lives;
+with ATL_SKIA=1 the window is one 1080p texture, new each frame, so each check made an 11-12 MB copy: a React Native app's
+GPU memory rose by 100 MB in its first 10 s on a 1.2 GB TV (none with the splash off). The stack is now rendered at
+half size and sampled on the same 64x36 grid: nothing of the window's size is mipmapped.
+
+A frame painted inside the 200 ms was not checked at all, and an app that then painted nothing more (a still first
+screen) kept the splash over it until it redrew or for the full 20 s. Such a frame is now checked when the 200 ms
+are over.
+---
+ src/main-executable/main.c | 51 ++++++++++++++++++++++++++++++--------
+ 1 file changed, 41 insertions(+), 10 deletions(-)
+
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index da5d24c..3d909da 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -227,6 +227,7 @@ static GtkWidget *atl_splash;
+ static GtkWidget *atl_splash_stack;
+ static gint64 atl_splash_t0, atl_splash_checked;
+ static gulong atl_splash_paint_id;
++static guint atl_splash_later_id; /* a check waiting for its 200 ms */
+ static GdkFrameClock *atl_splash_clock;
+ 
+ static void atl_splash_remove(const char *why)
+@@ -237,6 +238,9 @@ static void atl_splash_remove(const char *why)
+ 	if (ov)
+ 		gtk_overlay_remove_overlay(GTK_OVERLAY(ov), atl_splash);
+ 	atl_splash = NULL;
++	if (atl_splash_later_id)
++		g_source_remove(atl_splash_later_id);
++	atl_splash_later_id = 0;
+ 	if (atl_splash_clock && atl_splash_paint_id)
+ 		g_signal_handler_disconnect(atl_splash_clock, atl_splash_paint_id);
+ 	atl_splash_paint_id = 0;
+@@ -254,9 +258,16 @@ static gboolean atl_splash_has_content(void)
+ 	GtkWidget *w = atl_splash_stack;
+ 	GtkNative *native = gtk_widget_get_native(w);
+ 	GskRenderer *r = native ? gtk_native_get_renderer(native) : NULL;
+-	if (!r || !gtk_widget_get_mapped(w) || gtk_widget_get_width(w) <= 0 || gtk_widget_get_height(w) <= 0)
++	int ww = gtk_widget_get_width(w), wh = gtk_widget_get_height(w);
++	if (!r || !gtk_widget_get_mapped(w) || ww <= 0 || wh <= 0)
+ 		return FALSE;
+-	enum { W = 64, H = 36 };
++	/* The stack is rendered at half its size and sampled on a 64x36 grid. It was rendered at 64x36: GTK's GL renderer
++	 * then mipmaps every texture drawn at less than half its size, into a copy it keeps as long as that texture lives.
++	 * With ATL_SKIA=1 the window is one 1080p texture, new each frame: each check (every 200 ms until the app showed
++	 * content) made such a copy, and a React Native app's GPU memory rose by 11-12 MB a check, 100 MB in its first 10 s on a
++	 * 1.2 GB TV (none of it with the splash off). At half size nothing of the window's size is mipmapped. */
++	enum { GW = 64, GH = 36 };
++	int W = (ww + 1) / 2, H = (wh + 1) / 2;
+ 	GdkPaintable *p = gtk_widget_paintable_new(w);
+ 	GtkSnapshot *s = gtk_snapshot_new();
+ 	gdk_paintable_snapshot(p, GDK_SNAPSHOT(s), W, H);
+@@ -268,19 +279,36 @@ static gboolean atl_splash_has_content(void)
+ 	gsk_render_node_unref(node);
+ 	if (!t)
+ 		return FALSE;
+-	guchar *px = g_malloc(W * H * 4);
++	guchar *px = g_malloc((gsize)W * H * 4);
+ 	gdk_texture_download(t, px, W * 4);
+ 	g_object_unref(t);
++#define SAMPLE(gx, gy) (px + ((gsize)(((gy) * 2 + 1) * H / (GH * 2)) * W + ((gx) * 2 + 1) * W / (GW * 2)) * 4)
++	const guchar *c0 = SAMPLE(0, 0); /* the top-left colour */
+ 	int differ = 0;
+-	for (int i = 0; i < W * H; i++) {
+-		int d = abs(px[i * 4] - px[0]) + abs(px[i * 4 + 1] - px[1]) + abs(px[i * 4 + 2] - px[2]) + abs(px[i * 4 + 3] - px[3]);
+-		if (d > 48)
+-			differ++;
+-	}
++	for (int gy = 0; gy < GH; gy++)
++		for (int gx = 0; gx < GW; gx++) {
++			const guchar *c = SAMPLE(gx, gy);
++			int d = abs(c[0] - c0[0]) + abs(c[1] - c0[1]) + abs(c[2] - c0[2]) + abs(c[3] - c0[3]);
++			if (d > 48)
++				differ++;
++		}
++#undef SAMPLE
+ 	g_free(px);
+-	return differ > W * H / 50;
++	return differ > GW * GH / 50;
++}
++
++static void atl_splash_after_paint(GdkFrameClock *clock, gpointer data);
++
++static gboolean atl_splash_later(gpointer data)
++{
++	atl_splash_later_id = 0;
++	atl_splash_after_paint(NULL, NULL);
++	return G_SOURCE_REMOVE;
+ }
+ 
++/* after each painted frame, at most every 200 ms. A frame inside those 200 ms is checked when they are over: the
++ * frame skipped was often the app's first screen, after which a still app paints nothing more, and the splash then
++ * stayed over a loaded app until it happened to redraw or for the full 20 s. */
+ static void atl_splash_after_paint(GdkFrameClock *clock, gpointer data)
+ {
+ 	if (!atl_splash)
+@@ -290,8 +318,11 @@ static void atl_splash_after_paint(GdkFrameClock *clock, gpointer data)
+ 		return;
+ 	}
+ 	gint64 now = g_get_monotonic_time();
+-	if (now - atl_splash_checked < 200000)
++	if (now - atl_splash_checked < 200000) {
++		if (!atl_splash_later_id)
++			atl_splash_later_id = g_timeout_add(MAX(1, (int)((atl_splash_checked + 200000 - now) / 1000)), atl_splash_later, NULL);
+ 		return;
++	}
+ 	atl_splash_checked = now;
+ 	if (atl_splash_has_content())
+ 		atl_splash_remove("the app drew its content");
+-- 
+2.43.0
+
