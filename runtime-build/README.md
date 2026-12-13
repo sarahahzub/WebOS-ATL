@@ -104,3 +104,27 @@ make/ninja recompile exactly those.
   reruns `make -k` up to 3 times.
 - `liblog.so` imports `__isoc23_strtoul@GLIBC_2.38` (the environment's glibc 2.41 headers); the image ships glibc
   2.41, so it resolves on the TV.
+
+## libatlskia.so: Skia drawing for the apps that ask for it
+
+`build/32/atlskia/` builds Android's drawing engine (Skia, CPU raster) into one library, `natives/libatlskia.so`. An
+app that runs with `ATL_SKIA=1` (the **Drawing: Skia** setting on its card in the manager) draws its views' `Canvas`
+through it (`android.atl.SkiaCanvas`, a `GskCanvas`) instead of translating each call into GTK render nodes.
+
+| file | what |
+|---|---|
+| `atlskia.cpp` | the library: Skia canvas and pixel buffer pool, paint conversion, text with fallback fonts; the GTK bridge (GskPath to SkPath, GdkTexture to SkImage, pixels to one GdkMemoryTexture in the snapshot; GLib/GTK symbols by `dlsym`, no link to GTK); the JNI methods of `SkiaCanvas` |
+| `skia.env`, `args.gn` | the Skia commit (branch chrome/m160) and its GN build: no GPU, no PDF, no image codecs, system FreeType and fontconfig |
+| `build32.sh` | fetches that commit, builds `libskia.a` with clang (`--target=armv7-linux-gnueabi`, softfp, NEON), links the library (static Skia, hidden symbols); `build/32/skia-stage.sh` runs it in the build container between `ci.sh comp atl` and `ci.sh post` (a workflow step of its own: `ci.sh` and `build-in-container.sh` are hashed into every cache key, so they must stay unchanged), the result is cached by a hash of this folder |
+| `test/` | `skiatest.cpp`: 76 pixel checks in the 32-bit build container (`sh test/run.sh`; not on a JVM, the container's JDK is hard-float and the library softfp). `test/app/`: a test APK with 12 drawing cells to compare with and without `ATL_SKIA=1` (`sh test/app/build.sh`) |
+
+Per frame, a flush copies what was drawn into a buffer of a small pool (one spare 1080p screen) and hands it to GTK
+as a texture; GTK gives it back when it drops the texture. When GTK draws on the CPU (its cairo renderer, found at the
+first flush), the library also raises glibc's mmap and trim thresholds (16 and 10 MB), because that renderer copies
+every texture into a new surface and those 8 MB blocks were mmap'd and faulted in every frame; `ATL_SKIA_MALLOC=0`
+keeps glibc's defaults, `=1` sets them on any renderer.
+
+Skia must be built with clang: with gcc 14 its raster pipeline gave wrong pixels for blend modes and gradients on
+armv7. The Java side is in the patch set (`SkiaCanvas`, `SkiaPaint`, the `WrapperWidget` hook): a view's draw gets a
+pixel buffer from a pool, Skia draws into it, and what is drawn goes into GTK's snapshot as one texture whenever GTK has
+to draw something itself (background, drawable, text layout, child widgets) and at the end of the view's draw.

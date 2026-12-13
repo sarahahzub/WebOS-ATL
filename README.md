@@ -95,7 +95,7 @@ Developer Mode and is much lighter and faster:
 | First start | No start screen | A splash screen; code compiled at install |
 | Bug reports | Logs over SSH | "Get report" with a QR code |
 | Uninstall | Press "Uninstall" in the manager first, then remove it | Remove the manager like any app; its Android apps go with it |
-| Runtime patches | 44 (42 ATL, 2 ART) | 898 (ATL, ART, bionic, OpenSLES, wolfSSL and build fixes) |
+| Runtime patches | 44 (42 ATL, 2 ART) | 911 (ATL, ART, bionic, OpenSLES, wolfSSL and build fixes) |
 
 ## App compatibility
 
@@ -144,6 +144,11 @@ manager takes about 245 MB), and a phone or PC on the same network.
 - **BACK** is Android's back button. Pressing **Home** closes the app after 3 seconds.
 - **Text fields** open the LG on-screen keyboard.
 - **After a manager update**, press Reinstall on each app's card so it gets the new launcher.
+- **Drawing** on an app's card: **Skia GPU** (the default for new installs) draws the app's views and Jetpack Compose
+  layers with Android's own drawing engine on the TV's GPU, so blend modes, colour filters, layers with alpha, sweep
+  gradients, `drawColor`, points and arcs come out as on Android, and full-screen redraws cost far less GPU memory than
+  GTK's renderer. **Standard** is GTK's drawing, as before 0.2.190; **Skia** draws on the CPU, which is much slower on a
+  TV. If an app draws wrong with one, try the others.
 - **If an app misbehaves**, press "Get report" on its card and attach the file to your bug report.
 
 ## Known issues
@@ -187,9 +192,15 @@ manager takes about 245 MB), and a phone or PC on the same network.
   C++ runtime, Wayland compositor and sound server than anything ATL has been tested on.
 - **Android's own drawing engine (Skia).** ATL draws app screens (views and Jetpack Compose) through GTK, which
   copies Android's blend modes, colour filters and layers only in part, so some apps show wrong colours or miss parts
-  of their interface (53 of the 395 Android CTS UI rendering tests that ran passed). Android's `Canvas` is a thin layer
+  of their interface (62 of the 392 Android CTS UI rendering tests that ran passed before the Skia switch and the `Picture`/`Canvas` fixes; 224 pass with them). Android's `Canvas` is a thin layer
   over Skia: drawing it with Skia makes those match Android, while GTK keeps the windows, input, keyboard and video.
-  First as a per-app switch, measured against the same tests and for memory on 1.2 GB TVs.
+  *Done (0.2.184, beta):* a per-app switch, **Drawing: Skia**, for the views that draw on their own `Canvas` (CPU
+  raster; libatlskia.so, [runtime-build/build/32/atlskia/](runtime-build/build/32/atlskia/)). *Done (0.2.185, beta):*
+  **Skia GPU**, Skia's GPU backend on the TV's GLES, its textures handed to GTK's GL renderer. *Next:* real apps and the
+  CTS tests on Skia GPU, then Jetpack Compose and hardware-layer recording (Compose draws into render nodes, which still
+  go through GTK) and the `Canvas` of a `Bitmap` on it. The Skia part draws into a
+  pixel buffer and knows no toolkit; only a small bridge hands the pixels to GTK, so a later move from GTK to SDL2
+  replaces that bridge and not the drawing.
 
 ## Building from source
 
