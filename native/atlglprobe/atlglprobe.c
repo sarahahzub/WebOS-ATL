@@ -7,6 +7,8 @@
  *   egl_version=, egl_vendor=, gl_version=, gl_renderer=, gles_major=
  *   ext_surfaceless=, ext_image=, ext_dmabuf=   EGL features ATL's EGL glue uses (1/0)
  *   result=ok|no-display|no-config|no-context|no-current
+ *   pixel=<rgba>           with ATL_GL_PROBE_PIXEL=1 (the manager's status check): red drawn into a texture and read
+ *                          back (ff0000ff: the GPU really draws), or pixel=fbo-0x<status> when no framebuffer formed
  * It opens no window. The display is a surfaceless one (Mesa-based drivers) or else the driver's default display,
  * which on a Wayland driver connects to the TV compositor's default socket; the caller unsets WAYLAND_DISPLAY,
  * because the app's own xdgshim socket serves one client only. An alarm ends a hanging driver after 6 s (exit 3).
@@ -399,6 +401,29 @@ int main(void)
 	if (ver && !strncmp(ver, "OpenGL ES ", 10))
 		gles_major = atoi(ver + 10);
 	printf("gl_version=%s\ngl_renderer=%s\ngles_major=%d\n", s(ver), s((const char *)glGetString(GL_RENDERER)), gles_major);
+	if (getenv("ATL_GL_PROBE_PIXEL")) { /* the manager's status check: draw red into a texture and read it back */
+		GLuint tex = 0, fbo = 0;
+		unsigned char px[4] = {0, 0, 0, 0};
+		fflush(stdout);
+		glGenTextures(1, &tex);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glGenFramebuffers(1, &fbo);
+		glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+		GLenum fb = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+		if (fb == GL_FRAMEBUFFER_COMPLETE) {
+			glViewport(0, 0, 4, 4);
+			glClearColor(1, 0, 0, 1);
+			glClear(GL_COLOR_BUFFER_BIT);
+			glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+			printf("pixel=%02x%02x%02x%02x\n", px[0], px[1], px[2], px[3]);
+		} else
+			printf("pixel=fbo-0x%x\n", fb);
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glDeleteFramebuffers(1, &fbo);
+		glDeleteTextures(1, &tex);
+	}
 	eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	eglDestroyContext(dpy, ctx);
 	if (surf != EGL_NO_SURFACE)

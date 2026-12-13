@@ -48,7 +48,7 @@ for n in files:
         dirs.add(p)
         p = os.path.dirname(p)
 data = io.BytesIO()
-with tarfile.open(fileobj=data, mode="w:gz") as tf:
+with tarfile.open(fileobj=data, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
     for d in sorted(dirs):
         add(tf, d)
     for n in sorted(files):
@@ -58,7 +58,7 @@ control = ("Package: %s\nVersion: %s\nSection: misc\nPriority: optional\nArchite
            "Maintainer: ATL WebOS\nDescription: ATL WebOS uninstall cleanup\nwebOS-Package-Format-Version: 2\n"
            "webOS-Packager-Version: 1.0.0\n" % (ID, VER, max(1, size // 1024))).encode()
 ctl = io.BytesIO()
-with tarfile.open(fileobj=ctl, mode="w:gz") as tf:
+with tarfile.open(fileobj=ctl, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
     add(tf, "control", control)
 
 

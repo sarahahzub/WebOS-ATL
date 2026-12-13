@@ -226,7 +226,8 @@ def installed():
             size = 0
         out.append({"id": d, "title": title, "pkg": conf.get("PKG", ""), "leanback": conf.get("LEANBACK") == "1",
                     "dpad": st.get("DPAD") or ("keys" if conf.get("DPAD") == "keys" else "mouse"),
-                    "cursor": st.get("SOFTCURSOR", "1") != "0", "hw": st.get("HWDEC", "1") != "0",
+                    "cursor": st.get("SOFTCURSOR", "1") != "0", "hw": st.get("HWDEC", "1") != "0", "skia": {"0": "off", "1": "on"}.get(st.get("SKIA"), "gpu"),
+                    "av": "new" if st.get("ENV_ATL_AV_MODE") == "B" else "old",
                     "mb": round(size / 1048576.0, 1),
                     "ver": app_version(d) or "",
                     "xl": report.extra_requested(os.path.join(APPS, d, "run")),
@@ -255,7 +256,7 @@ def read_settings(appid):
     return st
 
 
-def set_settings(appid, dpad=None, cursor=None, hw=None):
+def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         return False, "unknown app"
     st = read_settings(appid)
@@ -265,6 +266,14 @@ def set_settings(appid, dpad=None, cursor=None, hw=None):
         st["SOFTCURSOR"] = "1" if cursor else "0"
     if hw is not None:
         st["HWDEC"] = "1" if hw else "0"
+    if skia is not None:  # "off", "on" (Skia on the CPU), "gpu" (Skia on the GPU when GTK renders with GL); a bool from older pages
+        st["SKIA"] = "gpu" if skia == "gpu" else ("1" if skia in (True, "on") else "0")
+    # the A/V pipeline: "new" sends the app's sound into the hardware video's pipeline, one clock for both
+    # (ATL_AV_MODE=B, atlvdec's Mode B); "old" plays it through PulseAudio beside the video (Mode A)
+    if av == "new":
+        st["ENV_ATL_AV_MODE"] = "B"
+    elif av == "old":
+        st.pop("ENV_ATL_AV_MODE", None)
     st.pop("WEBVIEW", None)  # the old per-app WebView setting: WebViews always run on the TV's engine now
     p = os.path.join(APPS, appid, "run", "settings.conf")
     try:
@@ -576,7 +585,7 @@ def prepare_app(appid):
             stamp = prep_stamp()
             _mkdirs_world(cache)
             # the start's code compiled ahead (baseline profile): Flow's main thread ran its start 12 s in the
-            # interpreter on a 43UR7500. Without a profile, or if dex2oat rejects it, verify-only as before.
+            # interpreter on a 1.2 GB TV. Without a profile, or if dex2oat rejects it, verify-only as before.
             prof = _baseline_profile(apk)
             try:
                 if prof and _dex2oat(apk, cache, prof):
@@ -631,10 +640,22 @@ def _cache_stale(appid, stamp):
 
 def refresh_stale_caches():
     """after a manager update (a new runtime) every app's compiled code is stale: ART compiled it again at the app's
-    next start, verify-only, 10-15 s more on that start (SmartTube 20.5 s instead of 7.4 s on a 43UR7500). The
+    next start, verify-only, 10-15 s more on that start (SmartTube 20.5 s instead of 7.4 s on a 1.2 GB TV). The
     manager does that work instead, one app at a time while it is open and idle, the way an install does (start
     code from the baseline profile, the runtime's jars shared). Apps that are running are left for later."""
     time.sleep(20)
+    try:
+        up = [a["id"] for a in installed() if upgrade_launcher_stamp(a["id"])]
+        if up:
+            log("launchers updated (boot image size check, decoder capabilities):", " ".join(up))
+    except Exception as e:  # noqa: BLE001 - never stops the cache refresh
+        log("launchers:", repr(e))
+    try:
+        up = ["%s (%s)" % (a["id"], ", ".join(h)) for a in installed() for h in [upgrade_app_helpers(a["id"])] if h]
+        if up:
+            log("helpers updated from the manager:", " ".join(up))
+    except Exception as e:  # noqa: BLE001 - never stops the cache refresh
+        log("helpers:", repr(e))
     if not _atlnr_ours():
         log("refresh: /tmp/atlnr/atl is another runtime; compiled code left to the apps' starts")
         return
@@ -1879,6 +1900,93 @@ def upgrade_launcher_extra(appid):
         return False
 
 
+# launchers made before 0.2.188 read the boot image's sizes with busybox wc -c, which reads the whole files (boot.oat
+# is 19 MB): 0.39 s of every start on a 1.2 GB TV. The manager's start rewrites that expression where the app's
+# files are writable (the stamp it gives is the same); elsewhere a Reinstall brings the new launcher.
+STAMP_RUN_OLD = b'$(wc -c < "$B/boot.art" 2>/dev/null | tr -d \' \') $(wc -c < "$B/boot.oat" 2>/dev/null | tr -d \' \')"'
+STAMP_RUN_NEW = b'$(stat -c %s "$B/boot.art" 2>/dev/null) $(stat -c %s "$B/boot.oat" 2>/dev/null)"'
+
+
+# launchers made before 0.2.191 start the hardware video helper without ATLVDEC_CAPS and ATL without
+# ATL_HWDEC_CAPS: ATL then advertises what it did before (AVC, HEVC, VP9 at 1080p). Rewritten like the stamp.
+CAPS_RUN = [
+    (b'ATLVDEC_WINID_FILE="$V.winid" \\\n', b'ATLVDEC_WINID_FILE="$V.winid" ATLVDEC_CAPS="$R/hwcaps.json" \\\n'),
+    (b'HWENV="ATL_HWDEC=1 ATL_HWDEC_SOCK=$V"\n', b'HWENV="ATL_HWDEC=1 ATL_HWDEC_SOCK=$V ATL_HWDEC_CAPS=$R/hwcaps.json"\n'),
+]
+
+
+def upgrade_launcher_stamp(appid):
+    """replace the old size check (STAMP_RUN_OLD) and add the decoder capability file (CAPS_RUN) in the app's
+    launcher; True if it was rewritten"""
+    p, data = _launcher(appid)
+    if not p:
+        return False
+    new = data
+    if STAMP_RUN_OLD in new and STAMP_RUN_NEW.decode() in RUN_SH:
+        new = new.replace(STAMP_RUN_OLD, STAMP_RUN_NEW, 1)
+    if all(o in new for o, _n in CAPS_RUN) and all(n.decode() in RUN_SH for _o, n in CAPS_RUN):
+        for o, n in CAPS_RUN:
+            new = new.replace(o, n, 1)
+    if new == data:
+        return False
+    tmp = p + ".atl-tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(new)
+        os.chmod(tmp, os.stat(p).st_mode & 0o7777)
+        os.replace(tmp, p)
+        return True
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def upgrade_app_helpers(appid):
+    """an app's bin/run (the hardware video helper, atlvdec) and bin/libatlcbe.so are copies the manager put in when it
+    made the app, so a manager update never reached them: apps made earlier ran the helper of 10 Dec, which
+    ignored Mode B's audio (2026-12-11), while their settings asked for it. Replaced here with the manager's copies
+    where they differ and the app's files are writable (a new file: a helper that is running keeps the old one); an
+    app whose bin/run is the script (made by a manager without the helper) is left as it is. Names of the files
+    replaced."""
+    done = []
+    b = os.path.join(APPS, appid, "bin")
+    for src, name, mode in ((os.path.join(D, "bin", "atlvdec"), "run", 0o755),
+                            (os.path.join(D, "bin", "libatlcbe.so"), "libatlcbe.so", 0o644)):
+        dst = os.path.join(b, name)
+        try:
+            with open(src, "rb") as f:
+                new = f.read()
+            with open(dst, "rb") as f:
+                old = f.read()
+        except OSError:
+            continue  # the manager or the app has no such file
+        if old == new or (name == "run" and not old.startswith(b"\x7fELF")):
+            continue
+        tmp = dst + ".atl-tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(new)
+            os.chmod(tmp, mode)
+            os.replace(tmp, dst)
+            done.append(name)
+        except OSError as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            # an app made by 0.2.203's manager or older: its bin/ is root's 0755. Said, not skipped in silence
+            log("helper of %s not updated (%s): Rebuild the app on the manager page" % (appid, e.strerror or e))
+            try:
+                title = json.load(open(os.path.join(APPS, appid, "appinfo.json"))).get("title", appid)
+            except (OSError, ValueError):
+                title = appid
+            status("%s has an old video helper: press Rebuild on it in the manager page" % title)
+    return done
+
+
 def extra_logging(appid, on=True):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid, "run")):
         return False, "unknown app"
@@ -2002,7 +2110,8 @@ fi
 C=$R/home/.cache/art/arm
 if [ -f "$C/.atl-prep" ]; then
 	B=$M/rt/atl/lib/java/dex/art/oat/arm
-	NOW="$(cat "$M/rt/IMAGE" 2>/dev/null) $(wc -c < "$B/boot.art" 2>/dev/null | tr -d ' ') $(wc -c < "$B/boot.oat" 2>/dev/null | tr -d ' ')"
+	# stat, not wc -c: busybox wc reads the whole file (boot.oat is 19 MB), 0.39 s of every start on a 1.2 GB TV
+	NOW="$(cat "$M/rt/IMAGE" 2>/dev/null) $(stat -c %s "$B/boot.art" 2>/dev/null) $(stat -c %s "$B/boot.oat" 2>/dev/null)"
 	if [ "$(cat "$C/.atl-prep" 2>/dev/null)" != "$NOW" ]; then
 		o "prepared ART cache is for another runtime: removed, ART compiles again"
 		rm -f "$C"/* "$C/.atl-prep" 2>/dev/null
@@ -2034,6 +2143,16 @@ cv() { v=$(sed -n "s/^$1=//p" "$R/settings.conf" 2>/dev/null | head -1); [ -n "$
 DP=$(cv DPAD); [ "$DP" = mouse ] && DP=
 SC=$(cv SOFTCURSOR)
 HW=$(cv HWDEC)
+# An app's views draw through Skia (libatlskia.so) on the GPU unless its settings say otherwise: SKIA=0 for GTK's own
+# drawing, SKIA=1 for Skia on the CPU. GTK's renderer asks the driver for a fresh full-screen texture about every
+# frame while an app redraws (a 1.2 GB TV, scrolling a React Native app: 88.4 MB/s of GPU memory, and the app closed for low
+# memory within 16-25 s); Skia draws a window whole into one surface it reuses (5.4 MB/s on the same path, and it ran
+# for over six minutes). On a TV whose GTK does not render with GL, ATL_SKIA_GPU falls back to Skia on the CPU.
+SKIAENV="ATL_SKIA=1 ATL_SKIA_GPU=1"
+case "$(cv SKIA)" in
+	0) SKIAENV= ;;
+	1) SKIAENV=ATL_SKIA=1 ;;
+esac
 mkdir -p /tmp/xdg 2>/dev/null
 S=/tmp/xdg/wayland-$(echo "$ID" | tr . -)
 # hardware video (HWDEC=0 in the app's settings: software decoding): atlvdec = this app's bin/run, socket V; the
@@ -2042,11 +2161,13 @@ V=/tmp/xdg/atlvdec-$(echo "$ID" | tr . -)
 VDEC=
 if [ "$HW" != 0 ] && [ -x "$D/bin/run" ] && [ -f "$D/bin/run.sh" ] && [ "$(head -c 4 "$D/bin/run")" = "$(printf '\177ELF')" ]; then
 	rm -f "$V.winid" "$V.winid.region"
-	env $XENV APPID=$ID SDL_WEBOS_ACCESS_POLICY_KEYS_BACK=true ATLVDEC_SDL=1 ATLVDEC_WINID_FILE="$V.winid" \
+	# what the TV's decoder takes (codecs, sizes, HDR/Dolby Vision/DTS flags): the helper writes it at every start,
+	# keeping the TV's flags from the last start on the same firmware; ATL advertises from it (AtlHwCaps)
+	env $XENV APPID=$ID SDL_WEBOS_ACCESS_POLICY_KEYS_BACK=true ATLVDEC_SDL=1 ATLVDEC_WINID_FILE="$V.winid" ATLVDEC_CAPS="$R/hwcaps.json" \
 		"$D/bin/run" "$V" 2>> "$R/vdec.log" &
 	VDEC=$!
 	o "hardware video helper pid $VDEC"
-	HWENV="ATL_HWDEC=1 ATL_HWDEC_SOCK=$V"
+	HWENV="ATL_HWDEC=1 ATL_HWDEC_SOCK=$V ATL_HWDEC_CAPS=$R/hwcaps.json"
 	SHENV="XDGSHIM_EXPORT=$V.winid XDGSHIM_NOOPAQUE=1"
 	if grep -q '^video-hole=clear' "$M/rt/atl/FEATURES" 2>/dev/null; then SHENV="$SHENV XDGSHIM_HOLE=clear"; fi
 else
@@ -2113,10 +2234,25 @@ env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$R/home" ANDROID_A
 	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
 	ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
-	GIO_EXTRA_MODULES= $HWENV $CBEENV $SPENV $LIBENV $EXTRA \
+	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA \
 	sh "$M/rt/AppRun" "$D/app.apk" >> "$R/app.log" 2>&1 &
 ATL=$!
-o "ATL pid $ATL"
+o "ATL pid $ATL (kernel $(uname -r))"
+# extra logging: where the app stands 20 s after its start (AppRun execs the loader, so $ATL is the app). An app that
+# never writes to app.log and never shows a window (webOS 3.9, issue 19) is then caught in the act: its state, the
+# kernel call each thread waits in (first number of syscall), sandbox flags, and what app.log holds by then.
+if [ "$XL" = true ]; then
+	( sleep 20
+	  kill -0 $ATL 2>/dev/null || exit 0
+	  {
+		echo "$(up) app at 20 s: app.log $(wc -c < "$R/app.log" 2>/dev/null) bytes"
+		grep -E '^(Name|State|Threads|VmRSS|Seccomp|NoNewPrivs|CapEff):' /proc/$ATL/status 2>&1 | tr '\n\t' '  '; echo
+		for t in /proc/$ATL/task/*; do
+			echo "  thread ${t##*/} $(cat $t/comm 2>/dev/null) wchan=$(cat $t/wchan 2>/dev/null) syscall=$(cut -d' ' -f1 $t/syscall 2>/dev/null)"
+		done | head -40
+		echo "  exe $(readlink /proc/$ATL/exe 2>/dev/null); maps: $(grep -c . /proc/$ATL/maps 2>/dev/null) lines, $(grep -o '[^/ ]*\.so[.0-9]*$' /proc/$ATL/maps 2>/dev/null | sort -u | wc -l) libraries"
+	  } >> "$L" 2>&1 ) < /dev/null > /dev/null 2>&1 &
+fi
 # logs stay bounded while the app runs: above LIM (512 KB, 2 MB with extra logging) the last LIM go to <log>.1 and
 # the log is emptied in place (the writers append, so they go on at its start)
 trim() { for f in "$R/app.log" "$R/shim.log" "$R/vdec.log"; do
@@ -2249,9 +2385,14 @@ def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_
     # the app folder is 0777 and owned by the manager's uid, so the manager can rename app.apk in it
     # later whatever ownership the installer applies (some create it root-owned 0755)
     mgr_uid, mgr_gid = os.getuid(), os.getgid()
-    with tarfile.open(fileobj=data, mode="w:gz", compresslevel=1) as tf:
-        for dname in ("./usr", "./usr/palm", "./usr/palm/applications", base + "/bin"):
+    # plain USTAR, no PAX headers: webOS 3's installer drops the files of paths over 100 characters that PAX
+    # names (issue 19: the bin/py3 modules); USTAR stores them as prefix + name, up to 255
+    with tarfile.open(fileobj=data, mode="w:gz", format=tarfile.USTAR_FORMAT, compresslevel=1) as tf:
+        for dname in ("./usr", "./usr/palm", "./usr/palm/applications"):
             tf.addfile(_ti(dname, 0o755, kind=tarfile.DIRTYPE))
+        # bin/ 0777 as run/: the installer makes the app's files root's, and the manager replaces bin/run (the video
+        # helper) there when it updates (upgrade_app_helpers); with 0755 apps it installed never got a new helper
+        tf.addfile(_ti(base + "/bin", 0o777, kind=tarfile.DIRTYPE))
         tf.addfile(_ti(base, 0o777, kind=tarfile.DIRTYPE, uid=mgr_uid, gid=mgr_gid))
         tf.addfile(_ti(base + "/run", 0o777, kind=tarfile.DIRTYPE))
         for name, b, mode in files:
@@ -2265,7 +2406,7 @@ def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_
                "Maintainer: ATL WebOS\nDescription: %s (ATL WebOS, no root)\nwebOS-Package-Format-Version: 2\n"
                "webOS-Packager-Version: x.y.x\n" % (appid, appinfo["version"], size // 1024, title)).encode()
     ctl = io.BytesIO()
-    with tarfile.open(fileobj=ctl, mode="w:gz") as tf:
+    with tarfile.open(fileobj=ctl, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
         tf.addfile(_ti("./control", 0o644, len(control)), io.BytesIO(control))
 
     def member(name, b):
@@ -2285,13 +2426,21 @@ _gpu_lock = threading.Lock()
 _gpu = None
 
 
-def gpu_check():
+def gpu_check(fresh=False):
+    """fresh: run the driver check again now (the TV screen's "Check again"), not AppRun's result cached since boot"""
     global _gpu
     with _gpu_lock:
+        if fresh:
+            try:  # AppRun's cache of the probe, per user: the manager's own, apps keep theirs
+                os.unlink("/tmp/atlnr-lg-gl-%d/probe.txt" % os.getuid())
+            except OSError:
+                pass
+            _gpu = None
         if _gpu is None:
             res = {}
             try:
-                env = dict(os.environ, ATL_GL_PROBE_ONLY="1")
+                # ATL_GL_PROBE_PIXEL: the probe also draws red and reads it back (pixel=, the status light's test)
+                env = dict(os.environ, ATL_GL_PROBE_ONLY="1", ATL_GL_PROBE_PIXEL="1")
                 for k in ("ATL_GL", "ATL_GL_PROBE", "WAYLAND_DISPLAY"):
                     env.pop(k, None)
                 # as apps get it: a driver without a surfaceless display (Mali) opens its default display, LG's
@@ -2310,6 +2459,187 @@ def gpu_check():
             _gpu = res
             log("gpu check", json.dumps({k: v for k, v in res.items() if not k.startswith("_")})[:600])
         return _gpu
+
+
+# ---- the TV screen's status lights: what works on this TV, from real tests only ----
+# Each light is green only when a test or an app's own run on this TV showed it working: the GPU light after the
+# probe drew a red pixel and read it back, the others from what apps logged while they ran (Skia's GPU start, a
+# video frame the TV's decoder showed, sound the app played, the pipeline the sound went into). Never from what the
+# TV claims to support. Grey: nothing has tried it yet. The lines go to run/tvstatus.txt for nrui:
+#   <ok|warn|bad|none>\t<label>\t<detail>   (six lights)   and   line\t<summary>
+TVSTATUS = os.path.join(RUN, "tvstatus.txt")
+RECHECK = os.path.join(RUN, "recheck")  # nrui's "Check again" makes it; removed when the check is done
+_scan_cache = {}
+
+
+def _log_text(path):
+    """a log's text (cached by size and time); "" when missing"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    key = (st.st_size, st.st_mtime)
+    c = _scan_cache.get(path)
+    if c and c[0] == key:
+        return c[1]
+    try:
+        with open(path, "rb") as f:
+            t = f.read().decode("utf-8", "replace")
+    except OSError:
+        t = ""
+    _scan_cache[path] = (key, t)
+    return t
+
+
+def _app_runs(appid):
+    """the app's runs, newest first: (time, app.log text, vdec.log text); a run's trimmed earlier part included"""
+    r = os.path.join(APPS, appid, "run")
+    out = []
+    for suf in ("", ".run1", ".run2"):
+        a = _log_text(os.path.join(r, "app.log" + suf))
+        if not suf:
+            a = _log_text(os.path.join(r, "app.log.1")) + a
+        v = _log_text(os.path.join(r, "vdec.log" + suf)) if suf else _log_text(os.path.join(r, "vdec.log.1")) + _log_text(os.path.join(r, "vdec.log"))
+        try:
+            t = max(os.path.getmtime(os.path.join(r, n + suf)) for n in ("app.log", "nr.log") if os.path.exists(os.path.join(r, n + suf)))
+        except ValueError:
+            continue
+        if a or v:
+            out.append((t, a, v))
+    return out
+
+
+def _video_outcome(v):
+    """the last video session in a vdec.log: (state, codec, details) or None when the app played no video"""
+    sess = re.split(r"\] atlvdec: OPEN codec=", v)
+    if len(sess) < 2:
+        return None
+    last = sess[-1]
+    codec = last.split(" ", 1)[0]
+    if "first frame presented" in last:
+        return "ok", codec, "shown by the TV's decoder (Starfish)"
+    m = re.search(r"NDL_DirectMediaUnload\(\) = \d+ \(fed (\d+), failed (\d+)\)", last)
+    if m and int(m.group(1)) > 0 and int(m.group(2)) * 10 < int(m.group(1)):
+        return "ok", codec, "shown by the TV's decoder (NDL)"
+    for pat in (r"NDL refused: ([^\n]*)", r"NDL unavailable: ([^\n]*)", r"Starfish failed: ([^\n]*)",
+                r"(\S+ needs the Starfish pipeline); refused"):
+        m = re.search(pat, last)
+        if m:
+            return "bad", codec, m.group(1)[:80]
+    return None  # opened, but nothing shown yet (closed at once): says nothing
+
+
+def tv_status():
+    """the six lights: [(state, label, detail)] and the summary line"""
+    apps = []
+    ids = sorted(d for d in os.listdir(APPS) if d.startswith(PREFIX) and os.path.isdir(os.path.join(APPS, d, "run")))
+    for appid in ids:
+        try:
+            title = json.load(open(os.path.join(APPS, appid, "appinfo.json"))).get("title", appid)
+        except (OSError, ValueError):
+            title = appid
+        for t, a, v in _app_runs(appid):
+            apps.append((t, title, appid, a, v))
+    apps.sort(key=lambda x: -x[0])  # newest run first
+    when = lambda t: time.strftime("%d %b %H:%M", time.localtime(t))
+
+    # 1. the screen on the GPU: the probe drew a red pixel and read it back; apps the manager moved off the GPU
+    g = gpu_check()
+    dec = g.get("decision", "")
+    px = g.get("pixel") or (g.get("wl_pixel") if g.get("wl_result") == "ok" else None)
+    off = [x[1] for x in {(y[2], y[1]) for y in apps} if os.path.exists(os.path.join(APPS, x[0], "run", "gpu-off"))]
+    if "ATL_GL=sw" in dec or g.get("result") not in ("ok", "skipped", None) and g.get("wl_result") != "ok":
+        gpu = ("bad", "Screen on GPU", "the GPU driver failed its check (%s): apps draw on the CPU" % (g.get("wl_result") or g.get("result")))
+    elif not px:
+        gpu = ("none", "Screen on GPU", "not tested yet")
+    elif px.lower() != "ff0000ff":
+        gpu = ("bad", "Screen on GPU", "the GPU drew a wrong colour (%s)" % px)
+    elif "GSK=cairo" in dec:
+        gpu = ("warn", "Screen on GPU", "the GPU draws, but its OpenGL ES is too old for GTK: screens drawn on the CPU")
+    elif off:
+        gpu = ("warn", "Screen on GPU", "works; off for %s (it failed on the GPU)" % ", ".join(off[:2]))
+    else:
+        gpu = ("ok", "Screen on GPU", "a test frame was drawn and read back")
+
+    # 2.-6. from the apps' own runs, newest first
+    skia = video = sound = av = dolby = None
+    for t, title, appid, a, v in apps:
+        if not skia:
+            i, j = a.rfind("atlskia: GPU drawing on"), a.rfind("atlskia: GPU drawing off (")
+            if j > i:
+                why = a[j + 26:a.find(")", j + 26)]
+                skia = ("warn", "Skia on GPU", "%s drew on the CPU: %s (%s)" % (title, why[:60], when(t)))
+            elif i >= 0:
+                skia = ("ok", "Skia on GPU", "%s drew with Skia on the GPU (%s)" % (title, when(t)))
+        vo = _video_outcome(v) if v else None
+        if not video and vo:
+            video = (vo[0], "HW video", "%s: %s %s (%s)" % (title, vo[1].upper(), vo[2], when(t)))
+        if not av and vo and vo[0] == "ok":
+            last = v[v.rfind("] atlvdec: OPEN codec="):]
+            if "Mode B: loaded with the app's audio" in last:
+                av = ("ok", "A/V: new pipeline", "%s: sound and picture in the TV's pipeline, one clock (%s)" % (title, when(t)))
+            elif "Mode B:" in last:
+                av = ("warn", "A/V: old pipeline", "%s asked for the new pipeline but used the old one (%s)" % (title, when(t)))
+            else:
+                av = ("warn", "A/V: old pipeline", "%s: sound through PulseAudio next to the video (%s)" % (title, when(t)))
+        if not dolby:
+            m = re.search(r"Mode B: loaded with the app's audio \((E-AC-3|AC-3)", v)
+            if m:
+                dolby = ("ok", "Dolby passthrough", "%s: %s went to the TV as it is (%s)" % (title, m.group(1), when(t)))
+            elif re.search(r"Mode B: the Load with audio failed \(AC-3", v):
+                dolby = ("bad", "Dolby passthrough", "%s: the TV refused AC-3 / E-AC-3 (%s)" % (title, when(t)))
+        if not sound:
+            m = re.search(r"AudioTrack: [\d.]+ s playing: wrote (\d+) ms", a)
+            if (m and int(m.group(1)) > 0) or "Mode B: loaded with the app's audio" in v:
+                sound = ("ok", "App sound", "%s played sound (%s)" % (title, when(t)))
+    lights = [gpu,
+              skia or ("none", "Skia on GPU", "not tested yet: open an app with Drawing set to Skia GPU"),
+              video or ("none", "HW video", "not tested yet: play a video in an app"),
+              sound or ("none", "App sound", "not tested yet: play sound in an app"),
+              av or ("none", "A/V pipeline", "not tested yet: play a video in an app"),
+              dolby or ("none", "Dolby passthrough", "not tried yet: needs a Dolby (AC-3) video with the new A/V pipeline")]
+    n = sum(1 for x in lights if x[0] == "ok")
+    tested = sum(1 for x in lights if x[0] != "none")
+    gname = (g.get("wl_gl_renderer") or g.get("gl_renderer") or "").split(",")[0].strip()
+    try:
+        o = json.load(open("/var/run/nyx/os_info.json"))
+        wv = "webOS " + o.get("webos_release", "?")
+    except (OSError, ValueError):
+        wv = ""
+    line = " \u00b7 ".join(x for x in ("%d of %d work" % (n, tested) if tested else "nothing tested yet",
+                                       "checked " + time.strftime("%H:%M"), gname, wv) if x)
+    return lights, line
+
+
+def tv_status_loop():
+    """run/tvstatus.txt, every 10 s from the logs (cached), the GPU test once per start and on Check again"""
+    first = True
+    while True:
+        try:
+            again = os.path.exists(RECHECK)
+            if first or again:
+                gpu_check(fresh=True)
+            lights, line = tv_status()
+            body = "".join("%s\t%s\t%s\n" % x for x in lights) + "line\t%s\n" % line
+            tmp = TVSTATUS + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(body)
+            os.replace(tmp, TVSTATUS)
+            if first or again:
+                log("tv status", json.dumps([x[:2] for x in lights]), line)
+            if again:
+                os.unlink(RECHECK)
+        except Exception as e:
+            log("tv status failed:", repr(e))
+            try:
+                os.unlink(RECHECK)
+            except OSError:
+                pass
+        first = False
+        for _ in range(10):
+            time.sleep(1)
+            if os.path.exists(RECHECK):
+                break
 
 
 def soc_name():
@@ -2905,6 +3235,8 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  '<div class=row2><span class=lbl>Movement</span>'+seg(a.id,'dpad',a.dpad,[['keys','Focus'],['mouse','Cursor']])+'</div>'+
  (a.dpad=='mouse'?'<div class=row2><span class=lbl>Cursor arrow</span>'+seg(a.id,'cursor',a.cursor?'on':'off',[['on','Show'],['off','Hide']])+'</div>':'')+
  '<div class=row2><span class=lbl>Video</span>'+seg(a.id,'hw',a.hw?'on':'off',[['on','Hardware'],['off','Software']])+'</div>'+
+ (a.hw?'<div class=row2><span class=lbl>A/V pipeline</span>'+seg(a.id,'av',a.av,[['old','Old'],['new','New']])+'</div>':'')+
+ '<div class=row2><span class=lbl>Drawing</span>'+seg(a.id,'skia',a.skia,[['off','Standard'],['on','Skia'],['gpu','Skia GPU']])+'</div>'+
  '<div class=row2><span class=lbl>Storage</span><span class=seg><button class="'+(a.usb[0]?'':'sel')+'"'+(a.usb[0]?'':' disabled')+' onclick="mv(\\''+a.id+'\\',\\'internal\\')">Internal</button><button class="'+(a.usb[0]?'sel':'')+'"'+(a.usb[0]?' disabled':'')+' onclick="mv(\\''+a.id+'\\',\\'usb\\')">USB</button></span>'+(a.usb[0]&&!a.usb[1]?' <b style="color:var(--bad)">USB drive missing</b>':'')+(a.usb_cache_bad?' <b style="color:var(--bad)">USB copy damaged: move it back to Internal</b>':'')+'</div>'+
  '<div class=btns><button class=ghost onclick="rb(\\''+a.id+'\\',\\''+q+'\\')">Reinstall</button><button class=bad onclick="rm(\\''+a.id+'\\',\\''+q+'\\')">Uninstall</button></div>'+
  '<div class=sec>Logging</div>'+
@@ -3065,7 +3397,9 @@ class H(http.server.BaseHTTPRequestHandler):
             elif path.path == "/api/settings":
                 ok, msg = set_settings(str(body.get("id", "")), body.get("dpad"),
                                        body.get("cursor") if isinstance(body.get("cursor"), bool) else None,
-                                       body.get("hw") if isinstance(body.get("hw"), bool) else None)
+                                       body.get("hw") if isinstance(body.get("hw"), bool) else None,
+                                       body.get("skia") if isinstance(body.get("skia"), bool) or body.get("skia") in ("off", "on", "gpu") else None,
+                                       body.get("av") if body.get("av") in ("old", "new") else None)
             else:
                 return self.send(404, json.dumps({"ok": False, "msg": "?"}), "application/json")
         self.send(200, json.dumps({"ok": ok, "msg": msg}), "application/json")
@@ -3163,7 +3497,7 @@ def main():
     cleanup_helper_sync()  # uninstall cleanup: helper installed and armed with the current app list
     status("ready: %d apps installed" % len(installed()))
     threading.Thread(target=refresh_stale_caches, daemon=True).start()
-    threading.Thread(target=gpu_check, daemon=True).start()  # the TV's GPU in nrmgr.log and in every report
+    threading.Thread(target=tv_status_loop, daemon=True).start()  # the TV screen's lights; runs the GPU check first
     log("listening on", PORT)
     srv.serve_forever()
 

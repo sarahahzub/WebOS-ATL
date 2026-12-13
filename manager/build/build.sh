@@ -53,16 +53,24 @@ rm -f "$RT/atl/sys/share/mime/packages/"*.xml
 )
 # drop symlinks whose target was removed
 find "$RT/atl/sys/lib" -xtype l -delete
-# Decoder-only FFmpeg 7.1.5 (tools/ffbuild.sh; same sonames as Debian's, LGPL 2.1+). Debian's build
-# pulls in about 50 encoder and filter libraries; ours links only libc, libm, zlib, lzma and dav1d.
-# It exports everything ATL and the ALSA plugins import (only the unused av_vdpau_* calls are gone).
-mkdir -p "$W/ffdec" && tar xzf "$Z/ffmpeg-dec-7.1.5-armel.tgz" -C "$W/ffdec"
-cp "$W/ffdec/libavcodec.so.61.19.101" "$RT/atl/sys/lib/libavcodec.so.61"
-cp "$W/ffdec/libavutil.so.59.39.100" "$RT/atl/sys/lib/libavutil.so.59"
-cp "$W/ffdec/libswscale.so.8.3.100" "$RT/atl/sys/lib/libswscale.so.8"
-cp "$W/ffdec/libswresample.so.5.3.100" "$RT/atl/sys/lib/libswresample.so.5"
-chmod 644 "$RT/atl/sys/lib/libavcodec.so.61" "$RT/atl/sys/lib/libavutil.so.59" "$RT/atl/sys/lib/libswscale.so.8" "$RT/atl/sys/lib/libswresample.so.5"
-for l in libavcodec.so.61 libavutil.so.59 libswscale.so.8 libswresample.so.5; do
+# FFmpeg built from source (runtime-build/build/32/ffmpeg/; same sonames as Debian's, LGPL 2.1+): decoders only, which
+# export everything ATL and the ALSA plugins import (only the unused av_vdpau_* calls are gone), and a libavformat with
+# only the players' demuxers and protocols, https through the runtime's GnuTLS, which ATL's MediaExtractor, MediaPlayer
+# and VideoView load at run time. Debian's build pulls in about 50 encoder and filter libraries; ours links only libc,
+# libm, zlib, bzip2, lzma, dav1d and GnuTLS. FFMPEG_LIBS=<dir> takes an earlier `ffmpeg.sh build <dir>` (CI keeps one
+# in its cache); without it the libraries are built here, in the build container.
+F=${FFMPEG_LIBS:-}
+if [ -z "$F" ]; then
+  F=$W/ffmpeg
+  ATL32_CONTAINER=$C bash "$TOP/runtime-build/build/32/ffmpeg/ffmpeg.sh" build "$F"
+fi
+for l in libavcodec.so.61 libavutil.so.59 libswscale.so.8 libswresample.so.5 libavformat.so.61; do
+  f=$(ls "$F/lib/$l".* 2>/dev/null | head -1)
+  [ -n "$f" ] || { echo "FFmpeg build in $F has no $l" >&2; exit 1; }
+  cp "$f" "$RT/atl/sys/lib/$l"
+done
+chmod 644 "$RT/atl/sys/lib/libavcodec.so.61" "$RT/atl/sys/lib/libavutil.so.59" "$RT/atl/sys/lib/libswscale.so.8" "$RT/atl/sys/lib/libswresample.so.5" "$RT/atl/sys/lib/libavformat.so.61"
+for l in libavcodec.so.61 libavutil.so.59 libswscale.so.8 libswresample.so.5 libavformat.so.61; do
   arm-linux-gnueabi-readelf -d "$RT/atl/sys/lib/$l" | grep -q "(SONAME).*\\[$l\\]" || { echo "ffmpeg $l SONAME mismatch" >&2; exit 1; }
 done
 ( cd "$RT/atl/sys/lib"

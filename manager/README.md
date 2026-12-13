@@ -25,7 +25,7 @@ a "Starting <app>" splash; all apps share the runtime.
 - GTK draws with the TV's GPU (`ATL_GL=lg`, GSK `ngl`). Hardware video goes to LG's video plane; GTK punches a real
   hole where a SurfaceView shows it (`XDGSHIM_HOLE=clear`).
 - WebViews run on the TV's own web engine (`../native/atlcbe`, ATL's `android.webkit.CbeEngine`), for every app.
-- Per-app settings: `<app>/run/settings.conf` (`DPAD=keys|mouse`, `SOFTCURSOR=0|1`, `HWDEC=0|1`, `ENV_<NAME>=`),
+- Per-app settings: `<app>/run/settings.conf` (`DPAD=keys|mouse`, `SOFTCURSOR=0|1`, `HWDEC=0|1`, `SKIA=0|1` (the "Drawing" row: Skia instead of GTK for the app's own drawing, off by default), `ENV_<NAME>=`),
   written by the page, read by `run.sh`. `build/manager/app-env.conf`: per-package switches the runtime cannot detect
   (empty now).
 - Logs per app in `<app>/run/` (`nr.log`, `app.log`, `shim.log`, `vdec.log`, `cbe/`; the last 3 runs are kept). The
@@ -57,8 +57,9 @@ cd build
 Needs an aarch64 host with docker, squashfs-tools and the Debian trixie armel build container (`ATL32_CONTAINER`,
 default `atl32-build`, image from `../runtime-build/build/32/Dockerfile`). The script:
 
-1. unpacks the runtime and removes WebKitGTK, Mesa, GStreamer and unused libraries; swaps in the decoder-only FFmpeg
-   (`ffmpeg-dec-7.1.5-armel.tgz`, built by `tools/ffbuild.sh`);
+1. unpacks the runtime and removes WebKitGTK, Mesa, GStreamer and unused libraries; swaps in FFmpeg built from source
+   (`../runtime-build/build/32/ffmpeg/`: decoders only, and a libavformat with the players' demuxers; `FFMPEG_LIBS=<dir>`
+   takes an earlier build);
 2. replaces `/tmp/atl32` with `/tmp/atlnr` (same length) in the runtime files;
 3. rebuilds the ART boot image for the new prefix (`bootimage.sh`) and installs `dex2oat-nr`;
 4. patches `AppRun` (`patchapprun.py`);

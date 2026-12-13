@@ -45,7 +45,7 @@ COMPONENTS = [
 ]
 
 # components built here, not taken from Debian (their Debian copyright files only supply the licence text)
-OWN_BUILDS = {"FFmpeg": "own decoder-only build 7.1.5 (ffmpeg-dec-7.1.5-armel.tgz, tools/ffbuild.sh)"}
+OWN_BUILDS = {"FFmpeg": "own build of 7.1.5 from source: decoders only, and libavformat with the players' demuxers (runtime-build/build/32/ffmpeg/)"}
 
 # licence text file -> source in the build container's /usr/share/common-licenses
 COMMON_TEXTS = [
