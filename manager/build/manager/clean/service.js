@@ -64,21 +64,31 @@ function cancelRetry(cb) {
 	S.call('luna://com.palm.activitymanager/cancel', { activityName: RETRY_NAME }, function () { cb(); });
 }
 
-// the cleanup's state in this service's private kind: {apps: [...], usb: bool, since: ms or 0}
+// the cleanup's state in this service's private kind: {apps: [...], usb: bool, since: ms or 0}. One object with a fixed
+// _id, replaced in place, so a failed write leaves the previous state as it was.
+var STATE_ID = 'webosatl-clean-state';
 function saveState(st, cb) {
 	S.call('luna://com.palm.db/putKind', { id: AKIND, owner: ID, private: true, indexes: [{ name: 'k', props: [{ name: 'k' }] }] }, function (a) {
-		S.call('luna://com.palm.db/del', { query: { from: AKIND } }, function () {
-			S.call('luna://com.palm.db/put', { objects: [{ _kind: AKIND, k: 'apps', apps: st.apps, usb: !!st.usb, since: st.since || 0 }] },
-				function (p) { cb(a.payload, p.payload); });
-		});
+		S.call('luna://com.palm.db/put', { objects: [{ _id: STATE_ID, _kind: AKIND, k: 'apps', apps: st.apps, usb: !!st.usb, since: st.since || 0 }] },
+			function (p) {
+				var ok = p.payload && p.payload.returnValue;
+				if (!ok)
+					log('saving the state failed (' + JSON.stringify(p.payload) + '): the previous state stays');
+				cb(a.payload, p.payload);
+			});
 	});
 }
 
+// cb(state) with the saved state, cb(null) when there is none, cb(undefined) when the lookup failed
 function loadState(cb) {
 	S.call('luna://com.palm.db/find', { query: { from: AKIND } }, function (r) {
-		var res = r.payload && r.payload.results;
-		if (!res || !res.length) { cb(null); return; }
-		cb({ apps: Array.isArray(res[0].apps) ? res[0].apps : [], usb: !!res[0].usb, since: res[0].since || 0 });
+		var p = r.payload || {};
+		if (!p.returnValue) { cb(undefined); return; }
+		var res = p.results || [];
+		if (!res.length) { cb(null); return; }
+		var o = res[0];
+		res.forEach(function (x) { if (x._id === STATE_ID) o = x; });
+		cb({ apps: Array.isArray(o.apps) ? o.apps : [], usb: !!o.usb, since: o.since || 0 });
 	});
 }
 
@@ -87,13 +97,14 @@ function lunaPub(uri, params, waitMs, cb) {
 		{ timeout: waitMs + 10000 }, function (e, so, se) { cb(e, String(so || '') + String(se || '')); });
 }
 
-// true when webOS no longer lists the app (its folder is gone, or the folder cannot be read and webOS says so)
+// true only when the app is confirmed gone: the apps folder can be listed and has no folder of it, or webOS answers
+// that it does not know the app. Any error (an unreadable folder, a failed or odd answer) counts as still there.
 function isGone(id, cb) {
-	var gone = false;
-	try { gone = !fs.existsSync(path.join(APPS_DIR, id)); } catch (e) { gone = false; }
-	if (gone) { cb(true); return; }
+	var names = null;
+	try { names = fs.readdirSync(APPS_DIR); } catch (e) { names = null; }
+	if (names) { cb(names.indexOf(id) < 0); return; }
 	lunaPub('luna://com.webos.applicationManager/getAppInfo', { id: id }, 10000, function (e, out) {
-		cb(/"returnValue"\s*:\s*false/.test(out) && !/"appInfo"/.test(out));
+		cb(!e && /"returnValue"\s*:\s*false/.test(out) && /not (found|exist|installed)|no such app|unknown app/i.test(out));
 	});
 }
 
@@ -120,9 +131,10 @@ function removeApp(id, cb) {
 	attempt();
 }
 
+// deletes p (missing is fine); any other error is thrown to the caller
 function removeTree(p) {
 	var st;
-	try { st = fs.lstatSync(p); } catch (e) { return; }
+	try { st = fs.lstatSync(p); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
 	if (st.isDirectory() && !st.isSymbolicLink()) {
 		fs.readdirSync(p).forEach(function (n) { removeTree(path.join(p, n)); });
 		fs.rmdirSync(p);
@@ -151,9 +163,9 @@ function usbDirs() {
 function cleanUsb() {
 	var dirs = usbDirs(), left = [];
 	dirs.forEach(function (d) {
-		var names = [];
-		try { names = fs.readdirSync(d); } catch (e) {}
-		var before = left.length;
+		var names = null, before = left.length;
+		try { names = fs.readdirSync(d); } catch (e) { left.push(d + ' (' + e.code + ')'); }
+		names = names || [];
 		names.filter(function (n) { return n.indexOf(PREFIX) === 0 || n === 'rt'; }).forEach(function (n) {
 			var p = path.join(d, n);
 			try { removeTree(p); } catch (e) { left.push(p + ' (' + e.code + ')'); }
@@ -191,12 +203,13 @@ function cleanup(st) {
 		var usb = { drives: 0, left: [] };
 		try { usb = cleanUsb(); } catch (e) { log('USB cleanup: ' + e); }
 		var usbPending = st.usb && (usb.drives === 0 || usb.left.length > 0);
+		var usbUnplugged = usb.drives === 0;
 		if (!failed.length && !usbPending) {
 			log('all removed: the helper removes itself');
 			removeSelf();
 			return;
 		}
-		if (!failed.length && Date.now() - since > GIVE_UP_MS) {
+		if (!failed.length && usbUnplugged && Date.now() - since > GIVE_UP_MS) {
 			log('USB data left on a drive that was not plugged in for 7 days: the helper removes itself');
 			removeSelf();
 			return;
@@ -238,6 +251,11 @@ S.register('fired', function (m) {
 		}
 		// the app list exists only after an "arm" that saw the marker: without it this was never armed for real
 		loadState(function (st) {
+			if (st === undefined) {
+				log('the helper state could not be read: nothing done, the retry tries again');
+				armRetry(function () {});
+				return;
+			}
 			if (!st) {
 				log('marker gone but never armed with it: nothing removed');
 				return;
@@ -264,7 +282,9 @@ S.register('retry', function (m) {
 			return;
 		}
 		loadState(function (st) {
-			if (st)
+			if (st === undefined)
+				log('retry: the helper state could not be read: nothing done this time');
+			else if (st)
 				cleanup(st);
 			else
 				removeSelf();

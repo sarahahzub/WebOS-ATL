@@ -2,6 +2,14 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.216
+
+- **Uninstall cleanup: errors count as "not done yet".** An app counts as removed only when webOS confirms it (its
+  folder is gone from a readable list, or webOS answers that it does not know the app); a failed lookup keeps it on
+  the list. A failed read of the helper's own state no longer removes the helper, and its state is replaced in place,
+  so a failed write keeps the previous one. On a USB drive, an error reading or deleting one of the manager's folders
+  keeps the drive marker for the next try, and only a drive that stays unplugged is given up after seven days.
+
 ## 0.2.215
 
 - **Uninstall cleanup, safer in the cases a review found.**
