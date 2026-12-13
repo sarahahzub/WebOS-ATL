@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.219
+
+- **Uninstall cleanup: a pass that could not list the installed apps is not the last one.** When neither the apps
+  folder nor webOS's app list can be read, the helper stays and tries again, so an app the saved list missed is still
+  found later.
+
 ## 0.2.218
 
 - **Uninstall cleanup finds the manager's apps itself.** Besides the list the manager saved, the helper reads

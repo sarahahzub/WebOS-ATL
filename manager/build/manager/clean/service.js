@@ -193,27 +193,33 @@ function removeSelf() {
 }
 
 // the manager's apps webOS knows now, whatever the saved list says (it can miss an app installed just before the
-// uninstall, if the manager could not save the list in time): the apps folder, and webOS's own app list
+// uninstall, if the manager could not save the list in time): the apps folder, and webOS's own app list.
+// cb(found, ok): ok is false when neither could be read, and then the list is not known to be complete.
 function discoverApps(cb) {
-	var found = [];
+	var found = [], ok = false;
 	var add = function (id) { if (id.indexOf(PREFIX) === 0 && /^[A-Za-z0-9._]+$/.test(id) && found.indexOf(id) < 0) found.push(id); };
-	try { fs.readdirSync(APPS_DIR).forEach(add); } catch (e) {}
+	try { fs.readdirSync(APPS_DIR).forEach(add); ok = true; } catch (e) {}
 	lunaPub('luna://com.webos.applicationManager/listApps', {}, 20000, function (e, out) {
-		var re = /"id"\s*:\s*"([^"]+)"/g, m;
-		while ((m = re.exec(out)) !== null)
-			add(m[1]);
-		cb(found);
+		if (!e && /"returnValue"\s*:\s*true/.test(out) && /"apps"\s*:/.test(out)) {
+			ok = true;
+			var re = /"id"\s*:\s*"([^"]+)"/g, m;
+			while ((m = re.exec(out)) !== null)
+				add(m[1]);
+		}
+		cb(found, ok);
 	});
 }
 
 // one pass over what is left: apps, then USB. Done -> the helper goes; otherwise it stays and retries.
 function cleanup(st0) {
-	discoverApps(function (more) {
+	discoverApps(function (more, known) {
 		var apps = st0.apps.slice();
 		more.forEach(function (id) { if (apps.indexOf(id) < 0) apps.push(id); });
 		if (apps.length > st0.apps.length)
 			log('found ' + (apps.length - st0.apps.length) + ' app(s) of the manager the saved list did not have');
-		cleanupPass({ apps: apps, usb: st0.usb, since: st0.since });
+		if (!known)
+			log('the installed apps could not be listed: this pass is not the last one');
+		cleanupPass({ apps: apps, usb: st0.usb, since: st0.since, unknown: !known });
 	});
 }
 
@@ -231,14 +237,14 @@ function cleanupPass(st) {
 		try { usb = cleanUsb(); } catch (e) { log('USB cleanup: ' + e); }
 		// USB data is done once a marked drive was cleaned and nothing could not be read or deleted
 		var usbPending = st.usb && (usb.drives === 0 || usb.left.length > 0);
-		if (!failed.length && !usbPending) {
+		if (!failed.length && !usbPending && !st.unknown) {
 			log('all removed: the helper removes itself');
 			removeSelf();
 			return;
 		}
 		// files on a USB drive harm nothing once the apps are gone, so after 7 days of trying (the drive unplugged, or
 		// unreadable from here) the helper stops; an app that is still installed is never given up
-		if (!failed.length && Date.now() - since > GIVE_UP_MS) {
+		if (!failed.length && !st.unknown && Date.now() - since > GIVE_UP_MS) {
 			log('USB data not removed after 7 days (' + (usb.left.join(', ') || 'no drive with the marker plugged in') + '): the helper removes itself');
 			removeSelf();
 			return;
