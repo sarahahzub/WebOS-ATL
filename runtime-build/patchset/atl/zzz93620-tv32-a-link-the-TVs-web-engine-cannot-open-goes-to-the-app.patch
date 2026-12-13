@@ -1,0 +1,90 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 11:51:49 +0530
+Subject: [PATCH] tv32: a link the TV's web engine cannot open goes to the app
+
+On the TV's own engine a page that hands a link to the app's own scheme (a sign-in page's OAuth redirect such as myapp://callback?code=..., also intent: and market: links) ended in the engine, which has no handler for it: the app was never told, its sign-in page stayed blank and the sign-in never finished. The engine reports such a load as failed or aborted (LoadAborted, until now ignored by the helper); ATL's WebView now does what Android's does for it: shouldOverrideUrlLoading first and, if the app lets it load, onPageStarted with that URL, onReceivedError with ERROR_UNSUPPORTED_SCHEME and onPageFinished. Sign-in SDKs read the code in either callback. A link reported twice (failed, then aborted) reaches the app once. Web and local pages are unchanged.
+---
+ src/api-impl/android/webkit/CbeEngine.java | 12 +++++--
+ src/api-impl/android/webkit/WebView.java   | 41 ++++++++++++++++++++++
+ 2 files changed, 51 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/webkit/CbeEngine.java b/src/api-impl/android/webkit/CbeEngine.java
+index ba62c83..b1971fc 100644
+--- a/src/api-impl/android/webkit/CbeEngine.java
++++ b/src/api-impl/android/webkit/CbeEngine.java
+@@ -840,10 +840,18 @@ final class CbeEngine {
+ 				}
+ 				case "failed": {
+ 					int s2 = arg.indexOf(' ');
+-					v.internalLoadFailed(s2 > 0 ? toAppUrl(arg.substring(s2 + 1)) : url, WebViewClient.ERROR_UNKNOWN,
+-					                     "net error " + (s2 > 0 ? arg.substring(0, s2) : arg));
++					String u = s2 > 0 ? toAppUrl(arg.substring(s2 + 1)) : url;
++					if (WebView.isAppLink(u))  // the engine has no handler for the app's own scheme: the app gets it
++						v.internalAppLink(u);
++					else
++						v.internalLoadFailed(u, WebViewClient.ERROR_UNKNOWN, "net error " + (s2 > 0 ? arg.substring(0, s2) : arg));
+ 					break;
+ 				}
++				case "aborted":  // a navigation the engine dropped; for a link to an app scheme (a sign-in redirect such
++				                 // as myapp://callback?code=...) Android's WebView asks the app, so ATL does too
++					if (WebView.isAppLink(arg))
++						v.internalAppLink(arg);
++					break;
+ 				case "title":
+ 					title = arg;
+ 					v.internalTitleChanged(arg);
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index 16a2128..5709051 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -367,6 +367,47 @@ public class WebView extends ViewGroup {
+ 		}
+ 	}
+ 
++	/* a link the web engine cannot open itself: an app's own scheme (an OAuth redirect myapp://callback?code=...,
++	 * intent:, market:), not a web or local page */
++	static boolean isAppLink(String url) {
++		if (url == null)
++			return false;
++		int c = url.indexOf(':');
++		if (c <= 0)
++			return false;
++		String s = url.substring(0, c).toLowerCase(java.util.Locale.ROOT);
++		return !(s.equals("http") || s.equals("https") || s.equals("file") || s.equals("data") || s.equals("about") ||
++		         s.equals("blob") || s.equals("javascript") || s.equals("chrome") || s.equals("ws") || s.equals("wss") ||
++		         s.startsWith("atl-") || s.startsWith("android-"));
++	}
++
++	private String lastAppLink;
++	private long lastAppLinkAt;
++
++	/* CbeEngine: the TV's engine could not open a link to an app scheme (it ends as a failed or an aborted load, the
++	 * engine has no handler for it). Android's WebView asks shouldOverrideUrlLoading first; when the app lets it load,
++	 * the page starts at that URL and fails with ERROR_UNSUPPORTED_SCHEME. Sign-in pages hand their result back to the
++	 * app this way (a sign-in SDK reads the code in onPageStarted), so the app sees the same callbacks in the same order. */
++	void internalAppLink(String url) {
++		long now = android.os.SystemClock.uptimeMillis();
++		if (url.equals(lastAppLink) && now - lastAppLinkAt < 2000)
++			return;  // the engine reported it twice (failed and aborted)
++		lastAppLink = url;
++		lastAppLinkAt = now;
++		WebViewClient client = webViewClient;
++		int c = url.indexOf(':');
++		System.err.println("WebView: a " + url.substring(0, c) + ": link the engine cannot open, to the app" +
++		                   (client == null ? " (no WebViewClient: dropped)" : ""));
++		if (client == null)
++			return;
++		Request r = new Request(url, "GET", null, true);
++		if (client.shouldOverrideUrlLoading(this, r))
++			return;
++		client.onPageStarted(this, url, null);
++		client.onReceivedError(this, r, new LoadError(WebViewClient.ERROR_UNSUPPORTED_SCHEME, "net::ERR_UNKNOWN_URL_SCHEME"));
++		client.onPageFinished(this, url);
++	}
++
+ 	/* to be used by native code: a main-frame load failed (not cancelled), with an Android ERROR_* code */
+ 	void internalLoadFailed(String engineUrl, int errorCode, String description) {
+ 		WebViewClient client = webViewClient;
+-- 
+2.43.0
+

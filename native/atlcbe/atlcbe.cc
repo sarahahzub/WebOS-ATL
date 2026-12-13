@@ -17,6 +17,7 @@
 //   load <url> | js <code> | show | hide | focus | unfocus | back | reload | ua <user agent> | ret <id> <value> | quit
 // events
 //   ready | started | finished <url> | failed <code> <url> | title <t> | progress <0..1> | history <canGoBack>
+//   aborted <url> (a navigation the engine dropped: a link to a scheme it cannot open lands here)
 //   call <id> <name> <json>  (JavaScript atlBridge.call(name, args): answered by "ret <id> <value>", 5 s timeout)
 //   close (window.close) | gone (renderer died) | backtop (BACK on the first page: the app handles it)
 // --atlcbe=tcp: a loopback TCP control port instead, written to <data>/control.port (ATL's Java side).
@@ -264,7 +265,179 @@ bool h_error_page(void*, bool, int code, const S* url, const S*) {
 bool h_false(void*) { return false; }
 void h_started(void*) { emit("started"); }
 void h_finished(void*, const S* url) { emit("finished %s", cs(url)); }
-void h_failed(void*, const S* url, int code, const S*) { emit("failed %d %s", code, cs(url)); }
+// a URL's scheme for the log ("myapp"), never the rest: a sign-in redirect carries its one-time code in the URL
+S scheme_of(const S* url) {
+  S u = url ? *url : S();
+  size_t c = u.find(':');
+  return c == S::npos || c > 32 ? S("?") : u.substr(0, c);
+}
+bool web_scheme(const S& s) {
+  return s == "http" || s == "https" || s == "file" || s == "data" || s == "about" || s == "blob" || s == "chrome";
+}
+void h_failed(void*, const S* url, int code, const S*) {
+  S sc = scheme_of(url);
+  if (!web_scheme(sc))
+    logf("load failed (%d): a %s: link, to the app", code, sc.c_str());
+  emit("failed %d %s", code, cs(url));
+}
+// DidStartNavigation / DidFinishNavigation (url, main frame): the engine drops a link to a scheme it has no handler
+// for without a failed or aborted load (seen on webOS 10.3: only these two name it, the start for a page's own
+// navigation, the finish with the target of a server redirect). A main-frame one goes to ATL as "aborted <url>",
+// where the WebView hands it to the app once (shouldOverrideUrlLoading, onPageStarted) as Android's would.
+void nav_link(const S* url, bool main, const char* what) {
+  if (!main)
+    return;
+  S sc = scheme_of(url);
+  if (web_scheme(sc) || sc == "?" || sc == "javascript")
+    return;
+  logf("navigation %s: a %s: link, to the app", what, sc.c_str());
+  emit("aborted %s", cs(url));
+}
+// when the last main-frame navigation to a web page started, 0 once it finished: a server redirect to an app link
+// (read from the network log, below) counts only while one is pending, not a page's later requests
+volatile int g_nav_pending_since = 0;  // seconds of CLOCK_MONOTONIC (+1, so 0 is none); one word, read by the network log thread
+void h_nav_start(void*, const S* url, bool main) {
+  if (main && web_scheme(scheme_of(url)))
+    g_nav_pending_since = (int)(now_ms() / 1000) + 1;
+  nav_link(url, main, "start");
+}
+void h_nav_finish(void*, const S* url, bool main) {
+  if (main)
+    g_nav_pending_since = 0;
+  nav_link(url, main, "finish");
+}
+
+// ---------------------------------------------------------------- network log: server redirects to app links
+// A server redirect to a scheme the engine cannot open (a sign-in page's 302 to myapp://callback?code=...) ends the
+// main-frame navigation with no WebViewBase callback at all (webOS 10.3: DidStartNavigation for the page, then
+// nothing; Chromium's own logs are compiled out). Chromium's network log names the target: the network service runs
+// in this process, and the engine writes its net log (--log-net-log) into a FIFO that a thread here reads line by
+// line, so nothing of it reaches the disk. A "Location:" response header with an app scheme while a main-frame
+// navigation is pending (started under 60 s ago, not finished) goes to ATL as "aborted <url>"; ATL's WebView hands
+// it to the app once. The log line names the scheme only (the URL carries a one-time sign-in code).
+char g_netlog_path[600];
+
+// the JSON string at p (after its opening quote) up to its closing quote, unescaped
+S json_string(const char* p, const char* end) {
+  S out;
+  while (p < end && *p != '"') {
+    if (*p != '\\' || p + 1 >= end) {
+      out += *p++;
+      continue;
+    }
+    char c = p[1];
+    p += 2;
+    if (c == 'u' && p + 4 <= end) {
+      unsigned v = 0;
+      if (sscanf(p, "%4x", &v) == 1) {
+        if (v < 0x80) {
+          out += (char)v;
+        } else if (v < 0x800) {
+          out += (char)(0xc0 | (v >> 6));
+          out += (char)(0x80 | (v & 0x3f));
+        } else {
+          out += (char)(0xe0 | (v >> 12));
+          out += (char)(0x80 | ((v >> 6) & 0x3f));
+          out += (char)(0x80 | (v & 0x3f));
+        }
+      }
+      p += 4;
+    } else {
+      out += c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c;  // \" \\ \/ and the rest as is
+    }
+  }
+  return out;
+}
+
+void netlog_line(const char* l, size_t n) {
+  const char* end = l + n;
+  for (const char* p = l; p + 11 < end; ++p) {
+    // a response header string of the event's "headers" array: "Location: <url>" (HTTP/2: "location: <url>")
+    if (p[0] != '"' || (p[1] != 'L' && p[1] != 'l') || memcmp(p + 2, "ocation: ", 9) != 0)
+      continue;
+    S url = json_string(p + 11, end);
+    S sc = scheme_of(&url);
+    if (web_scheme(sc) || sc == "?" || sc == "javascript")
+      continue;
+    int since = g_nav_pending_since;
+    if (!since || (int)(now_ms() / 1000) + 1 - since > 60) {
+      logf("redirect to a %s: link outside a page navigation: left to the engine", sc.c_str());
+      continue;
+    }
+    logf("redirect to a %s: link, to the app", sc.c_str());
+    emit("aborted %s", url.c_str());
+  }
+}
+
+void* netlog_reader(void* arg) {
+  int fd = (int)(intptr_t)arg;
+  static char buf[65536];
+  S line;
+  bool skip = false;  // a line over 1 MB (the log's first line, its constants): not looked at
+  for (;;) {
+    ssize_t r = read(fd, buf, sizeof buf);
+    if (r < 0 && errno == EINTR)
+      continue;
+    if (r <= 0)
+      break;
+    const char* p = buf;
+    const char* e = buf + r;
+    while (p < e) {
+      const char* nl = (const char*)memchr(p, '\n', e - p);
+      size_t k = (nl ? nl : e) - p;
+      if (!skip) {
+        if (line.size() + k > (1u << 20)) {
+          skip = true;
+          line.clear();
+        } else {
+          line.append(p, k);
+        }
+      }
+      if (!nl)
+        break;
+      if (!skip)
+        netlog_line(line.data(), line.size());
+      line.clear();
+      skip = false;
+      p = nl + 1;
+    }
+  }
+  logf("network log reader ended");
+  return nullptr;
+}
+
+// the FIFO and its reader, before the engine starts; false (no --log-net-log) if either fails
+bool netlog_start() {
+  snprintf(g_netlog_path, sizeof g_netlog_path, "%s/netlog.fifo", O.data);
+  unlink(g_netlog_path);
+  if (mkfifo(g_netlog_path, 0600) != 0) {
+    logf("network log: no FIFO (%s): server redirects to app links stay in the engine", strerror(errno));
+    return false;
+  }
+  // read and write end in one: the engine's open() does not wait for a reader, and the reader never sees EOF
+  int fd = open(g_netlog_path, O_RDWR | O_CLOEXEC);
+  if (fd < 0) {
+    logf("network log: FIFO not opened (%s)", strerror(errno));
+    unlink(g_netlog_path);
+    return false;
+  }
+  pthread_t t;
+  if (pthread_create(&t, nullptr, netlog_reader, (void*)(intptr_t)fd) != 0) {
+    close(fd);
+    unlink(g_netlog_path);
+    return false;
+  }
+  pthread_detach(t);
+  return true;
+}
+// LoadAborted: a navigation the engine dropped. A link to a scheme the engine has no handler for ends here, such as
+// an app's sign-in redirect (myapp://callback?code=...): ATL's WebView hands it to the app as Android's would.
+void h_aborted(void*, const S* url) {
+  S sc = scheme_of(url);
+  if (!web_scheme(sc))
+    logf("load aborted: a %s: link, to the app", sc.c_str());
+  emit("aborted %s", cs(url));
+}
 void h_render_created(void*, int pid) { logf("renderer pid %d", pid); }
 void h_clear_window(void* self) {
   char js[2048];
@@ -1286,6 +1459,11 @@ extern "C" __attribute__((visibility("default"))) int atlcbe_main(int argc, char
                       "--enable-features=NetworkServiceInProcess2", "--user-agent-suffix=SmartTV"};
   for (const char* s : sw)
     args[na++] = s;
+  static char a_nl[640];
+  if (netlog_start()) {  // server redirects to app links (see netlog_line)
+    snprintf(a_nl, sizeof a_nl, "--log-net-log=%s", g_netlog_path);
+    args[na++] = a_nl;
+  }
   const char* verbose = getenv("ATLCBE_DEBUG");
   if (verbose && *verbose && *verbose != '0') {  // Extra logging: Chromium's info logs too (cbe.log)
     args[na++] = "--enable-logging=stderr";

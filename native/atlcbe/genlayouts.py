@@ -25,7 +25,8 @@ HANDLERS = {  # BlinkWebView method -> atlcbe handler
     "UpdateMediaCropBoundsCustom": "h_ml_crop_c", "SetMediaProperty": "h_ml_prop", "DestroyMediaLayer": "h_ml_destroy",
     "HandleBrowserControlCommand": "h_bc_command", "HandleBrowserControlFunction": "h_bc_function",
     "LoadVisuallyCommitted": "h_nop", "DidHistoryBackOnTopPage": "h_nop",
-    "DecidePolicyForResponse": "h_error_page", "LoadAborted": "h_nop", "LoadProgressChanged": "h_progress",
+    "DecidePolicyForResponse": "h_error_page", "LoadAborted": "h_aborted", "LoadProgressChanged": "h_progress",
+    "DidStartNavigation": "h_nav_start", "DidFinishNavigation": "h_nav_finish",
     "RenderProcessGone": "h_gone",
 }
 REQUIRED = {  # atlcbe Engine field -> mangled name (as in atlcbe.cc kSyms)
