@@ -11,6 +11,8 @@
 
 int sf_available(char *why, size_t n);           /* libplayerAPIs + entry points (cached); 0 = usable */
 const char *sf_codecs(void);                     /* "h264 hevc vp9 av1" (what this TV's decoder reports) */
+int sf_limit(uint32_t codec, int *w, int *h, int *fps); /* 1: the TV's decoder for it is known, and its largest size */
+int sf_has_hdr(void);                            /* setHdrInfo is there (HDR10/HLG metadata reaches the pipeline) */
 int sf_codec_ok(uint32_t codec);                 /* the codec can go to Starfish on this TV */
 /* load for this stream; window_id = the exported ATL window (xdgshim). 0 ok, else msg says why */
 int sf_need_fresh(void);                          /* a pipeline was built in this process: the next needs a fresh one */
@@ -21,8 +23,19 @@ void sf_reuse(void);                             /* a new client takes over the 
 int sf_feed(const void *buf, uint32_t len, int64_t pts_us); /* 0 accepted, 1 full (retry later), -1 error */
 void sf_due(int64_t due_ns, int64_t pts_us);     /* the app released frame pts_us for due_ns (0: not rendered) */
 void sf_flush(void);                             /* seek: hold the clock, splice the timeline */
+void sf_hold(void);                              /* the app closed or replaced its codec (Mode A: sf_flush) */
 void sf_end_of_stream(void);
 void sf_unload(void);
 void sf_area(int x, int y, int w, int h);        /* 1920x1080 plane coordinates */
 void sf_tick(void);                              /* main loop: scheduled Play, pause watchdog, stats */
 int sf_wait_ms(void);                            /* poll timeout sf_tick needs (-1: none) */
+/* Mode B (proto.h): the app's audio in the video's pipeline */
+void sf_audio_clock_file(const char *path);      /* the clock page ATL reads (<socket>.clock) */
+int sf_audio_open(const struct avd_aopen *a, char *msg, size_t n); /* 0: this track's audio goes to the pipeline */
+void sf_audio_feed(const void *buf, uint32_t len);
+void sf_audio_play(void);
+void sf_audio_pause(void);
+void sf_audio_flush(void);
+void sf_audio_close(void);                       /* the track's connection ended */
+int sf_is_mode_b(void);                          /* loaded (or waiting to load) with the app's audio */
+int sf_audio_alive(void);                        /* the attached track still has a pipeline (else atlvdec drops it) */

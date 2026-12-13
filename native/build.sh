@@ -21,7 +21,7 @@ set -e
 sed -i "s|http://deb.debian.org|http://archive.debian.org|g; s|http://security.debian.org|http://archive.debian.org|g" /etc/apt/sources.list
 apt-get -o Acquire::Check-Valid-Until=false update -qq >/dev/null 2>&1 || true
 apt-get -o Acquire::Check-Valid-Until=false install -y -qq gcc-arm-linux-gnueabi libc6-dev-armel-cross >/dev/null 2>&1
-arm-linux-gnueabi-gcc -O2 -Wall -static-libgcc -rdynamic -o /o/atlvdec /s/atlvdec/atlvdec.c /s/atlvdec/sf.c /s/atlvdec/ssguard.c -ldl -lpthread
+arm-linux-gnueabi-gcc -O2 -Wall -static-libgcc -rdynamic -o /o/atlvdec /s/atlvdec/atlvdec.c /s/atlvdec/sf.c /s/atlvdec/caps.c /s/atlvdec/ssguard.c -ldl -lpthread
 arm-linux-gnueabi-strip /o/atlvdec
 echo "glibc symbols needed by atlvdec:"; arm-linux-gnueabi-objdump -T /o/atlvdec | grep -o "GLIBC_[0-9.]*" | sort -uV | tr "\n" " "; echo
 arm-linux-gnueabi-gcc -O2 -Wall -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=softfp -marm -fno-omit-frame-pointer -shared -fPIC \

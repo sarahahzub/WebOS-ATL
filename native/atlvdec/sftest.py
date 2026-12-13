@@ -2,7 +2,8 @@
 """Bench test for atlvdec's Starfish backend (sf.c) against the stub pipeline (sf_stub.c), no TV needed.
 
   python3 native/atlvdec/sftest.py [--keep] [--timeline]     (builds atlvdec-sfstub with the host gcc)
-  env SFTEST_DRIFT (app/pipeline clock ratio, 1.002), SFTEST_JITTER_MS (5), SFTEST_FPS_MILLI (23976; 0 = not declared)
+  env SFTEST_DRIFT (app/pipeline clock ratio, 1.002), SFTEST_JITTER_MS (5), SFTEST_FPS_MILLI (23976; 0 = not declared),
+      SFTEST_GOP (4: I P B B; 17: a B-pyramid over 17 frames, the order some streams come in: 0, 16, 8, 4, 2, 1, 3 ...)
 
 Plays the part of ATL + ExoPlayer: OPEN (protocol 2, ahead), AUs fed ahead of playback in decode order with B-frame
 reordering, AVD_DUE (due time + pts) ~30 ms before each frame's due time, with the app's clock running 0.2 % off the
@@ -25,11 +26,29 @@ FRAME_NS = 1001 * 1000000000 // 24000  # 23.976 fps
 DRIFT = float(os.environ.get("SFTEST_DRIFT", "1.002"))  # 2 ms per second: ~20x what two real crystals drift
 JITTER_NS = float(os.environ.get("SFTEST_JITTER_MS", "5")) * 1e6
 FPS_MILLI = int(os.environ.get("SFTEST_FPS_MILLI", "23976"))  # 0: the app does not say (estimated from its due times)
+GOP = int(os.environ.get("SFTEST_GOP", "4"))
+
+
+def gop_order(g, n):
+    """decode order of frames g .. g+n-1: the anchor, the last frame, then B-frames halving the gaps (a pyramid)"""
+    if n == 4:
+        return [g, g + 3, g + 1, g + 2]
+    out = [g, g + n - 1]
+
+    def mid(a, b):  # frames strictly between a and b
+        if b - a < 2:
+            return
+        m = (a + b) // 2
+        out.append(m)
+        mid(a, m)
+        mid(m, b)
+    mid(g, g + n - 1)
+    return out
 
 
 def build(out):
     cmd = ["gcc", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror", "-Wno-format-truncation", "-DNDL_STUB", "-DSF_STUB", "-rdynamic", "-o", out,
-           os.path.join(HERE, "atlvdec.c"), os.path.join(HERE, "sf.c"), os.path.join(HERE, "ssguard.c"), os.path.join(HERE, "ndl_stub.c"),
+           os.path.join(HERE, "atlvdec.c"), os.path.join(HERE, "sf.c"), os.path.join(HERE, "caps.c"), os.path.join(HERE, "ssguard.c"), os.path.join(HERE, "ndl_stub.c"),
            os.path.join(HERE, "sf_stub.c"), "-ldl", "-lpthread"]
     subprocess.check_call(cmd)
 
@@ -79,24 +98,24 @@ def scenario(s, log):
     """returns {pts_us: due_ns} and the windows to exclude, plus pause info"""
     rnd = random.Random(7)
     dues, exclude = {}, []
-    order = []  # decode order: I P B B per group of 4
-    n = 720
-    for g in range(0, n, 4):
-        order += [g, g + 3, g + 1, g + 2]
+    order = []  # decode order: groups of GOP frames (I P B B, or a B-pyramid)
+    n = 720 // GOP * GOP
+    for g in range(0, n, GOP):
+        order += gop_order(g, GOP)
     pts_of = lambda k, base: base + k * FRAME_NS // 1000
     base = 3_000_000  # content starts at 3 s (the pipeline timeline starts at 0.1 s)
     fed = 0
     t0 = time.monotonic_ns() + 400_000_000
     exclude.append((t0, t0 + 1_000_000_000))
     pause_at, pause_ns = 240, 2_000_000_000
-    seek_at = 480
+    seek_at = 480 // GOP * GOP
     seek_base = 100_000_000
     shift_ns = 0  # app clock offset added by the pause / seek
     pause_win = None
     k = 0
     while k < n:
         # feed ahead (decode order), up to 24 frames past the next release
-        while fed < len(order) and order[fed] <= k + 24 and (k >= seek_at or order[fed] < seek_at):
+        while fed < len(order) and order[fed] <= k + 24 + GOP and (k >= seek_at or order[fed] < seek_at):
             idx = order[fed]
             send(s, AVD_FEED, au(pts_of(idx, base if idx < seek_at else seek_base)), pts_of(idx, base if idx < seek_at else seek_base))
             fed += 1
@@ -120,7 +139,7 @@ def scenario(s, log):
             send(s, AVD_FLUSH)
             p0 = time.monotonic_ns()
             # the app rebuffers 300 ms, then plays the new position
-            while fed < len(order) and order[fed] <= k + 24:
+            while fed < len(order) and order[fed] <= k + 24 + GOP:
                 idx = order[fed]
                 send(s, AVD_FEED, au(pts_of(idx, seek_base)), pts_of(idx, seek_base))
                 fed += 1

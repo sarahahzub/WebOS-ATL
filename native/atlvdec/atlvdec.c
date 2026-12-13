@@ -45,6 +45,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "caps.h"
 #include "proto.h"
 #include "ssguard.h"
 #include "sf.h"
@@ -504,7 +505,7 @@ static double linger_s(void)
 static void unload_later(const char *why)
 {
 	if (sf_mode) {
-		sf_flush(); /* the picture holds; a reuse continues the timeline */
+		sf_hold(); /* the picture holds; a reuse continues the timeline */
 		if (linger_s() <= 0) {
 			sf_unload();
 			sf_mode = 0;
@@ -612,6 +613,8 @@ static int own_video_win(void)
 
 static int want_starfish(const struct avd_open *o, char *why, size_t n)
 {
+	if (!caps.jail_ok)
+		return snprintf(why, n, "this TV's jail lacks /dev/rtkmem (Homebrew Channel 0.8+ repairs it)"), 0;
 	if (!(o->flags & AVD_OPEN_AHEAD))
 		return snprintf(why, n, "client feeds at release time (protocol 1)"), 0;
 	if (!strcmp(backend_env(), "ndl"))
@@ -627,7 +630,7 @@ static int want_starfish(const struct avd_open *o, char *why, size_t n)
 
 /* fresh process for the next Starfish pipeline (see sf_need_fresh): exec ourselves with the listening socket, this
  * client and its OPEN, so ATL sees no gap (the client stays connected, the reply comes from the new process) */
-static int g_ls = -1;
+static int g_ls = -1, g_als = -1;
 static char **g_argv;
 static void sq_drop(void);
 static const char *pending_path(void)
@@ -651,8 +654,10 @@ static void fresh_exec(int cl, const struct avd_open *o)
 	snprintf(b, sizeof(b), "%d", g_ls), setenv("ATLVDEC_LISTEN_FD", b, 1);
 	snprintf(b, sizeof(b), "%d", cl), setenv("ATLVDEC_CLIENT_FD", b, 1);
 	setenv("ATLVDEC_PENDING_OPEN", pp, 1);
-	for (int fd = g_ls, i = 0; i < 2; fd = cl, i++) {
-		int fl = fcntl(fd, F_GETFD);
+	if (g_als >= 0) /* Mode B's audio socket; its track (bound to this pipeline) is dropped and goes back to ALSA */
+		snprintf(b, sizeof(b), "%d", g_als), setenv("ATLVDEC_ALISTEN_FD", b, 1);
+	for (int fd = g_ls, i = 0; i < 3; fd = i == 0 ? cl : g_als, i++) {
+		int fl = fd >= 0 ? fcntl(fd, F_GETFD) : -1;
 		if (fl >= 0)
 			fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC);
 	}
@@ -662,7 +667,9 @@ static void fresh_exec(int cl, const struct avd_open *o)
 	unload();
 	execv("/proc/self/exe", g_argv);
 	LOG("re-exec failed: %s (staying in this process)", strerror(errno));
-	unsetenv("ATLVDEC_LISTEN_FD"), unsetenv("ATLVDEC_CLIENT_FD"), unsetenv("ATLVDEC_PENDING_OPEN");
+	unsetenv("ATLVDEC_LISTEN_FD"), unsetenv("ATLVDEC_CLIENT_FD"), unsetenv("ATLVDEC_PENDING_OPEN"), unsetenv("ATLVDEC_ALISTEN_FD");
+	if (g_als >= 0)
+		fcntl(g_als, F_SETFD, FD_CLOEXEC);
 	unlink(pp);
 }
 
@@ -676,7 +683,7 @@ static void do_open(int fd, const struct avd_open *o)
 			sf_mode = 1;
 			sf_reuse();
 			atlwin_region_again();
-			reply(fd, 0, "ok starfish ahead (reused)");
+			reply(fd, 0, sf_is_mode_b() ? "ok starfish ahead audio (reused)" : "ok starfish ahead (reused)");
 			return;
 		}
 		unload(); /* an NDL stream that lingers */
@@ -721,9 +728,16 @@ static void do_open(int fd, const struct avd_open *o)
 	sf_mode = 0;
 	sf_unload();
 	msg[0] = 0;
-	if (o->codec == AVD_CODEC_MPEG2) { /* NDL has no MPEG-2: ATL decodes it with FFmpeg instead */
-		LOG("MPEG-2 needs the Starfish pipeline; refused");
-		reply(fd, -5, "MPEG-2 only on Starfish");
+	if (o->codec == AVD_CODEC_MPEG2 || o->codec == AVD_CODEC_VP8) { /* NDL has neither: ATL decodes it with FFmpeg */
+		LOG("%s needs the Starfish pipeline; refused", o->codec == AVD_CODEC_VP8 ? "VP8" : "MPEG-2");
+		reply(fd, -5, o->codec == AVD_CODEC_VP8 ? "VP8 only on Starfish" : "MPEG-2 only on Starfish");
+		return;
+	}
+	if (!caps.ndl_v2_ok) { /* atlvdec speaks NDL API v2 only; v1's same-named calls on webOS 4 kill the process */
+		snprintf(msg, sizeof(msg), "%s", !caps.jail_ok ? "jail lacks /dev/rtkmem" : caps.ndl == 1 ? "NDL API v1 only (webOS 4)" :
+		         caps.ndl == 2 ? "NDL v2 needs webOS 5+" : "no NDL");
+		LOG("NDL refused: %s", msg);
+		reply(fd, -6, msg);
 		return;
 	}
 	if (!p_Play && ndl_resolve(msg, sizeof(msg))) {
@@ -1044,11 +1058,95 @@ static void sf_feed_msg(void *buf, uint32_t len, int64_t pts)
 	sq[sq_n++] = (struct pend){c, len, pts, 0};
 }
 
+/* Mode B (proto.h): one audio track's connection on <socket>.a. A new connection waits for its AOPEN; if sf.c takes the
+ * track, it replaces the attached one (which sf.c lets go only when it is paused: ExoPlayer pauses, flushes and
+ * releases its track on a seek and makes a new one). */
+static int acl = -1, acn = -1; /* attached, new */
+static char *abuf;
+static size_t acap;
+
+static void aclose(int *fd, const char *why)
+{
+	if (*fd < 0)
+		return;
+	if (fd == &acl) {
+		sf_audio_close();
+		LOG("audio track disconnected (%s)", why);
+	}
+	close(*fd);
+	*fd = -1;
+}
+
+static void audio_msg(int *fd)
+{
+	struct avd_hdr h;
+	if (read_full(*fd, &h, sizeof(h)) || h.len > AVD_MAX_PAYLOAD) {
+		aclose(fd, "closed");
+		return;
+	}
+	if (h.len + 16 > acap) {
+		void *n = realloc(abuf, h.len + 65536);
+		if (!n) {
+			aclose(fd, "out of memory");
+			return;
+		}
+		abuf = n;
+		acap = h.len + 65536;
+	}
+	if (h.len && read_full(*fd, abuf, h.len)) {
+		aclose(fd, "short message");
+		return;
+	}
+	if (fd == &acn) {
+		if (h.type != AVD_AOPEN) {
+			aclose(fd, "no AOPEN");
+			return;
+		}
+		struct avd_aopen o = {0};
+		memcpy(&o, abuf, h.len < sizeof(o) ? h.len : sizeof(o));
+		char msg[160];
+		int rc = sf_mode ? sf_audio_open(&o, msg, sizeof(msg)) : (snprintf(msg, sizeof(msg), "no Starfish stream"), -1);
+		LOG("AOPEN %u Hz %u ch encoding %u -> %d %s", o.rate, o.channels, o.encoding, rc, msg);
+		reply(acn, rc, msg);
+		if (rc) {
+			close(acn);
+		} else {
+			if (acl >= 0)
+				close(acl); /* sf.c already let it go */
+			acl = acn;
+		}
+		acn = -1;
+		return;
+	}
+	switch (h.type) {
+		case AVD_AFEED:
+			sf_audio_feed(abuf, h.len);
+			break;
+		case AVD_APLAY:
+			LOG("audio track: play");
+			sf_audio_play();
+			break;
+		case AVD_APAUSE:
+			LOG("audio track: pause");
+			sf_audio_pause();
+			break;
+		case AVD_AFLUSH:
+			LOG("audio track: flush");
+			sf_audio_flush();
+			break;
+		default:
+			LOG("unknown audio message %u", h.type);
+	}
+}
+
 static void reply_hello(int fd)
 {
 	char why[160], msg[60];
-	int sf = strcmp(backend_env(), "ndl") && (atlwin_file() || own_video_win()) && !sf_available(why, sizeof(why));
-	snprintf(msg, sizeof(msg), "atlvdec 2 %s %s", sf ? "starfish" : "ndl", sf ? sf_codecs() : "h264 hevc");
+	int sf = caps.jail_ok && strcmp(backend_env(), "ndl") && (atlwin_file() || own_video_win()) && !sf_available(why, sizeof(why));
+	if (sf)
+		snprintf(msg, sizeof(msg), "atlvdec 2 starfish %s", sf_codecs());
+	else
+		snprintf(msg, sizeof(msg), "atlvdec 2 %s", caps.ndl_v2_ok ? "ndl h264 hevc" : "none");
 	reply(fd, 0, msg);
 }
 
@@ -1149,16 +1247,49 @@ int main(int argc, char **argv)
 		LOG("listening on %s (appid %s)", a.sun_path, getenv("APPID") ? getenv("APPID") : "-");
 	}
 	g_ls = ls;
+	{
+		/* Mode B: <socket>.a for the app's audio track, <socket>.clock for its position */
+		struct sockaddr_un aa = {.sun_family = AF_UNIX};
+		char ck[sizeof(aa.sun_path) + 8];
+		snprintf(aa.sun_path, sizeof(aa.sun_path), "%s.a", argv[1]);
+		snprintf(ck, sizeof(ck), "%s.clock", argv[1]);
+		if (getenv("ATLVDEC_ALISTEN_FD")) {
+			g_als = atoi(getenv("ATLVDEC_ALISTEN_FD"));
+			unsetenv("ATLVDEC_ALISTEN_FD");
+			fcntl(g_als, F_SETFD, FD_CLOEXEC);
+		} else if (strlen(argv[1]) + 2 < sizeof(aa.sun_path)) {
+			g_als = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+			unlink(aa.sun_path);
+			if (g_als < 0 || bind(g_als, (struct sockaddr *)&aa, sizeof(aa)) || listen(g_als, 4)) {
+				LOG("cannot listen on %s: %s (no Mode B)", aa.sun_path, strerror(errno));
+				if (g_als >= 0)
+					close(g_als);
+				g_als = -1;
+			} else {
+				chmod(aa.sun_path, 0777);
+			}
+		}
+		if (g_als >= 0)
+			sf_audio_clock_file(ck);
+	}
 	ssguard_start(a.sun_path, getenv("APPID")); /* screen saver guard while a video plays (ssguard.c) */
+	caps_probe();
 #ifndef NDL_STUB
 	/* load libplayerAPIs and query the decoders now (~0.65 s on a 43UR7500): ATL waits only 300 ms for the HELLO
 	 * reply, and a first probe inside reply_hello missed that and sent VP9 to FFmpeg (seen on the TV 2026-11-02) */
-	if (strcmp(backend_env(), "ndl")) {
+	if (strcmp(backend_env(), "ndl") && caps.jail_ok) {
+#else
+	if (strcmp(backend_env(), "ndl") && caps.jail_ok && getenv("ATLVDEC_CAPS")) {
+#endif
 		char why[160];
 		if (sf_available(why, sizeof(why)))
 			LOG("starfish: not available at start (%s)", why);
 	}
-#endif
+	{
+		char why[160];
+		int sf = caps.jail_ok && strcmp(backend_env(), "ndl") && (atlwin_file() || own_video_win()) && !sf_available(why, sizeof(why));
+		caps_write(sf ? "starfish" : caps.ndl_v2_ok ? "ndl" : "none");
+	}
 	const char *early = getenv("ATLVDEC_EARLY");
 #ifndef NDL_STUB
 	if (!early || strcmp(early, "0"))
@@ -1170,7 +1301,7 @@ int main(int argc, char **argv)
 			/* NDL init now too (~0.5 s), so OPEN only has to load */
 			char msg[160];
 			/* ATL-window binding: NDL init exports the window, so it waits for the ATL window (first OPEN) */
-			if (getenv("APPID") && !atlwin_file() && !own_video_win() && !ndl_resolve(msg, sizeof(msg))) {
+			if (getenv("APPID") && caps.ndl_v2_ok && !atlwin_file() && !own_video_win() && !ndl_resolve(msg, sizeof(msg))) {
 				int rc = p_Init(getenv("APPID"), release_cb);
 				LOG("NDL_DirectMediaInit(%s) = %d%s%s", getenv("APPID"), rc, rc ? " " : "", rc ? err() : "");
 				ndl_inited = rc == 0;
@@ -1185,7 +1316,7 @@ int main(int argc, char **argv)
 		do_open(cl, &pend);
 	}
 	while (!quit) {
-		struct pollfd p[2] = {{ls, POLLIN, 0}, {cl, POLLIN, 0}};
+		struct pollfd p[5] = {{ls, POLLIN, 0}, {cl, POLLIN, 0}, {g_als, POLLIN, 0}, {acl, POLLIN, 0}, {acn, POLLIN, 0}};
 		int to = sdl_on || (area_set && area_step < 3) || getenv("ATLVDEC_AREA_FILE") ? 20 : linger_on ? 100 : -1;
 		int pw = pq_run();
 		if (pw >= 0 && (to < 0 || pw < to))
@@ -1193,7 +1324,7 @@ int main(int argc, char **argv)
 		int sw = sf_mode ? (sq_n ? 10 : sf_wait_ms()) : -1;
 		if (sw >= 0 && (to < 0 || sw < to))
 			to = sw;
-		int n = poll(p, cl >= 0 ? 2 : 1, to);
+		int n = poll(p, 5, to); /* negative fds are skipped */
 		pq_run();
 		if (sf_mode) {
 			sq_run();
@@ -1208,6 +1339,19 @@ int main(int argc, char **argv)
 				continue;
 			break;
 		}
+		if (acl >= 0 && !sf_audio_alive())
+			aclose(&acl, "its pipeline is gone");
+		if (n > 0 && g_als >= 0 && (p[2].revents & POLLIN)) {
+			int c = accept4(g_als, NULL, NULL, SOCK_CLOEXEC);
+			if (c >= 0) {
+				aclose(&acn, "replaced before its AOPEN");
+				acn = c;
+			}
+		}
+		if (n > 0 && acl >= 0 && p[3].fd == acl && (p[3].revents & (POLLIN | POLLHUP | POLLERR)))
+			audio_msg(&acl);
+		if (n > 0 && acn >= 0 && p[4].fd == acn && (p[4].revents & (POLLIN | POLLHUP | POLLERR)))
+			audio_msg(&acn);
 		if (p[0].revents & POLLIN) {
 			int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
 			if (c >= 0) {
@@ -1223,7 +1367,7 @@ int main(int argc, char **argv)
 			}
 			continue;
 		}
-		if (cl < 0 || !(p[1].revents & (POLLIN | POLLHUP | POLLERR)))
+		if (cl < 0 || p[1].fd != cl || !(p[1].revents & (POLLIN | POLLHUP | POLLERR)))
 			continue;
 		struct avd_hdr h;
 		if (read_full(cl, &h, sizeof(h)) || h.len > AVD_MAX_PAYLOAD) {
@@ -1268,9 +1412,10 @@ int main(int argc, char **argv)
 				struct avd_open o;
 				memset(&o, 0, sizeof(o));
 				memcpy(&o, buf, h.len < sizeof(o) ? h.len : sizeof(o));
-				static const char *cn[] = {"?", "h264", "hevc", "vp9", "av1", "mpeg2"};
-				LOG("OPEN codec=%s %ux%u%s fps %.3f transfer %u primaries %u matrix %u%s%s (protocol %d)",
-				    cn[o.codec <= AVD_CODEC_MPEG2 ? o.codec : 0], o.width, o.height, o.flags & AVD_OPEN_AHEAD ? " ahead" : "",
+				static const char *cn[] = {"?", "h264", "hevc", "vp9", "av1", "mpeg2", "vp8"};
+				LOG("OPEN codec=%s %ux%u%s%s fps %.3f transfer %u primaries %u matrix %u%s%s (protocol %d)",
+				    cn[o.codec <= AVD_CODEC_MAX ? o.codec : 0], o.width, o.height, o.flags & AVD_OPEN_AHEAD ? " ahead" : "",
+				    o.flags & AVD_OPEN_AUDIO ? " +audio" : "",
 				    o.fps_milli / 1000.0, o.transfer, o.primaries, o.matrix, o.full_range ? " full-range" : "",
 				    o.has_mastering ? " +mastering" : "", h.len > AVD_OPEN_V1_LEN ? 2 : 1);
 				pq_drop();
@@ -1359,6 +1504,11 @@ int main(int argc, char **argv)
 		LOG("NDL_DirectMediaQuit() = %d", rc);
 	}
 	unlink(a.sun_path);
+	if (g_als >= 0) {
+		char ap[sizeof(a.sun_path) + 4];
+		snprintf(ap, sizeof(ap), "%s.a", a.sun_path);
+		unlink(ap);
+	}
 	atlwin_region_off(); /* region on exit too (TERM from run.sh: no CLOSE) */
 	LOG("exit");
 	return 0;

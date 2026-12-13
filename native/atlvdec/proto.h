@@ -29,13 +29,22 @@ enum {
 	                   50 ms early. hdr.pts_us = that frame's pts in ahead mode (0 in release-time mode) */
 	AVD_HELLO = 8,  /* ATL->helper (protocol 2): capability query, reply AVD_RESULT msg "atlvdec 2 <backend> <codecs...>".
 	                   A protocol-1 helper does not reply: ATL waits at most ~300 ms, and only sends it for VP9 */
+	/* Mode B, on the audio socket (<socket>.a): */
+	AVD_AOPEN = 9,   /* ATL->helper: struct avd_aopen; reply AVD_RESULT "ok gen <n>", or status < 0 (the track stays on ALSA) */
+	AVD_AFEED = 10,  /* ATL->helper: PCM S16LE, interleaved, whole frames; hdr.pts_us = the track's position of the first */
+	AVD_APLAY = 11,  /* AudioTrack.play() */
+	AVD_APAUSE = 12, /* AudioTrack.pause() */
+	AVD_AFLUSH = 13, /* AudioTrack.flush(): queued audio dropped, the position starts again at 0 in generation + 1 */
 	AVD_RESULT = 16, /* helper->ATL: struct avd_result */
 	AVD_EVENT = 17,  /* helper->ATL: int32 kind (async, informational) */
 };
 
-/* MPEG-2 (5): Starfish only (NDL takes no MPEG-2); listed in the HELLO reply as "mpeg2" */
-enum { AVD_CODEC_H264 = 1, AVD_CODEC_HEVC = 2, AVD_CODEC_VP9 = 3, AVD_CODEC_AV1 = 4, AVD_CODEC_MPEG2 = 5 };
-enum { AVD_OPEN_AHEAD = 1 }; /* avd_open.flags: ATL can feed ahead (sends AUs at queue time, pts on AVD_DUE) */
+/* MPEG-2 (5) and VP8 (6): Starfish only (NDL takes neither); listed in the HELLO reply as "mpeg2" / "vp8" */
+enum { AVD_CODEC_H264 = 1, AVD_CODEC_HEVC = 2, AVD_CODEC_VP9 = 3, AVD_CODEC_AV1 = 4, AVD_CODEC_MPEG2 = 5, AVD_CODEC_VP8 = 6 };
+#define AVD_CODEC_MAX 6
+/* avd_open.flags: AHEAD = ATL can feed ahead (sends AUs at queue time, pts on AVD_DUE); AUDIO = Mode B, the app's audio
+ * may come to this stream's pipeline (a helper that takes it replies "... audio") */
+enum { AVD_OPEN_AHEAD = 1, AVD_OPEN_AUDIO = 2 };
 
 /* Protocol 1 stops after `height` (12 bytes). The rest is protocol 2; colour fields are ITU-T H.273 code points
  * (0 = unknown); HDR static metadata (SMPTE ST 2086 + CTA-861.3) as MediaFormat KEY_HDR_STATIC_INFO gives it. */
@@ -69,8 +78,31 @@ struct avd_result {
 	char msg[60];
 };
 
+/* Mode B: the app's media audio goes into the video's Starfish pipeline (esData 2) and the AudioTrack's position is read
+ * from that pipeline's clock, so picture and sound come from one clock as on Android. The helper loads the pipeline
+ * when the audio track arrives (or after ATLVDEC_SF_PAIR_MS without one: video only, Mode A). One AudioTrack at a time
+ * connects to <socket>.a; others stay on ALSA. The clock is in <socket>.clock, written by the helper and mapped
+ * read-only by ATL: a seqlock (seq odd while written; read until seq is even and the same before and after). */
+struct avd_aopen {
+	uint32_t rate;     /* Hz */
+	uint32_t channels; /* 1 or 2 */
+	uint32_t encoding; /* 1 = PCM 16-bit */
+	uint32_t flags;
+};
+
+struct avd_aclock {
+	uint32_t seq;
+	uint32_t gen;     /* the track's generation (AOPEN reply, +1 per AFLUSH): another generation's values are not its own */
+	uint32_t state;   /* 1 running: position = (now - zero_ns) / 1000 us; else stopped at pos_us */
+	uint32_t pad;
+	int64_t pos_us;   /* how much of this generation has played (us) */
+	int64_t zero_ns;  /* CLOCK_MONOTONIC ns at which this generation's first frame plays (running) */
+};
+
 #define AVD_MAX_PAYLOAD (16u << 20)
 
 _Static_assert(sizeof(struct avd_hdr) == 16, "avd_hdr layout");
 _Static_assert(sizeof(struct avd_open) == 56, "avd_open layout");
 _Static_assert(sizeof(struct avd_result) == 64, "avd_result layout");
+_Static_assert(sizeof(struct avd_aopen) == 16, "avd_aopen layout");
+_Static_assert(sizeof(struct avd_aclock) == 32, "avd_aclock layout");
