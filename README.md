@@ -74,7 +74,9 @@ app, with its real icon in the TV's app list.
 - Clean uninstall: when you remove the manager from the TV, all the Android apps it installed are removed with it
   automatically, within seconds, and so are their files on a USB drive. webOS has no uninstall hook for developer
   apps, so a small hidden helper app does this. It removes itself only when everything is gone: it tries again every hour
-  until an app that could not be removed is gone, and for up to a week while the USB drive is not plugged in. Updating the manager never
+  until an app that could not be removed is gone, and for up to a week while the USB drive is not plugged in or cannot
+  be read. After that week the manager's files can stay on the drive: they are all in its `webosatl` folder, which
+  you can delete on a PC. Updating the manager never
   triggers it.
 
 ## What's new since the first public release

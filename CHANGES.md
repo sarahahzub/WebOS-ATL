@@ -2,6 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.218
+
+- **Uninstall cleanup finds the manager's apps itself.** Besides the list the manager saved, the helper reads
+  webOS's own app list and the apps folder at each pass, so an app installed just before the manager was uninstalled
+  is removed too, even if the manager had no time to save its list. The README says where the manager's files on a
+  USB drive are, for the case that they stay after the helper's week of trying.
+
 ## 0.2.217
 
 - **Uninstall cleanup: a USB drive that cannot be read counts as not done.** Before, a drive the helper could not list

@@ -192,8 +192,32 @@ function removeSelf() {
 	});
 }
 
+// the manager's apps webOS knows now, whatever the saved list says (it can miss an app installed just before the
+// uninstall, if the manager could not save the list in time): the apps folder, and webOS's own app list
+function discoverApps(cb) {
+	var found = [];
+	var add = function (id) { if (id.indexOf(PREFIX) === 0 && /^[A-Za-z0-9._]+$/.test(id) && found.indexOf(id) < 0) found.push(id); };
+	try { fs.readdirSync(APPS_DIR).forEach(add); } catch (e) {}
+	lunaPub('luna://com.webos.applicationManager/listApps', {}, 20000, function (e, out) {
+		var re = /"id"\s*:\s*"([^"]+)"/g, m;
+		while ((m = re.exec(out)) !== null)
+			add(m[1]);
+		cb(found);
+	});
+}
+
 // one pass over what is left: apps, then USB. Done -> the helper goes; otherwise it stays and retries.
-function cleanup(st) {
+function cleanup(st0) {
+	discoverApps(function (more) {
+		var apps = st0.apps.slice();
+		more.forEach(function (id) { if (apps.indexOf(id) < 0) apps.push(id); });
+		if (apps.length > st0.apps.length)
+			log('found ' + (apps.length - st0.apps.length) + ' app(s) of the manager the saved list did not have');
+		cleanupPass({ apps: apps, usb: st0.usb, since: st0.since });
+	});
+}
+
+function cleanupPass(st) {
 	var since = st.since || Date.now();
 	log('cleanup pass: ' + st.apps.length + ' apps, USB data ' + (st.usb ? 'expected' : 'not expected'));
 	var failed = [], removed = [], i = 0;
