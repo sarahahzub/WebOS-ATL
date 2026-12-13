@@ -2,6 +2,21 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.214
+
+- **No Google Play stand-in for licence checks.** ATL told every app it had been installed from Google Play and
+  answered the Play licensing service itself, so apps whose licence check trusts the installer started as if Play
+  had verified them. Apps now see no installer, as for an app installed with adb, and the licensing service is not
+  there, as on a device without Google Play. Apps that require a Play licence show their own message instead.
+- **Uninstall cleanup that finishes the job.** When the manager is uninstalled, the helper now closes each app before
+  removing it, checks that it is gone and tries three times. It also deletes what the manager put on a USB drive
+  (each app's folder, the runtime copy and the drive marker; files of your own stay). It removes itself only when
+  nothing is left: otherwise, for example while the USB drive is not plugged in, it tries again every hour for up to
+  seven days.
+- **A shorter-lived PIN and login for the manager page.** The page is plain HTTP on your home network, so the PIN is
+  new at every start of ATL WebOS and a login lasts only until it closes (it was kept for a year). The PIN page says
+  the connection is not encrypted.
+
 ## 0.2.213
 
 Everything since 0.2.183, in one update (0.2.184 to 0.2.212 below were test builds):

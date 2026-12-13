@@ -49,9 +49,10 @@ STATUS = os.path.join(RUN, "status.txt")
 LOG = os.path.join(RUN, "nrmgr.log")
 PORT = int(os.environ.get("NRMGR_PORT", "8792"))
 MAX_APK = 400 << 20
-# PIN lockout: the PIN is 4 digits over plain HTTP, so 5 wrong PINs in a row lock PIN entry for
-# 10 minutes. The counter is kept in run/pin-fails (count and time of the last failure) so a restart
-# doesn't reset it; a correct PIN does. Devices that already logged in keep their cookie.
+# The page is plain HTTP on the home network, so what a listener there could pick up is kept short-lived: the PIN
+# is new at every start of the manager (shown on the TV), and the login cookie is valid only until the manager
+# closes. PIN lockout: the PIN is 4 digits, so 5 wrong PINs in a row lock PIN entry for 10 minutes. The counter is
+# kept in run/pin-fails (count and time of the last failure) so a restart doesn't reset it; a correct PIN does.
 PIN_MAX_FAILS = 5
 PIN_LOCK_SECONDS = 600
 PIN_FAILS_FILE = os.path.join(RUN, "pin-fails")
@@ -99,18 +100,19 @@ def tv_ip():
         return "?"
 
 
+_pin = {"v": None}
+
+
 def pin():
-    p = os.path.join(RUN, "pin")
-    try:
-        v = open(p).read().strip()
-        if re.fullmatch(r"\d{4}", v):
-            return v
-    except OSError:
-        pass
-    v = "%04d" % random.SystemRandom().randrange(10000)
-    with open(p, "w") as f:
-        f.write(v)
-    return v
+    """this run's PIN: a new one at the first call of each manager start, written to run/pin for the TV screen"""
+    if _pin["v"] is None:
+        v = "%04d" % random.SystemRandom().randrange(10000)
+        p = os.path.join(RUN, "pin")
+        with open(p + ".tmp", "w") as f:
+            f.write(v)
+        os.replace(p + ".tmp", p)
+        _pin["v"] = v
+    return _pin["v"]
 
 
 def pin_fail_state():
@@ -2811,7 +2813,9 @@ def _cleanup_helper_sync():
                 log("cleanup helper: not installed, uninstall cleanup is off")
                 return
             apps = sorted(a["id"] for a in installed())
-            r2 = lunapub("luna://%s.service/arm" % CLEAN_ID, {"apps": apps}, wait_ms=30000, timeout=40)
+            # USB data to clean up too: a drive was set up for ATL (its apps' files are on it, or may be)
+            usb = bool(_usb_conf_id())
+            r2 = lunapub("luna://%s.service/arm" % CLEAN_ID, {"apps": apps, "usb": usb}, wait_ms=30000, timeout=40)
             log("cleanup helper armed, %d apps: marker %s | helper %s" % (len(apps), r1.strip()[-200:], r2.strip()[-300:]))
         except Exception as e:
             log("cleanup helper:", repr(e))
@@ -3259,22 +3263,15 @@ LOGIN = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport co
 <title>ATL WebOS</title><link rel=icon href=/logo.png><style>%s
 .pin{max-width:380px;margin:12vh auto;text-align:center}.pin img{width:96px;border-radius:22px}
 .pin input{font-size:34px;letter-spacing:12px;text-align:center;width:220px;padding:12px;border-radius:14px;border:1px solid var(--line);background:var(--card2);color:var(--fg);margin:18px 0}
-</style></head><body><div class=pin><img src=/logo.png alt=""><h1>ATL WebOS</h1><p style="color:var(--mut)">Enter the PIN shown on the TV</p>
+</style></head><body><div class=pin><img src=/logo.png alt=""><h1>ATL WebOS</h1><p style="color:var(--mut)">Enter the PIN shown on the TV</p><p style="color:var(--mut);font-size:14px">The connection is not encrypted: use this page only on your own home network. The PIN and the login end when ATL WebOS closes on the TV.</p>
 <form method=post action=/pin><input name=pin inputmode=numeric maxlength=4 autocomplete=off autofocus><br><button>Continue</button></form>%s</div></body></html>"""
 
+_session_secret = secrets.token_hex(24)
+
+
 def session_token():
-    """login cookie value: stays valid across manager restarts (kept in run/secret) until the PIN changes"""
-    p = os.path.join(RUN, "secret")
-    try:
-        sec = open(p).read().strip()
-    except OSError:
-        sec = ""
-    if len(sec) < 32:
-        sec = secrets.token_hex(24)
-        with open(p, "w") as f:
-            f.write(sec)
-        os.chmod(p, 0o600)
-    return hashlib.sha256((sec + ":" + pin()).encode()).hexdigest()[:40]
+    """login cookie value: valid for this run of the manager only (the secret lives in memory, the PIN is new)"""
+    return hashlib.sha256((_session_secret + ":" + pin()).encode()).hexdigest()[:40]
 
 
 
@@ -3344,13 +3341,13 @@ class H(http.server.BaseHTTPRequestHandler):
             _fails, locked_until = pin_fail_state()
             if locked_until:
                 left = int((locked_until - time.time() + 59) // 60)
-                return self.send(200, LOGIN % (CSS, "<p class='msg err'>Too many wrong PINs — try again in %d minute%s (or reinstall the manager for a fresh PIN)</p>" % (left, "" if left == 1 else "s")))
+                return self.send(200, LOGIN % (CSS, "<p class='msg err'>Too many wrong PINs — try again in %d minute%s</p>" % (left, "" if left == 1 else "s")))
             if urllib.parse.parse_qs(body).get("pin", [""])[0] == pin():
                 pin_fail_record(True)
-                return self.send(303, "", extra={"Location": "/", "Set-Cookie": "nrsid=%s; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax" % session_token()})
+                return self.send(303, "", extra={"Location": "/", "Set-Cookie": "nrsid=%s; Path=/; HttpOnly; SameSite=Strict" % session_token()})
             fails = pin_fail_record(False)
             if fails >= PIN_MAX_FAILS:
-                return self.send(200, LOGIN % (CSS, "<p class='msg err'>Too many wrong PINs — try again in %d minutes (or reinstall the manager for a fresh PIN)</p>" % (PIN_LOCK_SECONDS // 60)))
+                return self.send(200, LOGIN % (CSS, "<p class='msg err'>Too many wrong PINs — try again in %d minutes</p>" % (PIN_LOCK_SECONDS // 60)))
             return self.send(200, LOGIN % (CSS, "<p class='msg err'>Wrong PIN</p>"))
         if not self.authed():
             return self.send(403, json.dumps({"ok": False, "msg": "PIN needed (reload the page)"}), "application/json")
@@ -3474,6 +3471,10 @@ def main():
     except Exception as e:
         log("usb startup check:", repr(e))
     pin()
+    try:  # the long-lived cookie secret of earlier versions
+        os.remove(os.path.join(RUN, "secret"))
+    except OSError:
+        pass
     # /tmp/atlnr/atl is shared in sticky /tmp. A removed manager can leave it pointing at a deleted rt, and
     # another uid can't unlink it. Repair it if we can, otherwise say so on the page (a TV restart clears /tmp).
     try:

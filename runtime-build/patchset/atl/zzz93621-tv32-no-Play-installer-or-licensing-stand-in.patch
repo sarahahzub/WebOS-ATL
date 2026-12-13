@@ -1,0 +1,154 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:07:54 +0530
+Subject: [PATCH] tv32: apps are reported as installed without a store, and
+ Play licensing is not answered
+
+ATL told every app it had been installed from Google Play and answered the Play licensing service in-process, so an
+app whose licence check trusts the installer (the pairip licensecheck) went on as if Play had verified it. An app's
+licence check is the app's business: PackageManager.getInstallerPackageName and getInstallSourceInfo now report no
+installer, as for an app installed with adb, and binding the licensing service fails, as on a device without Play.
+Apps that require a Play licence show their own message instead of starting. The SDK floor of 30 that steered those
+apps to the local check is gone with it.
+---
+ src/api-impl/android/app/ContextImpl.java     | 50 +------------------
+ .../android/content/pm/InstallSourceInfo.java |  7 +--
+ .../android/content/pm/PackageManager.java    |  7 ++-
+ src/api-impl/android/os/Build.java            | 10 ----
+ 4 files changed, 7 insertions(+), 67 deletions(-)
+
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index c7081c7..f2a7cf8 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -301,14 +301,6 @@ public final class ContextImpl extends Context {
+ 	}
+ 
+ 	public ComponentName startService(Intent intent) {
+-		// pairip licensecheck startService()s the licensing service
+-		// before binding it. 99812 only answered bindService, so startService fell through
+-		// to the fake vending app, which has no such service, and returned null; the client
+-		// retried, then threw "Could not bind with the licensing service" and showed the
+-		// Play error dialog. Answer startService the same way bindService is answered.
+-		if (LICENSING_SERVICE.equals(intent.getAction()) || BACKGROUND_LICENSING_SERVICE.equals(intent.getAction())) {
+-			return new ComponentName("com.android.vending", intent.getAction());
+-		}
+ 		// One way Messenger interface for GCM. Request per intent and response per Messenger.
+ 		// Wrap the response part in a BroadcastReceiver for compatibility with our gcm_service
+ 		if ("com.google.android.c2dm.intent.REGISTER".equals(intent.getAction()) && intent.getParcelableExtra("google.messenger") instanceof Messenger) {
+@@ -364,13 +356,8 @@ public final class ContextImpl extends Context {
+ 
+ 	@Override
+ 	public boolean bindService(Intent intent, ServiceConnection serviceConnection, int flags) {
+-		// Google Play licensing (com.android.vending ILicensingService), bound by pairip licensecheck and the
+-		// Play LVL. No Play Store on the TV: an in-process stub (AtlLicensingService) answers instead.
+-		if (LICENSING_SERVICE.equals(intent.getAction()) || BACKGROUND_LICENSING_SERVICE.equals(intent.getAction())) {
+-			serviceConnection.onServiceConnected(new ComponentName("com.android.vending", intent.getAction()),
+-			                                     new AtlLicensingService(intent.getAction()));
+-			return true;
+-		}
++		// Google Play licensing (com.android.vending ILicensingService) is not answered: there is no Play Store on the TV,
++		// and an app's licence check is the app's own business. The bind fails as it does on a device without Play.
+ 		// Two way Messenger interface for GCM. Request and response are send over Messenger.
+ 		// Wrap it on top of the old intent interface for compatibility with our gcm_service
+ 		if ("com.google.android.c2dm.intent.REGISTER".equals(intent.getAction())) {
+@@ -735,37 +722,4 @@ public final class ContextImpl extends Context {
+ 	public ATLLoadedApp get_atl_loaded_app() {
+ 		return atl_loaded_app;
+ 	}
+-
+-	private static final String LICENSING_SERVICE = "com.android.vending.licensing.ILicensingService";
+-	/* newer pairip builds send the report (code 3) to this one once the local check has passed */
+-	private static final String BACKGROUND_LICENSING_SERVICE = "com.android.vending.licensing.IBackgroundLicensingService";
+-
+-	/* stand-in for the Play ILicensingService. With getInstallSourceInfo reporting Play, the pairip local check
+-	 * passes and the client only sends "report auto-verified license" (code 3): acknowledged here, the app goes on.
+-	 * The signed checkLicenseV2 (code 2) needs the Google key: declined, as before (no change for apps that send it). */
+-	private static final class AtlLicensingService extends Binder {
+-		private final String descriptor;
+-
+-		AtlLicensingService(String descriptor) {
+-			this.descriptor = descriptor;
+-			attachInterface(null, descriptor);
+-		}
+-
+-		@Override
+-		public String getInterfaceDescriptor() {
+-			return descriptor;
+-		}
+-
+-		@Override
+-		protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+-			if (code == INTERFACE_TRANSACTION || code == PING_TRANSACTION || code == DUMP_TRANSACTION)
+-				return super.onTransact(code, data, reply, flags);
+-			if (code == 3) {
+-				if (reply != null)
+-					reply.writeNoException();
+-				return true;
+-			}
+-			return false;
+-		}
+-	}
+ }
+diff --git a/src/api-impl/android/content/pm/InstallSourceInfo.java b/src/api-impl/android/content/pm/InstallSourceInfo.java
+index a173629..000c52b 100644
+--- a/src/api-impl/android/content/pm/InstallSourceInfo.java
++++ b/src/api-impl/android/content/pm/InstallSourceInfo.java
+@@ -1,11 +1,8 @@
+ package android.content.pm;
+ 
+ /*
+- * webOS ATL has no Play Store, but apps that check where they were installed from (Play licensing, the pairip
+- * "licensecheck" anti-tamper layer) refuse to run unless the installer is Google Play. ATL presents every app as
+- * installed from "com.android.vending" (PackageManager.getInstallSourceInfo / getInstallerPackageName), so
+- * pairip's local installer check passes without a signed Play response (see the gms-licensecheck patch note).
+- * Only the fields apps actually read are carried.
++ * Where a package was installed from. ATL's apps come from its manager, not from a store, so every field is null, as
++ * for an app installed with adb. Only the fields apps actually read are carried.
+  */
+ public class InstallSourceInfo {
+ 	private final String installingPackageName;
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 7ced2e9..9786f45 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -3775,13 +3775,12 @@ public class PackageManager {
+ 	 * @param packageName The name of the package to query
+ 	 */
+ 	public String getInstallerPackageName(String packageName) {
+-		/* every app looks installed from Google Play. Apps that gate on the installer (Play licensing, the
+-		 * pairip licensecheck) refuse to start otherwise (webosATL/gms-licensecheck). */
+-		return "com.android.vending";
++		/* the apps are installed by ATL's manager, not by a store: no installer, as for an app installed with adb */
++		return null;
+ 	}
+ 
+ 	public InstallSourceInfo getInstallSourceInfo(String packageName) {
+-		return new InstallSourceInfo("com.android.vending");
++		return new InstallSourceInfo(null);
+ 	}
+ 
+ 	/**
+diff --git a/src/api-impl/android/os/Build.java b/src/api-impl/android/os/Build.java
+index a21c34c..9b123d3 100644
+--- a/src/api-impl/android/os/Build.java
++++ b/src/api-impl/android/os/Build.java
+@@ -172,16 +172,6 @@ public class Build {
+ 					if ("air.ITVMobilePlayer".equals(pkg) || "jp.happyon.android".equals(pkg)) {
+ 						SDK_INT_tmp = Math.max(SDK_INT_tmp, 28);
+ 					}
+-					// pairip LicenseClient apps (Tamil Streams ETV Win
+-					// Dream Launcher ) trust the installer only from SDK 30: below that
+-					// they take the signed checkLicense path, which AtlLicensingService declines, and
+-					// the app shows the "Google Play is not enabled" error and exits. Floor SDK_INT to
+-					// 30 when the APK's dex carries the LicenseClient marker, so the local install
+-					// check is used (verified: ENV_ATL_DEFAULT_SDK_INT=30 makes skip the error
+-					// and reach its next screen; the log then has no LicenseClient error at all).
+-					if (EarlyPackageParser.usesPairipLicenseCheck(mainApk)) {
+-						SDK_INT_tmp = Math.max(SDK_INT_tmp, 30);
+-					}
+ 				}
+ 			}
+ 
+-- 
+2.43.0
+

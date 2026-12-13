@@ -72,8 +72,10 @@ app, with its real icon in the TV's app list.
 - Per-app settings: remote mode, soft cursor, hardware video decoding.
 - "Get report" packs an app's logs into one file (with a QR code) for bug reports.
 - Clean uninstall: when you remove the manager from the TV, all the Android apps it installed are removed with it
-  automatically, within seconds. webOS has no uninstall hook for developer apps, so a small hidden helper app does
-  this. Updating the manager never triggers it.
+  automatically, within seconds, and so are their files on a USB drive. webOS has no uninstall hook for developer
+  apps, so a small hidden helper app does this. It removes itself only when everything is gone; if an app could not be
+  removed, or the USB drive is not plugged in, it tries again every hour for up to a week. Updating the manager never
+  triggers it.
 
 ## What's new since the first public release
 
@@ -95,7 +97,7 @@ Developer Mode and is much lighter and faster:
 | First start | No start screen | A splash screen; code compiled at install |
 | Bug reports | Logs over SSH | "Get report" with a QR code |
 | Uninstall | Press "Uninstall" in the manager first, then remove it | Remove the manager like any app; its Android apps go with it |
-| Runtime patches | 44 (42 ATL, 2 ART) | 911 (ATL, ART, bionic, OpenSLES, wolfSSL and build fixes) |
+| Runtime patches | 44 (42 ATL, 2 ART) | 912 (ATL, ART, bionic, OpenSLES, wolfSSL and build fixes) |
 
 ## App compatibility
 
@@ -128,7 +130,8 @@ manager takes about 245 MB), and a phone or PC on the same network.
      ```
      https://raw.githubusercontent.com/sarahahzub/WebOS-ATL/main/webosbrew/apps.json
      ```
-3. Open **ATL WebOS** on the TV. It shows a web address and a PIN.
+3. Open **ATL WebOS** on the TV. It shows a web address and a PIN. The PIN is new every time ATL WebOS starts, and a
+   login lasts until it closes. The page is not encrypted, so use it only on your own home network.
 4. On your phone or PC, open that address, enter the PIN and add an app (upload a file or paste a link). Keep
    ATL WebOS open on the TV while it installs.
 5. The app appears in the TV's app list. Open it like any other app.
@@ -157,8 +160,8 @@ manager takes about 245 MB), and a phone or PC on the same network.
 - **Most games.** 3D games and games built on engines such as Unity often fail to start or show a blank screen;
   the graphics support they need is not complete.
 - **Flutter apps.** Many show a blank window, or draw but the focus never moves.
-- **Apps that check their integrity or the device**, such as apps protected by PairIP or apps that need Google Play
-  Integrity. They close or refuse to run, because ATL WebOS is not a certified Android device and merged bundles
+- **Apps that check their integrity, the device or their Google Play licence**, such as apps protected by PairIP, apps
+  that check their licence with Google Play, or apps that need Google Play Integrity. They close or refuse to run, because ATL WebOS is not a certified Android device and merged bundles
   are not signed by the app's developer.
 - **Apps that need Google Play services** (Google sign-in, push notifications), and most streaming apps with
   Widevine DRM.

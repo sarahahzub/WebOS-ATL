@@ -8,14 +8,28 @@
 // the kind, and any other firing (DB8 restart, an error) only re-arms. The app list comes from the manager ("arm",
 // at every install and removal) and is kept in this service's own private kind. The jailed service cannot call
 // appInstallService directly ("Denied method call"); it runs luna-send-pub like the manager does.
+//
+// The cleanup removes each app (closed first, removal checked, three tries) and the apps' folders the manager made
+// on a USB drive (<drive>/webosatl/<app id>, its runtime copy rt/ and the drive marker). The helper removes itself
+// only when nothing is left. Otherwise (a removal that kept failing, or USB data expected on a drive that is not
+// plugged in) it stays and tries again every hour, for up to 7 days, then removes itself and logs what is left.
+// ES5 only: webOS 4.4's Node is 0.12.
 var Service = require('webos-service');
 var cp = require('child_process');
+var fs = require('fs');
+var path = require('path');
 var ID = 'io.github.sarahahzub.webosatl.clean.service';
 var SELF_APP = 'io.github.sarahahzub.webosatl.clean';
 var MANAGER = 'io.github.sarahahzub.webosatl';
 var MKIND = MANAGER + '.service.alive:1';
 var AKIND = ID + '.apps:1';
 var PREFIX = 'io.github.sarahahzub.webosatl.app.';
+var APPS_DIR = '/media/developer/apps/usr/palm/applications';
+var USB_ROOT = '/tmp/usb';
+var USB_DIR = 'webosatl';
+var USB_ID_FILE = '.webosatl-id';
+var RETRY_NAME = 'webosatl-uninstall-cleanup-retry';
+var GIVE_UP_MS = 7 * 24 * 3600 * 1000;
 var S = new Service(ID);
 
 function log(s) { console.log('clean: ' + s); }
@@ -32,28 +46,165 @@ function arm(cb) {
 	}, function (r) { log('create activity ' + JSON.stringify(r.payload)); cb(r.payload); });
 }
 
-function saveApps(apps, cb) {
+// an hourly retry while something is left; replaced, so there is never more than one
+function armRetry(cb) {
+	S.call('luna://com.palm.activitymanager/create', {
+		start: true, replace: true,
+		activity: {
+			name: RETRY_NAME, description: 'ATL WebOS: finish removing what the uninstall cleanup could not remove yet',
+			type: { background: true, persist: true },
+			schedule: { interval: '1h' },
+			callback: { method: 'luna://' + ID + '/retry', params: {} }
+		}
+	}, function (r) { log('create retry activity ' + JSON.stringify(r.payload)); cb(); });
+}
+
+function cancelRetry(cb) {
+	S.call('luna://com.palm.activitymanager/cancel', { activityName: RETRY_NAME }, function () { cb(); });
+}
+
+// the cleanup's state in this service's private kind: {apps: [...], usb: bool, since: ms or 0}
+function saveState(st, cb) {
 	S.call('luna://com.palm.db/putKind', { id: AKIND, owner: ID, private: true, indexes: [{ name: 'k', props: [{ name: 'k' }] }] }, function (a) {
 		S.call('luna://com.palm.db/del', { query: { from: AKIND } }, function () {
-			S.call('luna://com.palm.db/put', { objects: [{ _kind: AKIND, k: 'apps', apps: apps }] }, function (p) { cb(a.payload, p.payload); });
+			S.call('luna://com.palm.db/put', { objects: [{ _kind: AKIND, k: 'apps', apps: st.apps, usb: !!st.usb, since: st.since || 0 }] },
+				function (p) { cb(a.payload, p.payload); });
 		});
 	});
 }
 
-function loadApps(cb) {
+function loadState(cb) {
 	S.call('luna://com.palm.db/find', { query: { from: AKIND } }, function (r) {
 		var res = r.payload && r.payload.results;
-		cb(res && res.length && Array.isArray(res[0].apps) ? res[0].apps : []);
+		if (!res || !res.length) { cb(null); return; }
+		cb({ apps: Array.isArray(res[0].apps) ? res[0].apps : [], usb: !!res[0].usb, since: res[0].since || 0 });
 	});
 }
 
-function devRemove(id, cb) {
-	cp.execFile('/usr/bin/luna-send-pub', ['-n', '1', '-w', '30000', 'luna://com.webos.appInstallService/dev/remove', JSON.stringify({ id: id })],
-		function (e, so, se) { log('dev/remove ' + id + ': ' + (e ? e.message : 'ok') + ' ' + (so || '') + (se || '')); cb(); });
+function lunaPub(uri, params, waitMs, cb) {
+	cp.execFile('/usr/bin/luna-send-pub', ['-n', '1', '-w', String(waitMs), uri, JSON.stringify(params)],
+		{ timeout: waitMs + 10000 }, function (e, so, se) { cb(e, String(so || '') + String(se || '')); });
+}
+
+// true when webOS no longer lists the app (its folder is gone, or the folder cannot be read and webOS says so)
+function isGone(id, cb) {
+	var gone = false;
+	try { gone = !fs.existsSync(path.join(APPS_DIR, id)); } catch (e) { gone = false; }
+	if (gone) { cb(true); return; }
+	lunaPub('luna://com.webos.applicationManager/getAppInfo', { id: id }, 10000, function (e, out) {
+		cb(/"returnValue"\s*:\s*false/.test(out) && !/"appInfo"/.test(out));
+	});
+}
+
+// close, remove and check one app; up to three tries, 15 s apart
+function removeApp(id, cb) {
+	var tries = 0;
+	var attempt = function () {
+		tries++;
+		lunaPub('luna://com.webos.applicationManager/dev/closeByAppId', { id: id }, 10000, function () {
+			lunaPub('luna://com.webos.appInstallService/dev/remove', { id: id }, 60000, function (e, out) {
+				log('dev/remove ' + id + ' (try ' + tries + '): ' + (e ? e.message + ' ' : '') + out.replace(/\s+/g, ' ').slice(-300));
+				var check = function (n) {
+					isGone(id, function (gone) {
+						if (gone) { cb(true); return; }
+						if (n > 0) { setTimeout(function () { check(n - 1); }, 3000); return; }
+						if (tries < 3) { setTimeout(attempt, 15000); return; }
+						cb(false);
+					});
+				};
+				check(10);
+			});
+		});
+	};
+	attempt();
+}
+
+function removeTree(p) {
+	var st;
+	try { st = fs.lstatSync(p); } catch (e) { return; }
+	if (st.isDirectory() && !st.isSymbolicLink()) {
+		fs.readdirSync(p).forEach(function (n) { removeTree(path.join(p, n)); });
+		fs.rmdirSync(p);
+	} else {
+		fs.unlinkSync(p);
+	}
+}
+
+// <USB_ROOT>/<device>/<partition>/webosatl folders carrying the manager's drive marker
+function usbDirs() {
+	var out = [];
+	var ls = function (p) { try { return fs.readdirSync(p); } catch (e) { return []; } };
+	ls(USB_ROOT).forEach(function (dev) {
+		ls(path.join(USB_ROOT, dev)).forEach(function (part) {
+			var d = path.join(USB_ROOT, dev, part, USB_DIR);
+			if (fs.existsSync(path.join(d, USB_ID_FILE)))
+				out.push(d);
+		});
+	});
+	return out;
+}
+
+// what the manager made in a marked webosatl folder: every app's folder, the runtime copy and the marker; the folder
+// itself if that empties it (anything else in it is the user's and stays). The manager is gone, so this is all of
+// its data, whichever pass removed the apps. Returns the number of drives found and what could not be deleted.
+function cleanUsb() {
+	var dirs = usbDirs(), left = [];
+	dirs.forEach(function (d) {
+		var names = [];
+		try { names = fs.readdirSync(d); } catch (e) {}
+		names.filter(function (n) { return n.indexOf(PREFIX) === 0 || n === 'rt'; }).concat([USB_ID_FILE]).forEach(function (n) {
+			var p = path.join(d, n);
+			try { removeTree(p); } catch (e) { left.push(p + ' (' + e.code + ')'); }
+		});
+		try {
+			if (!fs.readdirSync(d).length)
+				fs.rmdirSync(d);
+		} catch (e) {}
+		log('USB ' + d + ': ' + (left.length ? 'left ' + left.join(', ') : 'cleaned'));
+	});
+	return { drives: dirs.length, left: left };
+}
+
+function removeSelf() {
+	cancelRetry(function () {
+		setTimeout(function () { lunaPub('luna://com.webos.appInstallService/dev/remove', { id: SELF_APP }, 60000, function () {}); }, 2000);
+	});
+}
+
+// one pass over what is left: apps, then USB. Done -> the helper goes; otherwise it stays and retries.
+function cleanup(st) {
+	var since = st.since || Date.now();
+	log('cleanup pass: ' + st.apps.length + ' apps, USB data ' + (st.usb ? 'expected' : 'not expected'));
+	var failed = [], removed = [], i = 0;
+	var next = function () {
+		if (i < st.apps.length) {
+			var id = st.apps[i++];
+			removeApp(id, function (ok) { (ok ? removed : failed).push(id); next(); });
+			return;
+		}
+		var usb = { drives: 0, left: [] };
+		try { usb = cleanUsb(); } catch (e) { log('USB cleanup: ' + e); }
+		var usbPending = st.usb && (usb.drives === 0 || usb.left.length > 0);
+		if (!failed.length && !usbPending) {
+			log('all removed: the helper removes itself');
+			removeSelf();
+			return;
+		}
+		if (Date.now() - since > GIVE_UP_MS) {
+			log('giving up after 7 days: apps not removed: ' + (failed.join(', ') || 'none') + '; USB data ' +
+				(usbPending ? 'left on a drive that was not plugged in' : 'removed'));
+			removeSelf();
+			return;
+		}
+		log('left for the next try: apps ' + (failed.join(', ') || 'none') + (usbPending ? '; USB data (drive not plugged in or not fully deleted)' : ''));
+		saveState({ apps: failed, usb: usbPending, since: since }, function () { armRetry(function () {}); });
+	};
+	next();
 }
 
 S.register('arm', function (m) {
-	var apps = (m.payload && Array.isArray(m.payload.apps) ? m.payload.apps : []).filter(function (a) { return typeof a === 'string' && a.indexOf(PREFIX) === 0; });
+	var p0 = m.payload || {};
+	var apps = (Array.isArray(p0.apps) ? p0.apps : []).filter(function (a) { return typeof a === 'string' && a.indexOf(PREFIX) === 0; });
 	// only watch a marker that is there: a watch on a missing kind fails at once, which fires the trigger, and
 	// "fired" would then read the missing kind as an uninstalled manager
 	S.call('luna://com.palm.db/find', { query: { from: MKIND } }, function (r) {
@@ -62,23 +213,11 @@ S.register('arm', function (m) {
 			m.respond({ returnValue: false, errorText: 'the manager marker is not there (' + (p.errorCode || 'empty') + '): not armed' });
 			return;
 		}
-		saveApps(apps, function (kind, put) {
-			arm(function (act) { m.respond({ returnValue: !!(act && act.returnValue && put && put.returnValue), apps: apps.length, kind: kind, put: put, activity: act }); });
+		saveState({ apps: apps, usb: !!p0.usb, since: 0 }, function (kind, put) {
+			arm(function (act) { m.respond({ returnValue: !!(act && act.returnValue && put && put.returnValue), apps: apps.length, usb: !!p0.usb, kind: kind, put: put, activity: act }); });
 		});
 	});
 });
-
-function cleanup() {
-	loadApps(function (apps) {
-		log('the manager was uninstalled: removing ' + apps.length + ' apps');
-		var i = 0;
-		var next = function () {
-			if (i < apps.length) { devRemove(apps[i++], next); return; }
-			setTimeout(function () { devRemove(SELF_APP, function () {}); }, 2000);
-		};
-		next();
-	});
-}
 
 S.register('fired', function (m) {
 	var act = (m.payload && m.payload.$activity) || {};
@@ -93,13 +232,33 @@ S.register('fired', function (m) {
 			return;
 		}
 		// the app list exists only after an "arm" that saw the marker: without it this was never armed for real
-		S.call('luna://com.palm.db/find', { query: { from: AKIND } }, function (q) {
-			var qp = q.payload || {};
-			if (!qp.returnValue || !qp.results || !qp.results.length) {
+		loadState(function (st) {
+			if (!st) {
 				log('marker gone but never armed with it: nothing removed');
 				return;
 			}
-			cleanup();
+			cleanup(st);
+		});
+	});
+	m.respond({ returnValue: true });
+});
+
+S.register('retry', function (m) {
+	var act = (m.payload && m.payload.$activity) || {};
+	if (act.activityId)
+		S.call('luna://com.palm.activitymanager/complete', { activityId: act.activityId, restart: true }, function () {});
+	S.call('luna://com.palm.db/find', { query: { from: MKIND } }, function (r) {
+		var p = r.payload || {};
+		if (p.returnValue) { // the manager is back (installed again): it owns its apps again
+			log('retry: the manager is installed again: retry stopped');
+			cancelRetry(function () {});
+			return;
+		}
+		loadState(function (st) {
+			if (st)
+				cleanup(st);
+			else
+				removeSelf();
 		});
 	});
 	m.respond({ returnValue: true });
