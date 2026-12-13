@@ -1,0 +1,103 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 00:14:05 +0530
+Subject: [PATCH] tv32: a held OK clicks a button once, no second click on key
+ up
+
+---
+ src/api-impl-jni/app/android_app_Activity.c | 29 ++++++++++++++++++---
+ src/api-impl/android/atl/DpadFocus.java     | 12 +++++++++
+ 2 files changed, 37 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 004cf8e..9e9e68b 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -1097,11 +1097,31 @@ static gboolean on_window_key_capture(GtkEventControllerKey *c, guint keyval, gu
+ 	/* the TV keyboard's Enter in a text field: a new line or the field's action, before it can become an OK */
+ 	if (atl_ime_keyboard_enter(keycode, action == 0))
+ 		return TRUE;
++	int code = atl_map_key_code(keyval, keycode);
++	gboolean confirm = code == 23 /* KEYCODE_DPAD_CENTER */ || code == 66 /* KEYCODE_ENTER */;
++	/* a held OK: the key-downs after the first are repeats. On Android a held OK clicks a button once, on its
++	 * key-up; a GtkButton activates again on every repeat that comes 250 ms after its last activation. In a React Native
++	 * player the TV never sent OK's key-up, GTK repeated the key for 30 s (852 downs, no up) and the
++	 * focused play/pause button toggled 89 times. Tracked whatever has the GTK focus (that button hid itself and
++	 * its twin took the focus mid-repeat); a press more than 1 s after the last down counts as new, so a lost
++	 * key-up does not block the next real press. */
++	static guint confirm_held;
++	static gint64 confirm_last_down;
++	gboolean confirm_repeat = FALSE;
++	if (confirm) {
++		gint64 t = g_get_monotonic_time();
++		if (action == 0) {
++			confirm_repeat = confirm_held == keyval && t - confirm_last_down < G_USEC_PER_SEC;
++			confirm_held = keyval;
++			confirm_last_down = t;
++		} else if (confirm_held == keyval) {
++			confirm_held = 0;
++		}
++	}
+ 	GtkWidget *w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
+ 	GtkWidget *gf = w ? gtk_root_get_focus(GTK_ROOT(w)) : NULL;
+ 	if (!gf || gf == w || gtk_focus_takes_arrows(gf))
+ 		return FALSE;
+-	int code = atl_map_key_code(keyval, keycode);
+ 	if (!((code >= 19 && code <= 23) || code == 66 /* KEYCODE_ENTER */))
+ 		return FALSE;
+ 	atl_key_window = w;
+@@ -1114,9 +1134,10 @@ static gboolean on_window_key_capture(GtkEventControllerKey *c, guint keyval, gu
+ 	capture_offered_keycode = keycode;
+ 	capture_offered_action = action;
+ 	capture_offered_at = g_get_monotonic_time();
+-	if (code == 23 /* KEYCODE_DPAD_CENTER */ || code == 66 /* KEYCODE_ENTER */)
+-		return FALSE; /* zz95142 v3: let a confirm key reach GTK too, so a
+-		 * focused GtkButton can activate on it (see comment above). */
++	if (confirm)
++		return confirm_repeat; /* zz95142 v3: let a confirm key reach GTK too, so a
++		 * focused GtkButton can activate on it (see comment above); its repeats
++		 * stop here (the Android side had them above), so the button clicks once. */
+ 	return ret;
+ }
+ 
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index 28083e9..74f78a6 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -15,8 +15,10 @@ import android.view.ViewParent;
+ import android.view.ViewTreeObserver;
+ import android.widget.AbsListView;
+ import android.widget.AdapterView;
++import android.widget.Button;
+ import android.widget.CompoundButton;
+ import android.widget.EditText;
++import android.widget.ImageButton;
+ import java.util.ArrayList;
+ 
+ /* D-pad focus for TV remotes in key mode (see runtime/tvpatches/dpad-focus.py). */
+@@ -475,6 +477,14 @@ public final class DpadFocus {
+ 		return 0;
+ 	}
+ 
++	/* ATL's Button and ImageButton are GtkButtons; one with the GTK focus (the Magic Remote's pointer clicked it) gets
++	 * OK through GTK as well (android_app_Activity.c, on_window_key_capture lets confirm keys through) and GTK clicks it
++	 * on the press. A second click on the key-up made every OK click such a button twice: a player's play/pause paused
++	 * and played again at once (oktest: 2 clicks per OK). CompoundButton has a widget of its own. */
++	private static boolean gtkButtonClicked(View v) {
++		return (v instanceof ImageButton || (v instanceof Button && !(v instanceof CompoundButton))) && v.atlGtkFocused();
++	}
++
+ 	public static boolean isConfirm(int code) {
+ 		return code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER;
+ 	}
+@@ -616,6 +626,8 @@ public final class DpadFocus {
+ 					confirmDownTaken = false;
+ 					return true;
+ 				}
++				if (gtkButtonClicked(current))
++					return true;
+ 				click(current);
+ 			}
+ 			return true;
+-- 
+2.43.0
+
