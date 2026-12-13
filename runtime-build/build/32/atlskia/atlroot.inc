@@ -1266,6 +1266,17 @@ void gpu_dump()
 }
 #endif
 
+/* the open holes of video views drawn into recordings under the window being drawn (x, y, w, h in its coordinates),
+ * handed over by ATL just before atlskia_root_render (see VideoMark in atlskia.cpp) */
+std::vector<SkIRect> g_root_video_holes;
+
+EXPORT void atlskia_root_video_holes(const int *xywh, int n)
+{
+	g_root_video_holes.clear();
+	for (int i = 0; xywh && i < n; i++)
+		g_root_video_holes.push_back(SkIRect::MakeXYWH(xywh[4 * i], xywh[4 * i + 1], xywh[4 * i + 2], xywh[4 * i + 3]));
+}
+
 bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 {
 	double t0 = now_ms();
@@ -1281,6 +1292,13 @@ bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 	int pw = w * scale, ph = h * scale;
 	Frame f;
 	f.scale = scale;
+	/* video views in recordings: their marks clear the pixels while the window is drawn, these keep its alpha */
+	for (const SkIRect &v : g_root_video_holes) {
+		SkIRect dev = SkIRect::MakeLTRB(v.fLeft * scale, v.fTop * scale, v.fRight * scale, v.fBottom * scale);
+		if (dev.intersect(SkIRect::MakeWH(w * scale, h * scale)))
+			f.holes.push_back(dev);
+	}
+	g_root_video_holes.clear();
 	GRect at = {0, 0, (float)w, (float)h};
 	bool done = false;
 #ifdef ATL_SKIA_GPU

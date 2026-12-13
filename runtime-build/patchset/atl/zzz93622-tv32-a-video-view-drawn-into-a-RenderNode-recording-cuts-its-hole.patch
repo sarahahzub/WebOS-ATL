@@ -1,0 +1,278 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 20:57:35 +0530
+Subject: [PATCH] tv32: a video view drawn into a RenderNode recording cuts its
+ hole
+
+With Skia drawing, a view that another view draws into a RenderNode (Compose embeds an AndroidView this way, in its
+layer's recording) goes into a Skia recording, which has no GTK snapshot: the view's child widgets cannot be drawn
+there. A player's TextureView or SurfaceView in it never cut the hole for the hardware video plane, the window went to
+GTK as opaque, and the app's background covered the playing video (sound, no picture). Such views are now marked in
+the recording at their place (SkiaCanvas.atlMarkVideo); when the window is drawn, a mark whose view shows hardware
+video in a hole clears its area in the drawing order (what is drawn above it stays), and ATL hands the window's Skia
+drawing those holes, so the window keeps its alpha and GTK clears below it. The live SurfaceView widgets are kept in
+a list, so a mark compares its view's pointer only with views that still exist.
+---
+ src/api-impl-jni/widgets/WrapperWidget.c      | 12 ++++
+ .../widgets/android_view_SurfaceView.c        | 60 +++++++++++++++++++
+ .../widgets/android_view_SurfaceView.h        |  6 ++
+ src/api-impl/android/atl/SkiaCanvas.java      | 15 +++++
+ src/api-impl/android/view/View.java           | 36 +++++++++++
+ src/api-impl/android/view/ViewGroup.java      |  6 +-
+ 6 files changed, 134 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index dee70ca..166a78b 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -7,6 +7,7 @@
+ #include "../generated_headers/android_view_View.h"
+ 
+ #include "WrapperWidget.h"
++#include "android_view_SurfaceView.h"
+ #include "src/api-impl-jni/views/AndroidLayout.h"
+ 
+ G_DEFINE_TYPE(WrapperWidget, wrapper_widget, GTK_TYPE_WIDGET)
+@@ -255,6 +256,9 @@ static int (*skia_root_begin)(void);
+ static void (*skia_root_end)(void);
+ static int (*skia_root_render)(void *node, void *snapshot, int w, int h, int scale);
+ static void *(*skia_render_texture)(void *node, int w, int h);
++/* video views drawn into recordings (android_view_SurfaceView.c): atlskia asks whether a marked view's hole is open, and
++ * gets the open holes under the window's outermost view before it draws the window */
++static void (*skia_root_video_holes)(const int *xywh, int n);
+ 
+ static gboolean skia_root_ready(void)
+ {
+@@ -278,6 +282,10 @@ static gboolean skia_root_ready(void)
+ 	skia_root_end = dlsym(lib, "atlskia_root_end");
+ 	skia_root_render = dlsym(lib, "atlskia_root_render");
+ 	skia_render_texture = dlsym(lib, "atlskia_render_texture");
++	skia_root_video_holes = dlsym(lib, "atlskia_root_video_holes");
++	void (*set_video_hole_fn)(int (*)(void *)) = dlsym(lib, "atlskia_set_video_hole_fn");
++	if (set_video_hole_fn)
++		set_video_hole_fn(atl_video_view_hole);
+ 	dlclose(lib); /* NOLOAD took a reference; Java keeps the library loaded */
+ 	state = skia_root_begin && skia_root_end && skia_root_render ? 1 : -1;
+ 	if (state < 0)
+@@ -304,6 +312,10 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 		skia_root_active--;
+ 		skia_root_end();
+ 		GskRenderNode *node = gtk_snapshot_free_to_node(inner);
++		if (node && skia_root_video_holes) {
++			int xywh[4 * 8];
++			skia_root_video_holes(xywh, atl_video_holes_under(widget, xywh, 8));
++		}
+ 		if (node) {
+ 			if (!skia_root_render(node, snapshot, w, h, gtk_widget_get_scale_factor(widget)))
+ 				gtk_snapshot_append_node(snapshot, node);
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index aefd161..de281f3 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -12,8 +12,66 @@
+ 
+ G_DEFINE_TYPE(SurfaceViewWidget, surface_view_widget, GTK_TYPE_WIDGET)
+ 
++/* the live SurfaceView widgets (a TextureView's too), for atl_video_view_hole: a mark in a recording names its view by a
++ * pointer that may be gone by the time the recording is drawn, so it is only compared with these widgets' views */
++static GPtrArray *live_surface_views;
++
+ static void surface_view_widget_init(SurfaceViewWidget *surface_view_widget)
+ {
++	if (!live_surface_views)
++		live_surface_views = g_ptr_array_new();
++	g_ptr_array_add(live_surface_views, surface_view_widget);
++}
++
++static gboolean video_hole_open(SurfaceViewWidget *s)
++{
++	/* ATL_HOLE_TEST=1: every SurfaceView has its hole, as in the snapshot below (tests without a decoder) */
++	static int test = -1;
++	if (test < 0) {
++		const char *e = getenv("ATL_HOLE_TEST");
++		test = e && strcmp(e, "0");
++	}
++	return (s->hole_punch || test) && gtk_widget_get_mapped(GTK_WIDGET(s));
++}
++
++/* atlskia, while a recording is drawn: TRUE when the view (View.widget: the WrapperWidget above the offload above the
++ * SurfaceView widget) shows hardware video in a hole now. Main thread. */
++int atl_video_view_hole(void *view_widget)
++{
++	for (guint i = 0; live_surface_views && i < live_surface_views->len; i++) {
++		SurfaceViewWidget *s = g_ptr_array_index(live_surface_views, i);
++		GtkWidget *p = gtk_widget_get_parent(GTK_WIDGET(s));
++		for (int d = 0; p && d < 3; d++, p = gtk_widget_get_parent(p)) {
++			if ((void *)p != view_widget)
++				continue;
++			if (!video_hole_open(s))
++				return 0;
++			s->in_recording = TRUE;
++			return 1;
++		}
++	}
++	return 0;
++}
++
++/* the open holes of video views that were drawn into recordings, under a window's outermost view: x, y, w, h in its
++ * coordinates for each, at most max; the number found */
++int atl_video_holes_under(GtkWidget *root, int *xywh, int max)
++{
++	int n = 0;
++	for (guint i = 0; live_surface_views && i < live_surface_views->len && n < max; i++) {
++		SurfaceViewWidget *s = g_ptr_array_index(live_surface_views, i);
++		GtkWidget *w = GTK_WIDGET(s);
++		graphene_rect_t b;
++		if (!s->in_recording || !video_hole_open(s) || !gtk_widget_is_ancestor(w, root) ||
++		    !gtk_widget_compute_bounds(w, root, &b) || b.size.width <= 0 || b.size.height <= 0)
++			continue;
++		xywh[4 * n] = (int)b.origin.x;
++		xywh[4 * n + 1] = (int)b.origin.y;
++		xywh[4 * n + 2] = (int)(b.size.width + 0.5f);
++		xywh[4 * n + 3] = (int)(b.size.height + 0.5f);
++		n++;
++	}
++	return n;
+ }
+ 
+ // resize signal copied from GtkDrawingArea
+@@ -108,6 +166,8 @@ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapsho
+ static void surface_view_widget_dispose(GObject *object)
+ {
+ 	SurfaceViewWidget *surface_view_widget = SURFACE_VIEW_WIDGET(object);
++	if (live_surface_views)
++		g_ptr_array_remove_fast(live_surface_views, surface_view_widget);
+ 	if (surface_view_widget->texture) {
+ 		g_object_unref(surface_view_widget->texture);
+ 		surface_view_widget->texture = NULL;
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.h b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+index b92646a..3dc6beb 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.h
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+@@ -7,6 +7,7 @@ struct _SurfaceViewWidget {
+ 	GdkTexture *texture;
+ 	gboolean needs_flip;
+ 	gboolean hole_punch; /* video plane below (ATL_HWDEC): draw a transparent hole */
++	gboolean in_recording; /* its view was drawn into a Skia recording (atl_video_view_hole): the window's Skia drawing cuts its hole */
+ 	void (*frame_callback)(SurfaceViewWidget *surface_view_widget);
+ 	gpointer frame_callback_data;
+ };
+@@ -15,6 +16,11 @@ struct _SurfaceViewWidgetClass {
+ 	GtkWidgetClass parent_class;
+ };
+ 
++/* ATL_SKIA whole-window drawing and a video view inside a RenderNode recording (a view that Compose embeds): the
++ * recording cannot hold the view's widget, so atlskia marks the view in it and asks these (WrapperWidget.c hands them over) */
++int atl_video_view_hole(void *view_widget);
++int atl_video_holes_under(GtkWidget *root, int *xywh, int max);
++
+ void surface_view_widget_set_texture(SurfaceViewWidget *surface_view_widget, GdkTexture *texture, gboolean needs_flip);
+ 
+ /* close every live hardware-decode session bound to a
+diff --git a/src/api-impl/android/atl/SkiaCanvas.java b/src/api-impl/android/atl/SkiaCanvas.java
+index 0aab22e..347d95b 100644
+--- a/src/api-impl/android/atl/SkiaCanvas.java
++++ b/src/api-impl/android/atl/SkiaCanvas.java
+@@ -302,6 +302,20 @@ public class SkiaCanvas extends android.graphics.RecordingCanvas {
+ 	 * The snapshot for something GTK draws (a background, a drawable, a Pango layout, child widgets): what Skia has drawn so
+ 	 * far is in it, and it has the canvas' matrix and clips. Valid until the next operation on this canvas.
+ 	 */
++	/** a recorder canvas (a RenderNode's recording): no GTK snapshot, child widgets cannot be drawn into it */
++	public boolean atlIsRecorder() {
++		return recorder && ctx != 0;
++	}
++
++	/**
++	 * marks a video view (SurfaceView, TextureView: View.widget) of w x h at the current matrix in a recording: when the
++	 * window is drawn, the mark clears the area while the view's hardware video plays in a hole (atlskia VideoMark)
++	 */
++	public void atlMarkVideo(float w, float h, long widget) {
++		if (recorder && ctx != 0 && widget != 0)
++			nMarkVideo(ctx, w, h, widget);
++	}
++
+ 	@Override
+ 	public long atlSnapshot() {
+ 		if (ctx == 0 || snapshot == 0)
+@@ -868,6 +882,7 @@ public class SkiaCanvas extends android.graphics.RecordingCanvas {
+ 	private static native long nCreate();
+ 	private static native void nTrim(int level);
+ 	private static native long nRecCreate(int w, int h);
++	private static native void nMarkVideo(long ctx, float w, float h, long widget);
+ 	private static native long nRecFinish(long ctx);
+ 	private static native void nPicRef(long pic);
+ 	private static native void nPicUnref(long pic);
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index d6240c1..5e8d17f 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1217,6 +1217,42 @@ public class View implements Drawable.Callback {
+ 		long snapshot = atl_snapshot(canvas);
+ 		if (snapshot != 0)
+ 			native_drawChildren(widget, snapshot);
++		else
++			atl_mark_video_views(canvas, this);
++	}
++
++	/* ATL_SKIA: a Skia recorder (the recording of a RenderNode) has no GTK snapshot, so child widgets cannot be drawn
++	 * into it. Compose draws a view it embeds (AndroidView: a player's TextureView or SurfaceView) into its layer's
++	 * RenderNode this way, so the hardware video's hole was never cut and the app's background covered the video. Each
++	 * video view below is marked in the recording at its place instead; when the window is drawn, the mark clears its
++	 * area while the video plays, in the drawing order, so what is drawn above it (controls) stays on top. */
++	static void atl_mark_video_views(Canvas canvas, View view) {
++		if (!(canvas instanceof android.atl.SkiaCanvas) || !(view instanceof ViewGroup))
++			return;
++		android.atl.SkiaCanvas c = (android.atl.SkiaCanvas)canvas;
++		if (!c.atlIsRecorder())
++			return;
++		ViewGroup g = (ViewGroup)view;
++		for (int i = 0; i < g.getChildCount(); i++)
++			atl_mark_video_child(c, g, g.getChildAt(i), 0);
++	}
++
++	static void atl_mark_video_child(android.atl.SkiaCanvas c, ViewGroup g, View v, int depth) {
++		if (v == null || depth > 32 || v.getVisibility() != VISIBLE || v.getWidth() <= 0 || v.getHeight() <= 0)
++			return;
++		boolean video = v instanceof SurfaceView || v instanceof TextureView;
++		if (!video && !(v instanceof ViewGroup))
++			return;
++		int saved = c.save();
++		c.translate(v.getLeft() - g.getScrollX() + v.getTranslationX(), v.getTop() - g.getScrollY() + v.getTranslationY());
++		if (video) {
++			c.atlMarkVideo(v.getWidth(), v.getHeight(), v.widget);
++		} else {
++			ViewGroup vg = (ViewGroup)v;
++			for (int i = 0; i < vg.getChildCount(); i++)
++				atl_mark_video_child(c, vg, vg.getChildAt(i), depth + 1);
++		}
++		c.restoreToCount(saved);
+ 	}
+ 	/* on-screen draws (GTK snapshot) and layout passes running on the main thread */
+ 	private static int atl_screen_draws = 0;
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 5a00a59..ba8f515 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -637,8 +637,10 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 			return;
+ 		}
+ 		long snapshot = atl_snapshot(canvas);
+-		if (snapshot == 0)
++		if (snapshot == 0) {
++			atl_mark_video_views(canvas, this);
+ 			return;
++		}
+ 		View[] order = new View[n];
+ 		for (int i = 0; i < n; i++) {
+ 			int k = i;
+@@ -759,6 +761,8 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		long snapshot = atl_snapshot(canvas);
+ 		if (snapshot != 0)
+ 			native_drawChild(widget, child.widget, snapshot);
++		else if (canvas instanceof android.atl.SkiaCanvas && ((android.atl.SkiaCanvas)canvas).atlIsRecorder())
++			atl_mark_video_child((android.atl.SkiaCanvas)canvas, this, child, 0);
+ 		return false;
+ 	}
+ 
+-- 
+2.43.0
+

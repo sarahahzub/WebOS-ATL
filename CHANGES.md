@@ -2,6 +2,14 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.221
+
+- **Video in a Compose app's player shows with Skia drawing.** Compose draws a view it embeds (a player's TextureView
+  or SurfaceView) into its own layer, a recording, where the view's widget that cuts the hole for the TV's video plane
+  cannot go. The hole was never cut and the app's background covered the video: sound, no picture (Flow). The
+  player is now marked in the recording; while its hardware video plays, the window's drawing clears its area there,
+  below anything drawn above it (controls), and keeps the window's alpha.
+
 ## 0.2.220
 
 - Uninstall cleanup: the helper's seven days for USB data count from the first pass that could list the installed
