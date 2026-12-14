@@ -5,15 +5,21 @@
 <h1 align="center">ATL WebOS</h1>
 
 <p align="center">
-  Android apps on LG webOS TVs. No root, no emulator, no Android VM.
+  <b>Android apps on LG webOS TVs</b><br>
+  No root&nbsp;&nbsp;•&nbsp;&nbsp;No emulator&nbsp;&nbsp;•&nbsp;&nbsp;No Android VM
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.125-2ea44f" alt="version 0.2.125">
-  <img src="https://img.shields.io/badge/status-beta-f0a020" alt="status beta">
-  <img src="https://img.shields.io/badge/root-not%20needed-3ddc84" alt="root not needed">
-  <img src="https://img.shields.io/badge/webOS-developer%20mode-a50034" alt="webOS developer mode">
-  <img src="https://img.shields.io/badge/licence-GPL--3.0-blue" alt="GPL-3.0">
+  <a href="https://github.com/sarahahzub/WebOS-ATL/releases/latest"><img src="https://img.shields.io/github/v/release/sarahahzub/WebOS-ATL?label=release" alt="latest release"></a>
+  <a href="https://github.com/sarahahzub/WebOS-ATL/releases"><img src="https://img.shields.io/github/v/release/sarahahzub/WebOS-ATL?include_prereleases&label=latest%20build" alt="latest build"></a>
+  <a href="https://github.com/sarahahzub/WebOS-ATL/releases"><img src="https://img.shields.io/github/downloads/sarahahzub/WebOS-ATL/total" alt="downloads"></a>
+  <a href="https://github.com/sarahahzub/WebOS-ATL/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/sarahahzub/WebOS-ATL/build.yml?label=build" alt="build status"></a>
+  <a href="https://github.com/sarahahzub/WebOS-ATL/issues"><img src="https://img.shields.io/github/issues/sarahahzub/WebOS-ATL" alt="open issues"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/sarahahzub/WebOS-ATL" alt="licence"></a>
+</p>
+
+<p align="center">
+  <img src="assets/banner.png" alt="ATL WebOS on a TV: the manager screen and Android apps running">
 </p>
 
 ATL WebOS brings [Android Translation Layer](https://gitlab.com/android_translation_layer) (ATL) to LG TVs. ATL runs
