@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.229
+
+- **Drawing has two choices: Standard and Skia.** Skia draws on the GPU when it can and on the CPU when it can't, so the separate Skia (CPU) choice is gone. Apps set to it draw as Skia from their next start. Choosing Skia again retries the GPU after it failed.
+- **Get report** and **Copy summary** sit side by side on an app's card, like Reinstall and Uninstall.
+- The manager page is shorter: the explanations under Startup and CPU buffers moved to the README's new **Per-app settings** section, and the PIN page only says the connection is not encrypted.
+
 ## 0.2.228
 
 - **No red and blue frames over apps.** ATL told apps that Android's "Show layout bounds" developer option was on. Compose apps made for Android 11 and newer then drew a frame around every element on screen. Views now report it off, as on a normal Android device.

@@ -254,7 +254,7 @@ def installed():
                     "dpad": st.get("DPAD") or conf.get("DPAD") or "keys",
                     "startup": st.get("STARTUP", "normal"),
                     "buffers": "small" if st.get("ENV_ATL_SKIA_MALLOC") == "0" else "auto",
-                    "cursor": st.get("SOFTCURSOR", "1") != "0", "hw": st.get("HWDEC", "1") != "0", "skia": {"0": "off", "1": "on"}.get(st.get("SKIA"), "gpu"),
+                    "cursor": st.get("SOFTCURSOR", "1") != "0", "hw": st.get("HWDEC", "1") != "0", "skia": "off" if st.get("SKIA") == "0" else "gpu",
                     "av": "old" if st.get("ENV_ATL_AV_MODE", "B").upper() != "B" else "new",
                     "mb": round(size / 1048576.0, 1),
                     "ver": app_version(d) or "",
@@ -301,7 +301,7 @@ def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None, sta
     if hw is not None:
         st["HWDEC"] = "1" if hw else "0"
     if skia is not None:  # "off", "on" (Skia on the CPU), "gpu" (Skia on the GPU when GTK renders with GL); a bool from older pages
-        st["SKIA"] = "gpu" if skia == "gpu" else ("1" if skia in (True, "on") else "0")
+        st["SKIA"] = "gpu" if skia in (True, "on", "gpu") else "0"  # one Skia choice: GPU when possible, else CPU
     # the A/V pipeline: "new" sends the app's sound into the hardware video's pipeline, one clock for both
     # (ATL_AV_MODE=B, atlvdec's Mode B); "old" plays it through PulseAudio beside the video (Mode A). New is the
     # default (general.conf); both are written out, so an app whose launcher predates general.conf gets its choice
@@ -2401,15 +2401,13 @@ DP=$(cv DPAD); [ -n "$DP" ] || DP=keys; [ "$DP" = mouse ] && DP=
 SC=$(cv SOFTCURSOR)
 HW=$(cv HWDEC)
 # An app's views draw through Skia (libatlskia.so) on the GPU unless its settings say otherwise: SKIA=0 for GTK's own
-# drawing, SKIA=1 for Skia on the CPU. GTK's renderer asks the driver for a fresh full-screen texture about every
-# frame while an app redraws (a 1.2 GB TV, scrolling a React Native app: 88.4 MB/s of GPU memory, and the app closed for low
-# memory within 16-25 s); Skia draws a window whole into one surface it reuses (5.4 MB/s on the same path, and it ran
-# for over six minutes). On a TV whose GTK does not render with GL, ATL_SKIA_GPU falls back to Skia on the CPU.
+# drawing. SKIA=1 (Skia on the CPU, from before the two Skia choices were merged) draws as the default now. GTK's
+# renderer asks the driver for a fresh full-screen texture about every frame while an app redraws (a 1.2 GB TV,
+# scrolling a React Native app: 88.4 MB/s of GPU memory, and the app closed for low memory within 16-25 s); Skia
+# draws a window whole into one surface it reuses (5.4 MB/s on the same path, and it ran for over six minutes).
+# On a TV whose GTK does not render with GL, ATL_SKIA_GPU falls back to Skia on the CPU.
 SKIAENV="ATL_SKIA=1 ATL_SKIA_GPU=1"
-case "$(cv SKIA)" in
-	0) SKIAENV= ;;
-	1) SKIAENV=ATL_SKIA=1 ;;
-esac
+if [ "$(cv SKIA)" = 0 ]; then SKIAENV=; fi
 mkdir -p /tmp/xdg 2>/dev/null
 S=/tmp/xdg/wayland-$(echo "$ID" | tr . -)
 # hardware video (HWDEC=0 in the app's settings: software decoding): atlvdec = this app's bin/run, socket V; the
@@ -2860,7 +2858,7 @@ def tv_status():
             if (m and int(m.group(1)) > 0) or "Mode B: loaded with the app's audio" in v:
                 sound = ("ok", "App sound", "%s played sound (%s)" % (title, when(t)))
     lights = [gpu,
-              skia or ("none", "Skia on GPU", "not tested yet: open an app with Drawing set to Skia GPU"),
+              skia or ("none", "Skia on GPU", "not tested yet: open an app with Drawing set to Skia"),
               video or ("none", "HW video", "not tested yet: play a video in an app"),
               sound or ("none", "App sound", "not tested yet: play sound in an app"),
               av or ("none", "A/V pipeline", "not tested yet: play a video in an app"),
@@ -3412,7 +3410,7 @@ button:disabled{opacity:.5;cursor:default}
 .sec{font-size:12px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:var(--mut);margin:18px 0 6px;padding-top:12px;border-top:1px solid var(--line)}
 .more .sec:first-child{margin-top:0;padding-top:0;border-top:0}
 .btns{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0 2px}.btns button,.btns .btn{width:100%;text-align:center;padding:11px 8px}
-.btns .wide{grid-column:1/-1}.hint{font-size:12px;color:var(--mut);margin:4px 0 0}
+.hint{font-size:12px;color:var(--mut);margin:4px 0 0}
 .note{font-size:12.5px;color:var(--mut);margin:2px 0 8px}
 .tag{font-size:11px;padding:2px 7px;border-radius:6px;background:#203528;color:var(--acc);margin-left:6px;vertical-align:2px;white-space:nowrap}
 
@@ -3523,18 +3521,16 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  (a.dpad=='mouse'?'<div class=row2><span class=lbl>Cursor arrow</span>'+seg(a.id,'cursor',a.cursor?'on':'off',[['on','Show'],['off','Hide']])+'</div>':'')+
  '<div class=row2><span class=lbl>Video</span>'+seg(a.id,'hw',a.hw?'on':'off',[['on','Hardware'],['off','Software']])+'</div>'+
  (a.hw?'<div class=row2><span class=lbl>A/V pipeline</span>'+seg(a.id,'av',a.av,[['old','Old'],['new','New']])+'</div>':'')+
- '<div class=row2><span class=lbl>Drawing</span>'+seg(a.id,'skia',a.skia,[['off','Standard'],['on','Skia'],['gpu','Skia GPU']])+'</div>'+
+ '<div class=row2><span class=lbl>Drawing</span>'+seg(a.id,'skia',a.skia,[['off','Standard'],['gpu','Skia']])+'</div>'+
  '<div class=row2><span class=lbl>Startup</span>'+seg(a.id,'startup',a.startup,[['normal','Normal'],['speed','Optimize']])+'</div>'+
- '<div class=hint>Optimize compiles more code where supported. May use more storage and RAM. Close the app and wait for preparation.</div>'+
  '<div class=row2><span class=lbl>CPU buffers</span>'+seg(a.id,'buffers',a.buffers,[['auto','Auto'],['small','Low RAM']])+'</div>'+
- '<div class=hint>Low RAM can slow scrolling on software rendering. GPU drawing stays enabled.</div>'+
  '<div class=row2><span class=lbl>Storage</span><span class=seg><button class="'+(a.usb[0]?'':'sel')+'"'+(a.usb[0]?'':' disabled')+' onclick="mv(\\''+a.id+'\\',\\'internal\\')">Internal</button><button class="'+(a.usb[0]?'sel':'')+'"'+(a.usb[0]?' disabled':'')+' onclick="mv(\\''+a.id+'\\',\\'usb\\')">USB</button></span>'+(a.usb[0]&&!a.usb[1]?' <b style="color:var(--bad)">USB drive missing</b>':'')+(a.usb_cache_bad?' <b style="color:var(--bad)">USB copy damaged: move it back to Internal</b>':'')+'</div>'+
  '<div class=btns><button class=ghost onclick="rb(\\''+a.id+'\\',\\''+q+'\\')">Reinstall</button><button class=bad onclick="rm(\\''+a.id+'\\',\\''+q+'\\')">Uninstall</button></div>'+
  '<div class=sec>Logging</div>'+
  '<div class=row2><span class=lbl>Extra logging</span><span class=seg><button class="'+(a.xl?'':'sel')+'" onclick="xl(\\''+a.id+'\\',false)">Off</button>'+
  '<button class="'+(a.xl?'sel':'')+'" onclick="xl(\\''+a.id+'\\',true)">On</button></span></div>'+
  (a.xl&&a.xl_once?'<div class=hint>Installed by an older ATL WebOS: extra logging covers only the next start. Tap Reinstall once so it stays on.</div>':'')+
- '<div class=btns><a class="btn wide" href="/api/report?id='+a.id+'">Get report</a>'+
+ '<div class=btns><a class=btn href="/api/report?id='+a.id+'">Get report</a>'+
  '<button class=ghost onclick="sum(\\''+a.id+'\\')">Copy summary</button></div></div></div>'}
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){return}
  if(s.auth===false){location.reload();return}
@@ -3551,7 +3547,7 @@ LOGIN = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport co
 <title>ATL WebOS</title><link rel=icon href=/logo.png><style>%s
 .pin{max-width:380px;margin:12vh auto;text-align:center}.pin img{width:96px;border-radius:22px}
 .pin input{font-size:34px;letter-spacing:12px;text-align:center;width:220px;padding:12px;border-radius:14px;border:1px solid var(--line);background:var(--card2);color:var(--fg);margin:18px 0}
-</style></head><body><div class=pin><img src=/logo.png alt=""><h1>ATL WebOS</h1><p style="color:var(--mut)">Enter the PIN shown on the TV</p><p style="color:var(--mut);font-size:14px">The connection is not encrypted: use this page only on your own home network. The PIN and the login end when ATL WebOS closes on the TV.</p>
+</style></head><body><div class=pin><img src=/logo.png alt=""><h1>ATL WebOS</h1><p style="color:var(--mut)">Enter the PIN shown on the TV</p><p style="color:var(--mut);font-size:14px">The connection is not encrypted. The PIN and the login end when ATL WebOS closes on the TV.</p>
 <form method=post action=/pin><input name=pin inputmode=numeric maxlength=4 autocomplete=off autofocus><br><button>Continue</button></form>%s</div></body></html>"""
 
 _session_secret = secrets.token_hex(24)

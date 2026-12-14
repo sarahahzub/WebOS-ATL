@@ -28,10 +28,10 @@ app, with its real icon in the TV's app list.
 ## Contents
 
 - [Features](#features)
-- [What's new since the first public release](#whats-new-since-the-first-public-release)
 - [App compatibility](#app-compatibility)
 - [Install](#install)
 - [Using Android apps](#using-android-apps)
+- [Per-app settings](#per-app-settings)
 - [Known issues](#known-issues)
 - [Roadmap](#roadmap)
 - [Building from source](#building-from-source)
@@ -56,7 +56,8 @@ app, with its real icon in the TV's app list.
 - Apps are compiled at install time, so the first start is not slowed down by extra work.
 
 **Runs well on TV hardware**
-- GTK draws with the TV's GPU.
+- Skia, Android's own drawing engine, draws app screens (views and Jetpack Compose) on the TV's GPU, so colours,
+  blend modes and layers look as they do on Android. GTK handles the windows, input and video.
 - Video goes to LG's hardware video plane, the same path the TV's own apps use.
 - WebViews (in-app web pages, logins, help pages) open in the TV's built-in web engine (Chromium 120 on
   webOS 10.3), in every app, with no per-app setup.
@@ -68,8 +69,8 @@ app, with its real icon in the TV's app list.
 - The LG on-screen keyboard opens in text fields.
 
 **Storage and upkeep**
-- App data can move to a USB stick (FAT32, exFAT or NTFS) to save the TV's internal space.
-- Per-app settings: remote mode, soft cursor, hardware video decoding.
+- Experimental: an app's files can move to a USB stick (FAT32, exFAT or NTFS) to save the TV's internal space.
+- [Per-app settings](#per-app-settings) for the remote, video, drawing, startup and storage.
 - "Get report" packs an app's logs into one file (with a QR code) for bug reports.
 - Clean uninstall: when you remove the manager from the TV, all the Android apps it installed are removed with it
   automatically, within seconds, and so are their files on a USB drive. webOS has no uninstall hook for developer
@@ -78,28 +79,6 @@ app, with its real icon in the TV's app list.
   be read. After that week the manager's files can stay on the drive: they are all in its `webosatl` folder, which
   you can delete on a PC. Updating the manager never
   triggers it.
-
-## What's new since the first public release
-
-The first public release (ATL WebOS 0.1.x, October 2026) needed a rooted TV. The current manager was rebuilt for
-Developer Mode and is much lighter and faster:
-
-| | First public release (0.1.x) | Now (0.2.125) |
-|---|---|---|
-| Root | Required (Homebrew Channel) | Not needed (Developer Mode) |
-| App security | Android apps ran as root | Apps run in the webOS app jail |
-| Memory | 1.2 GB RAM recommended; 300–700 MB per big app | No WebKitGTK, GStreamer or Mesa loaded; no Android system in the background, only the app itself |
-| Drawing | Mesa | The TV's GPU |
-| WebView | WebKitGTK; some pages stayed blank | The TV's own web engine, in every app |
-| Remote | Pointer first, keys per app | D-pad focus (Android TV style) or pointer |
-| Video | Hardware decoding with some players | LG's hardware video plane |
-| App formats | `.apk` | `.apk`, `.apks`, `.xapk`, `.apkm` |
-| Storage | 600 MB free in internal storage | App data can move to USB |
-| Setup | Manager, then a 200 MB runtime download | One IPK, nothing downloaded later |
-| First start | No start screen | A splash screen; code compiled at install |
-| Bug reports | Logs over SSH | "Get report" with a QR code |
-| Uninstall | Press "Uninstall" in the manager first, then remove it | Remove the manager like any app; its Android apps go with it |
-| Runtime patches | 44 (42 ATL, 2 ART) | 912 (ATL, ART, bionic, OpenSLES, wolfSSL and build fixes) |
 
 ## App compatibility
 
@@ -133,7 +112,7 @@ manager takes about 245 MB), and a phone or PC on the same network.
      https://raw.githubusercontent.com/sarahahzub/WebOS-ATL/main/webosbrew/apps.json
      ```
 3. Open **ATL WebOS** on the TV. It shows a web address and a PIN. The PIN is new every time ATL WebOS starts, and a
-   login lasts until it closes. The page is not encrypted, so use it only on your own home network.
+   login lasts until it closes. The page is not encrypted.
 4. On your phone or PC, open that address, enter the PIN and add an app (upload a file or paste a link). Keep
    ATL WebOS open on the TV while it installs.
 5. The app appears in the TV's app list. Open it like any other app.
@@ -149,12 +128,32 @@ manager takes about 245 MB), and a phone or PC on the same network.
 - **BACK** is Android's back button. Pressing **Home** closes the app after 3 seconds.
 - **Text fields** open the LG on-screen keyboard.
 - **After a manager update**, press Reinstall on each app's card so it gets the new launcher.
-- **Drawing** on an app's card: **Skia GPU** (the default for new installs) draws the app's views and Jetpack Compose
-  layers with Android's own drawing engine on the TV's GPU, so blend modes, colour filters, layers with alpha, sweep
-  gradients, `drawColor`, points and arcs come out as on Android, and full-screen redraws cost far less GPU memory than
-  GTK's renderer. **Standard** is GTK's drawing, as before 0.2.190; **Skia** draws on the CPU, which is much slower on a
-  TV. If an app draws wrong with one, try the others.
 - **If an app misbehaves**, press "Get report" on its card and attach the file to your bug report.
+
+## Per-app settings
+
+Each app's card on the manager page has these settings. They apply the next time the app starts.
+
+- **Movement:** **Focus** moves between buttons with the arrows, as on Android TV. **Cursor** moves a pointer, for
+  phone-style apps. The red key switches between them while the app is open.
+- **Cursor arrow** (Cursor only): shows or hides the arrow ATL draws.
+- **Video:** **Hardware** plays video on the TV's own decoder. **Software** decodes on the CPU. Try it if a video
+  doesn't play.
+- **A/V pipeline** (Hardware only): **New** sends the app's sound into the TV's video player, so sound and picture
+  stay in sync. **Old** plays the sound separately, as in older versions.
+- **Drawing:** **Skia** draws the app with Android's own drawing engine, on the GPU when it can and on the CPU when
+  it can't. Choosing Skia again retries the GPU after it failed. **Standard** is GTK's drawing. Try it if an app
+  draws wrong.
+- **Startup:** **Optimize** compiles more of the app ahead of time, for a faster start where the app supports it. It
+  takes more storage and can use more memory. Close the app first and wait while the manager prepares it. **Normal**
+  is the regular compilation.
+- **CPU buffers:** **Low RAM** saves memory when the app draws on the CPU, but scrolling can be slower. **Auto** is
+  the default.
+- **Storage** (experimental): **USB** moves the app's APK and compiled code to a USB stick. The app then needs the
+  stick to start. **Internal** moves them back.
+- **Reinstall** builds the app again with the current manager (do it after a manager update). **Uninstall** removes
+  the app and its data.
+- **Extra logging** adds detail to the app's logs. Turn it on, make the problem happen, then tap **Get report**.
 
 ## Known issues
 
@@ -188,24 +187,14 @@ manager takes about 245 MB), and a phone or PC on the same network.
 
 ## Roadmap
 
-- **Better video and audio pipeline.** While an app plays video on the TV's hardware decoder, its sound goes to the
-  same LG media player as the picture, instead of through ALSA and PulseAudio. LG's player then keeps sound and
-  picture in sync, and sound works on TVs where PulseAudio can't be reached. Apps that play several sounds at once,
-  or sound without video, keep the current path.
 - **webOS 3 support.** webOS 3.x's installer skips files whose path needs a pax tar header (most of the manager and
   of each app), and apps stop before they reach the screen. webOS 3.9 also has an older C library (glibc 2.19),
   C++ runtime, Wayland compositor and sound server than anything ATL has been tested on.
-- **Android's own drawing engine (Skia).** ATL draws app screens (views and Jetpack Compose) through GTK, which
-  copies Android's blend modes, colour filters and layers only in part, so some apps show wrong colours or miss parts
-  of their interface (62 of the 392 Android CTS UI rendering tests that ran passed before the Skia switch and the `Picture`/`Canvas` fixes; 224 pass with them). Android's `Canvas` is a thin layer
-  over Skia: drawing it with Skia makes those match Android, while GTK keeps the windows, input, keyboard and video.
-  *Done (0.2.184, beta):* a per-app switch, **Drawing: Skia**, for the views that draw on their own `Canvas` (CPU
-  raster; libatlskia.so, [runtime-build/build/32/atlskia/](runtime-build/build/32/atlskia/)). *Done (0.2.185, beta):*
-  **Skia GPU**, Skia's GPU backend on the TV's GLES, its textures handed to GTK's GL renderer. *Next:* real apps and the
-  CTS tests on Skia GPU, then Jetpack Compose and hardware-layer recording (Compose draws into render nodes, which still
-  go through GTK) and the `Canvas` of a `Bitmap` on it. The Skia part draws into a
-  pixel buffer and knows no toolkit; only a small bridge hands the pixels to GTK, so a later move from GTK to SDL2
-  replaces that bridge and not the drawing.
+- **Better USB support.** Today a USB drive holds only an app's APK and its compiled code (the ART cache). The app's
+  data, its home folder and the shared runtime stay in the TV's internal storage, because FAT32, exFAT and NTFS can't
+  hold the symlinks and FIFOs they need. A reinstall or a manager update also moves the app back from the drive first.
+  The aim is to keep more of an app on the drive, and to keep it there through reinstalls and updates, so TVs with
+  little free space can run more and bigger apps.
 
 ## Building from source
 
