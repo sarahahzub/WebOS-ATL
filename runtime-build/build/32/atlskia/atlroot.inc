@@ -1128,17 +1128,23 @@ int idle_free(void *)
 	if (now_ms() - g_root_last_ms < 2000)
 		return 1;
 	g_idle_free_src = 0;
+	/* Expire previous frames even when the compositor stopped asking for snapshots. */
+	for (auto it = g_cairo_images.begin(); it != g_cairo_images.end();) {
+		if (it->second.frame != g_root_frame)
+			it = g_cairo_images.erase(it);
+		else
+			++it;
+	}
 	if (g_gpu.state != 1 || !g_gpu.gr)
 		return 0;
 	gpu_current();
 	size_t bytes = 0;
 	g_gpu.gr->getResourceCacheUsage(nullptr, &bytes);
-	long g0 = meminfo_mb("GPUTotal");
+	long g0 = g_root_stats ? meminfo_mb("GPUTotal") : 0;
 	g_gpu.gr->freeGpuResources();
 	g_gpu.Flush();
 	gpu_done();
-	static int told = 0;
-	if (g_root_stats || told++ < 3)
+	if (g_root_stats)
 		fprintf(stderr, "atlskia: window still: GPU cache of %zu KB freed, GPUTotal %ld -> %ld MB\n", bytes >> 10, g0,
 		        meminfo_mb("GPUTotal"));
 	return 0;
@@ -1304,7 +1310,7 @@ bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 #ifdef ATL_SKIA_GPU
 	if (gpu_ready()) {
 		gpu_current();
-		bool probe = g_root_stats || g_root_frame <= 8;
+		bool probe = g_root_stats; /* diagnostic GL flush and memory dumps only on request */
 		long g0 = probe ? meminfo_mb("GPUTotal") : 0;
 		RootBuf *rb = root_buf(pw, ph);
 		long g1 = probe ? meminfo_mb("GPUTotal") : 0;
@@ -1392,8 +1398,10 @@ bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 		gtk.object_unref(tex);
 	}
 	cairo_images_age();
-	/* the first frames, then every 300th (every frame with ATL_SKIA_ROOT_STATS=1): what it cost, and the memory it holds */
-	if (g_root_stats || g_root_frame <= 5 || g_root_frame % 300 == 0) {
+	/* Keep the first-frame timing marker. Full counters are opt-in. */
+	if (!g_root_stats && g_root_frame == 1)
+		fprintf(stderr, "atlskia: window %dx%d frame 1 drawn by Skia%s: %.1f ms\n", pw, ph, done ? " on the GPU" : "", now_ms() - t0);
+	if (g_root_stats) {
 		int bufs = 0, held = 0, cache_n = 0;
 		long fences = 0;
 		size_t cache_b = 0;
