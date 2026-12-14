@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.228
+
+- **No red and blue frames over apps.** ATL told apps that Android's "Show layout bounds" developer option was on. Compose apps made for Android 11 and newer then drew a frame around every element on screen. Views now report it off, as on a normal Android device.
+
 ## 0.2.227
 
 - **Bundles keep their screen-density resources.** A `.apks`, `.xapk` or `.apkm` upload now installs its density split (xhdpi for the TV, or the nearest one) next to the app, and ATL loads both. Apps whose images are only in that split no longer stop with a missing-resource error. Reinstall keeps the split. Apps already installed from a bundle get it when you upload the bundle again.
