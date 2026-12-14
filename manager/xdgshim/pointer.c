@@ -1,7 +1,7 @@
 /* pointer.c: D-pad mouse for a simple IR remote. XDGSHIM_DPAD=mouse (default) | keys. Arrows move a virtual pointer:
  * the shim sends wl_pointer enter/motion/button to the app itself and draws the arrow (cursor.c). One press = 24 px,
- * held = accelerating. OK = left button press/release (hold OK + arrows = drag / long-press). CH+/CH- (and
- * PgUp/PgDn) = scroll. RED toggles mouse <-> keys. Other keys pass through.
+ * held = accelerating. OK = left button press/release (hold OK + arrows = drag / long-press). CH/Page and RED go to the app first in focus mode.
+ * Unhandled CH/Page scrolls and unhandled RED toggles mouse <-> keys. Other keys pass through.
  * Apps that can't be drawn on (EGL) move the webOS cursor instead: /tmp/netinput.pointer.sock, or (the jailed
  * wrapper can't open it: EACCES) "move dx dy" lines to the XDGSHIM_RELAY FIFO that the root helper atld forwards. */
 
@@ -174,6 +174,7 @@ void dpad_tick(void)
 	for (int i = 0; i < 4; i++)
 		if (ptr.held[i]) {
 			double h = t - ptr.held_since[i];
+			if (h > 12) { ptr.held[i] = 0; continue; }
 			int v = h < 0.5   ? 0
 			        : h < 0.9 ? 8
 			        : h < 1.6 ? 18
@@ -183,24 +184,58 @@ void dpad_tick(void)
 	if (d[0] || d[1]) vptr_move(d[0], d[1]);
 }
 
+static int red_held;
+
+void dpad_reset(void)
+{
+	red_held = 0;
+	memset(ptr.held, 0, sizeof ptr.held);
+	if (ptr.ok_down || ptr.ok_release_at > 0) ptr_button(0);
+	ptr.ok_down = 0;
+	ptr.ok_release_at = 0;
+}
+
+static void mouse_mode(int enabled)
+{
+	dpad_reset();
+	ptr.mouse = enabled;
+	D("dpad mode %s\n", ptr.mouse ? "mouse" : "keys");
+	if (cfg.soft_cursor && sc.act && sc.act->mode == 1) {
+		if (enabled) sc_wake(sc.act);
+		else {
+			sc.visible = 0;
+			sc_cursor_refresh();
+		}
+	}
+}
+
+void dpad_fallback(const char *cmd)
+{
+	if (ptr.mouse) return;
+	if (!strcmp(cmd, "red")) mouse_mode(1);
+	else if (!strcmp(cmd, "up")) ptr_scroll(-1);
+	else if (!strcmp(cmd, "down")) ptr_scroll(1);
+}
+
+/* Translate LG transport buttons before applying Linux's key range. */
+uint32_t remote_code(uint32_t key)
+{
+	if (key == 813) return KEY_PREVIOUSSONG;
+	if (key == 814) return KEY_NEXTSONG;
+	return key;
+}
+
 /* returns 1 if the key was consumed */
 int dpad_key(uint32_t key, uint32_t state)
 {
 	if (cfg.debug) fprintf(stderr, "xdgshim: key %u %s\n", key, state ? "down" : "up");
-	if (key == KEY_RED && state) { /* toggle mouse / keys */
-		ptr.mouse = !ptr.mouse;
-		D("dpad mode %s\n", ptr.mouse ? "mouse" : "keys");
-		memset(ptr.held, 0, sizeof ptr.held);
-		if (cfg.soft_cursor && sc.act && sc.act->mode == 1) {
-			if (!ptr.mouse) sc.visible = 0;
-			if (ptr.mouse)
-				sc_wake(sc.act);
-			else
-				sc_cursor_refresh(); /* erase the arrow; the next commit passes through and frees */
-		}
+	if (key > KEY_MAX || key == KEY_EXIT || key == KEY_HOMEPAGE) return 1;
+	if (key == KEY_RED && ptr.mouse) {
+		if (state) red_held = 1;
+		else if (red_held) mouse_mode(0);
 		return 1;
 	}
-	/* CH+ / CH- (and PgUp / PgDn): scroll at the pointer in every mode (key repeat keeps scrolling) */
+	if (!ptr.mouse) return 0;
 	if (key == KEY_CHANNELUP || key == KEY_PAGEUP) {
 		if (state) ptr_scroll(-1);
 		return 1;
@@ -209,7 +244,6 @@ int dpad_key(uint32_t key, uint32_t state)
 		if (state) ptr_scroll(1);
 		return 1;
 	}
-	if (!ptr.mouse) return 0;
 	int idx = key == KEY_UP ? 0 : key == KEY_DOWN ? 1 : key == KEY_LEFT ? 2 : key == KEY_RIGHT ? 3 : -1;
 	if (idx >= 0) {
 		if (state && !ptr.held[idx]) {
@@ -227,6 +261,7 @@ int dpad_key(uint32_t key, uint32_t state)
 	}
 	if (key == KEY_ENTER || key == KEY_OK || key == KEY_KPENTER) {
 		if (state && !ptr.ok_down) {
+			if (ptr.ok_release_at > 0) ptr_button(0);
 			ptr.ok_down = 1;
 			ptr.ok_down_at = now_s();
 			ptr.ok_release_at = 0;

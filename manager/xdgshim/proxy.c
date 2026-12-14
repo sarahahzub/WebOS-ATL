@@ -62,6 +62,10 @@ static void make_toplevel(uint32_t top, uint32_t xs)
 		mb_s(&m, "_WEBOS_ACCESS_POLICY_KEYS_BACK");
 		mb_s(&m, "true");
 		mb_send(&m, &srv);
+		mb_start(&m, top, WL_WEBOS_SHELL_SURFACE_SET_PROPERTY);
+		mb_s(&m, "_WEBOS_ACCESS_POLICY_KEYS_GUIDE");
+		mb_s(&m, "true");
+		mb_send(&m, &srv);
 		/* ...and BACK in the window's key mask. The default mask (0xfffffff8) has no HOME/BACK/EXIT; outside a
 		 * surface group the policy alone brought BACK, but in one (XDGSHIM_GROUP, every app since the web engine
 		 * layer) the compositor routes keys by mask: BACK reached no window (TV 2026-12-03: arrows and OK did,
@@ -574,7 +578,7 @@ static int on_event(const uint32_t *m, uint32_t size, const int *fds, int nfds)
 			ptr.click_y = (int)(ptr.y >> 8);
 			ti_click();
 		} /* button pressed (text input) */
-		int recent = ptr.mouse && now_s() - ptr.last_dpad < 3.0; /* D-pad in use: our position wins */
+		int recent = ptr.mouse && (ptr.ok_down || now_s() - ptr.last_dpad < 0.12); /* D-pad in use: our position wins */
 		if (op == WL_POINTER_ENTER) {                            /* (serial, surface, x, y) */
 			ptr.obj = obj;
 			if (recent) {
@@ -600,6 +604,10 @@ static int on_event(const uint32_t *m, uint32_t size, const int *fds, int nfds)
 			if (obj == ptr.obj) ptr.in = 0;
 		} else if (op == WL_POINTER_MOTION && obj == ptr.obj) { /* (time, x, y) */
 			if (recent) return 0;
+			if (sc.visible) {
+				sc.visible = 0;
+				sc_cursor_refresh();
+			}
 			ptr.x = a[1];
 			ptr.y = a[2];
 		}
@@ -624,7 +632,22 @@ static int on_event(const uint32_t *m, uint32_t size, const int *fds, int nfds)
 			D("text: keyboard leave swallowed (VKB up)\n");
 			return 0;
 		}
-		if (op == WL_KEYBOARD_LEAVE && obj == ime.kbd_focus) ime.kbd_swallowed = 0;
+		if (op == WL_KEYBOARD_LEAVE && obj == ime.kbd_focus) {
+			dpad_reset();
+			ime.kbd_swallowed = 0;
+		}
+		/* wl_keyboard.repeat_info: preserve disabled repeat and slower seats. */
+		if (op == 5 && size == 16 && a[0] && (a[0] > 20 || a[1] < 400)) {
+			uint32_t e[4] = {m[0], m[1], a[0] > 20 ? 20 : a[0], a[1] < 400 ? 400 : a[1]};
+			out(&cli, NULL, 0, e, sizeof e);
+			return 0;
+		}
+		if (op == WL_KEYBOARD_KEY && size < 24) return 0;
+		if (op == WL_KEYBOARD_KEY && remote_code(a[2]) != a[2]) {
+			uint32_t e[6] = {m[0], m[1], a[0], a[1], remote_code(a[2]), a[3]};
+			out(&cli, NULL, 0, e, sizeof e);
+			return 0;
+		}
 		if (op == WL_KEYBOARD_KEY && dpad_key(a[2], a[3])) return 0; /* (serial, time, key, state) */
 		if (op == WL_KEYBOARD_KEY && a[3] && (a[2] == KEY_ENTER || a[2] == KEY_OK || a[2] == KEY_KPENTER))
 			ti_ok(); /* focus mode: OK goes to the app as a key; it may be on a text field */

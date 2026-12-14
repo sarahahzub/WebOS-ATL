@@ -81,6 +81,10 @@ enum {
 	KEY_PAGEDOWN = 109,
 	KEY_DELETE = 111,
 	KEY_BACK = 158,
+	KEY_NEXTSONG = 163,
+	KEY_PREVIOUSSONG = 165,
+	KEY_HOMEPAGE = 172,
+	KEY_EXIT = 174,
 	KEY_OK = 352,
 	KEY_RED = 398,
 	KEY_CHANNELUP = 402,
@@ -262,7 +266,7 @@ struct pointer_state {
 	int mouse;         /* arrows move the pointer (XDGSHIM_DPAD=mouse, default) or pass as keys; RED toggles */
 	uint32_t obj, in;  /* the client's wl_pointer, and whether it has entered the active toplevel */
 	uint32_t x, y;     /* position (wl_fixed) */
-	double last_dpad;  /* last D-pad pointer input: a real pointer is ignored for 3 s after it */
+	double last_dpad;  /* last D-pad pointer input: briefly filter echoes of synthetic motion */
 	double last_click; /* text input opens the keyboard only right after a click */
 	double last_ok;    /* ... or right after the remote's OK in focus mode (keys reach the app, no click) */
 	int click_x, click_y;
@@ -343,6 +347,9 @@ void sc_activate(struct scs *s);
 struct scs *sc_add(uint32_t surf);
 void sc_remove(uint32_t surf);
 /* pointer.c */
+void dpad_reset(void);
+void dpad_fallback(const char *cmd);
+uint32_t remote_code(uint32_t key);
 int dpad_active(void);
 void dpad_tick(void);
 int dpad_key(uint32_t key, uint32_t state);

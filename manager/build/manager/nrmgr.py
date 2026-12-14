@@ -227,7 +227,9 @@ def installed():
         except OSError:
             size = 0
         out.append({"id": d, "title": title, "pkg": conf.get("PKG", ""), "leanback": conf.get("LEANBACK") == "1",
-                    "dpad": st.get("DPAD") or ("keys" if conf.get("DPAD") == "keys" else "mouse"),
+                    "dpad": st.get("DPAD") or conf.get("DPAD") or "keys",
+                    "startup": st.get("STARTUP", "normal"),
+                    "buffers": "small" if st.get("ENV_ATL_SKIA_MALLOC") == "0" else "auto",
                     "cursor": st.get("SOFTCURSOR", "1") != "0", "hw": st.get("HWDEC", "1") != "0", "skia": {"0": "off", "1": "on"}.get(st.get("SKIA"), "gpu"),
                     "av": "old" if st.get("ENV_ATL_AV_MODE", "B").upper() != "B" else "new",
                     "mb": round(size / 1048576.0, 1),
@@ -258,10 +260,16 @@ def read_settings(appid):
     return st
 
 
-def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None):
+def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None, startup=None, buffers=None):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         return False, "unknown app"
     st = read_settings(appid)
+    if startup in ("normal", "speed"):
+        st["STARTUP"] = startup
+    if buffers == "small":
+        st["ENV_ATL_SKIA_MALLOC"] = "0"
+    elif buffers == "auto":
+        st.pop("ENV_ATL_SKIA_MALLOC", None)
     if dpad in ("keys", "mouse"):
         st["DPAD"] = dpad
     if cursor is not None:
@@ -287,6 +295,15 @@ def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None):
         os.replace(tmp, p)
     except OSError as e:
         return False, "cannot save (%s)" % e
+    if skia == "gpu":
+        # An explicit GPU selection retries a previous per-app crash fallback once.
+        off = os.path.join(APPS, appid, "run", "gpu-off")
+        try:
+            if os.path.isfile(off):
+                os.remove(off)
+                return True, "GPU drawing will retry on the next launch"
+        except OSError:
+            return False, "Cannot clear the previous GPU failure"
     return True, "saved: applies the next time the app starts"
 
 
@@ -494,13 +511,61 @@ def _atlnr_ours():
     return os.path.realpath(ATLNR) == rt
 
 
-def _baseline_profile(apk_path):
+def _profile_for_app(data, apk):
+    """Translate bare DEX names in an Android P (010) profile for ATL's app.apk.
+    Leave other formats and already qualified names unchanged. Reject partial rewrites."""
+    import re
+    import struct
+    import zlib
+    if not data.startswith(b"pro\x00010\x00") or len(data) < 17:
+        return data
+    count, size, compressed = struct.unpack_from("<BII", data, 8)
+    if not count or not 0 < size <= 16 << 20 or compressed != len(data) - 17:
+        return data
+    try:
+        stream = zlib.decompressobj()
+        body = stream.decompress(data[17:], size + 1)
+        if len(body) != size or not stream.eof or stream.unused_data:
+            return data
+        out = bytearray()
+        pos = 0
+        seen = set()
+        for _ in range(count):
+            length, _, _, crc, _ = struct.unpack_from("<HHIII", body, pos)
+            end = pos + 16 + length
+            key = body[pos + 16:end]
+            if end > size or not re.fullmatch(rb"classes(?:[2-9]|[1-9][0-9]+)?\.dex", key):
+                return data
+            if key in seen or apk.getinfo(key.decode("ascii")).CRC != crc:
+                return data
+            seen.add(key)
+            qualified = b"app.apk" if key == b"classes.dex" else b"app.apk!" + key
+            out.extend(struct.pack("<H", len(qualified)))
+            out.extend(body[pos + 2:pos + 16])
+            out.extend(qualified)
+            pos = end
+        out.extend(body[pos:])
+        packed = zlib.compress(out)
+        return data[:9] + struct.pack("<II", len(out), len(packed)) + packed
+    except (KeyError, struct.error, zlib.error):
+        return data
+
+
+def _baseline_profile(apk_path, speed=False):
     """the APK's baseline profile (assets/dexopt/baseline.prof, AGP 7+: the classes and methods its start runs)
     unpacked into WORK, or None"""
     import zipfile
     try:
         with zipfile.ZipFile(apk_path) as z:
-            data = z.read("assets/dexopt/baseline.prof")
+            info = z.getinfo("assets/dexopt/baseline.prof")
+            if info.file_size > (16 << 20):
+                return None
+            data = z.read(info)
+            if speed:
+                renamed = _profile_for_app(data, z)
+                if renamed == data:
+                    return None
+                data = renamed
     except (KeyError, OSError, zipfile.BadZipFile):
         return None
     if not data.startswith(b"pro\0") or len(data) > (16 << 20):
@@ -510,6 +575,64 @@ def _baseline_profile(apk_path):
     with open(p, "wb") as f:
         f.write(data)
     return p
+
+
+def set_startup(appid, mode):
+    """Prepare an alternate cache before replacing anything. Keep the old one on failure."""
+    import tempfile
+    if not re.fullmatch(re.escape(PREFIX) + r"[A-Za-z0-9._-]+", appid) or mode not in ("normal", "speed"):
+        return False, "Invalid app or mode"
+    d = os.path.join(APPS, appid)
+    apk = os.path.join(d, "app.apk")
+    cache = os.path.join(d, ART_CACHE)
+    if not os.path.isfile(apk) or os.path.islink(apk) or os.path.islink(cache):
+        return False, "Move this app to internal storage first"
+    if _app_running(appid) or not _atlnr_ours():
+        return False, "Close the app before changing startup"
+    if _cache_stale(appid, prep_stamp()):
+        return False, "Leave the manager open to finish preparing this app, then retry"
+    _, _, dex = _apk_parts(apk)
+    need = (dex >> 20) + 64
+    if (free_mb() or 0) < need:
+        return False, "Need %d MB free to prepare the new cache" % need
+    prof = _baseline_profile(apk, mode == "speed")
+    if not prof and mode == "speed":
+        return False, "No compatible baseline profile in this APK"
+    try:
+        status("Preparing startup code for " + appid)
+        with tempfile.TemporaryDirectory(dir=WORK) as temp:
+            if not _dex2oat(apk, temp, prof) or (free_mb() or 0) < 20:
+                return False, "Compilation failed or space is low. Previous cache kept"
+            if _app_running(appid) or not _atlnr_ours():
+                return False, "App started during preparation. Previous cache kept"
+            names = [_art_name(apk, ext) for ext in ("vdex", "dex")]
+            # Existing cache files may be mapped by an app. Replace inodes, never truncate.
+            for name in names:
+                dst = os.path.join(cache, name)
+                if os.path.isfile(dst):
+                    os.link(dst, os.path.join(temp, name + ".old"), follow_symlinks=False)
+            installed = []
+            try:
+                for name in names:
+                    os.replace(os.path.join(temp, name), os.path.join(cache, name))
+                    installed.append(name)
+                ok, msg = set_settings(appid, startup=mode)
+                if not ok:
+                    raise OSError(msg)
+            except OSError:
+                for name in installed:
+                    old = os.path.join(temp, name + ".old")
+                    dst = os.path.join(cache, name)
+                    if os.path.lexists(old):
+                        os.replace(old, dst)
+                    else:
+                        os.remove(dst)
+                raise
+        return True, "Startup code ready for the next launch"
+    finally:
+        if prof:
+            os.remove(prof)
+        status("Startup preparation finished")
 
 
 def _dex2oat(dex_path, out_dir, profile=None):
@@ -602,6 +725,7 @@ def prepare_app(appid):
         return "skipped (app.apk is not in the app folder)"
     t0 = time.time()
     done = []
+    _ndex = 0
     try:
         libs, nlib, _ndex = _apk_parts(apk)
         data = os.path.join(d, "run", "data", "app.apk_")
@@ -650,12 +774,20 @@ def prepare_app(appid):
             _mkdirs_world(cache)
             # the start's code compiled ahead (baseline profile): Flow's main thread ran its start 12 s in the
             # interpreter on a 1.2 GB TV. Without a profile, or if dex2oat rejects it, verify-only as before.
-            prof = _baseline_profile(apk)
+            speed = read_settings(appid).get("STARTUP") == "speed"
+            prof = _baseline_profile(apk, True) if speed and (free_mb() or 0) >= (_ndex >> 20) + 64 else None
+            if not prof:
+                if speed:
+                    set_settings(appid, startup="normal")
+                prof = _baseline_profile(apk)
             try:
                 if prof and _dex2oat(apk, cache, prof):
                     done.append("app dex compiled (start code from its baseline profile)")
-                elif _dex2oat(apk, cache):
-                    done.append("app dex compiled")
+                else:
+                    if speed:
+                        set_settings(appid, startup="normal")
+                    if _dex2oat(apk, cache):
+                        done.append("app dex compiled")
             finally:
                 if prof:
                     try:
@@ -1987,6 +2119,13 @@ GENERAL_RUN = (b"""EXTRA=$( (sed -n 's/^ENV_//p' "$D/apk.conf"; """,
                b"""EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; """)
 
 
+INPUT_RUN = (
+    (b'ATL_KEY_TRACE=4000 ', b'ATL_KEY_TRACE=4000 ATL_DPAD_DEBUG=1 ATL_SKIA_ROOT_STATS=1 '),
+    (b'ATL_IS_TELEVISION=1 ATL_DENSITY=320 ', b'ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 '),
+    (b'DP=$(cv DPAD); [ "$DP" = mouse ]', b'DP=$(cv DPAD); [ -n "$DP" ] || DP=keys; [ "$DP" = mouse ]'),
+)
+
+
 def upgrade_launcher_stamp(appid):
     """replace the old size check (STAMP_RUN_OLD) and add the decoder capability file (CAPS_RUN) in the app's
     launcher; True if it was rewritten"""
@@ -2001,6 +2140,9 @@ def upgrade_launcher_stamp(appid):
             new = new.replace(o, n, 1)
     if GENERAL_RUN[0] in new and GENERAL_RUN[1].decode() in RUN_SH:
         new = new.replace(GENERAL_RUN[0], GENERAL_RUN[1], 1)
+    for old, changed in INPUT_RUN:
+        if old in new and changed not in new and changed.decode() in RUN_SH:
+            new = new.replace(old, changed, 1)
     if new == data:
         return False
     tmp = p + ".atl-tmp"
@@ -2134,7 +2276,7 @@ rec() { [ -f "$R/runs.log" ] && tail -n 29 "$R/runs.log" > "$R/runs.log.tmp" && 
 LIM=524288; XENV=; XL=false
 if [ -f "$R/extra-logging-on" ] || [ -f "$R/extra-logging-next" ]; then
 	rm -f "$R/extra-logging-next"; : > "$R/extra-logging"; LIM=2097152; XL=true
-	XENV="XDGSHIM_DEBUG=1 ATL_KEY_TRACE=4000 ATL_TOUCH_DEBUG=1 ATL_HWDEC_DEBUG=1 ATLVDEC_SF_DEBUG=1 ATL_SWAPDIAG=1 ATLCBE_DEBUG=1"
+	XENV="XDGSHIM_DEBUG=1 ATL_KEY_TRACE=4000 ATL_DPAD_DEBUG=1 ATL_SKIA_ROOT_STATS=1 ATL_TOUCH_DEBUG=1 ATL_HWDEC_DEBUG=1 ATLVDEC_SF_DEBUG=1 ATL_SWAPDIAG=1 ATLCBE_DEBUG=1"
 else
 	rm -f "$R/extra-logging"
 fi
@@ -2214,7 +2356,7 @@ if [ -n "$FREE" ] && [ "$FREE" -lt 8 ]; then
 fi
 # settings: run/settings.conf (written by the manager's page) over the defaults in apk.conf
 cv() { v=$(sed -n "s/^$1=//p" "$R/settings.conf" 2>/dev/null | head -1); [ -n "$v" ] || v=$(sed -n "s/^$1=//p" "$D/apk.conf" 2>/dev/null | head -1); echo "$v"; }
-DP=$(cv DPAD); [ "$DP" = mouse ] && DP=
+DP=$(cv DPAD); [ -n "$DP" ] || DP=keys; [ "$DP" = mouse ] && DP=
 SC=$(cv SOFTCURSOR)
 HW=$(cv HWDEC)
 # An app's views draw through Skia (libatlskia.so) on the GPU unless its settings say otherwise: SKIA=0 for GTK's own
@@ -2308,7 +2450,7 @@ GT0=$(up)
 env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$R/home" ANDROID_APP_DATA_DIR="$R/data" $GPUENV \
 	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
-	ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
+	ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
 	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA \
 	sh "$M/rt/AppRun" "$D/app.apk" >> "$R/app.log" 2>&1 &
 ATL=$!
@@ -2421,11 +2563,11 @@ def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_
     base = "./usr/palm/applications/" + appid
     appinfo = {"id": appid, "version": "1.0.%d" % (int(time.time()) % 60000), "vendor": "ATL WebOS (no root)",
                "type": "native", "main": "bin/run", "title": title, "icon": "icon.png", "largeIcon": "icon.png",
-               "iconColor": "#1b1d22", "noSplashOnLaunch": True, "disableBackHistoryAPI": True}
+               "iconColor": "#1b1d22", "noSplashOnLaunch": True, "disableBackHistoryAPI": True, "useAllMouseButtons": True}
     if splash_png:
         appinfo["noSplashOnLaunch"] = False
         appinfo["splashBackground"] = "splash.png"
-    conf = "PKG=%s\nAPK=app.apk\n%s" % (pkg, "LEANBACK=1\nDPAD=keys\n" if leanback else "")
+    conf = "PKG=%s\nAPK=app.apk\n%s" % (pkg, "LEANBACK=1\nDPAD=keys\n" if leanback else "DPAD=keys\n")
     if gl:  # draws only with OpenGL (Flutter, Unity ...): LG's GPU driver (the runtime has no software GL)
         conf += "ENV_ATL_GL=lg\n"
     # extractNativeLibs="false": Android names the libraries "<apk>!/lib/<abi>/<name>" (run.sh, bionic's dladdr)
@@ -3329,6 +3471,10 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  '<div class=row2><span class=lbl>Video</span>'+seg(a.id,'hw',a.hw?'on':'off',[['on','Hardware'],['off','Software']])+'</div>'+
  (a.hw?'<div class=row2><span class=lbl>A/V pipeline</span>'+seg(a.id,'av',a.av,[['old','Old'],['new','New']])+'</div>':'')+
  '<div class=row2><span class=lbl>Drawing</span>'+seg(a.id,'skia',a.skia,[['off','Standard'],['on','Skia'],['gpu','Skia GPU']])+'</div>'+
+ '<div class=row2><span class=lbl>Startup</span>'+seg(a.id,'startup',a.startup,[['normal','Normal'],['speed','Optimize']])+'</div>'+
+ '<div class=hint>Optimize compiles more code where supported. May use more storage and RAM. Close the app and wait for preparation.</div>'+
+ '<div class=row2><span class=lbl>CPU buffers</span>'+seg(a.id,'buffers',a.buffers,[['auto','Auto'],['small','Low RAM']])+'</div>'+
+ '<div class=hint>Low RAM can slow scrolling on software rendering. GPU drawing stays enabled.</div>'+
  '<div class=row2><span class=lbl>Storage</span><span class=seg><button class="'+(a.usb[0]?'':'sel')+'"'+(a.usb[0]?'':' disabled')+' onclick="mv(\\''+a.id+'\\',\\'internal\\')">Internal</button><button class="'+(a.usb[0]?'sel':'')+'"'+(a.usb[0]?' disabled':'')+' onclick="mv(\\''+a.id+'\\',\\'usb\\')">USB</button></span>'+(a.usb[0]&&!a.usb[1]?' <b style="color:var(--bad)">USB drive missing</b>':'')+(a.usb_cache_bad?' <b style="color:var(--bad)">USB copy damaged: move it back to Internal</b>':'')+'</div>'+
  '<div class=btns><button class=ghost onclick="rb(\\''+a.id+'\\',\\''+q+'\\')">Reinstall</button><button class=bad onclick="rm(\\''+a.id+'\\',\\''+q+'\\')">Uninstall</button></div>'+
  '<div class=sec>Logging</div>'+
@@ -3483,12 +3629,14 @@ class H(http.server.BaseHTTPRequestHandler):
                 ok, msg = work(storage_move, str(body.get("id", "")), str(body.get("to", "")))
             elif path.path == "/api/general":
                 ok, msg = set_general(body.get("memguard") if body.get("memguard") in ("on", "off") else None)
+            elif path.path == "/api/settings" and "startup" in body:
+                ok, msg = work(set_startup, str(body.get("id", "")), body.get("startup"))
             elif path.path == "/api/settings":
                 ok, msg = set_settings(str(body.get("id", "")), body.get("dpad"),
                                        body.get("cursor") if isinstance(body.get("cursor"), bool) else None,
                                        body.get("hw") if isinstance(body.get("hw"), bool) else None,
                                        body.get("skia") if isinstance(body.get("skia"), bool) or body.get("skia") in ("off", "on", "gpu") else None,
-                                       body.get("av") if body.get("av") in ("old", "new") else None)
+                                       body.get("av") if body.get("av") in ("old", "new") else None, buffers=body.get("buffers"))
             else:
                 return self.send(404, json.dumps({"ok": False, "msg": "?"}), "application/json")
         self.send(200, json.dumps({"ok": ok, "msg": msg}), "application/json")

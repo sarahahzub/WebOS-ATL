@@ -128,6 +128,7 @@ if [ "${ATL_GL:-lg}" = lg ] && [ "${ATL_GL_PROBE:-1}" != 0 ] && [ -f "$R/bin/atl
 	if [ "$ATL_GL_RESULT" = no-driver ] || { [ -n "$PRC" ] && [ "$PRC" != 0 ] && [ "$PRC" != 1 ] && [ "$PRC" != 3 ]; } \\
 	   || { [ -z "$(pv egl_load)" ] && [ -n "$PRC" ]; }; then
 		ATL_GL=sw
+		export GDK_DISABLE=gl,vulkan,dmabuf
 		W="not usable (${ATL_GL_RESULT:-load failed}${PRC:+, exit $PRC}): the app starts without it"
 	elif [ "$ATL_GL_RESULT" = ok ] && [ "$(pv platform)" != default ]; then
 		if [ "$(pv gles_major)" -ge 3 ] 2>/dev/null; then : "${ATL_GSK:=ngl}"; else : "${ATL_GSK:=cairo}"; fi

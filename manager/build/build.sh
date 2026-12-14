@@ -147,7 +147,15 @@ docker exec "$C" sh -c 'cd /tmp/nrb-x && mkdir -p /tmp/nrb-out && arm-linux-gnue
 docker cp "$C":/tmp/nrb-out/xdgshim "$B/xdgshim"
 # Fail if xdgshim doesn't match the tested binary: a source or toolchain change must not ship unnoticed.
 XSHA=$(sha256sum "$B/xdgshim" | cut -d' ' -f1)
-[ "$XSHA" = "1eae7ca0956b38ab50c752c4bcfd48bfcb05cf66f7b5ab00a48c5f153704a6a1" ] || { echo "xdgshim sha mismatch: $XSHA (expected 1eae7ca0…: the keyboard's Enter apart from OK)"; exit 1; }
+[ "$XSHA" = "c9c8daca74a709d64db05017b811322918f575543dd46b1f349a6491c4580002" ] || { echo "xdgshim sha mismatch: $XSHA (expected c9c8daca…: focus and cursor routing, keyboard requests)"; exit 1; }
+# Exercise the same event routing on armel, including keyboard requests before and after focus.
+docker cp "$Z/tests/remote.c" "$C":/tmp/nrb-out/remote.c
+docker exec "$C" sh -ec '
+  cd /tmp/nrb-x
+  arm-linux-gnueabi-gcc -O2 -Dmain=shim_main -c main.c -o /tmp/nrb-out/main.o
+  arm-linux-gnueabi-gcc -static -O2 -I. -o /tmp/nrb-out/test-remote /tmp/nrb-out/main.o cursor.c group.c pointer.c proxy.c textinput.c video.c wire.c /tmp/nrb-out/remote.c -lm
+  /tmp/nrb-out/test-remote
+'
 docker cp "$Z/manager/nrui.c" "$C":/tmp/nrb-out/nrui.c
 docker exec "$C" sh -c 'cd /tmp/nrb-out && gcc -O2 -Wall -o nrui nrui.c $(pkg-config --cflags --libs gtk4)'   # manager window
 docker cp "$C":/tmp/nrb-out/nrui "$B/nrui"
@@ -195,6 +203,17 @@ find "$S" -type d -exec chmod 755 {} +
 chmod 777 "$S/run"
 find "$S" -type f -perm /111 -exec chmod 755 {} +
 find "$S" -type f ! -perm /111 -exec chmod 644 {} +
+# Only replace identical regular files, with relative links inside this IPK.
+same_file() {
+  if [ -f "$1" ] && [ ! -L "$1" ] && cmp -s "$1" "$(dirname "$1")/$2"; then
+    rm "$1"; ln -s "$2" "$1"
+  fi
+}
+same_file "$S/rt/atl/framework/dx.jar" ../lib/java/dx.jar
+same_file "$S/bin/py3/lib/cacert.pem" ../../../rt/atl/sys/etc/ssl/certs/ca-certificates.crt
+for suffix in xml extras.xml; do
+  same_file "$S/rt/atl/sys/share/X11/xkb/rules/base.$suffix" "evdev.$suffix"
+done
 # Libraries in bin/py3 that are identical to the runtime's become symlinks into rt/.
 # ld-linux is not one of them (same size, different bytes). _test*.so are CPython test modules.
 for l in libatomic.so.1 libbz2.so.1.0 libc.so.6 libcrypto.so.3 libexpat.so.1 libgcc_s.so.1 liblzma.so.5 libm.so.6 libssl.so.3 libz.so.1 libzstd.so.1; do

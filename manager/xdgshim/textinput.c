@@ -142,6 +142,10 @@ void tm_idle_check(void)
 	}
 }
 
+/* A show request can reach the FIFO before GTK commits its enable on
+ * the Wayland socket. Consume it once, only for a live input connection. */
+static double show_until;
+
 static void ti_apply(void) /* client text_input.commit */
 {
 	if (ime.ti_pend_on >= 0)
@@ -159,10 +163,12 @@ static void ti_apply(void) /* client text_input.commit */
 			ime.enter_keep = 1;
 			ime.enter_hide_at = 0;
 			if (!ime.tm_shown) tm_show();
-		} else if ((now_s() - ptr.last_click < 1.5 && (!ime.ti_rect[3] || abs(cy - ptr.click_y) < 80)) ||
+		} else if ((now_s() < show_until && !ime.tm_shown) || (now_s() - ptr.last_click < 1.5 && (!ime.ti_rect[3] || abs(cy - ptr.click_y) < 80)) ||
 		           now_s() - ptr.last_ok < 1.5)
 			tm_show();
+		show_until = 0;
 	} else if (ime.ti_pend_on == 0) {
+		show_until = 0;
 		ime.ti_on = 0;
 		tm_hide();
 	}
@@ -370,9 +376,28 @@ void ti_fifo_read(void)
 		}
 		line[ll] = 0;
 		ll = 0;
+		if (!strcmp(line, "ime hide")) {
+			show_until = ime.enter_hide_at = ime.enter_at = 0;
+			if (ime.tm_active) { tm_hide(); ti_state(); }
+			continue;
+		}
+		if (!strcmp(line, "ime show")) {
+			ime.enter_hide_at = 0;
+			show_until = now_s() + 0.75;
+			if (ime.ti_on && ime.ti_id) {
+				if (!ime.tm_shown) { tm_show(); ti_state(); }
+				show_until = 0;
+			}
+			continue;
+		}
+		if (!strncmp(line, "fallback ", 9)) {
+			dpad_fallback(line + 9);
+			continue;
+		}
 		unsigned kc, ks;
 		if (sscanf(line, "k %u %u", &kc, &ks) == 2) { /* test input: a remote key as evdev code + state */
 			D("fifo key %u %u (keyboard %u)\n", kc, ks, ime.kbd_focus);
+			kc = remote_code(kc);
 			if (!dpad_key(kc, ks)) {
 				if (ks && (kc == KEY_ENTER || kc == KEY_OK || kc == KEY_KPENTER)) ti_ok();
 				ti_key(kc, ks);

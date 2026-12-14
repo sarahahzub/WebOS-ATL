@@ -39,7 +39,7 @@ data = io.BytesIO()
 size = 0
 # plain USTAR, no PAX headers: webOS 3's installer drops the files of paths over 100 characters that PAX
 # names (issue 19: the bin/py3 modules); USTAR stores them as prefix + name, up to 255
-with tarfile.open(fileobj=data, mode="w:gz", format=tarfile.USTAR_FORMAT, compresslevel=6) as tf:
+with tarfile.open(fileobj=data, mode="w:gz", format=tarfile.USTAR_FORMAT, compresslevel=9) as tf:
     for d in ("usr", "usr/palm", "usr/palm/applications", BASE):
         ti = tarfile.TarInfo(d); ti.type = tarfile.DIRTYPE; ti.mode = 0o755; norm(ti); tf.addfile(ti)
     add_bytes(tf, f"{BASE}/appinfo.json", json.dumps(appinfo, indent=1).encode())

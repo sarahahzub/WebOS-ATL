@@ -2,6 +2,21 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.225
+
+- Includes the GPU, memory, package and startup changes from 0.2.224. Focus mode is the default. An unhandled Red button switches to Cursor and Red returns to Focus.
+- Follow a key release when a button loses focus. Clear pressed state when focus changes. Report touch mode to the active view tree on click and leave it on a navigation key.
+- Forward unhandled transport keys to an active media session. Send keyboard requests directly to the input bridge. Guard hover exit before the first touch.
+- Use Drawing → Skia GPU to retry a GPU fallback. Leave Startup on Normal for smaller caches. Optimize uses more storage and may increase RAM use.
+
+## 0.2.224
+
+- Arrows default to Focus. Use Movement → Cursor for apps that need a mouse. In Focus mode the app gets Red and Channel/Page keys first. If ignored, Red switches to Cursor and Channel/Page scroll. Red returns to Focus. Real pointer movement can take over sooner.
+- Shared key timing and repeat counts, paced held arrows, fewer duplicate focus moves and OK clicks, long-click handling, mouse hover and two-axis scroll. Back supports registered activity callbacks. Input traces and GPU diagnostics are under Extra logging.
+- Skia GPU stays the default. Selecting it again retries a previous GPU fallback. TVs without a usable driver retain software drawing. Removed startup GPU diagnostic flushes and reduced memory polling work.
+- Startup → Optimize recompiles compatible internal apps with their startup profile. Close the app first and wait for the manager to finish preparing it. This may increase memory and storage use. Normal restores regular compilation. CPU buffers → Low RAM trades software scrolling speed for memory.
+- Smaller package through compression and sharing identical files.
+
 ## 0.2.222
 
 - **The new A/V pipeline is the default for every app.** An app's sound now goes into the TV's video pipeline with
