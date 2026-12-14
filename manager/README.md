@@ -40,13 +40,29 @@ tables directly. The TV prefers xhdpi (320 dpi), then the nearest available dens
 to add the split. Language splits still use base defaults. 64-bit-only bundles and `.aab` are refused
 with a message. The merged APK is unsigned (ATL does not check signatures).
 
+## Local app privacy
+
+The manager creates the PIN and lockout files with mode 0600. On manager startup it updates recognized,
+writable legacy launchers. Rebuild older apps whose launchers cannot be updated. On the next app start,
+the app UID creates `run/private` with mode 0700 and moves Android data and home files inside it.
+The WebView profile is also 0700. If migration fails, retain the original files and check ownership before retrying.
+
+Some firmware resets permissions under `/media/developer` to 0777 during developer-mode startup.
+ATL restores 0700 on app-owned private directories when that app next launches and publishes a new
+0600 PIN when the manager starts. Data may be exposed between boot and launch. Restoring modes cannot
+undo prior access or verify the integrity of stored files.
+
+This limits direct file access by other app users. Shared code, ART caches, logs and writable parent
+directories remain outside that protection. A developer app able to replace the launcher or shared runtime
+could still compromise the app. Treat installed apps as trusted, even after migration.
+
 ## USB storage
 
 A FAT32, exFAT or NTFS stick that webOS mounts itself (`/tmp/usb/<dev>/<part>`, plugged in after the TV started) can
 hold an app's `app.apk` and its ART cache. LG's signed `build/jail_app.conf` + `.sig` (downloaded from
 developer.lge.com, never edited) make the app jail mount the stick; every app carries the pair. The move copies,
 verifies, switches and only then deletes the old copy, and leaves symlinks, so the app's paths don't change.
-`run/home`, `run/data` and the runtime stay internal (they need symlinks and FIFOs these filesystems can't hold). A
+`run/private` and the runtime stay internal (they need symlinks and FIFOs these filesystems can't hold). A
 reinstall or manager update moves the app home first; `run.sh` refuses to start on a missing drive.
 
 ## Build
