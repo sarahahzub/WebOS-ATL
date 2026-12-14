@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -81,11 +82,8 @@ def status(msg):
     except OSError:
         lines = []
     lines.append(time.strftime("%H:%M ") + msg)
-    tmp = STATUS + ".tmp"
     try:
-        with open(tmp, "w") as f:
-            f.write("\n".join(lines[-6:]) + "\n")
-        os.replace(tmp, STATUS)
+        _publish(STATUS, "\n".join(lines[-6:]) + "\n")
     except OSError as e:  # flash full: the page must still work
         log("status not written:", e)
 
@@ -104,14 +102,31 @@ def tv_ip():
 _pin = {"v": None}
 
 
+def _publish(path, data, mode=0o600):
+    """Create a fresh, exclusive inode before publishing in a shared directory."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".atl-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            if hasattr(data, "read"):
+                shutil.copyfileobj(data, f, 1 << 20)
+            else:
+                f.write(data.encode() if isinstance(data, str) else data)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
 def pin():
     """this run's PIN: a new one at the first call of each manager start, written to run/pin for the TV screen"""
     if _pin["v"] is None:
         v = "%04d" % random.SystemRandom().randrange(10000)
         p = os.path.join(RUN, "pin")
-        with open(p + ".tmp", "w") as f:
-            f.write(v)
-        os.replace(p + ".tmp", p)
+        _publish(p, v)
         _pin["v"] = v
     return _pin["v"]
 
@@ -142,10 +157,7 @@ def _pin_state_save(n, last):
             except FileNotFoundError:
                 pass
             return
-        tmp = PIN_FAILS_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            f.write("%d %d" % (n, int(last)))
-        os.replace(tmp, PIN_FAILS_FILE)
+        _publish(PIN_FAILS_FILE, "%d %d" % (n, int(last)))
     except OSError as e:
         log("pin-fails not saved (the limit still holds until the manager closes)", repr(e))
 
@@ -312,11 +324,7 @@ def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None, sta
     st.pop("WEBVIEW", None)  # the old per-app WebView setting: WebViews always run on the TV's engine now
     p = os.path.join(APPS, appid, "run", "settings.conf")
     try:
-        tmp = p + ".tmp"
-        with open(tmp, "w") as f:
-            f.write("".join("%s=%s\n" % kv for kv in sorted(st.items())))
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, p)
+        _publish(p, "".join("%s=%s\n" % kv for kv in sorted(st.items())), 0o644)
     except OSError as e:
         return False, "cannot save (%s)" % e
     if skia == "gpu":
@@ -372,11 +380,7 @@ def write_general(g):
     except OSError:
         pass
     try:
-        tmp = GENERAL + ".tmp"
-        with open(tmp, "w") as f:
-            f.write(text)
-        os.chmod(tmp, 0o644)  # read by the apps (other users)
-        os.replace(tmp, GENERAL)
+        _publish(GENERAL, text, 0o644)
         return True
     except OSError as e:
         log("general settings not saved:", repr(e))
@@ -519,6 +523,8 @@ def _apk_parts(apk_path):
         for pre in ("lib/armeabi-v7a/", "lib/armeabi/"):
             for i in infos:
                 if i.filename.startswith(pre) and not i.filename.endswith("/"):
+                    if "/" in i.filename[len(pre):] or i.filename[len(pre):] in (".", ".."):
+                        continue
                     t = "lib/" + i.filename[len(pre):]
                     if t not in seen:
                         seen.add(t)
@@ -769,36 +775,35 @@ def prepare_app(appid):
     _ndex = 0
     try:
         libs, nlib, _ndex = _apk_parts(apk)
-        data = os.path.join(d, "run", "data", "app.apk_")
-        marker = os.path.join(data, LIBS_MARKER)
-        try:
-            os.remove(marker)
-        except OSError:
-            pass
-        n = 0
-        if libs:
-            import zipfile
-            with zipfile.ZipFile(apk) as z:
-                for name, target in libs:
-                    dst = os.path.join(data, target)
-                    # a library of an earlier version of the app (same folder, new app.apk) is written again
-                    if os.path.isfile(dst) and not os.path.islink(dst) and os.path.getsize(dst) == z.getinfo(name).file_size:
-                        continue
-                    _mkdirs_world(os.path.dirname(dst))
-                    tmp = dst + ".atl-tmp"
-                    with z.open(name) as src, open(tmp, "wb") as out:
-                        shutil.copyfileobj(src, out, 1 << 20)
-                    os.chmod(tmp, 0o755)
-                    os.replace(tmp, dst)
-                    n += 1
-        # every library is there: run.sh then starts ATL with ATL_SKIP_NATIVES_EXTRACTION=1 while app.apk is this one
-        _mkdirs_world(data)
-        st = os.stat(apk)
-        with open(marker + ".atl-tmp", "w") as f:
-            f.write("%d %d %d\n" % (st.st_size, int(st.st_mtime), len(libs)))
-        os.chmod(marker + ".atl-tmp", 0o644)
-        os.replace(marker + ".atl-tmp", marker)
-        done.append("%d libraries (%d MB)" % (n, nlib >> 20))
+        # After migration the manager must not recreate public staging
+        # directories. ATL extracts changed libraries under the app UID.
+        if os.path.lexists(os.path.join(d, "run", "private")):
+            done.append("native libraries managed by the app")
+        else:
+            data = os.path.join(d, "run", "data", "app.apk_")
+            marker = os.path.join(data, LIBS_MARKER)
+            try:
+                os.remove(marker)
+            except OSError:
+                pass
+            n = 0
+            if libs:
+                import zipfile
+                with zipfile.ZipFile(apk) as z:
+                    for name, target in libs:
+                        dst = os.path.join(data, target)
+                        # a library of an earlier version of the app (same folder, new app.apk) is written again
+                        if os.path.isfile(dst) and not os.path.islink(dst) and os.path.getsize(dst) == z.getinfo(name).file_size:
+                            continue
+                        _mkdirs_world(os.path.dirname(dst))
+                        with z.open(name) as src:
+                            _publish(dst, src, 0o755)
+                        n += 1
+            # every library is there: run.sh then starts ATL with ATL_SKIP_NATIVES_EXTRACTION=1 while app.apk is this one
+            _mkdirs_world(data)
+            st = os.stat(apk)
+            _publish(marker, "%d %d %d\n" % (st.st_size, int(st.st_mtime), len(libs)), 0o644)
+            done.append("%d libraries (%d MB)" % (n, nlib >> 20))
     except Exception as e:
         log("prepare", appid, "libraries:", repr(e))
         done.append("libraries failed (%s)" % e)
@@ -880,13 +885,13 @@ def refresh_stale_caches():
     next start, verify-only, 10-15 s more on that start (SmartTube 20.5 s instead of 7.4 s on a 1.2 GB TV). The
     manager does that work instead, one app at a time while it is open and idle, the way an install does (start
     code from the baseline profile, the runtime's jars shared). Apps that are running are left for later."""
-    time.sleep(20)
     try:
         up = [a["id"] for a in installed() if upgrade_launcher_stamp(a["id"])]
         if up:
             log("launchers updated (boot image size check, decoder capabilities, general settings):", " ".join(up))
     except Exception as e:  # noqa: BLE001 - never stops the cache refresh
         log("launchers:", repr(e))
+    time.sleep(20)  # delay heavy work, never the launcher privacy update
     try:
         up = ["%s (%s)" % (a["id"], ", ".join(h)) for a in installed() for h in [upgrade_app_helpers(a["id"])] if h]
         if up:
@@ -937,7 +942,7 @@ def refresh_stale_caches():
 # /tmp/usb) is visible inside a dev-app jail only when the app ships LG's signed jail config
 # (jail_app.conf + jail_app.conf.sig, with mountusbdir on) in its own folder — see jail_files()
 # below. Only app.apk and the built ART cache (run/home/.cache/art/arm) move: plain files, read
-# only once built. run/home, run/data and the runtime rt/ stay internal — they need symlinks,
+# only once built. run/private (the app's data and home) and the runtime rt/ stay internal — they need symlinks,
 # FIFOs and permissions these filesystems cannot hold, and ART writing straight onto USB makes
 # 0-byte cache files. Data lives in <drive>/webosatl/<appid>/, identified by
 # webosatl/.webosatl-id. The manager can't mount anything itself (no CAP_SYS_ADMIN in the jail).
@@ -1053,11 +1058,7 @@ def _usb_conf_id():
 
 
 def _usb_write_conf(drive_id):
-    tmp = USB_CONF + ".tmp"
-    with open(tmp, "w") as f:
-        f.write("ID=%s\n" % drive_id)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, USB_CONF)
+    _publish(USB_CONF, "ID=%s\n" % drive_id, 0o644)
 
 
 def atl_usb_drive(fresh=False):
@@ -1750,7 +1751,7 @@ def move_app_to_usb(appid):
     """move a wrapper app's APK and its built ART cache (run/home/.cache/art/arm) to the USB drive,
     leaving symlinks. Only a complete cache moves (rule 1): the app must have launched at least once
     since its last install or rebuild, and classes.vdex must exist and not be empty. The APK is the
-    big one; the cache is read-only once built. run/home, run/data and the runtime stay internal."""
+    big one; the cache is read-only once built. run/private and the runtime stay internal."""
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         return False, "unknown app"
     drive = atl_usb_drive(fresh=True)
@@ -2124,18 +2125,10 @@ def upgrade_launcher_extra(appid):
     p, data = _launcher(appid)
     if not p or XL_RUN_NEW in data or XL_RUN_OLD not in data or XL_RUN_NEW.decode() not in RUN_SH:
         return False
-    tmp = p + ".atl-tmp"
     try:
-        with open(tmp, "wb") as f:
-            f.write(data.replace(XL_RUN_OLD, XL_RUN_NEW, 1))
-        os.chmod(tmp, os.stat(p).st_mode & 0o7777)
-        os.replace(tmp, p)
+        _publish(p, data.replace(XL_RUN_OLD, XL_RUN_NEW, 1), 0o755)
         return True
     except OSError:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
         return False
 
 
@@ -2184,20 +2177,20 @@ def upgrade_launcher_stamp(appid):
     for old, changed in INPUT_RUN:
         if old in new and changed not in new and changed.decode() in RUN_SH:
             new = new.replace(old, changed, 1)
+    # Upgrade both the legacy launcher and the first private launcher,
+    # which refused to start after the developer-mode boot permission reset.
+    legacy = (b'fixperm() { for t in home data;' in new and
+              b'HOME="$R/home" ANDROID_APP_DATA_DIR="$R/data"' in new)
+    first_private = b'private_state() (' in new and b' = "$(id -u):700" ] || exit 1' in new
+    if ((legacy or first_private) and b'@MANAGER@' not in new and
+            b'M=$(dirname "$D")/' + MANAGER_ID.encode() + b'\n' in new):
+        new = RUN_SH.replace("@MANAGER@", MANAGER_ID).encode()
     if new == data:
         return False
-    tmp = p + ".atl-tmp"
     try:
-        with open(tmp, "wb") as f:
-            f.write(new)
-        os.chmod(tmp, os.stat(p).st_mode & 0o7777)
-        os.replace(tmp, p)
+        _publish(p, new, 0o755)
         return True
     except OSError:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
         return False
 
 
@@ -2222,18 +2215,10 @@ def upgrade_app_helpers(appid):
             continue  # the manager or the app has no such file
         if old == new or (name == "run" and not old.startswith(b"\x7fELF")):
             continue
-        tmp = dst + ".atl-tmp"
         try:
-            with open(tmp, "wb") as f:
-                f.write(new)
-            os.chmod(tmp, mode)
-            os.replace(tmp, dst)
+            _publish(dst, new, mode)
             done.append(name)
         except OSError as e:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
             # an app made by 0.2.203's manager or older: its bin/ is root's 0755. Said, not skipped in silence
             log("helper of %s not updated (%s): Rebuild the app on the manager page" % (appid, e.strerror or e))
             try:
@@ -2276,20 +2261,61 @@ D=$(cd "$(dirname "$0")/.." && pwd)
 ID=$(basename "$D")
 M=$(dirname "$D")/@MANAGER@
 R=$D/run
-mkdir -p "$R/home" "$R/data" 2>/dev/null
-# shellcheck disable=SC3045  # BusyBox ash and dash have ulimit -c
-ulimit -c 0  # no core files: the TV writes them into the app folder (core_pattern "core"), 100-400 MB each
-umask 022  # logs readable by the manager (another user): its phone page makes the problem reports
-# The manager (another user) moves app data to USB, so it must be able to read and delete what the app
-# creates under run/home and run/data. Open dirs to a+rwx and files to a+r at the start and end of each
-# run. find without -L doesn't follow symlinks, so data already on USB is left alone. Permissions are
-# only ever added.
-fixperm() { for t in home data; do
-	[ -d "$R/$t" ] || continue
-	find "$R/$t" -type d -exec chmod a+rwx {} \; 2>/dev/null
-	find "$R/$t" -type f -exec chmod a+r {} \; 2>/dev/null
-done; }
-fixperm
+ulimit -c 0
+umask 022  # manager reads the launcher logs
+# Application state belongs to the app UID. Only the ART cache stays at the
+# manager-visible path for startup optimization, runtime updates and USB moves.
+P=$R/private
+private_state() (
+	set -e
+	umask 077
+	[ ! -L "$R" ] && [ ! -L "$P" ] || exit 1
+	if [ ! -d "$P" ]; then mkdir "$P"; fi
+	cd -P "$P"
+	# Some firmware resets all of /media/developer to 0777 at boot.
+	# Work on the directory we entered. Never chmod a foreign directory.
+	owner=$(id -u)
+	[ "$(stat -c %u .)" = "$owner" ] || exit 1
+	[ ! -L .ready ] || exit 1
+	if [ "$(stat -c %a .)" != 700 ]; then
+		chmod 700 . || exit 1
+		[ "$(stat -c %a .)" = 700 ] || exit 1
+	fi
+	if [ ! -f .ready ]; then
+		# Rename on the same filesystem. Never copy databases or replace
+		# existing state. An interrupted migration resumes on the next start.
+		for path in "$R/data" "$R/home" "$R/home/.cache" "$R/home/.cache/art" data home home/.cache; do
+			[ ! -L "$path" ] || exit 1
+		done
+		if [ -d "$R/data" ]; then
+			[ ! -e data ] || exit 1
+			mv "$R/data" data
+		fi
+		mkdir -p data home/.cache
+		# Move hidden preferences too. Leave the compiled code in place.
+		for from in "$R/home" "$R/home/.cache"; do
+			for src in "$from"/* "$from"/.[!.]* "$from"/..?*; do
+				[ -e "$src" ] || [ -L "$src" ] || continue
+				case "$src" in "$R/home/.cache"|"$R/home/.cache/art") continue;; esac
+				dst=${src#"$R/"}
+				[ ! -e "$dst" ] && [ ! -L "$dst" ] || exit 1
+				mv "$src" "$dst"
+			done
+		done
+		(umask 022; mkdir -p "$R/home/.cache/art")
+		if [ ! -L home/.cache/art ]; then ln -s "$R/home/.cache/art" home/.cache/art; fi
+		(set -C; : > .ready)
+	fi
+	# WebView stores cookies here. Keep its log files outside the profile
+	# so the manager can still produce reports.
+	[ ! -L "$R/cbe" ] && [ ! -L "$R/cbe/user-data" ] || exit 1
+	if [ -d "$R/cbe/user-data" ]; then
+		(cd -P "$R/cbe/user-data"; [ "$(stat -c %u .)" = "$owner" ] || exit 1; chmod 700 .)
+	fi
+	[ -d data ] && [ ! -L data ] && [ -d home ] && [ ! -L home ]
+)
+private_state
+if [ "$?" -ne 0 ]; then echo "ATL: cannot open private app storage" >&2; exit 1; fi
 # problem reports (manager page "Get report", report.py): the last 3 runs' logs are kept (<log>, .run1, .run2) and
 # run/runs.log records each start and how it ended
 rot() {
@@ -2374,10 +2400,10 @@ if [ -f "$C/.atl-prep" ]; then
 		rm -f "$C"/* "$C/.atl-prep" 2>/dev/null
 	fi
 fi
-# the install also unpacked the native libraries (run/data/app.apk_/.atl-libs: app.apk's size and mtime, the number
-# of libraries). While app.apk is that file and the libraries are there, ATL skips its walk through the APK.
+# the install also unpacked the native libraries (run/private/data/app.apk_/.atl-libs, before the move into
+# run/private: run/data/app.apk_/.atl-libs; app.apk's size and mtime, the number of libraries). While app.apk is that file and the libraries are there, ATL skips its walk through the APK.
 SKIPLIB=
-LB=$R/data/app.apk_
+LB=$P/data/app.apk_
 if [ -f "$LB/.atl-libs" ] && [ ! -L "$D/app.apk" ]; then
 	read -r LS LT LN < "$LB/.atl-libs"
 	HAVE=$(ls "$LB/lib" 2>/dev/null | grep -v '\.atl-tmp$' | wc -l)
@@ -2436,7 +2462,10 @@ CBEENV=
 cbetrim
 if [ -f /usr/lib/libcbe.so ] && [ -f "$D/bin/libatlcbe.so" ] && \
    [ "$(head -c 4 "$D/bin/run")" = "$(printf '\177ELF')" ]; then
-	mkdir -p "$R/cbe" 2>/dev/null
+	mkdir -p "$R/cbe" || exit 1
+	if [ ! -d "$R/cbe/user-data" ]; then
+		(umask 077; mkdir "$R/cbe/user-data") || exit 1
+	fi
 	CBEENV="ATL_WEBVIEW_ENGINE=lg ATL_CBE_EXE=$D/bin/run ATL_CBE_DATA=$R/cbe ATL_CBE_GROUP=$ID ATL_CBE_LDPATH=/mnt/bsppart/bsp/lib:/mnt/bsppart/bsp/usr/lib:/mnt/license/usr/lib"
 	# the engine shows its window only once this ATL window is on screen (xdgshim writes the file then)
 	CBEENV="$CBEENV ATLCBE_SHOWN=$R/cbe/owner.shown"
@@ -2447,7 +2476,7 @@ fi
 # names them "<apk>!/lib/<abi>/<name>"; bionic's dladdr does the same for the unpacked ones (runtime 0.2.141+)
 LIBENV=
 LA=$(sed -n 's/^LIBS_IN_APK=//p' "$D/apk.conf" 2>/dev/null | head -1)
-[ -n "$LA" ] && LIBENV="ATL_NATIVE_LIB_DIR=$R/data/app.apk_/lib ATL_NATIVE_LIB_APK=$D/app.apk!/$LA"
+[ -n "$LA" ] && LIBENV="ATL_NATIVE_LIB_DIR=$P/data/app.apk_/lib ATL_NATIVE_LIB_APK=$D/app.apk!/$LA"
 # the start splash (runtime compat17+, ATL zzz93533): LG's launch picture stays in the window until the app has
 # drawn its content (LG removes its own at the window's first frame, often seconds before the app draws)
 SPENV=
@@ -2491,7 +2520,7 @@ if grep -qx 'DENSITY_SPLIT=1' "$D/apk.conf"; then
     RESAPK="$D/density.apk"
 fi
 GT0=$(up)
-env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$R/home" ANDROID_APP_DATA_DIR="$R/data" $GPUENV \
+env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$P/home" ANDROID_APP_DATA_DIR="$P/data" $GPUENV \
 	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
 	ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
@@ -2523,7 +2552,7 @@ done; }
 TRIM=$!
 # the helper must not outlive the app: one stuck in NDL holds the TV's only video decoder
 vstop() { [ -n "$VDEC" ] || return; kill $VDEC 2>/dev/null; i=0; while kill -0 $VDEC 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $VDEC 2>/dev/null; rm -f "$V" "$V.winid" "$V.winid.region"; }
-stop() { o "$1"; rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"closed (stopped by webOS: $1)\"}"; kill $TRIM 2>/dev/null; kill $ATL 2>/dev/null; sleep 1; kill -9 $ATL 2>/dev/null; kill $SHIM 2>/dev/null; vstop; fixperm; exit 0; }
+stop() { o "$1"; rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"closed (stopped by webOS: $1)\"}"; kill $TRIM 2>/dev/null; kill $ATL 2>/dev/null; sleep 1; kill -9 $ATL 2>/dev/null; kill $SHIM 2>/dev/null; vstop; exit 0; }
 trap 'stop TERM' TERM
 trap 'stop INT' INT
 trap 'stop HUP' HUP
@@ -2566,7 +2595,6 @@ if [ -f "$AT" ]; then
 			if [ "${ATL_AUTOTRY_N:-0}" -lt 8 ]; then
 				ATL_AUTOTRY_N=$((${ATL_AUTOTRY_N:-0} + 1)); export ATL_AUTOTRY_N
 				o "web engine window test: starting again with the next setting"
-				fixperm
 				exec sh "$0" "$@"
 			fi
 		elif awk -v a="$TT" -v b="$(up)" 'BEGIN { exit !(b - a >= 15) }'; then
@@ -2585,10 +2613,8 @@ if [ -n "${BADEND:-}" ] && [ ! -f "$R/gpu-off" ] && grep -a -q -E "GPU through t
 	: > "$R/gpu-off"
 	o "ended within a minute on the GPU: GPU off for this app, starting it again on the CPU"
 	toast "ATL WebOS: $(title) could not draw with the TV's GPU. Starting it again without the GPU."
-	fixperm
 	exec sh "$0" "$@"
 fi
-fixperm
 """
 
 

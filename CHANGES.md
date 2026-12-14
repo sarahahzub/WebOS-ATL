@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.231
+
+- **Each Android app keeps its data private.** At its next start, an app moves its data and home folder into its own `run/private` folder, which only that app can open, and its WebView's cookies and storage get the same protection. webOS opens all developer storage to every developer app each time the TV starts, so each app closes its folder again when it starts. Between a TV restart and the app's next start, its data is not protected, and other developer apps can still change ATL WebOS's own program files: only install apps you trust.
+- **The manager's PIN can only be read by the manager.** Before, other apps on the TV could read the current PIN.
+- The manager updates older apps' launchers as soon as it starts. If an app's data can't be moved, the app doesn't start, and its files stay where they were.
+
 ## 0.2.230
 
 - The TV screen's header is larger, so the logo, name and subtitle line up with the status lights on the right, and the version shows as a chip next to the name.
