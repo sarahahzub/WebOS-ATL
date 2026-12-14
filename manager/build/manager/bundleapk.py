@@ -15,19 +15,14 @@ This module turns a bundle into ONE merged APK the manager can install:
 
 Merge approach (v1, the safe subset)
 ------------------------------------
-The wrapper runs a single app.apk, so the selected splits are folded into the
-base APK. What is merged:
+The primary app.apk contains the base and ABI split. The manager also installs
+a resource-only density APK as a second ATL input. What is merged:
   * native libraries: lib/armeabi-v7a/*.so from the ABI split (the whole point
     for 32-bit: without them a Flutter/Unity app crashes on start).
   * assets/: assets/* entries from the selected splits (plain files, safe).
 What is NOT merged (kept from the base APK):
-  * AndroidManifest.xml, classes*.dex, resources.arsc, res/ -- the base's are
-    authoritative. Merging resources.arsc (the binary resource table) across
-    splits needs a full resource-table merge; doing it wrong breaks the app
-    worse than using the base's default resources. So density/language splits
-    contribute no resources in v1: the app runs on the base's default drawables
-    and strings. That is correct, just not optimal (no xxhdpi drawables, no
-    non-default language).
+  * Keep the base manifest, dex and resource table intact. Android resolves the
+    second APK's table and res/ together. Language splits are not installed.
   * The v1 signature files (META-INF/MANIFEST.MF, *.SF, *.RSA, *.DSA, *.EC, SIG-*) and the v2/v3 signing block
     are NOT carried over: rebuilding the ZIP invalidates the developer signature, so the merged APK is unsigned.
     The rest of the base's META-INF/ stays: META-INF/services/ is what java.util.ServiceLoader reads (GeForce NOW's
@@ -145,6 +140,8 @@ def _config_of(entry):
     base = os.path.basename(entry)
     if base in ("base.apk", "base-master.apk"):
         return None
+    if base.startswith("base-") and base[5:-4] in DENSITIES and base.endswith(".apk"):
+        return base[5:-4]
     for prefix in ("split_config.", "config.", "split_"):
         if base.startswith(prefix) and base.endswith(".apk"):
             return base[len(prefix):-4]
@@ -281,7 +278,7 @@ def select_splits(path, density=None, lang=None):
             want = ((a["kind"] == "density" and density and a["density"] == density)
                     or (a["kind"] == "lang" and lang and a["lang"] == lang))
             report["skipped"].append(
-                (a["name"], "resources not merged in v1 (base defaults used)"
+                (a["name"], "not merged into primary APK"
                  + (" [preferred]" if want else "")))
         else:
             report["skipped"].append((a["name"], "unrecognised split, ignored"))
@@ -321,6 +318,47 @@ def _aligned_extra(zf_fp_tell, filename, alignment):
     if need < 4:
         need += alignment
     return _extra_pad(need)
+
+
+def density_apk(path, base_path, density="xhdpi"):
+    """Return (entry, bytes) for one resource APK, or (None, None).
+
+    Keep compiled resources with their original string pools and IDs. The TV
+    launcher uses 320 dpi. Prefer the next higher bucket for equal distances.
+    """
+    import io
+    import apkinfo
+
+    dpi = dict(ldpi=120, mdpi=160, tvdpi=213, hdpi=240, xhdpi=320, xxhdpi=480, xxxhdpi=640)
+    target = dpi.get(density, 320)
+
+    def rank(a):
+        d = dpi.get(a["density"], 0)
+        return (a["density"] != density, abs(d - target), -d)
+
+    choices = [a for a in list_splits(path)["apks"] if a["kind"] == "density"]
+    if not choices:
+        return None, None
+    entry = min(choices, key=rank)["name"]
+
+    def identity(z):
+        events, _ = apkinfo.axml(z.read("AndroidManifest.xml"))
+        for kind, tag, attrs in events:
+            if kind == "start" and tag == "manifest":
+                return attrs["package"][2], attrs["versionCode"][1]
+        raise BundleError("missing split manifest")
+
+    try:
+        with zipfile.ZipFile(path) as bundle:
+            data = bundle.read(entry)
+        with zipfile.ZipFile(io.BytesIO(data)) as split, zipfile.ZipFile(base_path) as base:
+            names = split.namelist()
+            if ("resources.arsc" not in names or identity(split) != identity(base)
+                    or any(n.lower().endswith((".dex", ".so")) for n in names)):
+                raise BundleError("invalid resource split: " + entry)
+        return entry, data
+    except (zipfile.BadZipFile, KeyError, IndexError, struct.error) as exc:
+        raise BundleError("invalid resource split: " + entry) from exc
 
 
 def merge_to_apk(path, out_path, density=None, lang=None):

@@ -1,0 +1,158 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 15:20:00 +0530
+Subject: [PATCH] tv32: system properties read the same through every call
+
+ATL has no property area. __system_property_get answered six identity properties (ro.build.version.sdk,
+ro.build.display.id, ro.build.version.release, ro.product.model/manufacturer/brand), but
+__system_property_find returned a new malloc'd handle for any name (never freed, kept the caller's name
+pointer), reading through a handle gave an empty value for everything, and __system_property_find_nth and
+__system_property_foreach listed nothing. Native code that lists the properties or reads them through handles
+saw a device with no properties at all, or a name buffer it had already reused. A device-fingerprinting SDK
+found no value where Android always has one, passed the NULL to strtol and the app died with SEGV_MAPERR in
+libc a few seconds after start.
+
+One read-only table now backs all of them: find returns a stable handle for a known name and NULL for an
+unknown one (as Android does), read and read_callback give the table's value, find_nth and foreach walk the
+same six entries, and __system_property_get reads through find. The values are the ones
+__system_property_get gave before; unknown properties still read as empty.
+---
+ libc/libc-misc.c |   58 ++++++++++++++++++++++++++++++++----------------------
+ libc/libc.c      |   20 -------------------
+ 2 files changed, 34 insertions(+), 44 deletions(-)
+
+diff --git a/libc/libc-misc.c b/libc/libc-misc.c
+index ff32ca8..171d064 100644
+--- a/libc/libc-misc.c
++++ b/libc/libc-misc.c
+@@ -5,39 +5,47 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
+-// this seems to not be a stable ABI, so hopefully nobody treats it as such
+-// FIXME: move this out into it's own file whenever we get to implementing it more properly
++/* Stable, read-only handles. Enumeration, direct reads and callbacks must
++ * expose the same properties, including when callers reuse their name buffer. */
+ struct prop_info {
+ 	const char *name;
++	const char *value;
+ };
+ 
+-#define PROP_NAME_MAX  32
+ #define PROP_VALUE_MAX 92
+ 
++static const struct prop_info properties[] = {
++	{ "ro.build.version.sdk", "21" },
++	{ "ro.build.display.id", "5.0" },
++	{ "ro.build.version.release", "5.0" },
++	{ "ro.product.model", "LG webOS TV" },
++	{ "ro.product.manufacturer", "LGE" },
++	{ "ro.product.brand", "LGE" },
++};
++#define PROPERTY_COUNT (sizeof(properties) / sizeof(properties[0]))
++
+ const struct prop_info *bionic___system_property_find(const char *name)
+ {
+-	struct prop_info *ret = malloc(sizeof(struct prop_info));
+-	ret->name = name;
+-
+-	return ret;
++	if (name)
++		for (size_t i = 0; i < PROPERTY_COUNT; i++)
++			if (!strcmp(name, properties[i].name))
++				return &properties[i];
++	return NULL;
+ }
+ 
+-int bionic___system_property_read(const struct prop_info *prop_info, char *name, char *value)
++int bionic___system_property_read(const struct prop_info *pi, char *name, char *value)
+ {
++	/* All table names fit the legacy 32-byte name buffer. */
+ 	if (name)
+-		strncpy(name, prop_info->name, PROP_NAME_MAX);
+-
+-	if (!value)
+-		return 0;
+-
+-	if (!strcmp(prop_info->name, "ro.build.fingerprint")) {
+-		strncpy(value, "", PROP_VALUE_MAX); // there is no good reason that apps should need this, so just return an empty string
+-	} else {
+-		printf("__system_property_find: >%s< not handled yet\n", prop_info->name);
+-		strncpy(value, "", PROP_VALUE_MAX);
+-	}
++		strcpy(name, pi ? pi->name : "");
++	if (value)
++		strcpy(value, pi ? pi->value : "");
++	return pi ? strlen(pi->value) : 0;
++}
+ 
+-	return strlen(value);
++int __system_property_get(const char *name, char *value)
++{
++	return bionic___system_property_read(bionic___system_property_find(name), NULL, value);
+ }
+ 
+ // actually misc stuff
+@@ -153,7 +161,7 @@ char* bionic___gnu_strerror_r(int error_number, char* buf, size_t buf_len) {
+ 
+ /* the rest of bionic's <sys/system_properties.h> that NDK code links against (ndk-sweep.py:
+  * Puffin libpuffin.so __system_property_set, AirScreen/Puffin libxwalk.so __system_property_read_callback). Properties
+- * stay read-only and empty, as in __system_property_read above. */
++ * stay read-only, as in __system_property_read above. */
+ #include <stdint.h>
+ int bionic___system_property_set(const char *key, const char *value)
+ {
+@@ -171,15 +179,17 @@ void bionic___system_property_read_callback(const struct prop_info *pi,
+ 	callback(cookie, pi->name, value, 0);
+ }
+ 
+-/* webosATL atl32 (625 run 782 com.kick.mobile: `cannot locate symbol "__system_property_find_nth" referenced by
+- * "liba5c7.so"`, FingerprintJS): property enumeration. ATL has no property area, so there is nothing to list. */
+ const struct prop_info *bionic___system_property_find_nth(unsigned n)
+ {
+-	return NULL;
++	return n < PROPERTY_COUNT ? &properties[n] : NULL;
+ }
+ 
+ int bionic___system_property_foreach(void (*propfn)(const struct prop_info *pi, void *cookie), void *cookie)
+ {
++	if (!propfn)
++		return -1;
++	for (size_t i = 0; i < PROPERTY_COUNT; i++)
++		propfn(&properties[i], cookie);
+ 	return 0;
+ }
+ 
+diff --git a/libc/libc.c b/libc/libc.c
+index 9d6995e..f40c0c4 100644
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -65,26 +65,6 @@ struct bionic_sigaction {
+ #define PROP_NAME_MAX  32
+ #define PROP_VALUE_MAX 92
+ 
+-int __system_property_get(const char *name, char *value)
+-{
+-	verbose("%s", name);
+-
+-	if (!strcmp(name, "ro.build.version.sdk"))
+-		return snprintf(value, PROP_VALUE_MAX, "%d", 21);
+-	/* Dart's Platform.operatingSystemVersion on Android reads ro.build.display.id and throws
+-	 * an OSError when it is empty (545 Dartotsu "Startup failed at dependency injection: OS Error: Resource
+-	 * temporarily unavailable"); give the few identity properties native code asks for the values Java gets. */
+-	if (!strcmp(name, "ro.build.display.id") || !strcmp(name, "ro.build.version.release"))
+-		return snprintf(value, PROP_VALUE_MAX, "%s", "5.0");
+-	if (!strcmp(name, "ro.product.model"))
+-		return snprintf(value, PROP_VALUE_MAX, "%s", "LG webOS TV");
+-	if (!strcmp(name, "ro.product.manufacturer") || !strcmp(name, "ro.product.brand"))
+-		return snprintf(value, PROP_VALUE_MAX, "%s", "LGE");
+-
+-	*value = 0;
+-	return 0;
+-}
+-
+ pid_t gettid(void)
+ {
+ 	return syscall(SYS_gettid);
+-- 
+2.43.0
+

@@ -392,6 +392,23 @@ def set_general(memguard=None):
     return True, "saved: applies the next time each app starts"
 
 
+def installed_density_split(appid):
+    """the density split installed with the app (density.apk, apk.conf DENSITY_SPLIT=1) as bytes, or None, so a
+    reinstall builds it into the new IPK again: without it the app loses the drawables only that split has"""
+    d = os.path.join(APPS, appid)
+    try:
+        with open(os.path.join(d, "apk.conf")) as f:
+            if "DENSITY_SPLIT=1" not in f.read().splitlines():
+                return None
+        p = os.path.join(d, "density.apk")
+        if os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) > (64 << 20):
+            return None
+        with open(p, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
 def rebuild_app(appid):
     """build the app's IPK again from its installed APK (new launcher script, icon, splash). The APK is read in
     place: it is in the IPK before the install replaces the app folder. A rebuild invalidates the ART cache
@@ -417,7 +434,7 @@ def rebuild_app(appid):
             log("rebuild %s: GPU on again (run/gpu-off removed)" % appid)
         except OSError:
             pass
-    return install_apk(apk, appid)
+    return install_apk(apk, appid, installed_density_split(appid))
 
 
 def free_mb():
@@ -428,7 +445,7 @@ def free_mb():
         return None
 
 
-def room_for(apk_path):
+def room_for(apk_path, resource_size=0):
     """None if the TV has room to build, install and prepare this APK, else the message for the page. Counted: the
     IPK in run/work and the app folder (twice the APK), the native libraries and the verified dex the preparation
     writes (prepare_app: what the first start used to add), the shared runtime cache once, and a margin."""
@@ -438,7 +455,7 @@ def room_for(apk_path):
     except Exception:
         nlib, ndex = 0, apk
     shared = 0 if _shared_dir_ok(os.path.join(SHARED, _stamp_key(prep_stamp()))) else 10 << 20
-    need = ((2 * apk + nlib + ndex + shared) >> 20) + 20
+    need = ((2 * (apk + resource_size) + nlib + ndex + shared) >> 20) + 20
     free = free_mb()
     if free is not None and free < need:
         return ("not enough free space on the TV: this app needs about %d MB once installed and prepared, %d MB free. "
@@ -2470,13 +2487,18 @@ fi
 # the GPU through the Wayland window (Mali TVs, see AppRun): off for this app after it ended within a minute on it
 GPUENV=ATL_GPU_WL=1
 [ -f "$R/gpu-off" ] && GPUENV=ATL_GPU_WL=0
+# ATL accepts multiple APKs. Keep app.apk first for data and native libraries.
+RESAPK=
+if grep -qx 'DENSITY_SPLIT=1' "$D/apk.conf"; then
+    RESAPK="$D/density.apk"
+fi
 GT0=$(up)
 env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$R/home" ANDROID_APP_DATA_DIR="$R/data" $GPUENV \
 	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
 	ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
 	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA \
-	sh "$M/rt/AppRun" "$D/app.apk" >> "$R/app.log" 2>&1 &
+	sh "$M/rt/AppRun" "$D/app.apk" ${RESAPK:+"$RESAPK"} >> "$R/app.log" 2>&1 &
 ATL=$!
 o "ATL pid $ATL (kernel $(uname -r))"
 # extra logging: where the app stands 20 s after its start (AppRun execs the loader, so $ATL is the app). An app that
@@ -2583,7 +2605,7 @@ def _ti(name, mode, size=0, kind=tarfile.REGTYPE, uid=0, gid=0):
     return ti
 
 
-def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_png=None, gl=None):
+def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_png=None, gl=None, resources=None):
     base = "./usr/palm/applications/" + appid
     appinfo = {"id": appid, "version": "1.0.%d" % (int(time.time()) % 60000), "vendor": "ATL WebOS (no root)",
                "type": "native", "main": "bin/run", "title": title, "icon": "icon.png", "largeIcon": "icon.png",
@@ -2592,6 +2614,8 @@ def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_
         appinfo["noSplashOnLaunch"] = False
         appinfo["splashBackground"] = "splash.png"
     conf = "PKG=%s\nAPK=app.apk\n%s" % (pkg, "LEANBACK=1\nDPAD=keys\n" if leanback else "DPAD=keys\n")
+    if resources:
+        conf += "DENSITY_SPLIT=1\n"
     if gl:  # draws only with OpenGL (Flutter, Unity ...): LG's GPU driver (the runtime has no software GL)
         conf += "ENV_ATL_GL=lg\n"
     # extractNativeLibs="false": Android names the libraries "<apk>!/lib/<abi>/<name>" (run.sh, bionic's dladdr)
@@ -2602,6 +2626,8 @@ def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_
              ("apk.conf", conf.encode(), 0o644),
              ("icon.png", icon_png, 0o644),
              ("bin/run.sh", RUN_SH.replace("@MANAGER@", MANAGER_ID).encode(), 0o755)]
+    if resources:
+        files.append(("density.apk", resources, 0o644))
     # rule 5: every app gets LG's signed jail files (next to appinfo.json, mode 0644), whether or not
     # it is on USB now, so a later move needs no reinstall. Without a verified pair the app is still
     # built — it just cannot use USB storage until the files are available.
@@ -2945,7 +2971,7 @@ def needs_gl(apk_path):
     return None
 
 
-def install_apk(apk_path, src):
+def install_apk(apk_path, src, resources=None):
     """APK file -> webOS app; returns (ok, message)"""
     if not runtime_available():
         _on, target = runtime_on_usb()
@@ -2972,7 +2998,7 @@ def install_apk(apk_path, src):
     except Exception as e:
         log("badge/splash failed", repr(e))
     appid = app_id_for(pkg)
-    full = room_for(apk_path)
+    full = room_for(apk_path, len(resources) if resources else 0)
     if full:
         status("%s: %s" % (title, full))
         return False, full
@@ -2980,7 +3006,7 @@ def install_apk(apk_path, src):
     try:  # the IPK goes in any case (also a partial one after an error, e.g. the flash got full)
         status("building %s (%s)" % (title, appid))
         gl = needs_gl(apk_path)
-        ver = build_ipk(appid, title, apk_path, icon, pkg, info.get("leanback"), ipk, splash, gl)
+        ver = build_ipk(appid, title, apk_path, icon, pkg, info.get("leanback"), ipk, splash, gl, resources)
         os.chmod(ipk, 0o644)
         os.chmod(WORK, 0o755)
         status("installing %s" % title)
@@ -3271,11 +3297,14 @@ def _install_file(path, name):
     if kind in ("apks", "apks-bundletool", "xapk"):
         merged = os.path.join(WORK, "merged.apk")
         try:
-            out, rep = bundleapk.merge_to_apk(path, merged)
-        except (bundleapk.BundleError, ValueError) as e:
-            return False, str(e)
-        try:
-            ok, msg = install_apk(out, name)
+            try:
+                out, rep = bundleapk.merge_to_apk(path, merged)
+                entry, resources = bundleapk.density_apk(path, out)
+            except (bundleapk.BundleError, ValueError) as e:
+                return False, str(e)
+            if entry:
+                rep["picked"].append(entry)
+            ok, msg = install_apk(out, name, resources)
             if ok:
                 picked = ", ".join(rep.get("picked") or []) or "armeabi-v7a"
                 msg = "%s (bundle: base + %s)" % (msg, picked)

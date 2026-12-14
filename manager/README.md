@@ -35,7 +35,9 @@ a "Starting <app>" splash; all apps share the runtime.
 
 `bundleapk.py` merges `.apks` (SAI / bundletool), `.xapk` (APKPure) and `.apkm` into one APK before the install: the
 base APK plus the `armeabi-v7a` split's `lib/*.so` and `assets/` (`.so` stored uncompressed and 4096-aligned).
-Density and language splits are not merged (the base defaults are used). 64-bit-only bundles and `.aab` are refused
+The manager installs one matching density split as `density.apk` alongside `app.apk`. ATL loads both resource
+tables directly. The TV prefers xhdpi (320 dpi), then the nearest available density. Reinstall existing bundles
+to add the split. Language splits still use base defaults. 64-bit-only bundles and `.aab` are refused
 with a message. The merged APK is unsigned (ATL does not check signatures).
 
 ## USB storage

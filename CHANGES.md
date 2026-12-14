@@ -2,6 +2,11 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.227
+
+- **Bundles keep their screen-density resources.** A `.apks`, `.xapk` or `.apkm` upload now installs its density split (xhdpi for the TV, or the nearest one) next to the app, and ATL loads both. Apps whose images are only in that split no longer stop with a missing-resource error. Reinstall keeps the split. Apps already installed from a bundle get it when you upload the bundle again.
+- **System properties agree with each other.** Native code that lists the TV's Android properties, or reads them through a property handle, now gets the same values as a direct read. Before, it saw no properties at all, and an app with a device-fingerprinting library crashed a few seconds after start.
+
 ## 0.2.226
 
 - The manager's PIN limit holds when several PIN attempts arrive at once: checking the lock, comparing the PIN and counting a wrong one are one step, so no more than 5 wrong PINs are tried before PIN entry locks for 10 minutes. A counter file that can't be read locks PIN entry, and if the count can't be saved, the limit still holds until the manager closes.
