@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.230
+
+- The TV screen's header is larger, so the logo, name and subtitle line up with the status lights on the right, and the version shows as a chip next to the name.
+
 ## 0.2.229
 
 - **Drawing has two choices: Standard and Skia.** Skia draws on the GPU when it can and on the CPU when it can't, so the separate Skia (CPU) choice is gone. Apps set to it draw as Skia from their next start. Choosing Skia again retries the GPU after it failed.

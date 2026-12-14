@@ -487,8 +487,10 @@ static void activate(GtkApplication *app, gpointer data)
 	     * it at every change; the radial one took 150 ms per frame on a fast core (the TV: seconds per focus move with the
 	     * pointer, frames queued up), the linear one 10 ms */
 	    "window{background-image:linear-gradient(#172130, #0b0f14 70%);color:#e8eaf0;}"
-	    ".brand{font-size:64px;font-weight:800;}.sub{font-size:30px;color:#3ddc84;}"
-	    ".ver{font-size:28px;color:#93a0b4;}"
+	    ".brand{font-size:76px;font-weight:800;}.sub{font-size:34px;color:#3ddc84;}"
+	    /* the version as a chip next to the name, in the green of the subtitle */
+	    ".ver{font-size:26px;font-weight:700;color:#3ddc84;background:rgba(61,220,132,0.12);"
+	    "border:1px solid rgba(61,220,132,0.35);border-radius:999px;padding:4px 18px;}"
 	    ".card{background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);border-radius:32px;padding:36px 44px;}"
 	    ".k{font-size:30px;color:#b4bdcc;}.url{font-size:68px;font-weight:800;color:#ffffff;}"
 	    ".pink{font-size:32px;font-weight:bold;color:#c9d1dc;letter-spacing:4px;}"
@@ -525,15 +527,17 @@ static void activate(GtkApplication *app, gpointer data)
 	/* header */
 	GtkWidget *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 24);
 	char *logo = g_build_filename(dir, "bin", "logo.png", NULL);
-	gtk_box_append(GTK_BOX(hdr), picture(logo, 128));
+	gtk_box_append(GTK_BOX(hdr), picture(logo, 160)); /* as tall as the status block on the right */
 	g_free(logo);
-	GtkWidget *ht = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+	GtkWidget *ht = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
 	gtk_widget_set_valign(ht, GTK_ALIGN_CENTER);
 	GtkWidget *tl = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 18);
 	gtk_box_append(GTK_BOX(tl), label("ATL WebOS", "brand"));
 	char *ver = appinfo_str(dir, "version");
 	if (ver) {
-		GtkWidget *vl = label(ver, "ver");
+		char *vt = g_strconcat("v", ver, NULL);
+		GtkWidget *vl = label(vt, "ver");
+		g_free(vt);
 		gtk_widget_set_valign(vl, GTK_ALIGN_CENTER);
 		gtk_widget_set_margin_start(vl, 6);
 		gtk_box_append(GTK_BOX(tl), vl);
