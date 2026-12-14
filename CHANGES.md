@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.226
+
+- The manager's PIN limit holds when several PIN attempts arrive at once: checking the lock, comparing the PIN and counting a wrong one are one step, so no more than 5 wrong PINs are tried before PIN entry locks for 10 minutes. A counter file that can't be read locks PIN entry, and if the count can't be saved, the limit still holds until the manager closes.
+
 ## 0.2.225
 
 - Includes the GPU, memory, package and startup changes from 0.2.224. Focus mode is the default. An unhandled Red button switches to Cursor and Red returns to Focus.

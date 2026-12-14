@@ -53,6 +53,7 @@ MAX_APK = 400 << 20
 # is new at every start of the manager (shown on the TV), and the login cookie is valid only until the manager
 # closes. PIN lockout: the PIN is 4 digits, so 5 wrong PINs in a row lock PIN entry for 10 minutes. The counter is
 # kept in run/pin-fails (count and time of the last failure) so a restart doesn't reset it; a correct PIN does.
+# The check, the comparison and the count are one step under _pin_lock (pin_attempt): the server is threaded.
 PIN_MAX_FAILS = 5
 PIN_LOCK_SECONDS = 600
 PIN_FAILS_FILE = os.path.join(RUN, "pin-fails")
@@ -115,38 +116,61 @@ def pin():
     return _pin["v"]
 
 
-def pin_fail_state():
-    """(fails, locked_until_epoch): consecutive wrong PINs and when the lock ends (0 when not locked)"""
+_pin_state = {"n": None, "last": 0.0}
+
+
+def _pin_state_load():
+    """the saved count, read once per manager run (the counter in memory decides after that). No file: no failures.
+    A file that cannot be read or parsed counts as a full lock from now, so a storage error never lifts the limit."""
     try:
-        n, last = open(PIN_FAILS_FILE).read().strip().split()
-        n = int(n)
-        last = float(last)
-    except (OSError, ValueError):
-        return 0, 0
-    if n >= PIN_MAX_FAILS and time.time() - last < PIN_LOCK_SECONDS:
-        return n, last + PIN_LOCK_SECONDS
-    if n >= PIN_MAX_FAILS:  # lock expired: the next wrong PIN starts a fresh count
-        return 0, 0
-    return n, 0
+        with open(PIN_FAILS_FILE) as f:
+            n, last = f.read().strip().split()
+        return max(0, int(n)), float(last)
+    except FileNotFoundError:
+        return 0, 0.0
+    except (OSError, ValueError) as e:
+        log("pin-fails unreadable, PIN entry locked", repr(e))
+        return PIN_MAX_FAILS, time.time()
 
 
-def pin_fail_record(ok):
-    """record a PIN attempt: a correct PIN clears the counter, a wrong one counts up"""
-    with _pin_lock:
-        n, _ = pin_fail_state()
-        if ok:
+def _pin_state_save(n, last):
+    """keep the count across manager restarts; on a write error the counter in memory still enforces the limit"""
+    try:
+        if n == 0:
             try:
                 os.remove(PIN_FAILS_FILE)
-            except OSError:
+            except FileNotFoundError:
                 pass
-            return 0
+            return
+        tmp = PIN_FAILS_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write("%d %d" % (n, int(last)))
+        os.replace(tmp, PIN_FAILS_FILE)
+    except OSError as e:
+        log("pin-fails not saved (the limit still holds until the manager closes)", repr(e))
+
+
+def pin_attempt(given):
+    """one PIN attempt: the lock check, the comparison and the count update happen under one lock, so parallel
+    requests cannot try more PINs than the limit. Returns ("ok" | "wrong" | "locked", seconds the lock has left)."""
+    with _pin_lock:
+        if _pin_state["n"] is None:
+            _pin_state["n"], _pin_state["last"] = _pin_state_load()
+        now = time.time()
+        n, last = _pin_state["n"], _pin_state["last"]
+        if n >= PIN_MAX_FAILS:
+            left = last + PIN_LOCK_SECONDS - now
+            if left > 0:
+                return "locked", left
+            n = 0  # lock expired: the next wrong PIN starts a fresh count
+        if secrets.compare_digest(str(given).encode(), pin().encode()):
+            _pin_state["n"], _pin_state["last"] = 0, 0.0
+            _pin_state_save(0, 0)
+            return "ok", 0
         n += 1
-        try:
-            with open(PIN_FAILS_FILE, "w") as f:
-                f.write("%d %d" % (n, int(time.time())))
-        except OSError:
-            pass
-        return n
+        _pin_state["n"], _pin_state["last"] = n, now
+        _pin_state_save(n, now)
+        return ("locked", PIN_LOCK_SECONDS) if n >= PIN_MAX_FAILS else ("wrong", 0)
 
 
 def lunapub_until(uri, payload, done, timeout=300, poll=None):
@@ -3574,16 +3598,12 @@ class H(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         if path.path == "/pin":
             body = self.rfile.read(min(n, 1000)).decode(errors="replace")
-            _fails, locked_until = pin_fail_state()
-            if locked_until:
-                left = int((locked_until - time.time() + 59) // 60)
-                return self.send(200, LOGIN % (CSS, "<p class='msg err'>Too many wrong PINs — try again in %d minute%s</p>" % (left, "" if left == 1 else "s")))
-            if urllib.parse.parse_qs(body).get("pin", [""])[0] == pin():
-                pin_fail_record(True)
+            result, left = pin_attempt(urllib.parse.parse_qs(body).get("pin", [""])[0])
+            if result == "ok":
                 return self.send(303, "", extra={"Location": "/", "Set-Cookie": "nrsid=%s; Path=/; HttpOnly; SameSite=Strict" % session_token()})
-            fails = pin_fail_record(False)
-            if fails >= PIN_MAX_FAILS:
-                return self.send(200, LOGIN % (CSS, "<p class='msg err'>Too many wrong PINs — try again in %d minutes</p>" % (PIN_LOCK_SECONDS // 60)))
+            if result == "locked":
+                m = max(1, int((left + 59) // 60))
+                return self.send(200, LOGIN % (CSS, "<p class='msg err'>Too many wrong PINs — try again in %d minute%s</p>" % (m, "" if m == 1 else "s")))
             return self.send(200, LOGIN % (CSS, "<p class='msg err'>Wrong PIN</p>"))
         if not self.authed():
             return self.send(403, json.dumps({"ok": False, "msg": "PIN needed (reload the page)"}), "application/json")
