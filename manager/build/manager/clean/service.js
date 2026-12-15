@@ -105,15 +105,49 @@ function lunaPub(uri, params, waitMs, cb) {
 		{ timeout: waitMs + 10000 }, function (e, so, se) { cb(e, String(so || '') + String(se || '')); });
 }
 
-// true only when the app is confirmed gone: the apps folder can be listed and has no folder of it, or webOS answers
-// that it does not know the app. Any error (an unreadable folder, a failed or odd answer) counts as still there.
-function isGone(id, cb) {
-	var names = null;
-	try { names = fs.readdirSync(APPS_DIR); } catch (e) { names = null; }
-	if (names) { cb(names.indexOf(id) < 0); return; }
-	lunaPub('luna://com.webos.applicationManager/getAppInfo', { id: id }, 10000, function (e, out) {
-		cb(!e && /"returnValue"\s*:\s*false/.test(out) && /not (found|exist|installed)|no such app|unknown app/i.test(out));
+// webos-service ends the process 5 s after its last activity, and answering a request ends that request's activity.
+// A pass takes from seconds to minutes (each app is closed, removed and checked), so "fired" and "retry" hold an
+// activity of their own from the request to the end of their work. Without it the process ended during the first
+// app's removal check, and one uninstall removed one app. Returns the function that releases it (once).
+function hold(name) {
+	var a = null, released = false;
+	try { S.activityManager.create(name, function (x) { a = x; }); } catch (e) { log('keep-alive not available: ' + e); }
+	return function () {
+		if (released)
+			return;
+		released = true;
+		try { if (a) S.activityManager.complete(a); } catch (e) {}
+	};
+}
+
+// the developer-mode apps installed now (ids), or null when webOS did not answer. dev/listApps is the list call
+// luna-send-pub may make: listApps and getAppInfo answer it "Denied method call". The jail has no apps folder, so the
+// folder is only a fallback, and only when it is the real one (it has this helper's own app).
+function installedApps(cb) {
+	lunaPub('luna://com.webos.applicationManager/dev/listApps', {}, 20000, function (e, out) {
+		var ids = null;
+		if (!e) {
+			try {
+				var p = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}') + 1));
+				if (p.returnValue && Array.isArray(p.apps))
+					ids = p.apps.map(function (a) { return a && a.id; }).filter(function (id) { return typeof id === 'string'; });
+			} catch (x) { ids = null; }
+		}
+		if (!ids) {
+			try {
+				var names = fs.readdirSync(APPS_DIR);
+				if (names.indexOf(SELF_APP) >= 0)
+					ids = names;
+			} catch (x) {}
+		}
+		cb(ids);
 	});
+}
+
+// true only when the app is confirmed gone: webOS's app list (or the apps folder) could be read and does not have
+// it. Any error counts as still there.
+function isGone(id, cb) {
+	installedApps(function (ids) { cb(!!ids && ids.indexOf(id) < 0); });
 }
 
 // close, remove and check one app; up to three tries, 15 s apart
@@ -194,32 +228,34 @@ function cleanUsb() {
 	return { drives: dirs.length, left: left };
 }
 
-function removeSelf() {
+function removeSelf(cb) {
 	cancelRetry(function () {
-		setTimeout(function () { lunaPub('luna://com.webos.appInstallService/dev/remove', { id: SELF_APP }, 60000, function () {}); }, 2000);
+		setTimeout(function () { lunaPub('luna://com.webos.appInstallService/dev/remove', { id: SELF_APP }, 60000, function () { cb(); }); }, 2000);
 	});
 }
 
 // the manager's apps webOS knows now, whatever the saved list says (it can miss an app installed just before the
-// uninstall, if the manager could not save the list in time): the apps folder, and webOS's own app list.
-// cb(found, ok): ok is false when neither could be read, and then the list is not known to be complete.
+// uninstall, if the manager could not save the list in time). cb(found, ok): ok is false when the list could not be
+// read, and then it is not known to be complete.
 function discoverApps(cb) {
-	var found = [], ok = false;
-	var add = function (id) { if (id.indexOf(PREFIX) === 0 && /^[A-Za-z0-9._]+$/.test(id) && found.indexOf(id) < 0) found.push(id); };
-	try { fs.readdirSync(APPS_DIR).forEach(add); ok = true; } catch (e) {}
-	lunaPub('luna://com.webos.applicationManager/listApps', {}, 20000, function (e, out) {
-		if (!e && /"returnValue"\s*:\s*true/.test(out) && /"apps"\s*:/.test(out)) {
-			ok = true;
-			var re = /"id"\s*:\s*"([^"]+)"/g, m;
-			while ((m = re.exec(out)) !== null)
-				add(m[1]);
-		}
-		cb(found, ok);
+	installedApps(function (ids) {
+		var found = [];
+		(ids || []).forEach(function (id) { if (id.indexOf(PREFIX) === 0 && /^[A-Za-z0-9._]+$/.test(id) && found.indexOf(id) < 0) found.push(id); });
+		cb(found, !!ids);
 	});
 }
 
-// one pass over what is left: apps, then USB. Done -> the helper goes; otherwise it stays and retries.
-function cleanup(st0) {
+// one pass over what is left: apps, then USB. Done -> the helper goes; otherwise it stays and retries. done() is
+// called when the pass ends. One pass at a time: an hourly retry that comes during a pass does nothing.
+var passRunning = false;
+function cleanup(st0, done) {
+	if (passRunning) {
+		log('a cleanup pass is already running: nothing more done');
+		done();
+		return;
+	}
+	passRunning = true;
+	var end = function () { passRunning = false; done(); };
 	discoverApps(function (more, known) {
 		var apps = st0.apps.slice();
 		more.forEach(function (id) { if (apps.indexOf(id) < 0) apps.push(id); });
@@ -227,11 +263,11 @@ function cleanup(st0) {
 			log('found ' + (apps.length - st0.apps.length) + ' app(s) of the manager the saved list did not have');
 		if (!known)
 			log('the installed apps could not be listed: this pass is not the last one');
-		cleanupPass({ apps: apps, usb: st0.usb, since: st0.since, unknown: !known });
+		cleanupPass({ apps: apps, usb: st0.usb, since: st0.since, unknown: !known }, end);
 	});
 }
 
-function cleanupPass(st) {
+function cleanupPass(st, done) {
 	// the 7 days count from the first pass that could list the installed apps
 	var since = st.since || (st.unknown ? 0 : Date.now());
 	log('cleanup pass: ' + st.apps.length + ' apps, USB data ' + (st.usb ? 'expected' : 'not expected'));
@@ -246,22 +282,25 @@ function cleanupPass(st) {
 		try { usb = cleanUsb(); } catch (e) { log('USB cleanup: ' + e); }
 		// USB data is done once a marked drive was cleaned and nothing could not be read or deleted
 		var usbPending = st.usb && (usb.drives === 0 || usb.left.length > 0);
+		log('removed ' + removed.length + ' of ' + st.apps.length + ' apps');
 		if (!failed.length && !usbPending && !st.unknown) {
 			log('all removed: the helper removes itself');
-			removeSelf();
+			removeSelf(done);
 			return;
 		}
 		// files on a USB drive harm nothing once the apps are gone, so after 7 days of trying (the drive unplugged, or
 		// unreadable from here) the helper stops; an app that is still installed is never given up
 		if (!failed.length && !st.unknown && Date.now() - since > GIVE_UP_MS) {
 			log('USB data not removed after 7 days (' + (usb.left.join(', ') || 'no drive with the marker plugged in') + '): the helper removes itself');
-			removeSelf();
+			removeSelf(done);
 			return;
 		}
 		log('left for the next try: apps ' + (failed.join(', ') || 'none') + (usbPending ? '; USB data (' + (usb.left.join(', ') || 'no drive with the marker plugged in') + ')' : ''));
-		saveState({ apps: failed, usb: usbPending, since: since }, function () { armRetry(function () {}); });
+		saveState({ apps: failed, usb: usbPending, since: since }, function () { armRetry(done); });
 	};
-	next();
+	// the hourly retry is armed before the first removal, so a pass that stops early (the TV switched off, the
+	// process ended) is finished by a retry from the saved list
+	armRetry(next);
 }
 
 S.register('arm', function (m) {
@@ -282,6 +321,7 @@ S.register('arm', function (m) {
 });
 
 S.register('fired', function (m) {
+	var done = hold('cleanup');
 	var act = (m.payload && m.payload.$activity) || {};
 	log('fired ' + JSON.stringify(act.trigger || {}));
 	if (act.activityId)
@@ -290,27 +330,29 @@ S.register('fired', function (m) {
 		var p = r.payload || {};
 		if (p.returnValue || p.errorCode !== -3970) {
 			log('the manager is still installed (' + (p.returnValue ? 'marker found' : 'error ' + p.errorCode) + '): re-arm');
-			arm(function () {});
+			arm(function () { done(); });
 			return;
 		}
 		// the app list exists only after an "arm" that saw the marker: without it this was never armed for real
 		loadState(function (st) {
 			if (st === undefined) {
 				log('the helper state could not be read: nothing done, the retry tries again');
-				armRetry(function () {});
+				armRetry(done);
 				return;
 			}
 			if (!st) {
 				log('marker gone but never armed with it: nothing removed');
+				done();
 				return;
 			}
-			cleanup(st);
+			cleanup(st, done);
 		});
 	});
 	m.respond({ returnValue: true });
 });
 
 S.register('retry', function (m) {
+	var done = hold('retry');
 	var act = (m.payload && m.payload.$activity) || {};
 	if (act.activityId)
 		S.call('luna://com.palm.activitymanager/complete', { activityId: act.activityId, restart: true }, function () {});
@@ -318,20 +360,23 @@ S.register('retry', function (m) {
 		var p = r.payload || {};
 		if (p.returnValue) { // the manager is back (installed again): it owns its apps again
 			log('retry: the manager is installed again: retry stopped');
-			cancelRetry(function () {});
+			cancelRetry(done);
 			return;
 		}
 		if (p.errorCode !== -3970) { // not a clear "kind not registered": try again at the next hour
 			log('retry: the marker lookup failed (' + (p.errorCode || '?') + '): nothing done this time');
+			done();
 			return;
 		}
 		loadState(function (st) {
-			if (st === undefined)
+			if (st === undefined) {
 				log('retry: the helper state could not be read: nothing done this time');
-			else if (st)
-				cleanup(st);
-			else
-				removeSelf();
+				done();
+			} else if (st) {
+				cleanup(st, done);
+			} else {
+				removeSelf(done);
+			}
 		});
 	});
 	m.respond({ returnValue: true });

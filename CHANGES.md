@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.235
+
+- **Uninstalling ATL WebOS removes all its Android apps.** The cleanup helper stopped after the first app: webOS ended it a few seconds after it started, while it was still checking that the first app was gone. The helper now keeps itself running until it has gone through every app. It also checks with the app list webOS lets it read, so it can tell when an app is gone and remove itself at the end. Before, every check failed, and the helper stayed installed. If a pass stops early, for example because the TV switched off, the helper finishes within the hour. Opening the manager once updates the helper.
+
 ## 0.2.234
 
 - **Up and Down work on screens with rows of cards.** Many TV apps move between their rows themselves when you press Up or Down. When the row they picked couldn't take the focus yet, the key did nothing, so Up or Down seemed broken on those screens. The focus now goes to the next row in that direction instead, and a row that is only partly on screen scrolls into view.
