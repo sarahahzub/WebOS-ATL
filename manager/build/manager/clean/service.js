@@ -71,13 +71,19 @@ function cancelRetry(cb) {
 var STATE_ID = 'atlcleanstate1';
 function saveState(st, cb) {
 	S.call('luna://com.palm.db/putKind', { id: AKIND, owner: ID, private: true, indexes: [{ name: 'k', props: [{ name: 'k' }] }] }, function (a) {
-		S.call('luna://com.palm.db/put', { objects: [{ _id: STATE_ID, _kind: AKIND, k: 'apps', apps: st.apps, usb: !!st.usb, since: st.since || 0 }] },
-			function (p) {
+		// db8 replaces an existing object only with its current _rev ("_rev must be specified for existing objects")
+		S.call('luna://com.palm.db/get', { ids: [STATE_ID] }, function (g) {
+			var cur = g.payload && g.payload.returnValue && (g.payload.results || [])[0];
+			var o = { _id: STATE_ID, _kind: AKIND, k: 'apps', apps: st.apps, usb: !!st.usb, since: st.since || 0 };
+			if (cur && cur._rev !== undefined)
+				o._rev = cur._rev;
+			S.call('luna://com.palm.db/put', { objects: [o] }, function (p) {
 				var ok = p.payload && p.payload.returnValue;
 				if (!ok)
 					log('saving the state failed (' + JSON.stringify(p.payload) + '): the previous state stays');
 				cb(a.payload, p.payload);
 			});
+		});
 	});
 }
 

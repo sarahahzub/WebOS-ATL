@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.233
+
+- **The uninstall cleanup keeps its app list up to date.** Since 0.2.232 the helper saved its list the first time, but every later save failed, because webOS's database replaces an entry only when it is told the entry's current revision. The helper now reads that revision first, so the list follows every app you add or remove.
+
 ## 0.2.232
 
 - **The manager stays open on Mali TVs.** At every start, the manager tested the GPU, and on TVs whose GPU driver needs a window to draw (Mali), that test opened a small window of its own. When the test window closed while the manager's window was up, webOS closed the manager within a second, often several times in a row. The manager no longer opens a test window. On those TVs, **Screen on GPU** now shows the result of the GPU check that each Android app runs when it starts.
