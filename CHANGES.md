@@ -2,6 +2,11 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.232
+
+- **The manager stays open on Mali TVs.** At every start, the manager tested the GPU, and on TVs whose GPU driver needs a window to draw (Mali), that test opened a small window of its own. When the test window closed while the manager's window was up, webOS closed the manager within a second, often several times in a row. The manager no longer opens a test window. On those TVs, **Screen on GPU** now shows the result of the GPU check that each Android app runs when it starts.
+- **The uninstall cleanup saves its app list again.** The cleanup helper's database entry had an ID longer than webOS's database allows, so it never saved which apps to remove, on any TV. It only knew them from the apps folder. Opening the manager once updates the helper.
+
 ## 0.2.231
 
 - **Each Android app keeps its data private.** At its next start, an app moves its data and home folder into its own `run/private` folder, which only that app can open, and its WebView's cookies and storage get the same protection. webOS opens all developer storage to every developer app each time the TV starts, so each app closes its folder again when it starts. Between a TV restart and the app's next start, its data is not protected, and other developer apps can still change ATL WebOS's own program files: only install apps you trust.

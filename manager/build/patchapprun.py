@@ -80,6 +80,8 @@ probe = """# The TV's GL driver (ATL_GL=lg). atl_lg_links links it under the nam
 #   loads, but no display without a window     ATL_GL=sw and GDK_DISABLE=gl,vulkan,dmabuf (Mali: the GPU path ended
 #   (Mali), or no config/context, a timeout    windows at once); a Wayland window check is recorded (wl_* lines)
 #   ATL_GL_PROBE=0       skip the check        ATL_GL_PROBE_ONLY=1  print the result and exit (the manager reads it)
+#   ATL_GL_PROBE_WINDOW=0  no Wayland window check (the manager: a test window closing while the manager's own window
+#                          was up made webOS close the manager on Mali TVs; apps run the check before their window)
 atl_gl_find() { for f in "$@"; do for d in /usr/lib /lib; do [ -e "$d/$f" ] && { echo "$d/$f"; return 0; }; done; done; return 1; }
 atl_lg_links() { # dir
 	mkdir -p "$1"
@@ -147,7 +149,7 @@ if [ "${ATL_GL:-lg}" = lg ] && [ "${ATL_GL_PROBE:-1}" != 0 ] && [ -f "$R/bin/atl
 		#   otherwise   ATL_GL=sw, GDK_DISABLE=gl,vulkan,dmabuf: GTK on the CPU (on a 2025 QNED the GPU path ended
 		#               every window at once: "Error flushing display: Invalid argument"). Video stays on LG's decoder.
 		# ENV_ATL_GL=lg in an app's apk.conf keeps the driver for that app either way.
-		if ! grep -q '^wl_rc=' "$P" 2>/dev/null; then
+		if [ "${ATL_GL_PROBE_WINDOW:-1}" != 0 ] && ! grep -q '^wl_rc=' "$P" 2>/dev/null; then
 			mkdir -p "$G/wl"
 			ln -sfn "$G/libEGL.so.1" "$G/wl/libEGL.so.1"; ln -sfn "$G/libGLESv2.so.2" "$G/wl/libGLESv2.so.2"
 			TO=; timeout 5 true 2>/dev/null && TO="timeout 10"

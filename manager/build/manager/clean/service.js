@@ -65,8 +65,10 @@ function cancelRetry(cb) {
 }
 
 // the cleanup's state in this service's private kind: {apps: [...], usb: bool, since: ms or 0}. One object with a fixed
-// _id, replaced in place, so a failed write leaves the previous state as it was.
-var STATE_ID = 'webosatl-clean-state';
+// _id, replaced in place, so a failed write leaves the previous state as it was. db8 takes a caller's _id only up to
+// 16 characters ("db: Invalid _id length"): the 20-character 'webosatl-clean-state' never saved, so the helper kept
+// no app list on any TV and only the apps folder told it what to remove.
+var STATE_ID = 'atlcleanstate1';
 function saveState(st, cb) {
 	S.call('luna://com.palm.db/putKind', { id: AKIND, owner: ID, private: true, indexes: [{ name: 'k', props: [{ name: 'k' }] }] }, function (a) {
 		S.call('luna://com.palm.db/put', { objects: [{ _id: STATE_ID, _kind: AKIND, k: 'apps', apps: st.apps, usb: !!st.usb, since: st.since || 0 }] },

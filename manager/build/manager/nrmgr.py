@@ -2738,6 +2738,11 @@ def gpu_check(fresh=False):
                 # compositor at $XDG_RUNTIME_DIR/wayland-0; without the variable it found none ("no-display")
                 env["XDG_RUNTIME_DIR"] = "/tmp/xdg"
                 env["ATL_GPU_WL"] = "1"  # the decision an app (a current launcher) gets
+                # No window check here: on Mali TVs (no display without a window) the check opens a test window,
+                # and when it closed while the manager's own window was up, webOS closed the manager at once (issue
+                # report 15 Dec 2026, webOS 10.3.2, Mali-G57). Apps run that check at their own start, before their
+                # window; the status light takes its result from their logs (tv_status).
+                env["ATL_GL_PROBE_WINDOW"] = "0"
                 out = subprocess.run(["sh", os.path.join(D, "rt", "AppRun")], env=env, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, timeout=30).stdout.decode("utf-8", "replace")
                 for line in out.splitlines():
@@ -2839,7 +2844,21 @@ def tv_status():
     dec = g.get("decision", "")
     px = g.get("pixel") or (g.get("wl_pixel") if g.get("wl_result") == "ok" else None)
     off = [x[1] for x in {(y[2], y[1]) for y in apps} if os.path.exists(os.path.join(APPS, x[0], "run", "gpu-off"))]
-    if "ATL_GL=sw" in dec or g.get("result") not in ("ok", "skipped", None) and g.get("wl_result") != "ok":
+    # a driver with no display without a window (Mali): the newest app start's own window check decides
+    app_gl = next(((t, title, m.group(0)) for t, title, appid, a, v in apps
+                   for m in [re.search(r"AppRun: TV GL driver [^\n]*", a)] if m), None)
+    needs_window = g.get("egl_load") == "ok" and not g.get("pixel") and "wl_result" not in g
+    if needs_window:
+        if not app_gl:
+            gpu = ("none", "Screen on GPU", "not tested yet: open an app")
+        elif "GPU through the Wayland window (" in app_gl[2]:
+            if off:
+                gpu = ("warn", "Screen on GPU", "works; off for %s (it failed on the GPU)" % ", ".join(off[:2]))
+            else:
+                gpu = ("ok", "Screen on GPU", "%s drew on the GPU through its window (%s)" % (app_gl[1], when(app_gl[0])))
+        else:
+            gpu = ("bad", "Screen on GPU", "%s: the GPU window check failed, apps draw on the CPU (%s)" % (app_gl[1], when(app_gl[0])))
+    elif "ATL_GL=sw" in dec or g.get("result") not in ("ok", "skipped", None) and g.get("wl_result") != "ok":
         gpu = ("bad", "Screen on GPU", "the GPU driver failed its check (%s): apps draw on the CPU" % (g.get("wl_result") or g.get("result")))
     elif not px:
         gpu = ("none", "Screen on GPU", "not tested yet")
@@ -2892,6 +2911,9 @@ def tv_status():
     n = sum(1 for x in lights if x[0] == "ok")
     tested = sum(1 for x in lights if x[0] != "none")
     gname = (g.get("wl_gl_renderer") or g.get("gl_renderer") or "").split(",")[0].strip()
+    if not gname and app_gl:
+        m = re.search(r"GPU through the Wayland window \(([^,)]+)", app_gl[2])
+        gname = m.group(1).strip() if m else ""
     try:
         o = json.load(open("/var/run/nyx/os_info.json"))
         wv = "webOS " + o.get("webos_release", "?")
