@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.234
+
+- **Up and Down work on screens with rows of cards.** Many TV apps move between their rows themselves when you press Up or Down. When the row they picked couldn't take the focus yet, the key did nothing, so Up or Down seemed broken on those screens. The focus now goes to the next row in that direction instead, and a row that is only partly on screen scrolls into view.
+
 ## 0.2.233
 
 - **The uninstall cleanup keeps its app list up to date.** Since 0.2.232 the helper saved its list the first time, but every later save failed, because webOS's database replaces an entry only when it is told the entry's current revision. The helper now reads that revision first, so the list follows every app you add or remove.
