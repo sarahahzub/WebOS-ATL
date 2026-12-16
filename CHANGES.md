@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.236
+
+- **No white border over video.** Some apps play video behind a transparent view that fills the whole screen. When that view had the focus, the D-pad outline was drawn around the whole screen, and it showed as a white border over the video. The outline is now hidden when it would go around the whole window, and it comes back as soon as the focus moves to a button or a smaller view.
+
 ## 0.2.235
 
 - **Uninstalling ATL WebOS removes all its Android apps.** The cleanup helper stopped after the first app: webOS ended it a few seconds after it started, while it was still checking that the first app was gone. The helper now keeps itself running until it has gone through every app. It also checks with the app list webOS lets it read, so it can tell when an app is gone and remove itself at the end. Before, every check failed, and the helper stayed installed. If a pass stops early, for example because the TV switched off, the helper finishes within the hour. Opening the manager once updates the helper.
