@@ -424,7 +424,7 @@ def rebuild_app(appid):
     on_usb, ok, drive = app_usb_state(appid)
     if on_usb and not ok:
         return False, "this app's data is on the USB drive %s, which is not connected — reconnect it to reinstall" % (drive or "?")
-    if on_usb:
+    if on_usb and not helper_moved(appid):
         good, msg = move_app_to_internal(appid)
         if not good:
             return False, "cannot rebuild: the app's data could not be moved back from USB (%s)" % msg
@@ -886,7 +886,7 @@ def refresh_stale_caches():
     manager does that work instead, one app at a time while it is open and idle, the way an install does (start
     code from the baseline profile, the runtime's jars shared). Apps that are running are left for later."""
     try:
-        up = [a["id"] for a in installed() if upgrade_launcher_stamp(a["id"])]
+        up = [a["id"] for a in installed() if not helper_moved(a["id"]) and upgrade_launcher_stamp(a["id"])]
         if up:
             log("launchers updated (boot image size check, decoder capabilities, general settings):", " ".join(up))
     except Exception as e:  # noqa: BLE001 - never stops the cache refresh
@@ -1752,6 +1752,8 @@ def move_app_to_usb(appid):
     leaving symlinks. Only a complete cache moves (rule 1): the app must have launched at least once
     since its last install or rebuild, and classes.vdex must exist and not be empty. The APK is the
     big one; the cache is read-only once built. run/private and the runtime stay internal."""
+    if helper_moved(appid):
+        return False, "Use ATL USB Storage to restore this app"
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         return False, "unknown app"
     drive = atl_usb_drive(fresh=True)
@@ -1901,6 +1903,8 @@ def move_app_to_internal(appid):
     rebuilds them as the app on next launch. When the chown succeeds the .dex files are
     kept — no deletion, no forced recompile. app.apk is never touched by the repair
     (world-readable; ART maps it read-only)."""
+    if helper_moved(appid):
+        return False, "Use ATL USB Storage to restore this app"
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         return False, "unknown app"
     d = os.path.join(APPS, appid)
@@ -2238,7 +2242,7 @@ def extra_logging(appid, on=True):
         return False, "cannot save (%s)" % e
     if not on:
         return True, "extra logging is off from the next start of the app"
-    if not launcher_keeps_extra(appid):
+    if not helper_moved(appid) and not launcher_keeps_extra(appid):
         upgrade_launcher_extra(appid)
     if not launcher_keeps_extra(appid):
         return True, ("extra logging is on for the next start only: this app was installed by an older ATL WebOS, "
@@ -3017,6 +3021,42 @@ def needs_gl(apk_path):
     return None
 
 
+COMPANION = "/tmp/usb/atl-store"
+
+
+def helper_moved(appid):
+    # Only the optional companion owns these links, even if the drive is absent.
+    apk = os.path.join(APPS, appid, "app.apk")
+    try:
+        return os.readlink(apk) == COMPANION + "/apps/" + appid + "/payload/app.apk"
+    except OSError:
+        return False
+
+
+def queue_usb_apk(appid, apk_path, resources):
+    # Never replace a moved wrapper through webOS. Publish only a complete APK.
+    inbox = COMPANION + "/updates"
+    if resources or os.path.lexists(os.path.join(APPS, appid, "density.apk")):
+        return False, "Restore this split app internally before updating it"
+    try:
+        if not os.path.isfile(os.path.join(APPS, appid, "app.apk")) or not os.path.isdir(inbox):
+            return False, "Connect USB and enable updates in ATL USB Storage first"
+        with tempfile.NamedTemporaryFile(dir=inbox, delete=False) as tmp:
+            try:
+                with open(apk_path, "rb") as source:
+                    shutil.copyfileobj(source, tmp, 256 * 1024)
+                tmp.flush()
+                os.fchmod(tmp.fileno(), 0o644)
+                os.fsync(tmp.fileno())
+                os.replace(tmp.name, os.path.join(inbox, appid))
+            finally:
+                if os.path.exists(tmp.name):
+                    os.unlink(tmp.name)
+    except OSError as e:
+        return False, "USB staging failed: " + str(e)
+    return True, "Queued on USB. Close ATL and open ATL USB Storage to verify and apply."
+
+
 def install_apk(apk_path, src, resources=None):
     """APK file -> webOS app; returns (ok, message)"""
     if not runtime_available():
@@ -3044,6 +3084,8 @@ def install_apk(apk_path, src, resources=None):
     except Exception as e:
         log("badge/splash failed", repr(e))
     appid = app_id_for(pkg)
+    if helper_moved(appid):
+        return queue_usb_apk(appid, apk_path, resources)
     full = room_for(apk_path, len(resources) if resources else 0)
     if full:
         status("%s: %s" % (title, full))
@@ -3163,6 +3205,8 @@ def _cleanup_helper_sync():
 def remove_app(appid, allow_legacy=False):
     if "/" in appid or not (appid.startswith(PREFIX) or (allow_legacy and (appid in LEGACY_MANAGER_IDS or appid.startswith(LEGACY_PREFIXES)))):
         return False, "not a ATL WebOS app"
+    if helper_moved(appid):
+        return False, "Restore the app in ATL USB Storage before uninstalling"
     _on_usb, _usb_ok, _usb_drive = app_usb_state(appid)
     status("removing %s" % appid)
     lunapub("luna://com.webos.applicationManager/dev/closeByAppId", {"id": appid}, timeout=20)

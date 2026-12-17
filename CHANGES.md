@@ -2,6 +2,11 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.239
+
+- **Android apps can see your USB drive.** Apps that offer to save downloads or open media on removable storage now list each USB drive the TV has mounted, next to internal storage. A read-only drive shows as read-only, and a drive plugged in later appears the next time the app looks. ATL mounts nothing and changes no permissions: an app sees only what webOS already lets it read.
+- **The manager leaves apps moved by a rooted USB store alone.** On rooted TVs, an optional root tool can move an app's APK and data to a USB drive. The manager now recognises such apps. It doesn't move, uninstall or repackage them, and it hands a new APK for them to that tool to apply. Nothing changes on TVs without it.
+
 ## 0.2.238
 
 - **Native apps that read the device configuration start.** Apps written in native code (Rust apps, for example) ask Android for the device's configuration at start. ATL gave them nothing, so they crashed before drawing. They now get the same locale, screen size, density, orientation and TV settings as other apps.

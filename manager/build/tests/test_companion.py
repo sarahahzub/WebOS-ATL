@@ -1,0 +1,54 @@
+"""No webOS required. Test the manager's install paths with disposable USB links."""
+import os
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'manager'))
+import nrmgr as m
+
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp)
+    m.APPS=str(root/'apps')
+    m.COMPANION=str(root/'usb')
+    m.WORK=str(root/'work')
+    m.RUN=str(root/'run')
+    m.status=lambda message:None
+    m.runtime_available=lambda:True
+    name=m.app_id_for('test.app')
+    pkg=Path(m.APPS)/name
+    pkg.mkdir(parents=True)
+    usb=root/'usb'
+    source=root/'upload.apk'
+    source.write_bytes(b'new')
+    live=usb/'apps'/name/'payload'/'app.apk'
+    live.parent.mkdir(parents=True)
+    live.write_bytes(b'old')
+    (pkg/'app.apk').symlink_to(live)
+    assert m.helper_moved(name)
+    assert not m.move_app_to_internal(name)[0]
+    assert not m.move_app_to_usb(name)[0]
+    assert not m.remove_app(name)[0]
+    assert not m.queue_usb_apk(name,source,None)[0]
+    inbox=usb/'updates'
+    inbox.mkdir()
+    with patch.object(m.apkinfo,'info',return_value={'package':'test.app','icon_png':b'x'}), \
+         patch.object(m,'build_ipk',side_effect=AssertionError('must never repackage')), \
+         patch.object(m,'lunapub_until',side_effect=AssertionError('must never install')):
+        assert m.rebuild_app(name)[0] and (inbox/name).read_bytes()==b'old'
+        assert m.install_apk(source,'upload')[0] and (inbox/name).read_bytes()==b'new'
+        assert not m.install_apk(source,'upload',b'split')[0]
+        with patch.object(m.shutil,'copyfileobj',side_effect=OSError('full')):
+            assert not m.install_apk(source,'upload')[0]
+        assert (inbox/name).read_bytes()==b'new' and len(list(inbox.iterdir()))==1
+        assert live.read_bytes()==b'old'
+        live.unlink()
+        assert not m.install_apk(source,'upload')[0]
+    (pkg/'app.apk').unlink()
+    (pkg/'app.apk').symlink_to('/tmp/usb/sda/sda1/webosatl/app.apk')
+    assert not m.helper_moved(name)
+    (pkg/'app.apk').unlink()
+    (pkg/'app.apk').write_bytes(b'internal')
+    assert not m.helper_moved(name)
+print('PASS: protected wrapper, reinstall, replacement, split, failed writes, offline and ordinary paths')
