@@ -119,3 +119,61 @@ assert not res['idleDuringPass'], res                        # the process could
 assert res['denied'] == 0, res                               # no call luna-send-pub is denied
 assert res['retries'] == ['arm', 'cancel'], res              # retry armed before the first removal, cancelled at the end
 print('Cleanup state checks passed')
+
+# A stale callback during an update, a DB error, or an unarmed helper must not
+# remove apps. Keep the event loop free to exit after each callback completes.
+GUARDS = r"""
+var Module = require('module'), handlers = {}, current, active = 0, pending = 0;
+var assert = require('assert');
+function FakeService() {
+  this.activityManager = {
+    create: function (name, cb) {
+      active++;
+      setTimeout(function () { cb({name:name}); }, 20);
+    },
+    complete: function () { active--; }
+  };
+}
+FakeService.prototype.register = function (name, cb) { handlers[name] = cb; };
+FakeService.prototype.call = function (uri, p, cb) {
+  var result = {returnValue:true};
+  if (/db\/find$/.test(uri)) {
+    if (/alive:1$/.test(p.query.from)) result = current;
+    else result = {returnValue:true, results:[]};
+  }
+  pending++;
+  setImmediate(function () { pending--; cb({payload:result}); });
+};
+var load = Module._load;
+Module._load = function (name) {
+  if (name === 'webos-service') return FakeService;
+  if (name === 'child_process') return {execFile:function () { throw Error('Unexpected app operation'); }};
+  return load.apply(this, arguments);
+};
+require(process.argv[1]);
+var cases = [
+  ['fired',{returnValue:true,results:[{alive:true}]}],
+  ['fired',{returnValue:false,errorCode:-3963}],
+  ['fired',{returnValue:false,errorCode:-3970}],
+  ['retry',{returnValue:true,results:[{alive:true}]}],
+  ['retry',{returnValue:false,errorCode:-3963}]
+];
+var completed = 0;
+function test() {
+  var c = cases.shift(), replies = 0;
+  if (!c) { console.log('guards passed '+completed); return; }
+  current = c[1];
+  handlers[c[0]]({payload:{$activity:{activityId:41}},respond:function () { replies++; }});
+  function check() {
+    if (pending || active) { setTimeout(check, 5); return; }
+    assert.strictEqual(replies, 1);
+    completed++;
+    test();
+  }
+  setTimeout(check, 5);
+}
+test();
+"""
+r = subprocess.run(['node', '-e', GUARDS, str(SERVICE)], capture_output=True, text=True, timeout=10)
+assert r.returncode == 0 and 'guards passed 5' in r.stdout, (r.stdout, r.stderr)
+print('Cleanup guard checks passed')

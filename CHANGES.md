@@ -2,6 +2,11 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.237
+
+- **Uninstalling ATL WebOS removes its apps on more webOS versions.** On webOS 4.x the cleanup helper stopped a fraction of a second after it started, before the TV's database answered, so no app was removed. On webOS 11.2 the manager's own marker service stopped the same way before it saved its marker, so the cleanup was never set up. Both now stay running until each answer arrives (at most 30 seconds). The manager also no longer logs that the cleanup is set up when every try failed. Tested on webOS 4.4, 4.10, 8.4, 9.2 and 11.2. Opening the manager once updates the helper.
+- **An app that fails while starting stops with its own error.** When an app failed as it was being created, ATL went on and ART then crashed the process, which hid the app's real error. ATL now stops the app at once, and its report shows the actual error.
+
 ## 0.2.236
 
 - **No white border over video.** Some apps play video behind a transparent view that fills the whole screen. When that view had the focus, the D-pad outline was drawn around the whole screen, and it showed as a white border over the video. The outline is now hidden when it would go around the whole window, and it comes back as soon as the focus moves to a button or a smaller view.

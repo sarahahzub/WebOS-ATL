@@ -3,7 +3,7 @@ as OUT_DIR/clean.ipk plus OUT_DIR/clean.version (the manager installs it when mi
 (nothing to open) and its JS service manager/clean/service.js; see nrmgr.py "uninstall cleanup"."""
 import io, json, os, sys, tarfile, time
 
-VER = "1.1.3"
+VER = "1.1.4"
 ID = "io.github.sarahahzub.webosatl.clean"
 SVC = ID + ".service"
 HERE = os.path.dirname(os.path.abspath(__file__))

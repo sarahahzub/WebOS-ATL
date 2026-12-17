@@ -33,10 +33,26 @@ var RETRY_NAME = 'webosatl-uninstall-cleanup-retry';
 var GIVE_UP_MS = 7 * 24 * 3600 * 1000;
 var S = new Service(ID);
 
+// On a cold start, a pending LS2 reply may leave no referenced Node handles.
+// An Activity Manager hold alone cannot prevent Node exiting in that gap.
+// Keep the loop alive only until the reply, bounded if the bus goes away.
+function callWhileActive(uri, params, cb) {
+	var pending = setTimeout(function () {}, 30000);
+	try {
+		S.call(uri, params, function (r) {
+			clearTimeout(pending);
+			cb(r);
+		});
+	} catch (e) {
+		clearTimeout(pending);
+		throw e;
+	}
+}
+
 function log(s) { console.log('clean: ' + s); }
 
 function arm(cb) {
-	S.call('luna://com.palm.activitymanager/create', {
+	callWhileActive('luna://com.palm.activitymanager/create', {
 		start: true, replace: true,
 		activity: {
 			name: 'webosatl-uninstall-cleanup', description: 'ATL WebOS: remove the Android apps when the manager is uninstalled',
@@ -49,7 +65,7 @@ function arm(cb) {
 
 // an hourly retry while something is left; replaced, so there is never more than one
 function armRetry(cb) {
-	S.call('luna://com.palm.activitymanager/create', {
+	callWhileActive('luna://com.palm.activitymanager/create', {
 		start: true, replace: true,
 		activity: {
 			name: RETRY_NAME, description: 'ATL WebOS: finish removing what the uninstall cleanup could not remove yet',
@@ -61,7 +77,7 @@ function armRetry(cb) {
 }
 
 function cancelRetry(cb) {
-	S.call('luna://com.palm.activitymanager/cancel', { activityName: RETRY_NAME }, function () { cb(); });
+	callWhileActive('luna://com.palm.activitymanager/cancel', { activityName: RETRY_NAME }, function () { cb(); });
 }
 
 // the cleanup's state in this service's private kind: {apps: [...], usb: bool, since: ms or 0}. One object with a fixed
@@ -70,14 +86,14 @@ function cancelRetry(cb) {
 // no app list on any TV and only the apps folder told it what to remove.
 var STATE_ID = 'atlcleanstate1';
 function saveState(st, cb) {
-	S.call('luna://com.palm.db/putKind', { id: AKIND, owner: ID, private: true, indexes: [{ name: 'k', props: [{ name: 'k' }] }] }, function (a) {
+	callWhileActive('luna://com.palm.db/putKind', { id: AKIND, owner: ID, private: true, indexes: [{ name: 'k', props: [{ name: 'k' }] }] }, function (a) {
 		// db8 replaces an existing object only with its current _rev ("_rev must be specified for existing objects")
-		S.call('luna://com.palm.db/get', { ids: [STATE_ID] }, function (g) {
+		callWhileActive('luna://com.palm.db/get', { ids: [STATE_ID] }, function (g) {
 			var cur = g.payload && g.payload.returnValue && (g.payload.results || [])[0];
 			var o = { _id: STATE_ID, _kind: AKIND, k: 'apps', apps: st.apps, usb: !!st.usb, since: st.since || 0 };
 			if (cur && cur._rev !== undefined)
 				o._rev = cur._rev;
-			S.call('luna://com.palm.db/put', { objects: [o] }, function (p) {
+			callWhileActive('luna://com.palm.db/put', { objects: [o] }, function (p) {
 				var ok = p.payload && p.payload.returnValue;
 				if (!ok)
 					log('saving the state failed (' + JSON.stringify(p.payload) + '): the previous state stays');
@@ -89,7 +105,7 @@ function saveState(st, cb) {
 
 // cb(state) with the saved state, cb(null) when there is none, cb(undefined) when the lookup failed
 function loadState(cb) {
-	S.call('luna://com.palm.db/find', { query: { from: AKIND } }, function (r) {
+	callWhileActive('luna://com.palm.db/find', { query: { from: AKIND } }, function (r) {
 		var p = r.payload || {};
 		if (!p.returnValue) { cb(undefined); return; }
 		var res = p.results || [];
@@ -111,12 +127,22 @@ function lunaPub(uri, params, waitMs, cb) {
 // app's removal check, and one uninstall removed one app. Returns the function that releases it (once).
 function hold(name) {
 	var a = null, released = false;
-	try { S.activityManager.create(name, function (x) { a = x; }); } catch (e) { log('keep-alive not available: ' + e); }
+	function complete() {
+		try { if (a) S.activityManager.complete(a); } catch (e) {}
+	}
+	// Older versions create the activity asynchronously. A short pass can
+	// finish before the activity ID arrives.
+	try {
+		S.activityManager.create(name, function (x) {
+			a = x;
+			if (released) complete();
+		});
+	} catch (e) { log('keep-alive not available: ' + e); }
 	return function () {
 		if (released)
 			return;
 		released = true;
-		try { if (a) S.activityManager.complete(a); } catch (e) {}
+		complete();
 	};
 }
 
@@ -308,7 +334,7 @@ S.register('arm', function (m) {
 	var apps = (Array.isArray(p0.apps) ? p0.apps : []).filter(function (a) { return typeof a === 'string' && a.indexOf(PREFIX) === 0; });
 	// only watch a marker that is there: a watch on a missing kind fails at once, which fires the trigger, and
 	// "fired" would then read the missing kind as an uninstalled manager
-	S.call('luna://com.palm.db/find', { query: { from: MKIND } }, function (r) {
+	callWhileActive('luna://com.palm.db/find', { query: { from: MKIND } }, function (r) {
 		var p = r.payload || {};
 		if (!p.returnValue || !p.results || !p.results.length) {
 			m.respond({ returnValue: false, errorText: 'the manager marker is not there (' + (p.errorCode || 'empty') + '): not armed' });
@@ -326,7 +352,7 @@ S.register('fired', function (m) {
 	log('fired ' + JSON.stringify(act.trigger || {}));
 	if (act.activityId)
 		S.call('luna://com.palm.activitymanager/complete', { activityId: act.activityId }, function () {});
-	S.call('luna://com.palm.db/find', { query: { from: MKIND } }, function (r) {
+	callWhileActive('luna://com.palm.db/find', { query: { from: MKIND } }, function (r) {
 		var p = r.payload || {};
 		if (p.returnValue || p.errorCode !== -3970) {
 			log('the manager is still installed (' + (p.returnValue ? 'marker found' : 'error ' + p.errorCode) + '): re-arm');
@@ -356,7 +382,7 @@ S.register('retry', function (m) {
 	var act = (m.payload && m.payload.$activity) || {};
 	if (act.activityId)
 		S.call('luna://com.palm.activitymanager/complete', { activityId: act.activityId, restart: true }, function () {});
-	S.call('luna://com.palm.db/find', { query: { from: MKIND } }, function (r) {
+	callWhileActive('luna://com.palm.db/find', { query: { from: MKIND } }, function (r) {
 		var p = r.payload || {};
 		if (p.returnValue) { // the manager is back (installed again): it owns its apps again
 			log('retry: the manager is installed again: retry stopped');

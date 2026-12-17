@@ -3100,6 +3100,19 @@ def cleanup_helper_sync():
     threading.Thread(target=_cleanup_helper_sync, daemon=True).start()
 
 
+def _arm_ok(reply):
+    # luna-send-pub can print diagnostics alongside the single JSON reply.
+    # Nested operations (e.g. putKind) can succeed even when the watch fails.
+    for line in reply.splitlines():
+        try:
+            result = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(result, dict) and "returnValue" in result:
+            return result["returnValue"] is True
+    return False
+
+
 def _cleanup_helper_sync():
     with _clean_lock:
         try:
@@ -3110,8 +3123,13 @@ def _cleanup_helper_sync():
                 want = None
             # the marker first: without it the helper must not be armed (it would read a missing marker as an
             # uninstalled manager)
-            r1 = lunapub("luna://%s.service/arm" % MANAGER_ID, {}, wait_ms=30000, timeout=40)
-            if not re.search(r'"returnValue"\s*:\s*true', r1):
+            for delay in (0, 2, 5):
+                if delay:
+                    time.sleep(delay)
+                r1 = lunapub("luna://%s.service/arm" % MANAGER_ID, {}, wait_ms=30000, timeout=40)
+                if _arm_ok(r1):
+                    break
+            else:
                 log("cleanup helper: the manager's marker service did not answer (%s): uninstall cleanup is off" % r1.strip()[-200:])
                 return
             if want and os.path.isfile(ipk) and app_version(CLEAN_ID) != want:
@@ -3129,13 +3147,15 @@ def _cleanup_helper_sync():
             # the helper keeps the list it last saved: a failed save is tried again (here, then at the next start)
             for attempt in range(5):
                 r2 = lunapub("luna://%s.service/arm" % CLEAN_ID, {"apps": apps, "usb": usb}, wait_ms=30000, timeout=40)
-                if re.search(r'"returnValue"\s*:\s*true', r2):
-                    break
+                if _arm_ok(r2):
+                    log("cleanup helper armed, %d apps: marker %s | helper %s" % (len(apps), r1.strip()[-200:], r2.strip()[-300:]))
+                    return
                 log("cleanup helper: saving the app list failed (try %d): %s" % (attempt + 1, r2.strip()[-200:]))
-                time.sleep(30)
-                apps = sorted(a["id"] for a in installed())
-                usb = bool(_usb_conf_id())
-            log("cleanup helper armed, %d apps: marker %s | helper %s" % (len(apps), r1.strip()[-200:], r2.strip()[-300:]))
+                if attempt < 4:
+                    time.sleep(30)
+                    apps = sorted(a["id"] for a in installed())
+                    usb = bool(_usb_conf_id())
+            log("cleanup helper: unable to confirm the current uninstall watch")
         except Exception as e:
             log("cleanup helper:", repr(e))
 
