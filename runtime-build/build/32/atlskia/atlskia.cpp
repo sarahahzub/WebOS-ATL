@@ -106,6 +106,7 @@ struct Gtk {
 	void *(*memory_texture_new)(int w, int h, int format, void *bytes, gsize stride) = nullptr;
 	void *(*bytes_new_with_free_func)(const void *data, gsize size, void (*free_func)(gpointer), gpointer user) = nullptr;
 	void (*bytes_unref)(void *bytes) = nullptr;
+	void *(*object_get_data)(void *obj, const char *key) = nullptr;
 	void *(*object_ref)(void *obj) = nullptr;
 	void (*object_unref)(void *obj) = nullptr;
 	void (*texture_download)(void *texture, unsigned char *data, gsize stride) = nullptr;
@@ -125,6 +126,7 @@ void gtk_load()
 	SYM(memory_texture_new, "gdk_memory_texture_new");
 	SYM(bytes_new_with_free_func, "g_bytes_new_with_free_func");
 	SYM(bytes_unref, "g_bytes_unref");
+	SYM(object_get_data, "g_object_get_data");
 	SYM(object_ref, "g_object_ref");
 	SYM(object_unref, "g_object_unref");
 	SYM(texture_download, "gdk_texture_download");
@@ -195,6 +197,14 @@ sk_sp<SkImage> image_for_texture(void *texture)
 	}
 	int w = gtk.texture_get_width(texture), h = gtk.texture_get_height(texture);
 	sk_sp<SkImage> shared = shared_image(texture, w, h);
+	/* A swapped EGL frame is never reused as another frame. Retaining
+	 * its texture can pin every buffer in the producer's three-buffer
+	 * pool. A shared 1080p readback also pins ~8 MB outside the byte limit. */
+	bool transient = gtk.object_get_data && gtk.object_get_data(texture, "atl-egl-frame");
+	if (shared && transient) {
+		pthread_mutex_unlock(&g_image_lock);
+		return shared;
+	}
 	if (shared) {
 		/* the texture's own bytes: nothing is counted against the cache, which keeps a bounded number of them */
 		gtk.object_ref(texture);
@@ -219,6 +229,10 @@ sk_sp<SkImage> image_for_texture(void *texture)
 	gtk.texture_download(texture, (unsigned char *)bm.getPixels(), bm.rowBytes());
 	bm.setImmutable();
 	sk_sp<SkImage> img = bm.asImage();
+	if (transient) {
+		pthread_mutex_unlock(&g_image_lock);
+		return img;
+	}
 	size_t bytes = (size_t)w * h * 4;
 	gtk.object_ref(texture);
 	g_images.push_front({texture, img, bytes});

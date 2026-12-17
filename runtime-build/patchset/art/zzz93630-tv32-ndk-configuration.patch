@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:47:12 +0530
+Subject: [PATCH] tv32: the native configuration API gets a locked snapshot and Android's
+ resource comparisons
+
+ATL's native AConfiguration functions need the configuration the asset manager uses, plus a few
+qualifiers Java passes that ATL does not use to pick resources (locale, keyboard hidden, the round-screen
+bits of screenLayout). libandroidfw now keeps a copy of the configuration it was given, stores those extras
+next to it without changing resource lookup, and hands the whole snapshot out under the asset manager's
+lock. AConfiguration_diff, _match and _isBetterThan use Android's own ResTable_config rules through new C
+wrappers instead of approximations.
+---
+ libandroidfw/androidfw_c_api.cpp                 |   51 ++++++++++++++++++++++
+ libandroidfw/include/androidfw/androidfw_c_api.h |    6 +++
+ 2 files changed, 56 insertions(+), 1 deletion(-)
+
+diff --git a/libandroidfw/androidfw_c_api.cpp b/libandroidfw/androidfw_c_api.cpp
+index 3f3d9c5..ccded45 100644
+--- a/libandroidfw/androidfw_c_api.cpp
++++ b/libandroidfw/androidfw_c_api.cpp
+@@ -13,6 +13,9 @@ class GuardedAssetManager2 : public android::AssetManager2 {
+   std::mutex _mutex;
+ 
+  public:
++  // Java supplies extra qualifiers that ATL does not currently use to
++  // select resources. Preserve them for the NDK without changing lookup.
++  android::ResTable_config ndkConfig{};
+   void _lock_mutex() { _mutex.lock(); }
+   void _unlock_mutex() { _mutex.unlock(); }
+ };
+@@ -50,7 +53,53 @@ extern "C" void AssetManager_unlock(struct AssetManager *asset_manager)
+ extern "C" void AssetManager_setConfiguration(struct AssetManager *asset_manager, const ResTable_config *config/*, const char* locale*/)
+ {
+   GuardedAssetManager2 *assetManager = reinterpret_cast<GuardedAssetManager2 *>(asset_manager);
+-  assetManager->SetConfigurations({*reinterpret_cast<const android::ResTable_config *>(config)});
++  static_assert(sizeof(ResTable_config) == sizeof(android::ResTable_config), "config ABI");
++  memcpy(&assetManager->ndkConfig, config, sizeof(*config));
++  assetManager->SetConfigurations({assetManager->ndkConfig});
++}
++
++extern "C" void AssetManager_setNdkExtras(AssetManager *am, const char *locale, int keysHidden, int screenLayout)
++{
++  auto& c = reinterpret_cast<GuardedAssetManager2 *>(am)->ndkConfig;
++  c.inputFlags = (c.inputFlags & ~3) | (keysHidden & 3);
++  c.screenLayout2 = (c.screenLayout2 & ~3) | ((screenLayout >> 8) & 3);
++  if (locale && *locale) {
++    // Resources.java passes language-country, including a trailing dash
++    // when no region is set. Android packs three-letter codes into two bytes.
++    std::string tag(locale);
++    if (tag.back() == '-') tag.pop_back();
++    if (!tag.empty()) c.setBcp47Locale(tag.c_str());
++  }
++}
++
++extern "C" void AssetManager_getNdkConfiguration(AssetManager *am, ResTable_config *out)
++{
++  memcpy(out, &reinterpret_cast<GuardedAssetManager2 *>(am)->ndkConfig, sizeof(*out));
++}
++
++static android::ResTable_config nativeConfig(const ResTable_config *in)
++{
++  android::ResTable_config c{};
++  memcpy(&c, in, sizeof(c));
++  return c;
++}
++
++extern "C" int32_t ResTable_config_diff(const ResTable_config *a, const ResTable_config *b)
++{
++  return nativeConfig(a).diff(nativeConfig(b));
++}
++
++extern "C" int32_t ResTable_config_match(const ResTable_config *a, const ResTable_config *requested)
++{
++  return nativeConfig(a).match(nativeConfig(requested));
++}
++
++extern "C" int32_t ResTable_config_isBetterThan(const ResTable_config *a, const ResTable_config *b,
++                                                const ResTable_config *requested)
++{
++  android::ResTable_config target{};
++  if (requested) target = nativeConfig(requested);
++  return nativeConfig(a).isBetterThan(nativeConfig(b), requested ? &target : nullptr);
+ }
+ 
+ // FIXME filter_incompatible_configs
+diff --git a/libandroidfw/include/androidfw/androidfw_c_api.h b/libandroidfw/include/androidfw/androidfw_c_api.h
+index d3720a3..b391c3c 100644
+--- a/libandroidfw/include/androidfw/androidfw_c_api.h
++++ b/libandroidfw/include/androidfw/androidfw_c_api.h
+@@ -489,6 +489,12 @@ const struct ApkAssets *ApkAssets_loadDir(const char *path);
+ struct AssetManager *AssetManager_new(void);
+ void AssetManager_lock(struct AssetManager *asset_manager);
+ void AssetManager_unlock(struct AssetManager *asset_manager);
++// As with setConfiguration, the caller holds the manager lock.
++void AssetManager_getNdkConfiguration(struct AssetManager *, struct ResTable_config *);
++void AssetManager_setNdkExtras(struct AssetManager *, const char *locale, int keysHidden, int screenLayout);
++int32_t ResTable_config_diff(const struct ResTable_config *, const struct ResTable_config *);
++int32_t ResTable_config_match(const struct ResTable_config *, const struct ResTable_config *);
++int32_t ResTable_config_isBetterThan(const struct ResTable_config *, const struct ResTable_config *, const struct ResTable_config *);
+ void AssetManager_setConfiguration(struct AssetManager *asset_manager, const struct ResTable_config *config);
+ bool AssetManager_setApkAssets(struct AssetManager *asset_manager, const struct ApkAssets* apk_assets[], size_t num_assets, bool invalidate_caches, bool filter_incompatible_configs);
+ const struct ResStringPool *AssetManager_getStringPoolForCookie(struct AssetManager *asset_manager, ApkAssetsCookie cookie);

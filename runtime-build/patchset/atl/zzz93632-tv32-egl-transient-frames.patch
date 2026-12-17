@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 12:27:03 +0530
+Subject: [PATCH] tv32: each EGL swap posts its own buffer, and Skia does not keep swapped
+ frames
+
+bionic_eglSwapBuffers kept one shared front_buffer and queued queue_texture before the readback
+fallback. A second swap could replace front_buffer before the idle ran, and GTK could drain the queue
+before the fallback frame was pushed, so an app that draws only on change could miss its last frame
+(typed text, for example). Each swap now passes the exact buffer it posted, and
+queues it after the readback.
+
+The textures made from these frames are marked "atl-egl-frame". atlskia's image cache (build/32/atlskia)
+no longer keeps such a texture: a swapped frame is never drawn again, and holding it could pin all three
+buffers of the producer's pool, which stalled the app's rendering.
+---
+ src/libandroid/egl.c |   22 ++++++++++++----------
+ 1 file changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 320366c..a698fd3 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -431,7 +431,6 @@ struct _ATLSurface {
+ 		uint32_t gl_framebuffer;
+ 	} buffers[NUM_BUFFERS];
+ 	struct atl_surface_buffer *back_buffer;
+-	struct atl_surface_buffer *front_buffer;
+ 	GAsyncQueue *vsync;
+ 	GAsyncQueue *unused_buffers;
+ 	gint import_failed; /* set atomically when the EGLImage import fails in queue_texture; swaps then download frames */
+@@ -766,12 +765,12 @@ static void atl_fallback_texture_finalized(gpointer data, GObject *object)
+ static gboolean queue_texture(gpointer data)
+ {
+ 	static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES = NULL;
+-	ATLSurface *atl_surface = data;
++	struct atl_surface_buffer *buffer = data;
++	ATLSurface *atl_surface = buffer->surface;
+ 	if (atl_surface->destroyed) {
+ 		g_object_unref(atl_surface);
+ 		return G_SOURCE_REMOVE;
+ 	}
+-	struct atl_surface_buffer *buffer = atl_surface->front_buffer;
+ 	GdkGLContext *gtk_gl_context = NULL;
+ 	if (!g_atomic_int_get(&atl_surface->import_failed) && !buffer->texture_builder) {
+ 		GtkNative *native = gtk_widget_get_native(GTK_WIDGET(atl_surface->surface_view_widget));
+@@ -874,6 +873,7 @@ static gboolean queue_texture(gpointer data)
+ 		        queue_logged == 2 ? "" : " (read on #2 only)");
+ 		g_string_free(chain, TRUE);
+ 	}
++	g_object_set_data(G_OBJECT(texture), "atl-egl-frame", GINT_TO_POINTER(1));
+ 	g_atomic_int_inc(&atl_queued_count);
+ 	surface_view_widget_set_texture(atl_surface->surface_view_widget, texture, TRUE);
+ 	// atl_surface reference will be dropped in destroy_texture
+@@ -971,18 +971,14 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ 	glFlush();
+ 	if (atl_surface->back_buffer) {
+ 		g_async_queue_timeout_pop(atl_surface->vsync, 50000); // 50ms
+-		atl_surface->front_buffer = atl_surface->back_buffer;
++		struct atl_surface_buffer *posted = atl_surface->back_buffer;
+ 		atl_surface->back_buffer = NULL;
+-		/* webosATL fix64 g3 round 6 (Flutter apps: queue_texture #1 only after swap #3, or never on a busy main loop):
+-		 * at G_PRIORITY_HIGH_IDLE + 20 it ran only when no default-priority source (Java Looper, ALooper fds) was
+-		 * ready. G_PRIORITY_DEFAULT puts it in turn with them; GTK still paints at its own redraw priority. */
+-		g_idle_add_full(G_PRIORITY_DEFAULT, queue_texture, g_object_ref(atl_surface), NULL);
+ 		/* the EGLImage import fails in the GTK context
+ 		   (0x501), so queue_texture cannot show the frame. Once flagged, download
+ 		   the just-rendered front buffer here (app context, its FBO still bound)
+ 		   and hand the pixels to queue_texture as a memory texture. Only the
+ 		   failing app pays the readback; at most 2 frames are queued. */
+-		if (g_atomic_int_get(&atl_surface->import_failed) && atl_surface->front_buffer) {
++		if (g_atomic_int_get(&atl_surface->import_failed)) {
+ 			int w = atl_surface->width, h = atl_surface->height;
+ 			if (w > 0 && h > 0 && atl_surface->fallback_frames &&
+ 			    g_async_queue_length(atl_surface->fallback_frames) < 2) {
+@@ -997,7 +993,7 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ 					frame->height = h;
+ 					frame->size = (gsize)w * h * 4;
+ 					frame->pixels = g_malloc(frame->size);
+-					glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->front_buffer->gl_framebuffer);
++					glBindFramebuffer(GL_FRAMEBUFFER, posted->gl_framebuffer);
+ 					glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, frame->pixels);
+ 					if (glGetError() == GL_NO_ERROR)
+ 						g_async_queue_push(atl_surface->fallback_frames, frame);
+@@ -1009,6 +1005,12 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ 				}
+ 			}
+ 		}
++		/* Publish after the readback. Otherwise GTK can drain an empty
++		 * queue and a render-on-demand app never shows its last frame.
++		 * Pass the exact buffer: a later swap may run before the idle.
++		 * Default priority keeps continuous Java/ALooper work from starving it. */
++		g_object_ref(atl_surface);
++		g_idle_add_full(G_PRIORITY_DEFAULT, queue_texture, posted, NULL);
+ 	}
+ 	atl_surface->back_buffer = g_async_queue_timeout_pop(atl_surface->unused_buffers, 100000); // 100ms
+ 	if (atl_surface->back_buffer)

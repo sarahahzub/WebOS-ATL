@@ -2,6 +2,14 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.238
+
+- **Native apps that read the device configuration start.** Apps written in native code (Rust apps, for example) ask Android for the device's configuration at start. ATL gave them nothing, so they crashed before drawing. They now get the same locale, screen size, density, orientation and TV settings as other apps.
+- **Taps land where you press in native apps.** These apps read the touch position in a way ATL answered with 0, so every tap hit the top-left corner.
+- **Typing works in native apps:** capital letters, `:` and the other shifted punctuation now come through, so you can type a URL.
+- **Apps that draw only when something changes show their latest frame.** Before, the last frame could be missed (typed text not appearing, for example), and long use could stall such an app's drawing.
+- Native libraries that load a small embedded piece of Java code at start no longer crash.
+
 ## 0.2.237
 
 - **Uninstalling ATL WebOS removes its apps on more webOS versions.** On webOS 4.x the cleanup helper stopped a fraction of a second after it started, before the TV's database answered, so no app was removed. On webOS 11.2 the manager's own marker service stopped the same way before it saved its marker, so the cleanup was never set up. Both now stay running until each answer arrives (at most 30 seconds). The manager also no longer logs that the cleanup is set up when every try failed. Tested on webOS 4.4, 4.10, 8.4, 9.2 and 11.2. Opening the manager once updates the helper.
