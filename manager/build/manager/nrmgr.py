@@ -2523,13 +2523,20 @@ RESAPK=
 if grep -qx 'DENSITY_SPLIT=1' "$D/apk.conf"; then
     RESAPK="$D/density.apk"
 fi
+# Match xdgshim's initial TV surface before the first layout. Leanback apps
+# such as Anilife can position startup dialogs before GTK's first resize.
+TVSIZE=
+if grep -qx 'LEANBACK=1' "$D/apk.conf"; then
+    export ATL_FORCE_FULLSCREEN=1 ATL_DISABLE_WINDOW_DECORATIONS=1
+    TVSIZE="-w 1920 -h 1080"
+fi
 GT0=$(up)
 env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$P/home" ANDROID_APP_DATA_DIR="$P/data" $GPUENV \
 	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
 	ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
 	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA \
-	sh "$M/rt/AppRun" "$D/app.apk" ${RESAPK:+"$RESAPK"} >> "$R/app.log" 2>&1 &
+	sh "$M/rt/AppRun" $TVSIZE "$D/app.apk" ${RESAPK:+"$RESAPK"} >> "$R/app.log" 2>&1 &
 ATL=$!
 o "ATL pid $ATL (kernel $(uname -r))"
 # extra logging: where the app stands 20 s after its start (AppRun execs the loader, so $ATL is the app). An app that
