@@ -51,6 +51,15 @@ g, _ = light([("old", OK), ("new", FAIL)], MALI)          # the newest start dec
 assert g[0] == "bad", g
 g, _ = light([("files", "AppRun: GPU off for this app\n"), ("video", OK)], MALI, off=("files",))
 assert g[0] == "warn" and "files" in g[2], g
+# Mali-G510 (webOS 11.2): the default display draws the test pixel, but AppRun still goes by the window check
+MALI_DEFAULT = {"egl_load": "ok", "platform": "default", "result": "ok", "pixel": "ff0000ff", "rc": "0",
+                "gl_renderer": "Mali-G510", "decision": "ATL_GL=sw"}
+g, _ = light([], MALI_DEFAULT)
+assert g[0] == "none", g
+g, _ = light([("video", OK)], MALI_DEFAULT)
+assert g[0] == "ok" and "video drew on the GPU" in g[2], g
+g, _ = light([("video", FAIL)], MALI_DEFAULT)
+assert g[0] == "bad" and "window check failed" in g[2], g
 g, _ = light([("video", OK)], POWERVR)                     # a driver that checks without a window: unchanged
 assert g[0] == "ok" and "read back" in g[2], g
 print('GPU light checks passed')
