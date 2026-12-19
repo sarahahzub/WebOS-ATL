@@ -9,13 +9,14 @@ const { chromium } = require('playwright');
   let bad = 0;
   const posted = async () => (await (await p.request.post('http://127.0.0.1:8765/api/posts')).json())
     .filter(x => x[0].startsWith('/api/upload')).map(x => decodeURIComponent(x[0].split('name=')[1]));
-  for (const name of ['app.apk', 'bundle.apks', 'pure.xapk', 'mirror.apkm', 'notes.txt']) {
+  for (const name of ['app.apk', 'bundle.apks', 'pure.xapk', 'mirror.apkm', 'bundle.zip', 'convert.aab', 'notes.txt']) {
     await p.setInputFiles('#file', { name, mimeType: name.endsWith('.txt') ? 'text/plain' : '', buffer: Buffer.from('PK\x03\x04') });
-    await p.waitForTimeout(700);
+    const want = !/\.(txt|aab)$/.test(name);
+    const expected = want ? 'installed (mock)' : name.endsWith('.aab') ? 'Convert' : 'not an APK or bundle';
+    await p.waitForFunction(t => document.querySelector('#msg').textContent.includes(t), expected);
     const msg = await p.textContent('#msg');
     const sent = (await posted()).includes(name);
-    const want = !name.endsWith('.txt');
-    const ok = sent === want && (want || /not an APK or bundle/.test(msg));
+    const ok = sent === want && msg.includes(expected);
     console.log((ok ? 'PASS ' : 'FAIL ') + name + ': sent=' + sent + ' msg="' + msg + '"');
     if (!ok) bad++;
   }

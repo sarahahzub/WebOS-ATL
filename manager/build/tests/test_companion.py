@@ -1,5 +1,4 @@
 """No webOS required. Test the manager's install paths with disposable USB links."""
-import os
 import sys
 import tempfile
 from pathlib import Path
@@ -19,6 +18,7 @@ with tempfile.TemporaryDirectory() as tmp:
     name=m.app_id_for('test.app')
     pkg=Path(m.APPS)/name
     pkg.mkdir(parents=True)
+    (pkg/'apk.conf').write_text('PKG=test.app\n')
     usb=root/'usb'
     source=root/'upload.apk'
     source.write_bytes(b'new')

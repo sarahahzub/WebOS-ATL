@@ -1,5 +1,5 @@
 """Test profile preparation, rollback and launcher updates with no device or app data."""
-import os, sys, struct, tempfile, zipfile, zlib
+import sys, struct, tempfile, zipfile, zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'manager'))

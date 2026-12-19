@@ -1,9 +1,9 @@
 #!/bin/sh
-# test_logtrim.sh: the log trim of the no-root app run.sh (trim() taken from manager/nrmgr.py's RUN_SH), with a
+# test_logtrim.sh: the log trim of the no-root app run.sh (trim() taken from manager/assets/launcher.sh), with a
 # writer that keeps appending as ATL does to app.log. Run with the TV's shell: busybox sh tools/test_logtrim.sh
 R=$(mktemp -d)
-eval "$(sed -n '/^trim() {/,/^done; }/p' "$(dirname "$0")/../manager/nrmgr.py")"
-command -v trim >/dev/null || { echo "FAIL: trim() not found in nrmgr.py"; exit 1; }
+eval "$(sed -n '/^trim() {/,/^done; }/p' "$(dirname "$0")/../manager/assets/launcher.sh")"
+command -v trim >/dev/null || { echo "FAIL: trim() not found in launcher.sh"; exit 1; }
 ( i=0; while [ $i -lt 90000 ]; do echo "line $i"; i=$((i+1)); done; sleep 2; echo "after trim" ) >> "$R/app.log" 2>&1 &
 W=$!
 sleep 1; while kill -0 $W 2>/dev/null && [ "$(wc -c < "$R/app.log")" -lt 600000 ]; do sleep 0.2; done

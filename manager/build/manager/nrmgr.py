@@ -1606,8 +1606,8 @@ def _chmod_tree_world(path):
                 pass
 
 
-def _move_one(src, dst):
-    """move one file/dir to dst (on USB) and leave a symlink at src: copy, verify, switch, delete the old copy.
+def _stage_move(src, dst, staged):
+    """Copy and verify before scheduling a switch. Keep both originals until all links resolve.
     Returns (ok, message). Never deletes the original before the copy is verified, and never leaves a partial
     USB copy behind: any failure after the copy removes dst, so a retry can work (0.1.8 left the copy and the
     retry died on "already exists on the USB drive"). A symlink whose target is gone is reported as missing,
@@ -1630,8 +1630,8 @@ def _move_one(src, dst):
             try:
                 os.rename(cands[-1], src)
                 log("move: restored leftover", cands[-1])
-            except OSError:
-                pass
+            except OSError as exc:
+                return False, "cannot restore %s (%s)" % (cands[-1], exc)
     if not os.path.exists(src):
         return True, "nothing to move"
     if os.path.lexists(dst):
@@ -1643,6 +1643,7 @@ def _move_one(src, dst):
     try:
         n1, b1, skipped = _copy_to_usb(src, dst)
     except OSError as e:
+        _remove_tree(dst)
         return False, "copy failed (%s)" % e
     if skipped:
         _remove_tree(dst)
@@ -1655,36 +1656,43 @@ def _move_one(src, dst):
     if (n0, b0) != (n1, b1) or (sha0 and _file_sha256(dst) != sha0):
         _remove_tree(dst)
         return False, "copy did not verify (%d files/%d bytes -> %d files/%d bytes)" % (n0, b0, n1, b1)
-    bak = src + ".usb-bak"
-    if os.path.lexists(bak):
-        # a stale backup from a switch whose cleanup failed (its tree holds dirs the manager could not
-        # write): drop it if possible; if it cannot be dropped, use a fresh name so the switch cannot
-        # fail with ENOTEMPTY — the stale copy is a duplicate snapshot, src is the live data
-        _remove_tree(bak)
-        if os.path.lexists(bak):
-            bak = "%s.%d" % (bak, os.getpid())
+    staged.append((src, dst))
+    return True, "verified (%d files, %.1f MB)" % (n1, b1 / 1048576.0)
+
+
+def _switch_moves(staged):
+    backups = []
     try:
-        os.rename(src, bak)
-        os.symlink(dst, src)
-        if not os.path.exists(src):
-            raise OSError("symlink does not resolve")
-        _chmod_tree_world(dst)
-    except OSError as e:
-        try:
-            if os.path.islink(src):
-                os.remove(src)
-            os.rename(bak, src)
-        except OSError:
-            pass
-        _remove_tree(dst)
-        return False, "switch failed (%s); the original is back" % e
-    _remove_tree(bak)
-    return True, "moved (%d files, %.1f MB)" % (n1, b1 / 1048576.0)
+        for src, dst in staged:
+            bak = src + ".usb-bak"
+            if os.path.lexists(bak):
+                bak += "." + secrets.token_hex(6)
+            os.rename(src, bak)
+            backups.append((src, bak))
+            os.symlink(dst, src)
+            if not os.path.exists(src):
+                raise OSError("USB link does not resolve")
+            _chmod_tree_world(dst)
+    except OSError as exc:
+        failed = []
+        for src, bak in reversed(backups):
+            try:
+                if os.path.islink(src):
+                    os.unlink(src)
+                os.rename(bak, src)
+            except OSError:
+                failed.append(bak)
+        if failed:
+            return False, "Incomplete rollback. Keep the drive attached. Backups: " + ", ".join(failed)
+        return False, "Switch failed (%s). Originals restored." % exc
+    for _, bak in backups:
+        _remove_tree(bak)
+    return True, ""
 
 
 def _move_back(link, target):
-    """reverse of _move_one: copy the USB content back to link's location and remove the USB copy.
-    Like _move_one, a failed attempt leaves nothing behind: a stale .usb-back temp is dropped at entry and
+    """reverse of _stage_move: copy the USB content back to link's location and remove the USB copy.
+    Like _stage_move, a failed attempt leaves nothing behind: a stale .usb-back temp is dropped at entry and
     the temp is removed on copy/verify/switch failure, so a retry can work."""
     tmp = link + ".usb-back"
     if os.path.lexists(tmp):
@@ -1790,14 +1798,22 @@ def move_app_to_usb(appid):
     free = _usb_free_mb(drive["mount"])
     if free is not None and (need >> 20) + 5 > free:
         return False, "not enough room on the USB drive (needs about %d MB, %d MB free)" % ((need >> 20) + 5, free)
-    msgs, ok = [], True
-    for label, srcp, dst in (("app.apk", apk, os.path.join(udir, "app.apk")),
-                             ("ART cache", cache, os.path.join(udir, "art-arm"))):
-        good, msg = _move_one(srcp, dst)
-        msgs.append("%s: %s" % (label, msg))
-        if not good:
-            ok = False
-            break
+    msgs, staged = [], []
+    try:
+        for label, srcp, dst in (("app.apk", apk, os.path.join(udir, "app.apk")),
+                                 ("ART cache", cache, os.path.join(udir, "art-arm"))):
+            good, msg = _stage_move(srcp, dst, staged)
+            msgs.append("%s: %s" % (label, msg))
+            if not good:
+                return False, "; ".join(msgs)
+        ok, reason = _switch_moves(staged)
+        if not ok:
+            msgs.append(reason)
+            cleanup_helper_sync()
+    finally:
+        for original, copy in staged:
+            if not os.path.islink(original) and os.path.exists(original):
+                _remove_tree(copy)
     if ok:
         # record which runtime this cache was built against: a manager update replaces rt/ and
         # invalidates it, and the startup check moves the app home first (rule 2)
@@ -2254,381 +2270,35 @@ def extra_logging(appid, on=True):
 
 
 def app_id_for(pkg):
+    """Preserve existing wrapper IDs even after another colliding app is removed."""
     slug = re.sub(r"[^a-z0-9]", "", (pkg or "app").lower())[-40:] or "app"
-    return PREFIX + slug
+    primary = PREFIX + slug
+    suffix = hashlib.sha256(pkg.encode()).hexdigest()[:16]
+    alternate = PREFIX + slug[:24] + suffix
+    available = None
+    for name in (primary, alternate):
+        folder = os.path.join(APPS, name)
+        if not os.path.lexists(folder):
+            available = available or name
+            continue
+        try:
+            with open(os.path.join(folder, "apk.conf")) as conf:
+                if next((line[4:].strip() for line in conf if line.startswith("PKG=")), None) == pkg:
+                    return name
+        except (OSError, UnicodeError):
+            continue  # Unreadable wrappers are occupied.
+    if available is None:
+        raise ValueError("Cannot safely identify the existing app")
+    return available
 
 
-RUN_SH = r"""#!/bin/sh
-# bin/run.sh of a ATL WebOS no-root app (made by the manager io.github.sarahahzub.webosatl): starts the manager's shared ATL runtime
-# with this app's APK. Data and logs are in this app's run/ folder. bin/run is atlvdec (the hardware video helper):
-# started by SAM it execs this script; started here with a socket path it is the helper. LG's media pipeline only
-# accepts (and shows the picture of) a player whose exe is the app's bin/run, the exe of the app's luna role.
-D=$(cd "$(dirname "$0")/.." && pwd)
-ID=$(basename "$D")
-M=$(dirname "$D")/@MANAGER@
-R=$D/run
-ulimit -c 0
-umask 022  # manager reads the launcher logs
-# Application state belongs to the app UID. Only the ART cache stays at the
-# manager-visible path for startup optimization, runtime updates and USB moves.
-P=$R/private
-private_state() (
-	set -e
-	umask 077
-	[ ! -L "$R" ] && [ ! -L "$P" ] || exit 1
-	if [ ! -d "$P" ]; then mkdir "$P"; fi
-	cd -P "$P"
-	# Some firmware resets all of /media/developer to 0777 at boot.
-	# Work on the directory we entered. Never chmod a foreign directory.
-	owner=$(id -u)
-	[ "$(stat -c %u .)" = "$owner" ] || exit 1
-	[ ! -L .ready ] || exit 1
-	if [ "$(stat -c %a .)" != 700 ]; then
-		chmod 700 . || exit 1
-		[ "$(stat -c %a .)" = 700 ] || exit 1
-	fi
-	if [ ! -f .ready ]; then
-		# Rename on the same filesystem. Never copy databases or replace
-		# existing state. An interrupted migration resumes on the next start.
-		for path in "$R/data" "$R/home" "$R/home/.cache" "$R/home/.cache/art" data home home/.cache; do
-			[ ! -L "$path" ] || exit 1
-		done
-		if [ -d "$R/data" ]; then
-			[ ! -e data ] || exit 1
-			mv "$R/data" data
-		fi
-		mkdir -p data home/.cache
-		# Move hidden preferences too. Leave the compiled code in place.
-		for from in "$R/home" "$R/home/.cache"; do
-			for src in "$from"/* "$from"/.[!.]* "$from"/..?*; do
-				[ -e "$src" ] || [ -L "$src" ] || continue
-				case "$src" in "$R/home/.cache"|"$R/home/.cache/art") continue;; esac
-				dst=${src#"$R/"}
-				[ ! -e "$dst" ] && [ ! -L "$dst" ] || exit 1
-				mv "$src" "$dst"
-			done
-		done
-		(umask 022; mkdir -p "$R/home/.cache/art")
-		if [ ! -L home/.cache/art ]; then ln -s "$R/home/.cache/art" home/.cache/art; fi
-		(set -C; : > .ready)
-	fi
-	# WebView stores cookies here. Keep its log files outside the profile
-	# so the manager can still produce reports.
-	[ ! -L "$R/cbe" ] && [ ! -L "$R/cbe/user-data" ] || exit 1
-	if [ -d "$R/cbe/user-data" ]; then
-		(cd -P "$R/cbe/user-data"; [ "$(stat -c %u .)" = "$owner" ] || exit 1; chmod 700 .)
-	fi
-	[ -d data ] && [ ! -L data ] && [ -d home ] && [ ! -L home ]
-)
-private_state
-if [ "$?" -ne 0 ]; then echo "ATL: cannot open private app storage" >&2; exit 1; fi
-# problem reports (manager page "Get report", report.py): the last 3 runs' logs are kept (<log>, .run1, .run2) and
-# run/runs.log records each start and how it ended
-rot() {
-	[ -f "$1.run1" ] && mv -f "$1.run1" "$1.run2"
-	if [ ! -f "$1" ]; then rm -f "$1.run1"; return; fi
-	cat "$1.1" "$1" > "$1.t" 2>/dev/null; rm -f "$1" "$1.1"
-	if [ "$(wc -c < "$1.t")" -gt 1048576 ]; then  # like report.rotate: the first 256 KB and the last 768 KB
-		{ dd if="$1.t" bs=262144 count=1 2>/dev/null; printf '\n[... ATL WebOS: the middle of this run left out ...]\n'; tail -c 786432 "$1.t"; } > "$1.run1"
-		rm -f "$1.t"
-	else
-		mv -f "$1.t" "$1.run1"
-	fi
-}
-for f in nr app shim vdec; do [ -f "$R/$f.log.prev" ] && [ ! -f "$R/$f.log.run1" ] && mv -f "$R/$f.log.prev" "$R/$f.log.run1"; rot "$R/$f.log"; done
-# the TV web engine helper's logs (run/cbe) get every run appended (each starts with a "---- helper start" line):
-# their last 256 KB stay, rewritten in place (the engine appends to cbe.log while it runs)
-cbetrim() { for f in "$R/cbe/cbe.log" "$R/cbe/atlcbe.log"; do
-	[ -f "$f" ] && [ "$(wc -c < "$f")" -gt 262144 ] && tail -c 262144 "$f" > "$f.t" && cat "$f.t" > "$f"
-	rm -f "$f.t"
-done; }
-up() { cut -d' ' -f1 /proc/uptime; }
-rec() { [ -f "$R/runs.log" ] && tail -n 29 "$R/runs.log" > "$R/runs.log.tmp" && mv -f "$R/runs.log.tmp" "$R/runs.log"; echo "$1" >> "$R/runs.log"; }
-# extra logging (the page's switch: extra-logging-on stays until it is turned off; extra-logging-next is an older
-# page's request for one start): debug logs only, no behaviour change; logs may grow 4x before they are trimmed
-LIM=524288; XENV=; XL=false
-if [ -f "$R/extra-logging-on" ] || [ -f "$R/extra-logging-next" ]; then
-	rm -f "$R/extra-logging-next"; : > "$R/extra-logging"; LIM=2097152; XL=true
-	XENV="XDGSHIM_DEBUG=1 ATL_KEY_TRACE=4000 ATL_DPAD_DEBUG=1 ATL_SKIA_ROOT_STATS=1 ATL_TOUCH_DEBUG=1 ATL_HWDEC_DEBUG=1 ATLVDEC_SF_DEBUG=1 ATL_SWAPDIAG=1 ATLCBE_DEBUG=1"
-else
-	rm -f "$R/extra-logging"
-fi
-L=$R/nr.log
-o() { echo "$(up) $*" >> "$L"; }
-o "start $ID uid $(id -u) $(awk '/MemAvailable/{printf "avail=%dMB", $2/1024}' /proc/meminfo)${XENV:+ extra logging}"
-rec "{\"ev\": \"start\", \"t\": $(date +%s), \"up\": $(up), \"extra\": $XL}"
-# a toast names the problem on the TV (best effort: luna-send may be absent in the jail); the log line stays either way
-toast() { for b in luna-send-pub luna-send; do command -v $b >/dev/null 2>&1 && $b -n 1 luna://com.webos.notification/createToast "{\"sourceId\":\"$ID\",\"message\":\"$1\"}" >/dev/null 2>&1 && return 0; done; return 0; }
-title() { T=$(sed -n 's/.*"title"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$D/appinfo.json" 2>/dev/null | head -1); [ -n "$T" ] || T="$ID"; printf '%s' "$T" | tr -d '"\'; }
-if [ ! -x "$M/rt/AppRun" ]; then
-	o "the ATL WebOS manager (@MANAGER@) with the runtime is not installed"
-	toast "ATL WebOS: $(title) needs the manager — reinstall ATL WebOS to use it"
-	exit 1
-fi
-# the shared runtime link is a singleton in sticky /tmp: a removed manager can leave it dangling at a deleted rt,
-# and this app's user cannot unlink another user's link. AppRun would fail on a missing ld-linux; say so instead.
-if [ -L /tmp/atlnr/atl ] && [ ! -e /tmp/atlnr/atl ]; then
-	rm -f /tmp/atlnr/atl 2>/dev/null
-	if [ -L /tmp/atlnr/atl ]; then
-		o "/tmp/atlnr/atl is dangling (a removed manager's runtime link) and cannot be replaced — restart the TV"
-		toast "ATL WebOS: $(title) cannot start — restart the TV, then open ATL WebOS"
-		exit 1
-	fi
-fi
-# USB storage (rules 2 and 3): app.apk and the ART cache may live on a USB stick, as symlinks to it.
-# The drive must be mounted before the app starts — a drive plugged in while the TV booted may be
-# listed but not mounted. Refuse with a toast instead of letting ATL fail with "file doesn't seem
-# to exist".
-if [ -L "$D/app.apk" ] && [ ! -e "$D/app.apk" ]; then
-	o "app.apk is a dangling symlink (the USB drive is not mounted)"
-	toast "ATL WebOS: $(title) is on a USB drive — plug the USB drive in again"
-	exit 1
-fi
-# Rule 2 safety net: ART writing straight onto USB makes 0-byte cache files. If the USB cache holds
-# any, the cache is unusable — refuse so the manager page can offer the move back to internal.
-if [ -L "$R/home/.cache/art/arm" ]; then
-	ZERO=$(find -L "$R/home/.cache/art/arm" -type f -size 0c 2>/dev/null | head -1)
-	if [ -n "$ZERO" ]; then
-		o "USB ART cache holds 0-byte files ($ZERO) — refusing to start; move the app back to internal storage"
-		toast "ATL WebOS: $(title) needs moving back to internal storage — open ATL WebOS"
-		exit 1
-	fi
-fi
-# install-time preparation: the manager compiled this app's code at install (run/home/.cache/art/arm/.atl-prep names
-# the runtime). After a manager update those files belong to another runtime: drop them, ART compiles again now.
-C=$R/home/.cache/art/arm
-if [ -f "$C/.atl-prep" ]; then
-	B=$M/rt/atl/lib/java/dex/art/oat/arm
-	# stat, not wc -c: busybox wc reads the whole file (boot.oat is 19 MB), 0.39 s of every start on a 1.2 GB TV
-	NOW="$(cat "$M/rt/IMAGE" 2>/dev/null) $(stat -c %s "$B/boot.art" 2>/dev/null) $(stat -c %s "$B/boot.oat" 2>/dev/null)"
-	if [ "$(cat "$C/.atl-prep" 2>/dev/null)" != "$NOW" ]; then
-		o "prepared ART cache is for another runtime: removed, ART compiles again"
-		rm -f "$C"/* "$C/.atl-prep" 2>/dev/null
-	fi
-fi
-# the install also unpacked the native libraries (run/private/data/app.apk_/.atl-libs, before the move into
-# run/private: run/data/app.apk_/.atl-libs; app.apk's size and mtime, the number of libraries). While app.apk is that file and the libraries are there, ATL skips its walk through the APK.
-SKIPLIB=
-LB=$P/data/app.apk_
-if [ -f "$LB/.atl-libs" ] && [ ! -L "$D/app.apk" ]; then
-	read -r LS LT LN < "$LB/.atl-libs"
-	HAVE=$(ls "$LB/lib" 2>/dev/null | grep -v '\.atl-tmp$' | wc -l)
-	if [ "$LS $LT" = "$(stat -c '%s %Y' "$D/app.apk" 2>/dev/null)" ] && [ "${LN:-x}" -le "$HAVE" ] 2>/dev/null; then
-		SKIPLIB=1
-		o "native libraries: unpacked at install ($LN), ATL does not look through the APK"
-	else
-		o "native libraries: the install's list does not match (app.apk or lib/ changed); ATL looks through the APK"
-	fi
-fi
-# room to start: ATL writes caches, logs and app data from its first second; a full flash fails the start half way
-FREE=$(df -k "$R" 2>/dev/null | awk 'NR==2 {print int($4/1024)}')
-if [ -n "$FREE" ] && [ "$FREE" -lt 8 ]; then
-	o "only $FREE MB free on the app storage: not starting"
-	toast "ATL WebOS: not enough free space to start $(title) ($FREE MB free) - remove an app in ATL WebOS"
-	exit 1
-fi
-# settings: run/settings.conf (written by the manager's page) over the defaults in apk.conf
-cv() { v=$(sed -n "s/^$1=//p" "$R/settings.conf" 2>/dev/null | head -1); [ -n "$v" ] || v=$(sed -n "s/^$1=//p" "$D/apk.conf" 2>/dev/null | head -1); echo "$v"; }
-DP=$(cv DPAD); [ -n "$DP" ] || DP=keys; [ "$DP" = mouse ] && DP=
-SC=$(cv SOFTCURSOR)
-HW=$(cv HWDEC)
-# An app's views draw through Skia (libatlskia.so) on the GPU unless its settings say otherwise: SKIA=0 for GTK's own
-# drawing. SKIA=1 (Skia on the CPU, from before the two Skia choices were merged) draws as the default now. GTK's
-# renderer asks the driver for a fresh full-screen texture about every frame while an app redraws (a 1.2 GB TV,
-# scrolling a React Native app: 88.4 MB/s of GPU memory, and the app closed for low memory within 16-25 s); Skia
-# draws a window whole into one surface it reuses (5.4 MB/s on the same path, and it ran for over six minutes).
-# On a TV whose GTK does not render with GL, ATL_SKIA_GPU falls back to Skia on the CPU.
-SKIAENV="ATL_SKIA=1 ATL_SKIA_GPU=1"
-if [ "$(cv SKIA)" = 0 ]; then SKIAENV=; fi
-mkdir -p /tmp/xdg 2>/dev/null
-S=/tmp/xdg/wayland-$(echo "$ID" | tr . -)
-# hardware video (HWDEC=0 in the app's settings: software decoding): atlvdec = this app's bin/run, socket V; the
-# window is exported (XDGSHIM_EXPORT) so the helper can place the video plane under it and xdgshim cuts the hole
-V=/tmp/xdg/atlvdec-$(echo "$ID" | tr . -)
-VDEC=
-if [ "$HW" != 0 ] && [ -x "$D/bin/run" ] && [ -f "$D/bin/run.sh" ] && [ "$(head -c 4 "$D/bin/run")" = "$(printf '\177ELF')" ]; then
-	rm -f "$V.winid" "$V.winid.region"
-	# what the TV's decoder takes (codecs, sizes, HDR/Dolby Vision/DTS flags): the helper writes it at every start,
-	# keeping the TV's flags from the last start on the same firmware; ATL advertises from it (AtlHwCaps)
-	env $XENV APPID=$ID SDL_WEBOS_ACCESS_POLICY_KEYS_BACK=true ATLVDEC_SDL=1 ATLVDEC_WINID_FILE="$V.winid" ATLVDEC_CAPS="$R/hwcaps.json" \
-		"$D/bin/run" "$V" 2>> "$R/vdec.log" &
-	VDEC=$!
-	o "hardware video helper pid $VDEC"
-	HWENV="ATL_HWDEC=1 ATL_HWDEC_SOCK=$V ATL_HWDEC_CAPS=$R/hwcaps.json"
-	SHENV="XDGSHIM_EXPORT=$V.winid XDGSHIM_NOOPAQUE=1"
-	if grep -q '^video-hole=clear' "$M/rt/atl/FEATURES" 2>/dev/null; then SHENV="$SHENV XDGSHIM_HOLE=clear"; fi
-else
-	HWENV=; SHENV=
-	o "hardware video off"
-fi
-# WebViews on the TV's own web engine (LG's libcbe.so, the Chromium webOS runs its web apps on): the app's bin/run
-# with libatlcbe.so next to it is the engine helper, started by ATL at the first WebView (android.webkit.CbeEngine);
-# its window joins the surface group xdgshim makes this window own. Every WebView of every app uses it.
-CBEENV=
-cbetrim
-if [ -f /usr/lib/libcbe.so ] && [ -f "$D/bin/libatlcbe.so" ] && \
-   [ "$(head -c 4 "$D/bin/run")" = "$(printf '\177ELF')" ]; then
-	mkdir -p "$R/cbe" || exit 1
-	if [ ! -d "$R/cbe/user-data" ]; then
-		(umask 077; mkdir "$R/cbe/user-data") || exit 1
-	fi
-	CBEENV="ATL_WEBVIEW_ENGINE=lg ATL_CBE_EXE=$D/bin/run ATL_CBE_DATA=$R/cbe ATL_CBE_GROUP=$ID ATL_CBE_LDPATH=/mnt/bsppart/bsp/lib:/mnt/bsppart/bsp/usr/lib:/mnt/license/usr/lib"
-	# the engine shows its window only once this ATL window is on screen (xdgshim writes the file then)
-	CBEENV="$CBEENV ATLCBE_SHOWN=$R/cbe/owner.shown"
-	SHENV="$SHENV XDGSHIM_GROUP=$ID XDGSHIM_SHOWN=$R/cbe/owner.shown"
-	o "WebView engine: the TV's (LG)"
-fi
-# extractNativeLibs="false" (apk.conf LIBS_IN_APK=lib/<abi>/): Android loads the libraries from the APK and dladdr
-# names them "<apk>!/lib/<abi>/<name>"; bionic's dladdr does the same for the unpacked ones (runtime 0.2.141+)
-LIBENV=
-LA=$(sed -n 's/^LIBS_IN_APK=//p' "$D/apk.conf" 2>/dev/null | head -1)
-[ -n "$LA" ] && LIBENV="ATL_NATIVE_LIB_DIR=$P/data/app.apk_/lib ATL_NATIVE_LIB_APK=$D/app.apk!/$LA"
-# the start splash (runtime compat17+, ATL zzz93533): LG's launch picture stays in the window until the app has
-# drawn its content (LG removes its own at the window's first frame, often seconds before the app draws)
-SPENV=
-[ -f "$D/splash.png" ] && SPENV="ATL_START_SPLASH=$D/splash.png"
-# XDGSHIM_TI: run/ti.in takes phone typing and test keys ("k <evdev code> <1|0>": no LG input, the screen can stay off)
-env $XENV XDG_RUNTIME_DIR=/tmp/xdg XDGSHIM_APPID=$ID XDGSHIM_TI="$R/ti" $SHENV ${DP:+XDGSHIM_DPAD=$DP} ${SC:+XDGSHIM_SOFTCURSOR=$SC} "$M/bin/xdgshim" -1 "$S" 2>> "$R/shim.log" &
-SHIM=$!
-# the bridge makes its socket at once, but on a TV short of memory (apps in swap) its start can take more than the
-# 4 s this waited (the manager failed that way), and the app then started without a display: up to 20 s while it runs
-i=0; while [ ! -S "$S" ] && [ $i -lt 1000 ] && kill -0 $SHIM 2>/dev/null; do sleep 0.02; i=$((i+1)); done
-o "wayland socket $( [ -S "$S" ] && echo ok || echo missing) after $i polls"
-# the manager's General settings (run/general.conf) first: the app's own ENV_ lines, later, win
-EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; sed -n 's/^ENV_//p' "$R/settings.conf" 2>/dev/null) | tr '\n' ' ')
-# atlfix32.so is optional. If the TV's loader can't load a preload (e.g. a symbol version is missing),
-# the process dies at exec, so test it with /bin/true first and leave it out if it fails.
-PRELOAD=
-if [ -f "$M/bin/atlfix32.so" ] && LD_PRELOAD="$M/bin/atlfix32.so" /bin/true 2>/dev/null; then
-	PRELOAD="$M/bin/atlfix32.so"
-else
-	o "atlfix32.so does not load under this TV's loader; starting without the preload (LG PulseAudio fix + crash backtrace off)"
-fi
-# sound goes to the TV's PulseAudio; without its socket ALSA's default falls back to a hardware device that takes the
-# audio without playing it (no sound, an underrun at every write). Where the socket is differs between webOS versions.
-PS=
-for ps_s in /var/run/pulse/native /run/pulse/native /tmp/pulse/native /var/run/pulse-system/native /tmp/pulseaudio/native \
-	/var/run/user/*/pulse/native /run/user/*/pulse/native; do
-	[ -S "$ps_s" ] && { PS=$ps_s; break; }
-done
-if [ -n "$PS" ]; then
-	o "sound: PulseAudio at $PS"
-else
-	o "sound: no PulseAudio socket found ($(ls -d /var/run/pulse* /run/pulse* /tmp/pulse* /var/run/user/*/pulse* 2>/dev/null | tr '\n' ' ')); ALSA plays on the hardware device"
-	PS=/var/run/pulse/native
-fi
-# the GPU through the Wayland window (Mali TVs, see AppRun): off for this app after it ended within a minute on it
-GPUENV=ATL_GPU_WL=1
-[ -f "$R/gpu-off" ] && GPUENV=ATL_GPU_WL=0
-# ATL accepts multiple APKs. Keep app.apk first for data and native libraries.
-RESAPK=
-if grep -qx 'DENSITY_SPLIT=1' "$D/apk.conf"; then
-    RESAPK="$D/density.apk"
-fi
-# Match xdgshim's initial TV surface before the first layout. Leanback apps
-# such as Anilife can position startup dialogs before GTK's first resize.
-TVSIZE=
-if grep -qx 'LEANBACK=1' "$D/apk.conf"; then
-    export ATL_FORCE_FULLSCREEN=1 ATL_DISABLE_WINDOW_DECORATIONS=1
-    TVSIZE="-w 1920 -h 1080"
-fi
-GT0=$(up)
-env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$P/home" ANDROID_APP_DATA_DIR="$P/data" $GPUENV \
-	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS \
-	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
-	ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
-	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA \
-	sh "$M/rt/AppRun" $TVSIZE "$D/app.apk" ${RESAPK:+"$RESAPK"} >> "$R/app.log" 2>&1 &
-ATL=$!
-o "ATL pid $ATL (kernel $(uname -r))"
-# extra logging: where the app stands 20 s after its start (AppRun execs the loader, so $ATL is the app). An app that
-# never writes to app.log and never shows a window (webOS 3.9, issue 19) is then caught in the act: its state, the
-# kernel call each thread waits in (first number of syscall), sandbox flags, and what app.log holds by then.
-if [ "$XL" = true ]; then
-	( sleep 20
-	  kill -0 $ATL 2>/dev/null || exit 0
-	  {
-		echo "$(up) app at 20 s: app.log $(wc -c < "$R/app.log" 2>/dev/null) bytes"
-		grep -E '^(Name|State|Threads|VmRSS|Seccomp|NoNewPrivs|CapEff):' /proc/$ATL/status 2>&1 | tr '\n\t' '  '; echo
-		for t in /proc/$ATL/task/*; do
-			echo "  thread ${t##*/} $(cat $t/comm 2>/dev/null) wchan=$(cat $t/wchan 2>/dev/null) syscall=$(cut -d' ' -f1 $t/syscall 2>/dev/null)"
-		done | head -40
-		echo "  exe $(readlink /proc/$ATL/exe 2>/dev/null); maps: $(grep -c . /proc/$ATL/maps 2>/dev/null) lines, $(grep -o '[^/ ]*\.so[.0-9]*$' /proc/$ATL/maps 2>/dev/null | sort -u | wc -l) libraries"
-	  } >> "$L" 2>&1 ) < /dev/null > /dev/null 2>&1 &
-fi
-# logs stay bounded while the app runs: above LIM (512 KB, 2 MB with extra logging) the last LIM go to <log>.1 and
-# the log is emptied in place (the writers append, so they go on at its start)
-trim() { for f in "$R/app.log" "$R/shim.log" "$R/vdec.log"; do
-	[ -f "$f" ] && [ "$(wc -c < "$f")" -gt "${LIM:-524288}" ] && tail -c "${LIM:-524288}" "$f" > "$f.1" && : > "$f"
-done; }
-( while sleep 60; do trim; cbetrim; done ) < /dev/null > /dev/null 2>&1 &
-TRIM=$!
-# the helper must not outlive the app: one stuck in NDL holds the TV's only video decoder
-vstop() { [ -n "$VDEC" ] || return; kill $VDEC 2>/dev/null; i=0; while kill -0 $VDEC 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $VDEC 2>/dev/null; rm -f "$V" "$V.winid" "$V.winid.region"; }
-stop() { o "$1"; rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"closed (stopped by webOS: $1)\"}"; kill $TRIM 2>/dev/null; kill $ATL 2>/dev/null; sleep 1; kill -9 $ATL 2>/dev/null; kill $SHIM 2>/dev/null; vstop; exit 0; }
-trap 'stop TERM' TERM
-trap 'stop INT' INT
-trap 'stop HUP' HUP
-wait $SHIM
-o "shim exited rc=$?"
-if kill -0 $ATL 2>/dev/null; then
-	rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"the window helper (xdgshim) ended first\"}"
-	BADEND=1
-	kill $ATL 2>/dev/null
-	wait $ATL 2>/dev/null
-	o "ATL exited rc=$?"
-else
-	wait $ATL 2>/dev/null
-	RC=$?
-	[ $RC -ne 0 ] && BADEND=1
-	o "ATL exited rc=$RC"
-	rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"rc\": $RC}"
-fi
-kill $TRIM 2>/dev/null
-vstop
-# ATL closed the app itself because the TV was about to run out of memory (ATLMemoryGuard): webOS would have restarted
-# the whole TV. Say so, the app just disappeared otherwise
-if tail -n 200 "$R/app.log" 2>/dev/null | grep -a -q "ATLMemory: closing the app"; then
-	o "closed by ATL: the TV was out of memory"
-	toast "ATL WebOS: $(title) was closed because the TV ran out of memory. Closing other apps leaves it more room."
-fi
-# the web engine's automatic window test (webOS 11.2 hides the app when the page's window joins it; native/atlcbe
-# autotry): the helper wrote "shown <n> <uptime> <name>" to run/cbe/autotry.txt. Hidden by webOS within 8 s of that
-# -> "result <n> hidden" and the app starts again with the next setting (up to 8 times per open); on screen for
-# 15 s -> "result <n> ok", which the helper keeps from then on
-AT=$R/cbe/autotry.txt
-if [ -f "$AT" ]; then
-	LS=$(grep '^shown ' "$AT" | tail -n 1)
-	TI=$(echo "$LS" | cut -d' ' -f2); TT=$(echo "$LS" | cut -d' ' -f3); TN=$(echo "$LS" | cut -d' ' -f4-)
-	if [ -n "$TI" ] && ! grep -q "^result $TI " "$AT"; then
-		MIN=$(awk -v t="$TT" '/ window minimized/ { if ($2 + 0 >= t - 1 && $2 + 0 <= t + 8) { print $2; exit } }' "$R/shim.log" 2>/dev/null)
-		if [ -n "$MIN" ]; then
-			echo "result $TI hidden" >> "$AT"
-			o "web engine window test: setting $TI ($TN) hidden by webOS after $(awk -v a="$TT" -v b="$MIN" 'BEGIN { printf "%.1f", b - a }') s"
-			if [ "${ATL_AUTOTRY_N:-0}" -lt 8 ]; then
-				ATL_AUTOTRY_N=$((${ATL_AUTOTRY_N:-0} + 1)); export ATL_AUTOTRY_N
-				o "web engine window test: starting again with the next setting"
-				exec sh "$0" "$@"
-			fi
-		elif awk -v a="$TT" -v b="$(up)" 'BEGIN { exit !(b - a >= 15) }'; then
-			echo "result $TI ok" >> "$AT"
-			o "web engine window test: setting $TI ($TN) stayed on screen: kept for this app"
-		fi
-	fi
-fi
-# a crash or failure within a minute on the GPU: the next start draws on the CPU (run/gpu-off; Reinstall or adding
-# the app again clears it). The Wayland-window GPU path (Mali), or any GPU start where GTK lost the display at its
-# first GL flush (LG C1, webOS 6.5.3: "Error flushing display: Invalid argument"). Not when the app's own code failed:
-# a missing ATL native (UnsatisfiedLinkError) or a JNI abort ends the app on the CPU too (issue #17)
-if [ -n "${BADEND:-}" ] && [ ! -f "$R/gpu-off" ] && grep -a -q -E "GPU through the Wayland window|Error flushing display" "$R/app.log" 2>/dev/null &&
-   ! grep -a -q -E "ATL: root cause .*UnsatisfiedLinkError|JNI DETECTED ERROR|Failed anonymous mmap|heap.cc:[0-9]+\] Check failed" "$R/app.log" 2>/dev/null &&
-   awk -v a="$GT0" -v b="$(up)" 'BEGIN { exit !(b - a < 60) }'; then
-	: > "$R/gpu-off"
-	o "ended within a minute on the GPU: GPU off for this app, starting it again on the CPU"
-	toast "ATL WebOS: $(title) could not draw with the TV's GPU. Starting it again without the GPU."
-	exec sh "$0" "$@"
-fi
-"""
+# The build embeds these files in the single Python entry point deployed on TV.
+def _asset(name):
+    with open(os.path.join(os.path.dirname(__file__), "assets", name), encoding="utf-8") as asset:
+        return asset.read()
+
+
+RUN_SH = _asset("launcher.sh")
 
 
 def _ti(name, mode, size=0, kind=tarfile.REGTYPE, uid=0, gid=0):
@@ -2644,7 +2314,10 @@ def _ti(name, mode, size=0, kind=tarfile.REGTYPE, uid=0, gid=0):
 
 def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_png=None, gl=None, resources=None):
     base = "./usr/palm/applications/" + appid
-    appinfo = {"id": appid, "version": "1.0.%d" % (int(time.time()) % 60000), "vendor": "ATL WebOS (no root)",
+    version = int(time.time()) % 60000
+    if app_version(appid) == "1.0.%d" % version:
+        version = (version + 1) % 60000
+    appinfo = {"id": appid, "version": "1.0.%d" % version, "vendor": "ATL WebOS (no root)",
                "type": "native", "main": "bin/run", "title": title, "icon": "icon.png", "largeIcon": "icon.png",
                "iconColor": "#1b1d22", "noSplashOnLaunch": True, "disableBackHistoryAPI": True, "useAllMouseButtons": True}
     if splash_png:
@@ -2684,28 +2357,13 @@ def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_
         files.append(("bin/run", RUN_SH.replace("@MANAGER@", MANAGER_ID).encode(), 0o755))
     if splash_png:
         files.append(("splash.png", splash_png, 0o644))
-    data = io.BytesIO()
-    size = 0
+    apk_size = os.path.getsize(apk_path)
+    size = sum(len(b) for _, b, _ in files) + apk_size
     # the app folder is 0777 and owned by the manager's uid, so the manager can rename app.apk in it
     # later whatever ownership the installer applies (some create it root-owned 0755)
     mgr_uid, mgr_gid = os.getuid(), os.getgid()
     # plain USTAR, no PAX headers: webOS 3's installer drops the files of paths over 100 characters that PAX
     # names (issue 19: the bin/py3 modules); USTAR stores them as prefix + name, up to 255
-    with tarfile.open(fileobj=data, mode="w:gz", format=tarfile.USTAR_FORMAT, compresslevel=1) as tf:
-        for dname in ("./usr", "./usr/palm", "./usr/palm/applications"):
-            tf.addfile(_ti(dname, 0o755, kind=tarfile.DIRTYPE))
-        # bin/ 0777 as run/: the installer makes the app's files root's, and the manager replaces bin/run (the video
-        # helper) there when it updates (upgrade_app_helpers); with 0755 apps it installed never got a new helper
-        tf.addfile(_ti(base + "/bin", 0o777, kind=tarfile.DIRTYPE))
-        tf.addfile(_ti(base, 0o777, kind=tarfile.DIRTYPE, uid=mgr_uid, gid=mgr_gid))
-        tf.addfile(_ti(base + "/run", 0o777, kind=tarfile.DIRTYPE))
-        for name, b, mode in files:
-            tf.addfile(_ti(base + "/" + name, mode, len(b)), io.BytesIO(b))
-            size += len(b)
-        st = os.stat(apk_path)
-        with open(apk_path, "rb") as f:
-            tf.addfile(_ti(base + "/app.apk", 0o644, st.st_size), f)
-        size += st.st_size
     control = ("Package: %s\nVersion: %s\nSection: misc\nPriority: optional\nArchitecture: arm\nInstalled-Size: %d\n"
                "Maintainer: ATL WebOS\nDescription: %s (ATL WebOS, no root)\nwebOS-Package-Format-Version: 2\n"
                "webOS-Packager-Version: x.y.x\n" % (appid, appinfo["version"], size // 1024, title)).encode()
@@ -2713,13 +2371,38 @@ def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_
     with tarfile.open(fileobj=ctl, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
         tf.addfile(_ti("./control", 0o644, len(control)), io.BytesIO(control))
 
-    def member(name, b):
-        h = ("%-16s%-12d%-6d%-6d%-8s%-10d`\n" % (name, int(time.time()), 0, 0, "100644", len(b))).encode()
-        return h + b + (b"\n" if len(b) % 2 else b"")
+    def header(name, length):
+        return ("%-16s%-12d%-6d%-6d%-8s%-10d`\n" %
+                (name, int(time.time()), 0, 0, "100644", length)).encode()
 
-    with open(out_path, "wb") as f:
-        f.write(b"!<arch>\n" + member("debian-binary", b"2.0\n") + member("control.tar.gz", ctl.getvalue()))
-        f.write(member("data.tar.gz", data.getvalue()))
+    # Write data.tar.gz once. Seek back to the ar size field after gzip closes.
+    # Using an unnamed descriptor keeps the temporary filename out of gzip.
+    with os.fdopen(os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644), "wb") as f:
+        f.write(b"!<arch>\n")
+        for name, content in (("debian-binary", b"2.0\n"), ("control.tar.gz", ctl.getvalue())):
+            f.write(header(name, len(content)))
+            f.write(content)
+            if len(content) % 2:
+                f.write(b"\n")
+        pos = f.tell()
+        f.write(header("data.tar.gz", 0))
+        with tarfile.open(fileobj=f, mode="w:gz", format=tarfile.USTAR_FORMAT, compresslevel=1) as tf:
+            for dname in ("./usr", "./usr/palm", "./usr/palm/applications"):
+                tf.addfile(_ti(dname, 0o755, kind=tarfile.DIRTYPE))
+            # bin/ 0777 as run/: the installer makes the app's files root's, and the manager replaces bin/run (the video
+            # helper) there when it updates (upgrade_app_helpers); with 0755 apps it installed never got a new helper
+            tf.addfile(_ti(base + "/bin", 0o777, kind=tarfile.DIRTYPE))
+            tf.addfile(_ti(base, 0o777, kind=tarfile.DIRTYPE, uid=mgr_uid, gid=mgr_gid))
+            tf.addfile(_ti(base + "/run", 0o777, kind=tarfile.DIRTYPE))
+            for name, b, mode in files:
+                tf.addfile(_ti(base + "/" + name, mode, len(b)), io.BytesIO(b))
+            with open(apk_path, "rb") as apk:
+                tf.addfile(_ti(base + "/app.apk", 0o644, apk_size), apk)
+        length = f.tell() - pos - 60
+        if length % 2:
+            f.write(b"\n")
+        f.seek(pos + 48)
+        f.write(("%-10d" % length).encode())
     return appinfo["version"]
 
 
@@ -3121,7 +2804,8 @@ def install_apk(apk_path, src, resources=None):
         except OSError:
             pass
     log("dev/install", appid, out.replace("\n", " ")[-600:])
-    ok = app_version(appid) == ver or re.search(r'"state"\s*:\s*"installed"', out) is not None
+    failed = re.search(r'"state"\s*:\s*"[^"]*fail[^"]*"|"errorText"\s*:\s*"[^"]+|"returnValue"\s*:\s*false', out, re.I)
+    ok = not failed and (app_version(appid) == ver or re.search(r'"state"\s*:\s*"installed"', out))
     if ok:
         status("preparing %s (native libraries, compiled code)" % title)
         prepare_app(appid)
@@ -3429,8 +3113,8 @@ def _install_file(path, name):
                 rep["picked"].append(entry)
             ok, msg = install_apk(out, name, resources)
             if ok:
-                picked = ", ".join(rep.get("picked") or []) or "armeabi-v7a"
-                msg = "%s (bundle: base + %s)" % (msg, picked)
+                picked = ", ".join(rep.get("picked") or []) or "base only"
+                msg = "%s (bundle: %s)" % (msg, picked)
             return ok, msg
         finally:
             try:
@@ -3457,223 +3141,46 @@ def _apk_abis(path):
         return set()
 
 
+def _receive(source, dest, length):
+    """For HTTP uploads read exactly the body, never the following request."""
+    if length is not None and not 0 < length <= MAX_APK:
+        raise ValueError("file too big or empty")
+    received = 0
+    while length is None or received < length:
+        block = source.read(65536 if length is None else min(65536, length - received))
+        if not block:
+            if not received or length is not None:
+                raise ValueError("incomplete transfer")
+            break
+        received += len(block)
+        if received > MAX_APK:
+            raise ValueError("file too big")
+        dest.write(block)
+    dest.flush()
+
+
 def from_url(url):
     if not re.match(r"^https?://", url or ""):
         return False, "need an http(s) URL"
     os.makedirs(WORK, exist_ok=True)
-    tmp = os.path.join(WORK, "dl.apk")
     status("downloading %s" % url[:80])
     req = urllib.request.Request(url, headers={"User-Agent": "webosatl-nr/1"})
-    n = 0
-    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
-        while True:
-            b = r.read(1 << 16)
-            if not b:
-                break
-            n += len(b)
-            if n > MAX_APK:
-                raise RuntimeError("file too big")
-            f.write(b)
-    try:
-        return _install_file(tmp, url.rsplit("/", 1)[-1][:60])
-    finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+    with tempfile.NamedTemporaryFile(dir=WORK, suffix=".apk") as tmp:
+        with urllib.request.urlopen(req, timeout=60) as response:
+            _receive(response, tmp, getattr(response, "length", None))
+        return _install_file(tmp.name, url.rsplit("/", 1)[-1][:60])
 
 
 def from_upload(path, name):
-    try:
-        return _install_file(path, name)
-    finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    return _install_file(path, name)
 
 
 # ------------------------------------------------------------------ web
-CSS = """
-:root{--bg:#0b0f14;--card:#151b23;--card2:#1c2430;--line:#263142;--fg:#e8eaf0;--mut:#93a0b4;--acc:#3ddc84;--acc2:#2bb86b;--bad:#ff7a7a}
-*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:radial-gradient(circle at 50% -20%,#1b2633,var(--bg) 60%);color:var(--fg);min-height:100vh}
-.wrap{max-width:860px;margin:0 auto;padding:20px 16px 60px}
-header{display:flex;align-items:center;gap:14px;margin:6px 0 18px}header img{width:52px;height:52px;border-radius:14px}
-h1{font-size:22px;margin:0}header small{color:var(--mut)}
-.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px;margin:14px 0}
-.card h2{font-size:16px;margin:0 0 12px;color:var(--mut);font-weight:600;letter-spacing:.3px;text-transform:uppercase}
-.drop{border:2px dashed var(--line);border-radius:14px;padding:26px;text-align:center;cursor:pointer;transition:.2s}
-.drop.on,.drop:hover{border-color:var(--acc);background:#13241b}.drop b{font-size:17px}.drop small{display:block;color:var(--mut);margin-top:6px}
-.or{display:flex;align-items:center;gap:10px;color:var(--mut);margin:14px 0}.or:before,.or:after{content:"";flex:1;height:1px;background:var(--line)}
-.urlrow{display:flex;gap:8px}input[type=text]{flex:1;min-width:0;font-size:16px;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--card2);color:var(--fg)}
-button{font-size:15px;padding:11px 16px;border-radius:12px;border:0;font-weight:700;cursor:pointer;background:var(--acc);color:#05200f}
-button.ghost{background:var(--card2);color:var(--fg);border:1px solid var(--line)}button.bad{background:#3a1b20;color:var(--bad)}
-button:disabled{opacity:.5;cursor:default}
-.prog{display:none;margin-top:14px;background:var(--card2);border-radius:12px;padding:12px 14px}.prog.on{display:block}
-.bar{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin-top:8px}.bar i{display:block;height:100%;width:40%;background:var(--acc);animation:mv 1.2s infinite ease-in-out}
-@keyframes mv{0%{margin-left:-40%}100%{margin-left:100%}}
-.msg{margin-top:10px;font-size:14px}.msg.ok{color:var(--acc)}.msg.err{color:var(--bad)}
-.app{padding:14px 0;border-top:1px solid var(--line)}.app:first-of-type{border-top:0}
-.app img{width:64px;height:64px;border-radius:14px;background:var(--card2)}.app .t{font-weight:700;font-size:17px}.app .p{color:var(--mut);font-size:13px;word-break:break-all}
-.opts{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}
-.seg{display:inline-flex;background:var(--card2);border:1px solid var(--line);border-radius:10px;overflow:hidden}
-.seg button{background:none;color:var(--mut);border-radius:0;padding:8px 12px;font-weight:600}.seg button.sel{background:var(--acc);color:#05200f}
-.empty{color:var(--mut);text-align:center;padding:18px}.log{font-family:ui-monospace,monospace;font-size:12.5px;color:var(--mut);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
-.card{min-width:0;overflow:hidden}
-.head{display:flex;align-items:center;gap:12px;cursor:pointer;user-select:none}.head .txt{flex:1;min-width:0}
-.chev{width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:var(--card2);border:1px solid var(--line);transition:transform .2s}
-.app.open .chev,.gen.open .chev{transform:rotate(180deg)}.gen.open .more{display:block}#gmsg:empty{display:none}.more{display:none;margin-top:12px;padding:12px;border-radius:12px;background:var(--card2)}.app.open .more{display:block}
-.row2{display:grid;grid-template-columns:104px 1fr;align-items:center;gap:10px;margin:8px 0}.lbl{font-size:14px;color:var(--fg)}
-.drive{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;background:var(--card2);min-width:0}
-.drive-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
-.drive-name{font-weight:700;font-size:15px}
-.drive-path{font-size:13px;color:var(--mut);overflow-wrap:anywhere;word-break:break-all;margin-top:6px}
-.drive-meta{font-size:13px;margin-top:6px;overflow-wrap:anywhere}
-.drive-badge{font-size:12px;font-weight:700;color:var(--acc);white-space:nowrap}
-.seg button:disabled{opacity:1;cursor:default}
-.row2 .seg{display:flex}.row2 .seg button{flex:1}
-.sec{font-size:12px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:var(--mut);margin:18px 0 6px;padding-top:12px;border-top:1px solid var(--line)}
-.more .sec:first-child{margin-top:0;padding-top:0;border-top:0}
-.btns{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0 2px}.btns button,.btns .btn{width:100%;text-align:center;padding:11px 8px}
-.hint{font-size:12px;color:var(--mut);margin:4px 0 0}
-.note{font-size:12.5px;color:var(--mut);margin:2px 0 8px}
-.tag{font-size:11px;padding:2px 7px;border-radius:6px;background:#203528;color:var(--acc);margin-left:6px;vertical-align:2px;white-space:nowrap}
+CSS = _asset("manager.css")
 
-a.btn{font-size:15px;padding:11px 16px;border-radius:12px;font-weight:700;text-decoration:none;display:inline-block;background:var(--acc);color:#05200f}
-a.btn.ghost{background:var(--card2);color:var(--fg);border:1px solid var(--line)}
-.foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
-.foot .btn{font-size:13px;padding:8px 12px}
-.sumbar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px}
-.sumbar .t{font-size:13px;font-weight:700;min-width:0;overflow-wrap:anywhere}.sumbar span{display:flex;gap:8px}
-.sumbar button{padding:7px 14px;font-size:13px}
-#sumbox{width:100%;min-height:180px;margin-top:6px;background:var(--card2);color:var(--fg);border:1px solid var(--line);border-radius:12px;font:12px ui-monospace,monospace;padding:10px}
-"""
+PAGE = _asset("index.html").replace("@SCRIPT@", _asset("manager.js"))
 
-PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>ATL WebOS</title><link rel=icon href=/logo.png><style>%(css)s</style></head><body><div class=wrap>
-<header><img src=/logo.png alt=""><div><h1>ATL WebOS</h1><small>Android apps on your TV</small></div></header>
-<div class=card><h2>Add an app</h2>
-<div class=drop id=drop onclick="document.getElementById('file').click()"><b>Choose an app or drop it here</b>
-<small>APK, APKS, XAPK or APKM &middot; 32-bit ARM</small></div>
-<input type=file id=file accept=".apk,.apks,.xapk,.apkm,.aab,application/vnd.android.package-archive,application/zip,application/octet-stream" hidden>
-<div class=or>or from a link</div>
-<div class=urlrow><input type=text id=url placeholder="https://example.com/app.apk"><button id=go>Install</button></div>
-<div class=prog id=prog><span id=pt>Working...</span><div class=bar><i></i></div><small style="color:var(--mut)">Keep ATL WebOS open on the TV.</small></div>
-<div class=msg id=msg></div></div>
-<div class="card gen" id=gen><div class=head onclick="$('gen').classList.toggle('open')"><div class=txt><h2 style="margin:0">General settings</h2></div><div class=chev id=genchev></div></div>
-<div class=more id=genbody></div><div class=msg id=gmsg></div></div>
-<div class=card><h2>Installed apps</h2><div id=apps><div class=empty>Loading...</div></div>
-<div id=legacy></div>
-<div class=foot><span class=hint>Problem with an app? Make it happen, then tap Get report.</span><a class="btn ghost" href="/api/report?id=all">Report for all apps</a> <button class=bad onclick="rmAll()">Remove all apps</button></div>
-<div class=msg id=rmsg></div><div id=sumwrap hidden><div class=sumbar><span class=t id=sumtitle>Summary</span><span><button id=sumcopy onclick="copyBox()">Copy</button><button class=ghost onclick="$('sumwrap').hidden=true">Hide</button></span></div><textarea id=sumbox readonly></textarea></div></div>
-<div class=card><h2>Storage</h2><div id=storage><div class=empty>Loading...</div></div><div class=msg id=smsg></div>
-<div class=hint>Use a FAT32, exFAT or NTFS stick, plugged in after the TV has started. Apps moved to it need it to start.</div></div>
-<div class=card><h2>Activity</h2><div class=log id=log></div></div>
-</div><script>
-const $=id=>document.getElementById(id);let busy=false;
-function msg(t,c){const m=$('msg');m.textContent=t||'';m.className='msg '+(c||'')}
-function prog(on,t){$('prog').className='prog'+(on?' on':'');if(t)$('pt').textContent=t;busy=on;$('go').disabled=on}
-async function api(u,body,h){const r=await fetch(u,{method:'POST',body:body,headers:h||{'Content-Type':'application/json'}});
- if(r.status==403){location.reload();return {ok:false,msg:'PIN needed'}}return r.json()}
-async function run(u,body,h,label){if(busy)return;msg('');prog(true,label);try{const j=await api(u,body,h);msg(j.msg,j.ok?'ok':'err')}
- catch(e){msg('Lost the connection: is ATL WebOS still open on the TV?','err')}prog(false);refresh()}
-$('go').onclick=()=>{const u=$('url').value.trim();if(!/^https?:\\/\\//.test(u)){msg('Paste a link that starts with http(s)://','err');return}
- run('/api/url',JSON.stringify({url:u}),null,'Downloading and installing...')};
-function upload(f){if(!f)return;if(!/\\.(apk|apks|xapk|apkm|aab|zip)$/i.test(f.name)&&f.type!='application/vnd.android.package-archive'&&f.type!='application/zip'&&f.type!='application/octet-stream'&&f.type!=''){msg('That is not an APK or bundle (.apk, .apks, .xapk)','err');return}
- run('/api/upload?name='+encodeURIComponent(f.name),f,{'Content-Type':'application/octet-stream'},'Uploading '+f.name+' and installing...')}
-$('file').onchange=e=>upload(e.target.files[0]);const d=$('drop');
-['dragenter','dragover'].forEach(n=>d.addEventListener(n,e=>{e.preventDefault();d.classList.add('on')}));
-['dragleave','drop'].forEach(n=>d.addEventListener(n,e=>{e.preventDefault();d.classList.remove('on')}));
-d.addEventListener('drop',e=>upload(e.dataTransfer.files[0]));
-function esc(t){return (t||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function seg(id,key,val,opts){return '<span class=seg>'+opts.map(o=>'<button class="'+(o[0]==val?'sel':'')+'" onclick="set(\\''+id+'\\',\\''+key+'\\',\\''+o[0]+'\\')">'+o[1]+'</button>').join('')+'</span>'}
-async function set(id,k,v){const b={id:id};b[k]=(k=='cursor'||k=='hw')?v=='on':v;const j=await api('/api/settings',JSON.stringify(b));msg(j.msg,j.ok?'ok':'err');refresh()}
-function rm(id,t){if(confirm('Uninstall '+t+' from the TV?'))run('/api/remove',JSON.stringify({id:id}),null,'Uninstalling '+t+'...')}
-function rmAll(){if(confirm('Remove ALL Android apps from the TV? The manager itself stays.'))run('/api/remove-all','{}',null,'Removing all apps...')}
-function rmLegacy(b){const t=b.dataset.title;if(confirm('Remove leftover '+t+' from the TV? This deletes the app and its data.'))run('/api/legacy-remove',JSON.stringify({id:b.dataset.id,drive:b.dataset.drive,kind:b.dataset.kind}),null,'Removing '+t+'...')}
-async function rmLegacyAll(){const items=window._legacy||[];if(!items.length)return;if(!confirm('Remove all '+items.length+' leftovers from the old ATL WebOS? This deletes each app and its data.'))return;prog(true,'Removing leftovers...');let ok=0,bad=0;for(const it of items){try{const j=await api('/api/legacy-remove',JSON.stringify({id:it.id,drive:it.drive||'',kind:it.kind}));if(j.ok)ok++;else bad++}catch(e){bad++}}prog(false);msg(bad?('Removed '+ok+' leftovers, '+bad+' failed'):('Removed '+ok+' leftovers'),bad?'err':'ok');refresh()}
-function legacyCard(items){window._legacy=items||[];if(!items||!items.length)return '';let h='<div class=sec>Left over from the old ATL WebOS</div><div class=hint>Left by an older version or a removed app. Nothing is deleted until you tap Remove.</div>';items.forEach(a=>{h+='<div class=row2><span class=lbl>'+esc(a.title)+'</span><span>'+a.mb+' MB &middot; '+(a.kind=='manager'?'old manager':a.kind=='usb-runtime'?'runtime on USB':'app')+' &nbsp;<button class=bad style="padding:6px 10px;font-size:13px" data-id="'+a.id+'" data-drive="'+(a.drive||'')+'" data-kind="'+a.kind+'" data-title="'+esc(a.title)+'" onclick="rmLegacy(this)">Remove</button></span></div>'});h+='<div class=btns><button class=bad onclick="rmLegacyAll()">Remove all leftovers</button></div>';return h}
-function rb(id,t){run('/api/rebuild',JSON.stringify({id:id}),null,'Reinstalling '+t+'...')}
-function rmsg(t,c){const m=$('rmsg');m.textContent=t;m.className='msg '+(c||'');m.scrollIntoView({block:'nearest'})}
-/* the page is plain http on the home network, where browsers allow the clipboard API only on localhost; there
-   the textarea is selected and copied with execCommand, which works from a tap (the Copy button) */
-function selBox(){const b=$('sumbox');b.focus();b.select();try{b.setSelectionRange(0,b.value.length)}catch(e){}}
-function execCopy(){try{return document.execCommand('copy')}catch(e){return false}}
-function clip(t){if(navigator.clipboard&&window.isSecureContext)return navigator.clipboard.writeText(t).then(()=>true,()=>{selBox();return execCopy()});
- selBox();return Promise.resolve(execCopy())}
-function copyBox(){const btn=$('sumcopy');clip($('sumbox').value).then(ok=>{btn.textContent=ok?'Copied':'Copy failed: select the text';
- setTimeout(()=>{btn.textContent='Copy'},2500)})}
-function copyText(t,title){$('sumbox').value=t;$('sumtitle').textContent='Summary: '+(title||'app');$('sumwrap').hidden=false;
- return clip(t).then(ok=>ok?'Summary copied: paste it into your bug report. It is also shown below.':'Tap Copy below to copy the summary, then paste it into your bug report.')}
-function sum(id){const a=(window._apps||[]).find(x=>x.id==id);fetch('/api/summary?id='+id,{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.text()})
- .then(t=>copyText(t,a&&a.title)).then(m=>rmsg(m,'ok')).catch(()=>rmsg('Could not get the summary','err'))}
-async function xl(id,on){const j=await api('/api/extra',JSON.stringify({id:id,on:on}));rmsg(j.msg,j.ok?'ok':'err');refresh()}
-function sm(t,c){const m=$('smsg');m.textContent=t;m.className='msg '+(c||'')}
-async function useDrive(m){const j=await api('/api/storage/use',JSON.stringify({mount:m}));sm(j.msg,j.ok?'ok':'err');refresh()}
-async function mv(id,to){if(busy)return;sm('');prog(true,to=='usb'?'Moving to the USB drive...':'Moving back to internal storage...');try{const j=await api('/api/storage/move',JSON.stringify({id:id,to:to}));sm(j.msg,j.ok?'ok':'err')}catch(e){sm('Lost the connection: is ATL WebOS still open on the TV?','err')}prog(false);refresh()}
-function storageCard(s){
- if(!s)return '<div class=empty>Loading...</div>';
- let h='<div class=row2><span class=lbl>Internal storage</span><span>'+(s.internal_free_mb==null?'?':s.internal_free_mb+' MB free')+'</span></div>';
- if(s.jail&&!s.jail.ok)h+='<div class=msg err>USB move is off: '+esc(s.jail.reason||'no verified jail files for this TV')+'</div>';
- if(!s.drives.length)h+='<div class=hint>No USB stick found.</div>';
- s.drives.forEach(d=>{
-  const fs=(d.fstype&&d.fstype!='?')?esc(d.fstype):'filesystem unknown';
-  const free=d.free_mb==null?'free space unknown':d.free_mb+' MB free';
-  const where=d.mounted?'separate drive':'on internal storage';
-  h+='<div class=drive><div class=drive-top><span class=drive-name>USB drive &middot; '+esc(d.dev)+'/'+esc(d.part)+'</span>'+
-   (d.usable?(s.atl_drive==d.mount?'<span class=drive-badge>app-data drive</span>':'<button class=ghost style="padding:6px 10px;font-size:13px" onclick="useDrive(\\''+d.mount+'\\')">Use for app data</button>'):'')+
-   '</div><div class=drive-path>'+esc(d.mount)+'</div>'+
-   '<div class=drive-meta>'+fs+' &middot; '+free+' &middot; '+where+'</div>'+
-   (d.usable?'':'<div class=drive-meta style="color:var(--bad)">'+esc(d.reason||'not usable')+'</div>')+'</div>';
- });
- const blocked=s.apps.filter(a=>a.on_usb&&!a.usb_ok);
- if(blocked.length)h+='<div class=msg err>USB drive not connected — reconnect '+(blocked[0].usb_drive||'it')+' to use: '+blocked.map(a=>esc(a.title)).join(', ')+'</div>';
- return h}
-const open_={};let last='';
-function tog(id){open_[id]=!open_[id];const e=document.getElementById('a_'+id.replace(/\\./g,'_'));if(e)e.classList.toggle('open',!!open_[id])}
-const CHEV='<svg width=18 height=18 viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill=none stroke="#e8eaf0" stroke-width=2.4 stroke-linecap=round stroke-linejoin=round></path></svg>';
-$('genchev').innerHTML=CHEV;let lastGen='';
-function genCard(g){const b=(v,t)=>'<button class="'+(g.memguard==v?'sel':'')+'" data-v='+v+' onclick="gset(this)">'+t+'</button>';
- return '<div class=row2><span class=lbl>Memory guard</span><span class=seg>'+b('off','Off')+b('on','On')+'</span></div>'+
- '<div class=hint>On (the default): an app closes itself when the TV is about to run out of memory (under 10 MB free), before webOS restarts the TV. Off: apps keep running, and webOS may restart the TV if memory runs out. Applies to every app the next time it starts.</div>'}
-async function gset(e){const j=await api('/api/general',JSON.stringify({memguard:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
-function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+(open_[a.id]?' open':'')+'" id="a_'+a.id.replace(/\\./g,'_')+'">'+
- '<div class=head onclick="tog(\\''+a.id+'\\')"><img src="/icon?id='+a.id+'&v='+encodeURIComponent(a.ver)+'" alt="" width=56 height=56 style="border-radius:13px">'+
- '<div class=txt><div class=t>'+esc(a.title)+(a.leanback?'<span class=tag>TV app</span>':'')+'</div><div class=p>'+esc(a.pkg)+' &middot; '+a.mb+' MB</div></div>'+
- '<div class=chev>'+CHEV+'</div></div><div class=more>'+
- '<div class=sec>App settings</div>'+
- '<div class=row2><span class=lbl>Movement</span>'+seg(a.id,'dpad',a.dpad,[['keys','Focus'],['mouse','Cursor']])+'</div>'+
- (a.dpad=='mouse'?'<div class=row2><span class=lbl>Cursor arrow</span>'+seg(a.id,'cursor',a.cursor?'on':'off',[['on','Show'],['off','Hide']])+'</div>':'')+
- '<div class=row2><span class=lbl>Video</span>'+seg(a.id,'hw',a.hw?'on':'off',[['on','Hardware'],['off','Software']])+'</div>'+
- (a.hw?'<div class=row2><span class=lbl>A/V pipeline</span>'+seg(a.id,'av',a.av,[['old','Old'],['new','New']])+'</div>':'')+
- '<div class=row2><span class=lbl>Drawing</span>'+seg(a.id,'skia',a.skia,[['off','Standard'],['gpu','Skia']])+'</div>'+
- '<div class=row2><span class=lbl>Startup</span>'+seg(a.id,'startup',a.startup,[['normal','Normal'],['speed','Optimize']])+'</div>'+
- '<div class=row2><span class=lbl>CPU buffers</span>'+seg(a.id,'buffers',a.buffers,[['auto','Auto'],['small','Low RAM']])+'</div>'+
- '<div class=row2><span class=lbl>Storage</span><span class=seg><button class="'+(a.usb[0]?'':'sel')+'"'+(a.usb[0]?'':' disabled')+' onclick="mv(\\''+a.id+'\\',\\'internal\\')">Internal</button><button class="'+(a.usb[0]?'sel':'')+'"'+(a.usb[0]?' disabled':'')+' onclick="mv(\\''+a.id+'\\',\\'usb\\')">USB</button></span>'+(a.usb[0]&&!a.usb[1]?' <b style="color:var(--bad)">USB drive missing</b>':'')+(a.usb_cache_bad?' <b style="color:var(--bad)">USB copy damaged: move it back to Internal</b>':'')+'</div>'+
- '<div class=btns><button class=ghost onclick="rb(\\''+a.id+'\\',\\''+q+'\\')">Reinstall</button><button class=bad onclick="rm(\\''+a.id+'\\',\\''+q+'\\')">Uninstall</button></div>'+
- '<div class=sec>Logging</div>'+
- '<div class=row2><span class=lbl>Extra logging</span><span class=seg><button class="'+(a.xl?'':'sel')+'" onclick="xl(\\''+a.id+'\\',false)">Off</button>'+
- '<button class="'+(a.xl?'sel':'')+'" onclick="xl(\\''+a.id+'\\',true)">On</button></span></div>'+
- (a.xl&&a.xl_once?'<div class=hint>Installed by an older ATL WebOS: extra logging covers only the next start. Tap Reinstall once so it stays on.</div>':'')+
- '<div class=btns><a class=btn href="/api/report?id='+a.id+'">Get report</a>'+
- '<button class=ghost onclick="sum(\\''+a.id+'\\')">Copy summary</button></div></div></div>'}
-async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){return}
- if(s.auth===false){location.reload();return}
- $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
- $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;
- if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}
- const key=JSON.stringify(s.apps);if(key===last)return;last=key;
- $('apps').innerHTML=s.apps.length?s.apps.map(card).join(''):'<div class=empty>No apps yet. Add your first one above.</div>'
- $('legacy').innerHTML=legacyCard(s.legacy);}
-refresh();setInterval(refresh,3000);
-</script></body></html>"""
-
-LOGIN = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>ATL WebOS</title><link rel=icon href=/logo.png><style>%s
-.pin{max-width:380px;margin:12vh auto;text-align:center}.pin img{width:96px;border-radius:22px}
-.pin input{font-size:34px;letter-spacing:12px;text-align:center;width:220px;padding:12px;border-radius:14px;border:1px solid var(--line);background:var(--card2);color:var(--fg);margin:18px 0}
-</style></head><body><div class=pin><img src=/logo.png alt=""><h1>ATL WebOS</h1><p style="color:var(--mut)">Enter the PIN shown on the TV</p><p style="color:var(--mut);font-size:14px">The connection is not encrypted. The PIN and the login end when ATL WebOS closes on the TV.</p>
-<form method=post action=/pin><input name=pin inputmode=numeric maxlength=4 autocomplete=off autofocus><br><button>Continue</button></form>%s</div></body></html>"""
+LOGIN = _asset("login.html")
 
 _session_secret = secrets.token_hex(24)
 
@@ -3763,18 +3270,14 @@ class H(http.server.BaseHTTPRequestHandler):
             if lock.locked():
                 return self.send(200, json.dumps({"ok": False, "msg": "busy: %s" % busy["what"]}), "application/json")
             os.makedirs(WORK, exist_ok=True)
-            tmp = os.path.join(WORK, "up-%d.apk" % threading.get_ident())
-            left = n
-            status("receiving %s (%.1f MB)" % (urllib.parse.parse_qs(path.query).get("name", ["file"])[0][:60], n / 1048576.0))
-            with open(tmp, "wb") as f:
-                while left > 0:
-                    b = self.rfile.read(min(left, 1 << 16))
-                    if not b:
-                        break
-                    f.write(b)
-                    left -= len(b)
             name = urllib.parse.parse_qs(path.query).get("name", ["upload.apk"])[0][:60]
-            ok, msg = work(from_upload, tmp, name)
+            status("receiving %s (%.1f MB)" % (name, n / 1048576.0))
+            try:
+                with tempfile.NamedTemporaryFile(dir=WORK, prefix="up-", suffix=".apk") as tmp:
+                    _receive(self.rfile, tmp, n)
+                    ok, msg = work(from_upload, tmp.name, name)
+            except (ValueError, OSError) as exc:
+                ok, msg = False, str(exc)
         else:
             try:
                 body = json.loads(self.rfile.read(min(n, 10000)) or b"{}")

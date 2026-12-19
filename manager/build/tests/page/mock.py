@@ -1,10 +1,8 @@
 # mock.py: serves the manager page (CSS/PAGE from nrmgr.py) with fake /api/state and /api/summary for a browser test
-import ast, json, sys, http.server
-src = open(sys.argv[1]).read()
-vals = {}
-for n in ast.parse(src).body:
-    if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("CSS", "PAGE"):
-        vals[n.targets[0].id] = ast.literal_eval(n.value)
+import json, sys, http.server, runpy
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+vals = runpy.run_path(sys.argv[1])
 HTML = vals["PAGE"] % {"css": vals["CSS"]}
 STATE = {"auth": True, "status": "idle", "busy": "", "legacy": [],
          "storage": {"internal_free_mb": 221, "drives": [], "apps": [], "jail": {"ok": True}, "atl_drive": ""},
@@ -40,4 +38,4 @@ class H(http.server.BaseHTTPRequestHandler):
             self.out(200, json.dumps(POSTS), "application/json")
         else:
             self.out(404, "{}", "application/json")
-http.server.ThreadingHTTPServer(("0.0.0.0", 8765), H).serve_forever()
+http.server.ThreadingHTTPServer(("127.0.0.1", 8765), H).serve_forever()

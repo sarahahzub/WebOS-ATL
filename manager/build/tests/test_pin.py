@@ -1,5 +1,5 @@
 """Test the PIN lockout: parallel attempts, a failed or unreadable counter file, expiry and restarts."""
-import http.client, os, sys, tempfile, threading, time, urllib.parse
+import http.client, os, sys, tempfile, threading, urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'manager'))

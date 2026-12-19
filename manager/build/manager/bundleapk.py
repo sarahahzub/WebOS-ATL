@@ -39,8 +39,7 @@ bytes, like zipalign does, so the runtime can load them straight from the APK.
 Other entries are aligned to 4 bytes. Pure stdlib (zipfile/struct/json).
 
 32-bit rule: the ABI split must be armeabi-v7a (or the base must already carry
-lib/armeabi-v7a/). arm64-v8a / x86 / x86_64 splits are rejected. A bundle with
-no 32-bit libraries at all is rejected ("no 32-bit (armeabi-v7a) libraries").
+lib/armeabi-v7a/). arm64-v8a / x86 / x86_64 splits are rejected. Bundles without native code can run without an ABI split.
 
 .aab: rejected with a clear message. Converting an .aab needs bundletool, which
 needs Java; Java is not on the TV, so the manager cannot convert .aab at
@@ -55,6 +54,7 @@ so the USB-storage work on nrmgr.py does not conflict).
 """
 
 import json
+import shutil
 import os
 import struct
 import sys
@@ -140,7 +140,7 @@ def _config_of(entry):
     base = os.path.basename(entry)
     if base in ("base.apk", "base-master.apk"):
         return None
-    if base.startswith("base-") and base[5:-4] in DENSITIES and base.endswith(".apk"):
+    if base.startswith("base-") and base[5:-4] in (*DENSITIES, *ABI_SPLIT, *ABI_SPLIT.values()) and base.endswith(".apk"):
         return base[5:-4]
     for prefix in ("split_config.", "config.", "split_"):
         if base.startswith(prefix) and base.endswith(".apk"):
@@ -157,8 +157,11 @@ def _classify_split(entry):
     """
     cfg = _config_of(entry)
     if cfg is None:
-        return "base", None, None, None
+        kind = "base" if os.path.basename(entry) in ("base.apk", "base-master.apk") else "other"
+        return kind, None, None, None
     low = cfg.lower()
+    if low in ABI_SPLIT.values():
+        return "abi", low, None, None
     if low in ABI_SPLIT:
         return "abi", ABI_SPLIT[low], None, None
     if low in DENSITIES:
@@ -200,13 +203,16 @@ def list_splits(path):
             apks.append({"name": name, "kind": k, "abi": abi, "density": den,
                          "lang": lang, "size": infos[name].file_size})
         obb = sorted(n for n in infos if "/obb/" in n and n.endswith(".obb"))
-        base = next((a["name"] for a in apks if a["kind"] == "base"), None)
+        masters = [a["name"] for a in apks if a["kind"] == "base"]
+        if len(masters) > 1:
+            raise BundleError("multiple base APKs in bundle")
+        base = next(iter(masters), None)
         # .xapk: the main APK may be named <package>.apk rather than base.apk
         if base is None and kind == "xapk":
             try:
                 man = json.loads(z.read("manifest.json").decode("utf-8", "replace"))
                 cands = [a["name"] for a in apks
-                         if a["name"].endswith(".apk") and "/" not in a["name"]]
+                         if a["kind"] == "other" and "/" not in a["name"]]
                 # prefer the one matching the manifest package, else the largest
                 pkg = (man.get("package_name") or "")
                 base = next((c for c in cands if pkg and pkg in c), None) or (
@@ -220,20 +226,12 @@ def list_splits(path):
         return {"kind": kind, "apks": apks, "obb": obb, "base": base}
 
 
-def _has_32bit_libs(zf, apk_entry):
-    """True if the APK at apk_entry (inside the open bundle zf) carries
-    lib/armeabi-v7a/*.so."""
-    try:
-        data = zf.read(apk_entry)
-    except KeyError:
-        return False
-    import io
-    try:
-        with zipfile.ZipFile(io.BytesIO(data)) as inner:
-            return any(n.startswith("lib/armeabi-v7a/") and n.endswith(".so")
-                       for n in inner.namelist())
-    except (ValueError, zipfile.BadZipFile):
-        return False
+def _native_abis(bundle, entry):
+    with bundle.open(entry) as data, zipfile.ZipFile(data) as apk:
+        names = apk.namelist()
+        if "AndroidManifest.xml" not in names:
+            raise BundleError("missing AndroidManifest.xml in " + entry)
+        return {n.split("/")[1] for n in names if n.startswith("lib/") and n.endswith(".so")}
 
 
 def select_splits(path, density=None, lang=None):
@@ -255,7 +253,7 @@ def select_splits(path, density=None, lang=None):
     if base is None:
         raise BundleError("no base APK found in this bundle")
     with zipfile.ZipFile(path) as z:
-        base_has_32 = _has_32bit_libs(z, base)
+        base_abis = _native_abis(z, base)
     picked = []
     abi_split = None
     for a in apks:
@@ -282,12 +280,12 @@ def select_splits(path, density=None, lang=None):
                  + (" [preferred]" if want else "")))
         else:
             report["skipped"].append((a["name"], "unrecognised split, ignored"))
-    report["has_32bit"] = bool(base_has_32 or abi_split)
-    if not report["has_32bit"]:
+    report["has_32bit"] = bool(base_abis & {ABI_32, "armeabi"} or abi_split)
+    if not report["has_32bit"] and (base_abis or any(a["kind"] == "abi" for a in apks)):
         raise BundleError(
             "no 32-bit (armeabi-v7a) libraries in this bundle: the base APK "
             "has none and there is no armeabi-v7a split. This bundle is "
-            "64-bit only and cannot run on the 32-bit runtime.")
+            "incompatible with the 32-bit ARM runtime.")
     report["picked"] = picked
     if info["obb"]:
         report["warnings"].append(
@@ -379,64 +377,35 @@ def merge_to_apk(path, out_path, density=None, lang=None):
         raise BundleError("not a recognised bundle or APK: %s" % path)
     base, picked, report = select_splits(path, density=density, lang=lang)
     merged_libs, merged_assets = [], []
-    with zipfile.ZipFile(path) as bundle:
-        base_data = bundle.read(base)
-        # split APKs to fold in: the picked ABI split(s). Density/lang splits
-        # contribute no files in v1 (see module docstring).
-        split_datas = {}
-        for entry in picked:
-            split_datas[entry] = bundle.read(entry)
-    import io
-    with zipfile.ZipFile(io.BytesIO(base_data)) as base_zf:
-        base_infos = {i.filename: i for i in base_zf.infolist()}
-        base_entries = [(i.filename, base_zf.read(i.filename),
-                         i.compress_type) for i in base_zf.infolist()]
-    have = set(base_infos)
-    extra_entries = []  # (arcname, data) to add from the splits
-    for data in split_datas.values():
-        with zipfile.ZipFile(io.BytesIO(data)) as szf:
-            for i in szf.infolist():
-                n = i.filename
-                if n.startswith("lib/armeabi-v7a/") and n.endswith(".so"):
-                    if n not in have:
-                        extra_entries.append((n, szf.read(n)))
-                        merged_libs.append(n)
-                        have.add(n)
-                elif n.startswith("assets/"):
-                    if n not in have:
-                        extra_entries.append((n, szf.read(n)))
-                        merged_assets.append(n)
-                        have.add(n)
-                # res/, resources.arsc, AndroidManifest.xml, dex, META-INF/:
-                # deliberately not merged (see module docstring).
-    # write the merged APK: base entries first (dropping the stale signature),
-    # then the merged lib/asset entries. .so files are STORED + 4096-aligned.
-    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as out:
-        for name, data, ctype in base_entries:
-            if is_signature_file(name):
-                continue  # stale signature: the content changed, drop it
-            if name.endswith(".so"):
-                info = zipfile.ZipInfo(name)
-                info.compress_type = zipfile.ZIP_STORED
-                info.external_attr = 0o644 << 16
-                info.extra = _aligned_extra(out.fp.tell(), name, 4096)
-                out.writestr(info, data)
-            else:
-                info = zipfile.ZipInfo(name)
-                info.compress_type = ctype
-                info.external_attr = 0o644 << 16
-                info.extra = _aligned_extra(out.fp.tell(), name, 4)
-                out.writestr(info, data)
-        for name, data in extra_entries:
-            info = zipfile.ZipInfo(name)
-            if name.endswith(".so"):
-                info.compress_type = zipfile.ZIP_STORED
-                info.extra = _aligned_extra(out.fp.tell(), name, 4096)
-            else:
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.extra = _aligned_extra(out.fp.tell(), name, 4)
-            info.external_attr = 0o644 << 16
-            out.writestr(info, data)
+    # Keep only the ZIP indices in memory. Nested APKs are seekable even
+    # when the outer bundle compresses them. Never unpack a whole library.
+    have = set()
+    with zipfile.ZipFile(path) as bundle, zipfile.ZipFile(out_path, "w") as out:
+        for entry in [base] + picked:
+            with bundle.open(entry) as data, zipfile.ZipFile(data) as apk:
+                for item in apk.infolist():
+                    name = item.filename
+                    if entry == base:
+                        if is_signature_file(name):
+                            continue
+                    elif name in have:
+                        continue
+                    elif name.startswith("lib/armeabi-v7a/") and name.endswith(".so"):
+                        merged_libs.append(name)
+                    elif name.startswith("assets/"):
+                        merged_assets.append(name)
+                    else:
+                        continue
+                    have.add(name)
+                    info = zipfile.ZipInfo(name)
+                    info.external_attr = 0o644 << 16
+                    info.file_size = item.file_size
+                    library = name.endswith(".so")
+                    if not library:
+                        info.compress_type = item.compress_type if entry == base else zipfile.ZIP_DEFLATED
+                    info.extra = _aligned_extra(out.fp.tell(), name, 4096 if library else 4)
+                    with apk.open(item) as source, out.open(info, "w") as dest:
+                        shutil.copyfileobj(source, dest, 128 * 1024)
     report["merged"] = {"libs": merged_libs, "assets": merged_assets}
     report["out"] = out_path
     report["out_size"] = os.path.getsize(out_path)

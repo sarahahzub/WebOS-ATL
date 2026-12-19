@@ -1,0 +1,192 @@
+"""Exercise real wrapper construction, with storage and installer calls kept local."""
+import io
+import json
+from pathlib import Path
+import sys
+import tarfile
+import tempfile
+from unittest.mock import patch
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "manager"))
+import nrmgr as m
+import bundleapk as bundle
+
+
+def archive(entries):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as z:
+        for filename, content in entries.items():
+            z.writestr(filename, content)
+    return data.getvalue()
+
+
+def check_splits(root):
+    master = {"AndroidManifest.xml": b"manifest", "classes.dex": b"app"}
+    outer = {"toc.pb": b"", "splits/base-master.apk": archive(master)}
+    upload = root / "test.apks"
+    merged = root / "app.apk"
+    upload.write_bytes(archive(outer))
+    bundle.merge_to_apk(upload, merged)
+    with zipfile.ZipFile(merged) as z:
+        assert set(z.namelist()) == set(master)
+    so = "lib/armeabi-v7a/libdemo.so"
+    outer["splits/base-armeabi_v7a.apk"] = archive({so: b"arm" * 200000})
+    outer["splits/base-arm64_v8a.apk"] = archive({"lib/arm64-v8a/libdemo.so": b"other"})
+    upload.write_bytes(archive(outer))
+    bundle.merge_to_apk(upload, merged)
+    with zipfile.ZipFile(merged) as z:
+        assert set(z.namelist()) == set(master) | {so}
+        assert z.read(so) == b"arm" * 200000
+        info = z.getinfo(so)
+        assert info.compress_type == zipfile.ZIP_STORED
+        assert (info.header_offset + 30 + len(so) + len(info.extra)) % 4096 == 0
+    del outer["splits/base-armeabi_v7a.apk"]
+    upload.write_bytes(archive(outer))
+    try:
+        bundle.select_splits(upload)
+    except bundle.BundleError:
+        pass
+    else:
+        raise AssertionError("64-bit only bundle was accepted")
+    return merged
+
+
+def check_wrapper(root, apk):
+    pkg = "org.demo.a_b"
+    name = m.app_id_for(pkg)
+    folder = root / name
+    folder.mkdir()
+    (folder / "apk.conf").write_text("PKG=org.demo.ab\n")
+    alternate = m.app_id_for(pkg)
+    assert alternate != name and len(alternate) <= len(m.PREFIX) + 40
+    (root / alternate).mkdir()
+    (root / alternate / "apk.conf").write_text("PKG=" + pkg + "\n")
+    folder.rename(root / "old")
+    assert m.app_id_for(pkg) == alternate
+    (root / alternate / "appinfo.json").write_text('{"version":"1.0.77"}')
+
+    def installer(method, args, fin, timeout, poll):
+        assert not poll() and args["id"] == alternate
+        data = Path(args["ipkUrl"]).read_bytes()
+        start = data.index(b"data.tar.gz")
+        size = int(data[start + 48:start + 58])
+        assert len(data) == start + 60 + size + size % 2
+        with tarfile.open(fileobj=io.BytesIO(data[start+60:start+60+size]), mode="r:gz") as tar:
+            base = "./usr/palm/applications/" + alternate
+            assert tar.extractfile(base + "/app.apk").read() == apk.read_bytes()
+            meta = json.load(tar.extractfile(base + "/appinfo.json"))
+            assert meta["version"] != "1.0.77"
+            # An explicit installer failure wins even if metadata already changed.
+            (root / alternate / "appinfo.json").write_text(json.dumps(meta))
+        return '{"state":"failed","errorText":"fixture failure"}'
+
+    with patch.object(m, "runtime_available", return_value=True), \
+            patch.object(m.apkinfo, "info", return_value={"package": pkg, "icon_png": b"icon"}), \
+            patch.object(m, "room_for", return_value=None), \
+            patch.object(m, "lunapub_until", installer), patch.object(m.time, "time", return_value=60077):
+        ok, result = m.install_apk(str(apk), "test")
+        assert not ok and "fixture failure" in result
+
+
+def check_transfers():
+    class Broken(io.BytesIO):
+        def read(self, n):
+            if self.tell():
+                raise TimeoutError("interrupted")
+            return super().read(n)
+
+    class Request:
+        headers = {"Content-Length": "16"}
+        path = "/api/upload?name=sample.apk"
+
+        def authed(self):
+            return True
+
+        def send(self, code, body, *args):
+            assert not json.loads(body)["ok"]
+
+    class Busy(io.BytesIO):
+        def read(self, n):
+            assert m.lock.acquire(False)
+            return super().read(n)
+
+    with patch.object(m, "_install_file") as install:
+        with patch.object(m.urllib.request, "urlopen", return_value=Broken(b"x" * 65536)):
+            assert not m.work(m.from_url, "https://example.invalid/test.apk")[0]
+        for source in (io.BytesIO(b"abc"), Broken(b"abc"), Busy(b"x" * 16)):
+            req = Request()
+            req.rfile = source
+            try:
+                m.H.do_POST(req)
+            finally:
+                if m.lock.locked():
+                    m.lock.release()
+        with patch.object(m, "MAX_APK", 8), \
+                patch.object(m.urllib.request, "urlopen", return_value=io.BytesIO(b"x" * 9)):
+            assert not m.work(m.from_url, "https://example.invalid/large.apk")[0]
+        req = Request()
+        req.rfile = io.BytesIO(b"x" * 16)
+        def disk_full(source, dest, size):
+            dest.write(source.read(2))
+            raise OSError(28, "No space left on device")
+        with patch.object(m, "_receive", disk_full):
+            m.H.do_POST(req)
+        install.assert_not_called()
+    assert not list(Path(m.WORK).iterdir())
+
+
+def check_move(root):
+    name = m.PREFIX + "move"
+    folder = root / name
+    cache = folder / m.ART_CACHE
+    cache.mkdir(parents=True)
+    file = cache / "classes.vdex"
+    file.write_bytes(b"cache")
+    apk = folder / "app.apk"
+    apk.write_bytes(b"test")
+    m.USB_ROOT = str(root / "usb")
+    drive = root / "usb/dev/part"
+    drive.mkdir(parents=True)
+    m.atl_usb_drive = lambda **kw: {"mount": str(drive)}
+    m._art_cache_complete = lambda d: True
+    m.cleanup_helper_sync = lambda: None
+    original = m.os.symlink
+
+    def fail_second(dst, src):
+        if src == str(cache):
+            raise OSError("interrupted")
+        original(dst, src)
+
+    copy = m._copy_to_usb
+    def fail_copy(src, dst):
+        if src == str(cache):
+            Path(dst).mkdir()
+            raise OSError("USB full")
+        return copy(src, dst)
+
+    with patch.object(m, "_copy_to_usb", fail_copy):
+        assert not m.move_app_to_usb(name)[0]
+    assert not apk.is_symlink() and not cache.is_symlink()
+    assert not list(drive.rglob("app.apk")) and not list(drive.rglob("art-arm"))
+    with patch.object(m.os, "symlink", fail_second):
+        assert not m.move_app_to_usb(name)[0]
+    assert not apk.is_symlink() and not cache.is_symlink()
+    assert apk.read_bytes() == b"test" and file.read_bytes() == b"cache"
+    assert not list(drive.rglob("app.apk"))
+    assert m.move_app_to_usb(name)[0]
+    assert apk.is_symlink() and cache.is_symlink()
+    assert m.move_app_to_internal(name)[0] and apk.read_bytes() == b"test"
+
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    m.APPS, m.WORK = td, str(root / "work")
+    Path(m.WORK).mkdir()
+    m.jail_files = lambda: (None, "unavailable")
+    m.log = m.status = lambda *args: None
+    check_wrapper(root, check_splits(root))
+    check_transfers()
+    m.jail_files = lambda: (True, "")
+    check_move(root)
+    print("PASS: split selection, streaming IPK, install state, IDs, interrupted transfers and USB rollback")

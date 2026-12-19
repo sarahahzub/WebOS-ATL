@@ -178,7 +178,8 @@ docker exec "$C" rm -rf /tmp/mkpy3.sh /tmp/py3.tgz
 docker exec "$C" rm -rf /tmp/nrb-src /tmp/nrb-out /tmp/nrb-x
 echo "== stage"
 mkdir -p "$S/bin" "$S/run"; chmod 777 "$S/run"
-cp "$Z/manager/nrmgr.py" "$Z/manager/bundleapk.py" "$B/nrui" "$B/xdgshim" "$B/atlfix32.so" "$B/atlimg" "$B/atlvdec" "$B/libatlcbe.so" "$S/bin/"
+python3 "$Z/embed_assets.py" "$S/bin/nrmgr.py"
+cp "$Z/manager/bundleapk.py" "$B/nrui" "$B/xdgshim" "$B/atlfix32.so" "$B/atlimg" "$B/atlvdec" "$B/libatlcbe.so" "$S/bin/"
 cp "$Z/manager/run" "$S/bin/run.sh"   # the manager script; bin/run (the ELF above) execs it
 # USB jail config (rules 4-5): LG's signed dev-mode jail config for 10.3.x, so the manager's own
 # jail (and every wrapper app built from it) mounts the USB sticks webOS mounts itself at /tmp/usb.
@@ -211,7 +212,7 @@ same_file() {
 }
 same_file "$S/rt/atl/framework/dx.jar" ../lib/java/dx.jar
 same_file "$S/bin/py3/lib/cacert.pem" ../../../rt/atl/sys/etc/ssl/certs/ca-certificates.crt
-for suffix in xml extras.xml; do
+for suffix in xml extras.xml lst; do
   same_file "$S/rt/atl/sys/share/X11/xkb/rules/base.$suffix" "evdev.$suffix"
 done
 # Libraries in bin/py3 that are identical to the runtime's become symlinks into rt/.
@@ -224,6 +225,16 @@ for l in libatomic.so.1 libbz2.so.1.0 libc.so.6 libcrypto.so.3 libexpat.so.1 lib
   fi
 done
 rm -f "$S/bin/py3/lib/python3.13/lib-dynload/_test"*.so "$S/bin/py3/lib/python3.13/lib-dynload/_ctypes_test"*.so
+# Optional terminal and UUID extensions depend on libraries absent on TV.
+# Python's uuid module has a portable fallback. Keep ctypes for the companion.
+for mod in _curses _curses_panel readline _uuid; do
+  rm -f "$S/bin/py3/lib/python3.13/lib-dynload/$mod."*.so
+done
+for lib in libffi.so.8 libdb-5.3.so libsqlite3.so.0; do
+  if [ ! -e "$S/bin/py3/lib/$lib" ] && [ -f "$S/rt/atl/sys/lib/$lib" ]; then
+    ln -s "../../../rt/atl/sys/lib/$lib" "$S/bin/py3/lib/$lib"
+  fi
+done
 # licence notices, generated from the runtime build's pins, packages.lock and Debian copyright files
 python3 "$Z/mklicenses.py" --root "$TOP" --stage "$S/licenses" --variant nonroot --py3 "$S/bin/py3" --runtime-sqfs "$IMG" --container "$C"
 # uninstall cleanup (nrmgr.py): the manager's marker service in this package, the helper as bin/clean.ipk
