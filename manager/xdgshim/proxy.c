@@ -4,7 +4,10 @@
 #include "xdgshim.h"
 
 struct side cli, srv;
-static struct { double since, closed_at; uint32_t obj; } home; /* close on Home (home_check) */
+static struct {
+	double since, closed_at;
+	uint32_t obj;
+} home; /* close on Home (home_check) */
 /* the app's first toplevel (its card) and the dialogs open over it (GTK's file and folder pickers for Android's
  * OPEN_DOCUMENT and OPEN_DOCUMENT_TREE). webOS minimizes the card when a dialog goes full screen over it, and that
  * was taken for Home: the app was closed 3 s after a picker opened (mpvEx). While a dialog is open the card's
@@ -67,9 +70,9 @@ static void make_toplevel(uint32_t top, uint32_t xs)
 		mb_s(&m, "true");
 		mb_send(&m, &srv);
 		/* ...and BACK in the window's key mask. The default mask (0xfffffff8) has no HOME/BACK/EXIT; outside a
-		 * surface group the policy alone brought BACK, but in one (XDGSHIM_GROUP, every app since the web engine
-		 * layer) the compositor routes keys by mask: BACK reached no window (TV 2026-12-03: arrows and OK did,
-		 * BACK not, in every app). HOME and EXIT stay with webOS. */
+		 * surface group the policy alone brought BACK, but in one (XDGSHIM_GROUP, every app since the web
+		 * engine layer) the compositor routes keys by mask: BACK reached no window (TV 2026-12-03: arrows and
+		 * OK did, BACK not, in every app). HOME and EXIT stay with webOS. */
 		mb_start(&m, top, WL_WEBOS_SHELL_SURFACE_SET_KEY_MASK);
 		mb_u(&m, WEBOS_KEY_MASK_DEFAULT | WEBOS_KEY_MASK_BACK);
 		mb_send(&m, &srv);
@@ -127,12 +130,13 @@ static int on_request(const uint32_t *m, uint32_t size, const int *fds, int nfds
 	   compositor ended the client ("invalid arguments for zwp_linux_buffer_params_v1.add"; GTK: "Error flushing
 	   display: Invalid argument" on Mali TVs: a 2025 QNED, an LG C1, webOS 11.2) */
 	if (t == T_MALI) {
-		if (op == 0) settype(a[0], T_BUF);  /* create_buffer(new_id wl_buffer, ...) */
+		if (op == 0) settype(a[0], T_BUF); /* create_buffer(new_id wl_buffer, ...) */
 		return 1;
 	}
 	if (t == T_DMABUF) {
-		if (op == 1) settype(a[0], T_DMAPAR);             /* create_params(params_id) */
-		if (op == 2 || op == 3) settype(a[0], T_DMAFB);   /* get_default_feedback(id), get_surface_feedback(id, s) */
+		if (op == 1) settype(a[0], T_DMAPAR); /* create_params(params_id) */
+		if (op == 2 || op == 3)
+			settype(a[0], T_DMAFB); /* get_default_feedback(id), get_surface_feedback(id, s) */
 		return 1;
 	}
 	if (t == T_REG && op == WL_REGISTRY_BIND) {
@@ -382,7 +386,8 @@ static int on_request(const uint32_t *m, uint32_t size, const int *fds, int nfds
 		if (op != XDG_TOPLEVEL_SET_TITLE) D("%.2f xdg_toplevel %u request %u (dropped)\n", now_s(), obj, op);
 		if (op == XDG_TOPLEVEL_DESTROY && obj == card_top) {
 			card_top = 0;
-		} else if (op == XDG_TOPLEVEL_DESTROY && n_dialogs > 0 && --n_dialogs == 0 && card_under_dialog && card_top) {
+		} else if (op == XDG_TOPLEVEL_DESTROY && n_dialogs > 0 && --n_dialogs == 0 && card_under_dialog &&
+		           card_top) {
 			card_under_dialog = 0;
 			D("%.2f last dialog closed: card %u full screen again\n", now_s(), card_top);
 			mb_start(&b, card_top, WL_WEBOS_SHELL_SURFACE_SET_STATE);
@@ -578,8 +583,9 @@ static int on_event(const uint32_t *m, uint32_t size, const int *fds, int nfds)
 			ptr.click_y = (int)(ptr.y >> 8);
 			ti_click();
 		} /* button pressed (text input) */
-		int recent = ptr.mouse && (ptr.ok_down || now_s() - ptr.last_dpad < 0.12); /* D-pad in use: our position wins */
-		if (op == WL_POINTER_ENTER) {                            /* (serial, surface, x, y) */
+		int recent =
+		    ptr.mouse && (ptr.ok_down || now_s() - ptr.last_dpad < 0.12); /* D-pad in use: our position wins */
+		if (op == WL_POINTER_ENTER) {                                     /* (serial, surface, x, y) */
 			ptr.obj = obj;
 			if (recent) {
 				if (ptr.in) return 0;
@@ -678,7 +684,8 @@ static int on_event(const uint32_t *m, uint32_t size, const int *fds, int nfds)
 				fprintf(stderr, "xdgshim: %.2f window under a dialog (picker): not Home\n", now_s());
 			} else if (a[0] == WL_WEBOS_SHELL_SURFACE_STATE_MINIMIZED) {
 				if (!home.since)
-					fprintf(stderr, "xdgshim: %.2f window minimized (Home or another app)%s\n", now_s(),
+					fprintf(stderr, "xdgshim: %.2f window minimized (Home or another app)%s\n",
+					        now_s(),
 					        cfg.home_close > 0 ? ": the app closes if it stays hidden" : "");
 				home.since = now_s();
 				home.obj = obj;
@@ -782,11 +789,11 @@ void connect_srv(const char *target)
  * onPause/onStop): it kept playing sound in the background, and starting it again did nothing, because webOS only
  * asks a running app to come back and nothing raises the ATL window. A window that stays minimized for
  * cfg.home_close seconds gets xdg_toplevel.close, as the close event of webOS does (GTK closes, ATL exits); if the
- * app is still connected 10 s later, xdgshim exits, which drops its Wayland connection. The next start is a fresh one. */
+ * app is still connected 10 s later, xdgshim exits, which drops its Wayland connection. The next start is a fresh one.
+ */
 static void home_check(void)
 {
-	if (!home.since || cfg.home_close <= 0)
-		return;
+	if (!home.since || cfg.home_close <= 0) return;
 	double t = now_s();
 	if (!home.closed_at && t - home.since >= cfg.home_close) {
 		struct mb b;
@@ -808,13 +815,13 @@ void serve(int cfd, const char *target)
 	struct pollfd p[3] = {{cli.fd, POLLIN, 0}, {srv.fd, POLLIN, 0}, {ime.ti_fifo, POLLIN, 0}};
 	for (;;) {
 		if (poll(p, ime.ti_fifo >= 0 ? 3 : 2,
-		         dpad_active()     ? 16
+		         dpad_active()       ? 16
 		         : ime.enter_hide_at ? 50
-		         : ime.tm_idle_at  ? 100
-		         : home.since      ? 250
-		         : cfg.export_path ? 250
-		         : cfg.import_path ? 500
-		                           : -1) < 0) {
+		         : ime.tm_idle_at    ? 100
+		         : home.since        ? 250
+		         : cfg.export_path   ? 250
+		         : cfg.import_path   ? 500
+		                             : -1) < 0) {
 			if (errno == EINTR) continue;
 			die("poll");
 		}

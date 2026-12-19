@@ -16,8 +16,7 @@ struct group_state grp;
 void try_group(void)
 {
 	struct mb m;
-	if (!cfg.group_name || grp.group_id || !grp.comp_name || !wl.reg_id || !wl.main_surf || wl.nspare < 3)
-		return;
+	if (!cfg.group_name || grp.group_id || !grp.comp_name || !wl.reg_id || !wl.main_surf || wl.nspare < 3) return;
 	uint32_t cid = wl.spare[--wl.nspare], gid = wl.spare[--wl.nspare], lid = wl.spare[--wl.nspare];
 	settype(cid, T_GROUP);
 	settype(gid, T_GROUP);
@@ -54,8 +53,7 @@ void group_event(uint32_t obj, uint16_t op)
 void group_shown(uint32_t surface)
 {
 	static int done;
-	if (done || !cfg.shown_path || !wl.main_surf || surface != wl.main_surf)
-		return;
+	if (done || !cfg.shown_path || !wl.main_surf || surface != wl.main_surf) return;
 	done = 1;
 	FILE *f = fopen(cfg.shown_path, "w");
 	if (!f) {

@@ -186,7 +186,8 @@ struct config {
 	int hole_clear;          /* XDGSHIM_HOLE=clear: GTK punched the real hole; pass pixels through */
 	int dim_floor;           /* XDGSHIM_DIM: alpha of dark pixels behind an overlay over the video (0 = off) */
 	const char *import_path; /* XDGSHIM_IMPORT: a video element window id to import (punch-through) */
-	double home_close;       /* XDGSHIM_HOME_CLOSE: seconds a minimized window waits before the app is closed (3; 0 = never) */
+	double home_close; /* XDGSHIM_HOME_CLOSE: seconds a minimized window waits before the app is closed (3; 0 =
+	                      never) */
 };
 extern struct config cfg;
 
@@ -294,7 +295,7 @@ extern struct video_state vid;
 
 /* webOS surface group owned by the toplevel (group.c) */
 struct group_state {
-	uint32_t comp_name;                  /* the compositor's wl_webos_surface_group_compositor global */
+	uint32_t comp_name;                   /* the compositor's wl_webos_surface_group_compositor global */
 	uint32_t comp_id, group_id, layer_id; /* our objects */
 };
 extern struct group_state grp;

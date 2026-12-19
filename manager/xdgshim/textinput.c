@@ -163,7 +163,8 @@ static void ti_apply(void) /* client text_input.commit */
 			ime.enter_keep = 1;
 			ime.enter_hide_at = 0;
 			if (!ime.tm_shown) tm_show();
-		} else if ((now_s() < show_until && !ime.tm_shown) || (now_s() - ptr.last_click < 1.5 && (!ime.ti_rect[3] || abs(cy - ptr.click_y) < 80)) ||
+		} else if ((now_s() < show_until && !ime.tm_shown) ||
+		           (now_s() - ptr.last_click < 1.5 && (!ime.ti_rect[3] || abs(cy - ptr.click_y) < 80)) ||
 		           now_s() - ptr.last_ok < 1.5)
 			tm_show();
 		show_until = 0;
@@ -325,12 +326,14 @@ void tm_event(uint32_t op, const uint32_t *a)
 		int32_t idx = (int32_t)a[1];
 		uint32_t len = a[2];
 		uint32_t before = idx < 0 ? (uint32_t)-idx : 0, after = len > before ? len - before : 0;
-		/* LG's keyboard sends length 0xffffffff (-1) for "to the end of the text": as bytes after the cursor GTK
-		   counted 4 GB of text past its buffer. Use the bytes after the cursor of the text the app reported. */
-		if ((int32_t)len < 0) {
+		/* LG's keyboard sends length 0xffffffff (-1) for "to the end of the text": as bytes after the cursor
+		   GTK counted 4 GB of text past its buffer. Use the bytes after the cursor of the text the app
+		   reported. */
+		if (len > INT32_MAX) {
 			size_t tl = strlen(ime.ti_text), cur = ime.ti_cursor > tl ? tl : ime.ti_cursor;
 			after = (uint32_t)(tl - cur);
-			D("text: delete_surrounding %d %u: to the end of the text, %u bytes after the cursor\n", idx, len, after);
+			D("text: delete_surrounding %d %u: to the end of the text, %u bytes after the cursor\n", idx,
+			  len, after);
 		} else
 			D("text: delete_surrounding %d %u\n", idx, len);
 		mb_start(&b, ime.ti_id, ZWP_TEXT_INPUT_V3_DELETE_SURROUNDING_TEXT);
@@ -378,14 +381,20 @@ void ti_fifo_read(void)
 		ll = 0;
 		if (!strcmp(line, "ime hide")) {
 			show_until = ime.enter_hide_at = ime.enter_at = 0;
-			if (ime.tm_active) { tm_hide(); ti_state(); }
+			if (ime.tm_active) {
+				tm_hide();
+				ti_state();
+			}
 			continue;
 		}
 		if (!strcmp(line, "ime show")) {
 			ime.enter_hide_at = 0;
 			show_until = now_s() + 0.75;
 			if (ime.ti_on && ime.ti_id) {
-				if (!ime.tm_shown) { tm_show(); ti_state(); }
+				if (!ime.tm_shown) {
+					tm_show();
+					ti_state();
+				}
 				show_until = 0;
 			}
 			continue;

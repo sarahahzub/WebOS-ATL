@@ -78,10 +78,17 @@ enum { XDG_POSITIONER_DESTROY = 0, XDG_POPUP_DESTROY = 0 };
 enum { WL_WEBOS_SHELL_GET_SHELL_SURFACE = 1 };
 /* wl_webos_shell_surface requests: set_location_hint 0, set_state 1, set_property 2, set_key_mask 3 (the order in
  * the TV's libwayland-webos-client.so.1); webos_key mask bits: home 1, back 2, exit 4, default 0xfffffff8 */
-enum { WL_WEBOS_SHELL_SURFACE_SET_STATE = 1, WL_WEBOS_SHELL_SURFACE_SET_PROPERTY = 2, WL_WEBOS_SHELL_SURFACE_SET_KEY_MASK = 3 };
+enum {
+	WL_WEBOS_SHELL_SURFACE_SET_STATE = 1,
+	WL_WEBOS_SHELL_SURFACE_SET_PROPERTY = 2,
+	WL_WEBOS_SHELL_SURFACE_SET_KEY_MASK = 3
+};
 enum { WEBOS_KEY_MASK_BACK = 2, WEBOS_KEY_MASK_DEFAULT = 0xfffffff8u };
 enum { WL_WEBOS_SHELL_SURFACE_STATE_CHANGED = 0, WL_WEBOS_SHELL_SURFACE_CLOSE = 2 };
-enum { WL_WEBOS_SHELL_SURFACE_STATE_MINIMIZED = 1, WL_WEBOS_SHELL_SURFACE_STATE_FULLSCREEN = 3 }; /* wl_webos_shell_surface.state: default 0, minimized 1, maximized 2, fullscreen 3 */
+enum {
+	WL_WEBOS_SHELL_SURFACE_STATE_MINIMIZED = 1,
+	WL_WEBOS_SHELL_SURFACE_STATE_FULLSCREEN = 3
+}; /* wl_webos_shell_surface.state: default 0, minimized 1, maximized 2, fullscreen 3 */
 
 /* wl_webos_foreign, wl_webos_exported, wl_webos_imported (video planes) */
 enum { WL_WEBOS_FOREIGN_EXPORT_ELEMENT = 1, WL_WEBOS_FOREIGN_IMPORT_ELEMENT = 2 };

@@ -41,7 +41,8 @@ int main(int argc, char **argv)
 	cfg.clear_all = getenv("XDGSHIM_CLEAR") && !strcmp(getenv("XDGSHIM_CLEAR"), "1");
 	cfg.alpha_debug = getenv("XDGSHIM_ALPHA") && !strcmp(getenv("XDGSHIM_ALPHA"), "1");
 	cfg.relay = getenv("XDGSHIM_RELAY");
-	cfg.home_close = getenv("XDGSHIM_HOME_CLOSE") && *getenv("XDGSHIM_HOME_CLOSE") ? atof(getenv("XDGSHIM_HOME_CLOSE")) : 3;
+	cfg.home_close =
+	    getenv("XDGSHIM_HOME_CLOSE") && *getenv("XDGSHIM_HOME_CLOSE") ? atof(getenv("XDGSHIM_HOME_CLOSE")) : 3;
 	cfg.no_subsurf = getenv("XDGSHIM_SUBSURF") && !strcmp(getenv("XDGSHIM_SUBSURF"), "0");
 	cfg.no_ddm = getenv("XDGSHIM_NODDM") && !strcmp(getenv("XDGSHIM_NODDM"), "1");
 	cfg.hover = !(getenv("XDGSHIM_HOVER") && !strcmp(getenv("XDGSHIM_HOVER"), "0"));

@@ -1,7 +1,7 @@
 /* pointer.c: D-pad mouse for a simple IR remote. XDGSHIM_DPAD=mouse (default) | keys. Arrows move a virtual pointer:
  * the shim sends wl_pointer enter/motion/button to the app itself and draws the arrow (cursor.c). One press = 24 px,
- * held = accelerating. OK = left button press/release (hold OK + arrows = drag / long-press). CH/Page and RED go to the app first in focus mode.
- * Unhandled CH/Page scrolls and unhandled RED toggles mouse <-> keys. Other keys pass through.
+ * held = accelerating. OK = left button press/release (hold OK + arrows = drag / long-press). CH/Page and RED go to the
+ * app first in focus mode. Unhandled CH/Page scrolls and unhandled RED toggles mouse <-> keys. Other keys pass through.
  * Apps that can't be drawn on (EGL) move the webOS cursor instead: /tmp/netinput.pointer.sock, or (the jailed
  * wrapper can't open it: EACCES) "move dx dy" lines to the XDGSHIM_RELAY FIFO that the root helper atld forwards. */
 
@@ -174,7 +174,10 @@ void dpad_tick(void)
 	for (int i = 0; i < 4; i++)
 		if (ptr.held[i]) {
 			double h = t - ptr.held_since[i];
-			if (h > 12) { ptr.held[i] = 0; continue; }
+			if (h > 12) {
+				ptr.held[i] = 0;
+				continue;
+			}
 			int v = h < 0.5   ? 0
 			        : h < 0.9 ? 8
 			        : h < 1.6 ? 18
@@ -201,7 +204,8 @@ static void mouse_mode(int enabled)
 	ptr.mouse = enabled;
 	D("dpad mode %s\n", ptr.mouse ? "mouse" : "keys");
 	if (cfg.soft_cursor && sc.act && sc.act->mode == 1) {
-		if (enabled) sc_wake(sc.act);
+		if (enabled)
+			sc_wake(sc.act);
 		else {
 			sc.visible = 0;
 			sc_cursor_refresh();
@@ -212,9 +216,12 @@ static void mouse_mode(int enabled)
 void dpad_fallback(const char *cmd)
 {
 	if (ptr.mouse) return;
-	if (!strcmp(cmd, "red")) mouse_mode(1);
-	else if (!strcmp(cmd, "up")) ptr_scroll(-1);
-	else if (!strcmp(cmd, "down")) ptr_scroll(1);
+	if (!strcmp(cmd, "red"))
+		mouse_mode(1);
+	else if (!strcmp(cmd, "up"))
+		ptr_scroll(-1);
+	else if (!strcmp(cmd, "down"))
+		ptr_scroll(1);
 }
 
 /* Translate LG transport buttons before applying Linux's key range. */
@@ -231,8 +238,10 @@ int dpad_key(uint32_t key, uint32_t state)
 	if (cfg.debug) fprintf(stderr, "xdgshim: key %u %s\n", key, state ? "down" : "up");
 	if (key > KEY_MAX || key == KEY_EXIT || key == KEY_HOMEPAGE) return 1;
 	if (key == KEY_RED && ptr.mouse) {
-		if (state) red_held = 1;
-		else if (red_held) mouse_mode(0);
+		if (state)
+			red_held = 1;
+		else if (red_held)
+			mouse_mode(0);
 		return 1;
 	}
 	if (!ptr.mouse) return 0;
