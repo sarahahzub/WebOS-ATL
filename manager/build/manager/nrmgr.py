@@ -2851,7 +2851,11 @@ def tv_status():
     # a driver with no display without a window (Mali): the newest app start's own window check decides
     app_gl = next(((t, title, m.group(0)) for t, title, appid, a, v in apps
                    for m in [re.search(r"AppRun: TV GL driver [^\n]*", a)] if m), None)
-    needs_window = g.get("egl_load") == "ok" and not g.get("pixel") and "wl_result" not in g
+    # AppRun decides without a window only for a driver whose check passed on a display of its own (surfaceless): one
+    # with only its default display (Mali-G510, webOS 11.2) draws the test pixel there too, but apps still go by
+    # their window check, and the manager's own probe (no window) always ends in ATL_GL=sw
+    own_display = g.get("result") == "ok" and g.get("platform") not in (None, "", "default")
+    needs_window = g.get("egl_load") == "ok" and not own_display and "wl_result" not in g
     if needs_window:
         if not app_gl:
             gpu = ("none", "Screen on GPU", "not tested yet: open an app")
