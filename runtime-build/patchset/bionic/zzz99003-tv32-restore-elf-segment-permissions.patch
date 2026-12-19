@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 10:18:00 +0530
+Subject: [PATCH] tv32: the linker restores each PT_LOAD segment's permissions after
+ relocation
+
+The linker made read-only segments writable for relocation and remembered one address range to
+write-protect again afterwards. When a read-only segment followed writable data, that single read+execute
+range took write access away from the data and made the gaps between segments executable; such a library
+faulted at its first write.
+
+After relocation each PT_LOAD mapping now gets its own ELF permissions back, in mapping order, with a range
+check, and GNU_RELRO is applied last. Checked with an ARM32 test library with RX, RW and R segments and with
+apps that load native libraries.
+---
+ linker/linker.c |   55 +++++++++++++++++++------------------------------------
+ 1 file changed, 19 insertions(+), 36 deletions(-)
+
+diff --git a/linker/linker.c b/linker/linker.c
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -1195,9 +1195,6 @@
+ 	size_t extra_len;
+ 	size_t total_sz = 0;
+ 
+-	si->wrprotect_start = 0xffffffff;
+-	si->wrprotect_end = 0;
+-
+ 	TRACE("[ %5d - Begin loading segments for '%s' @ 0x%016lx ]\n",
+ 	      apkenv_pid, si->name, (intptr_t)si->base);
+ 	/* Now go through all the PT_LOAD segments and map them into memory
+@@ -1307,16 +1304,8 @@
+ 			      apkenv_pid, si->name,
+ 			      (uint64_t)pbase, len, phdr->p_vaddr, phdr->p_offset);
+ 			total_sz += len;
+-			/* Make the section writable just in case we'll have to write to
+-			 * it during relocation (i.e. text segment). However, we will
+-			 * remember what range of addresses should be write protected.
+-			 *
+-			 */
++			/* Temporary access for relocations, restored per PT_LOAD below. */
+ 			if (!(phdr->p_flags & PF_W)) {
+-				if ((intptr_t)pbase < si->wrprotect_start)
+-					si->wrprotect_start = (intptr_t)pbase;
+-				if (((intptr_t)pbase + len) > si->wrprotect_end)
+-					si->wrprotect_end = (intptr_t)pbase + len;
+ 				mprotect(pbase, len,
+ 					 PFLAGS_TO_PROT(phdr->p_flags) | PROT_WRITE);
+ 			}
+@@ -3064,31 +3053,25 @@
+ 	si->flags |= FLAG_LINKED;
+ 	DEBUG("[ %5d finished linking %s ]\n", apkenv_pid, si->name);
+ 
+-#if 0
+-	/* This is the way that the old dynamic linker did protection of
+-	* non-writable areas. It would scan section headers and find where
+-	* .text ended (rather where .data/.bss began) and assume that this is
+-	* the upper range of the non-writable area. This is too coarse,
+-	* and is kept here for reference until we fully move away from single
+-	* segment elf objects. See the code in get_wr_offset (also #if'd 0)
+-	* that made this possible.
+-	*/
+-	if(wr_offset < 0xffffffff){
+-	mprotect((void*) si->base, wr_offset, PROT_READ | PROT_EXEC);
+-}
+-#else
+-	/* TODO: Verify that this does the right thing in all cases, as it
+-	 * presently probably does not. It is possible that an ELF image will
+-	 * come with multiple read-only segments. What we ought to do is scan
+-	 * the program headers again and mprotect all the read-only segments.
+-	 * To prevent re-scanning the program header, we would have to build a
+-	 * list of loadable segments in si, and then scan that instead. */
+-	if (si->wrprotect_start != 0xffffffff && si->wrprotect_end != 0) {
+-		mprotect((void *)(intptr_t)si->wrprotect_start,
+-			 si->wrprotect_end - si->wrprotect_start,
+-			 PROT_READ | PROT_EXEC);
++	/* Restore the ELF permissions in mapping order after relocation. A
++	 * read-only segment can follow writable data. A single RX range then
++	 * takes write access away from data and makes gaps executable. */
++	for (int i = 0; i < si->phnum; ++i) {
++		const ElfW(Phdr) *p = &si->phdr[i];
++		if (p->p_type != PT_LOAD || !p->p_memsz)
++			continue;
++		if (p->p_vaddr > si->size || p->p_memsz > si->size - p->p_vaddr) {
++			DL_ERR("invalid PT_LOAD range in '%s'", si->name);
++			goto fail;
++		}
++		uintptr_t addr = (uintptr_t)si->base + p->p_vaddr;
++		uintptr_t start = addr & ~(uintptr_t)PAGE_MASK;
++		size_t len = addr - start + p->p_memsz;
++		if (mprotect((void *)start, len, PFLAGS_TO_PROT(p->p_flags)) < 0) {
++			DL_ERR("PT_LOAD mprotect failed in '%s': %s", si->name, strerror(errno));
++			goto fail;
++		}
+ 	}
+-#endif
+ 
+ 	if (si->gnu_relro_start != 0 && si->gnu_relro_len != 0) {
+ 		ElfW(Addr) start = (si->gnu_relro_start & ~PAGE_MASK);
