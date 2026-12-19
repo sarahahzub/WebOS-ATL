@@ -1,0 +1,1137 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Canvas backends
+
+diff --git a/src/api-impl/android/atl/GskCanvas.java b/src/api-impl/android/atl/GskCanvas.java
+index e7dbee3ba1eac65857b0ced6b390ed707e97a793..3e1cf5fb04a3ff5fb20357bae201e006e7044b9b 100644
+--- a/src/api-impl/android/atl/GskCanvas.java
++++ b/src/api-impl/android/atl/GskCanvas.java
+@@ -17,6 +17,14 @@ public class GskCanvas extends DisplayListCanvas {
+ 
+ 	private static Paint default_paint = new Paint();
+ 
++	/**
++	 * The snapshot for GTK-drawn parts (backgrounds, drawables, text layouts, child widgets): the one this canvas draws
++	 * into. SkiaCanvas flushes what Skia has drawn into it and gives it its matrix and clips first.
++	 */
++	public long atlSnapshot() {
++		return snapshot;
++	}
++
+ 	public GskCanvas(long snapshot) {
+ 		this.snapshot = snapshot;
+ 		state_stack.push(new Matrix());
+@@ -42,6 +50,26 @@ public class GskCanvas extends DisplayListCanvas {
+ 		native_restore(snapshot);
+ 	}
+ 
++	/* GTK's snapshot must be balanced when a view's draw() ends. Android lets a view clip without a save() first (the
++	 * clip then applies to the rest of that draw), and GskCanvas left that push on GTK's state stack: every frame
++	 * gtk_snapshot_to_node() warned "Too many gtk_snapshot_push() calls. N states remaining" and wrapped the frame in
++	 * as many clip nodes as were left open (a catalogue page of a React Native app: 194, 54 warnings in one session). The pixels
++	 * came out right either way (tests/cliptest), the cost is the warning and a needlessly deep node tree for the
++	 * renderer to walk every frame. Unwind what the draw left, innermost first. WrapperWidget calls this when the
++	 * outermost draw() of a view returns. */
++	public void atlEndDraw() {
++		for (int level = getSaveCount(); level >= 1; level--) {
++			if (push_history != null && level < push_history.length && push_history[level] > 0) {
++				native_pop(snapshot, push_history[level]);
++				push_history[level] = 0;
++			}
++			if (level > 1) {
++				state_stack.pop();
++				native_restore(snapshot);
++			}
++		}
++	}
++
+ 	@Override
+ 	public int getSaveCount() {
+ 		return state_stack.size();
+@@ -90,9 +118,24 @@ public class GskCanvas extends DisplayListCanvas {
+ 		return right > left && bottom > top;
+ 	}
+ 
++	/* clip out of the path (inverted-alpha mask), see Canvas.clipOutPath */
++	@Override
++	public boolean clipOutPath(Path path) {
++		native_clipOutPath(snapshot, path.getGskPath(), path.atlFillRule());
++		int save_count = getSaveCount();
++		if (push_history == null)
++			push_history = new int[save_count + 1];
++		else if (push_history.length <= save_count)
++			push_history = Arrays.copyOf(push_history, save_count + 1);
++		push_history[save_count]++;
++		return true;
++	}
++
+ 	@Override
+ 	public boolean clipPath(Path path) {
+-		native_clipPath(snapshot, path.getGskPath());
++		if (path.isInverseFillType())  // an inverse fill type clips to everything outside the shape
++			return clipOutPath(path);
++		native_clipPath(snapshot, path.getGskPath(), path.atlFillRule());
+ 		int save_count = getSaveCount();
+ 		if (push_history == null)
+ 			push_history = new int[save_count + 1];
+@@ -114,15 +157,34 @@ public class GskCanvas extends DisplayListCanvas {
+ 
+ 	@Override
+ 	public void drawPath(Path path, Paint paint) {
++		if (path != null && paint != null && paint.getShader() instanceof BitmapShader) {
++			if (drawBitmapShader(paint, path))
++				return;
++		}
+ 		if (path != null)
+-			native_drawPath(snapshot, path.getGskPath(), paint != null ? paint.paint : default_paint.paint);
++			native_drawPath(snapshot, path.getGskPath(), paint != null ? paint.paint : default_paint.paint, path.atlFillRule());
++	}
++
++	/* PorterDuff SRC (1) and SRC_OVER (3), which BlendMode and SkBlendMode number the same way */
++	private static boolean plainFill(Xfermode x) {
++		if (!(x instanceof PorterDuffXfermode))
++			return false;
++		int m = SkiaPaint.blendIndex(x); /* the SkBlendMode index: kSrc 1, kSrcOver 3 */
++		return m == 1 || m == 3;
+ 	}
+ 
+ 	@Override
+ 	public void drawRect(float left, float top, float right, float bottom, Paint paint) {
+ 		// TODO: implement xfermode using gtk_snapshot_push_composite in GTK >= 4.22
+-		if (paint != null && paint.getXfermode() != null)
++		// (SRC and SRC_OVER are a plain fill: SRC replaces what is below, which is nothing in a fresh Bitmap)
++		if (paint != null && paint.getXfermode() != null && !plainFill(paint.getXfermode()))
+ 			return;
++		if (paint != null && paint.getShader() instanceof BitmapShader) {
++			Path clip = new Path();
++			clip.addRect(left, top, right, bottom, Path.Direction.CW);
++			if (drawBitmapShader(paint, clip))
++				return;
++		}
+ 		native_drawRect(snapshot, left, top, right, bottom, paint != null ? paint.paint : default_paint.paint);
+ 	}
+ 
+@@ -147,8 +209,44 @@ public class GskCanvas extends DisplayListCanvas {
+ 		native_drawLines(snapshot, points, offset, count, paint != null ? paint.paint : default_paint.paint);
+ 	}
+ 
++	/* BitmapShader fills. The native paint carries no
++	 * bitmap shader (Paint.setShader clears it for non-gradient shaders),
++	 * so a shader paint used to draw a solid shape in the paint's colour
++	 * (black by default) — every BitmapShader image came out black.
++	 * Fill the shape with the bitmap instead: clip to the shape, apply
++	 * the shader's local matrix, draw the bitmap at (0,0). Covers
++	 * drawRect, drawRoundRect (and drawCircle/drawOval via it) and
++	 * drawPath.
++	 * Limitation: CLAMP edge extension is not replicated — if the local
++	 * matrix does not cover the whole shape, the uncovered area stays
++	 * transparent. REPEAT/MIRROR tiling is not implemented either; the
++	 * bitmap is drawn once through the matrix. */
++	private boolean drawBitmapShader(Paint paint, Path clip) {
++		if (paint == null || !(paint.getShader() instanceof BitmapShader))
++			return false;
++		BitmapShader shader = (BitmapShader)paint.getShader();
++		Bitmap bitmap = shader.getBitmap();
++		if (bitmap == null)
++			return false;
++		int saveCount = save();
++		if (clip != null)
++			clipPath(clip);
++		Matrix matrix = shader.getLocalMatrix();
++		if (matrix != null)
++			concat(matrix);
++		drawBitmap(bitmap, null, new Rect(0, 0, bitmap.getWidth(), bitmap.getHeight()), paint);
++		restoreToCount(saveCount);
++		return true;
++	}
++
+ 	@Override
+ 	public void drawRoundRect(float left, float top, float right, float bottom, float rx, float ry, Paint paint) {
++		if (paint != null && paint.getShader() instanceof BitmapShader) {
++			Path clip = new Path();
++			clip.addRoundRect(new RectF(left, top, right, bottom), rx, ry, Path.Direction.CW);
++			if (drawBitmapShader(paint, clip))
++				return;
++		}
+ 		native_drawRoundRect(snapshot, left, top, right, bottom, rx, ry, paint != null ? paint.paint : default_paint.paint);
+ 	}
+ 
+@@ -164,13 +262,29 @@ public class GskCanvas extends DisplayListCanvas {
+ 
+ 	@Override
+ 	public void drawRenderNode(RenderNode node) {
++		if (node.atlSkiaNode() != 0) {
++			/* recorded by Skia (ATL_SKIA=1) but drawn by GSK: its content as an image, see RenderNode.atlDrawWithGsk */
++			node.atlDrawWithGsk(this);
++			return;
++		}
+ 		native_drawRenderNode(snapshot, node.getGskNode());
+ 	}
+ 
++	/* API 29 node (Compose GraphicsLayerV29); virtual, so a recording canvas keeps it as a patchable child */
++	@Override
++	public void drawRenderNode(android.graphics.RenderNode node) {
++		if (node.atlSkiaNode() != 0) {
++			/* recorded by Skia (ATL_SKIA=1) but drawn by GSK: its content as an image, see RenderNode.atlDrawWithGsk */
++			node.atlDrawWithGsk(this);
++			return;
++		}
++		drawRenderNode(node.getViewRenderNode());
++	}
++
+ 	protected native void native_drawBitmap(long snapshot, long texture, int x, int y, int width, int height, long paint);
+ 	protected native void native_drawBitmap(long snapshot, long texture, int x, int y, int width, int height, int src_x, int src_y, int src_width, int src_height, long paint);
+ 	protected native void native_drawRect(long snapshot, float left, float top, float right, float bottom, long paint);
+-	protected native void native_drawPath(long snapshot, long path, long paint);
++	protected native void native_drawPath(long snapshot, long path, long paint, int fillRule);
+ 	protected native void native_translate(long snapshot, float dx, float dy);
+ 	protected native void native_rotate(long snapshot, float degrees);
+ 	protected native void native_save(long snapshot);
+@@ -182,7 +296,8 @@ public class GskCanvas extends DisplayListCanvas {
+ 	protected native void native_scale(long snapshot, float sx, float sy);
+ 	protected native void native_concat(long snapshot, long matrix);
+ 	protected native void native_clipRect(long snapshot, float left, float top, float right, float bottom);
+-	protected native void native_clipPath(long snapshot, long path);
++	protected native void native_clipPath(long snapshot, long path, int fillRule);
++	protected native void native_clipOutPath(long snapshot, long path, int fillRule);
+ 	protected native void native_pop(long snapshot, int pop_count);
+ 	protected native void native_drawRenderNode(long snapshot, long render_node);
+ }
+diff --git a/src/api-impl/android/atl/SkiaCanvas.java b/src/api-impl/android/atl/SkiaCanvas.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..347d95b09dd32287c55bf25ca6a4a2bc87b10fe8
+--- /dev/null
++++ b/src/api-impl/android/atl/SkiaCanvas.java
+@@ -0,0 +1,933 @@
++package android.atl;
++
++import android.graphics.*;
++import android.util.Log;
++import android.view.RenderNode;
++import java.util.ArrayList;
++
++/**
++ * SkiaCanvas: the on-screen Canvas of an app that runs with ATL_SKIA=1 (the app's "Skia drawing" setting).
++ *
++ * Android's Canvas is Skia, so what an app draws on it is drawn here with the real Skia (libatlskia.so, CPU raster)
++ * into a pixel buffer, and the pixels go into GTK's snapshot as one texture. GTK keeps what it does better: windows,
++ * input, video, and the parts of a view it draws itself (backgrounds, drawables, Pango text layouts, child widgets).
++ * Those go straight into the snapshot, so before them the pixels drawn so far are appended to it (flush), and the
++ * snapshot gets the canvas' matrix and clips (sync), which keeps the drawing order of Android.
++ *
++ * It extends GskCanvas, so everything that treats the on-screen canvas as one keeps working: GskCanvas' own state
++ * (save stack, matrix) is only used while the snapshot is synced, for operations done through it (drawRenderNode,
++ * text that needs shaping).
++ *
++ * Not done by Skia (drawn by GSK as before): RenderNode (hardware layer) recording, Canvases of Bitmaps, text in scripts
++ * that need shaping (Arabic, Indic, Thai... go through Pango).
++ */
++/* a RecordingCanvas (a GskCanvas) so that android.graphics.RenderNode.beginRecording() can return a Skia recorder */
++public class SkiaCanvas extends android.graphics.RecordingCanvas {
++	private static final String TAG = "SkiaCanvas";
++	private static boolean loaded, failed;
++
++	/** libatlskia.so is loaded (once); false when it cannot be used here */
++	private static synchronized boolean load() {
++		if (failed)
++			return false;
++		if (!loaded) {
++			try {
++				System.loadLibrary("atlskia");
++				loaded = true;
++				Log.i(TAG, "ATL_SKIA=1: views that draw on their own Canvas draw with Skia (libatlskia.so)");
++			} catch (Throwable t) {
++				failed = true;
++				Log.w(TAG, "libatlskia.so not usable, drawing with GSK: " + t);
++				return false;
++			}
++		}
++		return true;
++	}
++
++	/** a SkiaCanvas, or null when libatlskia.so cannot be used here (the caller uses a GskCanvas) */
++	public static SkiaCanvas create() {
++		if (!load())
++			return null;
++		SkiaCanvas c = new SkiaCanvas(false, 0, 0);
++		if (c.ctx == 0) {
++			failed = true;
++			return null;
++		}
++		return c;
++	}
++
++	/** memory low (ATLMemory, a ComponentCallbacks2 level): Skia's spare buffers, image and GPU caches go. Nothing
++	 *  when the library was never loaded (the app does not draw with Skia). */
++	public static void atlTrim(int level) {
++		boolean go;
++		synchronized (SkiaCanvas.class) {
++			go = loaded;
++		}
++		if (go)
++			nTrim(level);
++	}
++
++	/* ---- pictures (android.graphics.Picture): recorded by Skia when the app draws with Skia ---- */
++
++	/** ATL_SKIA=1 and the library loads: Pictures record with Skia */
++	public static boolean picturesWithSkia() {
++		String v = System.getenv("ATL_SKIA");
++		return v != null && v.equals("1") && load();
++	}
++
++	/** a canvas that records an SkPicture of w x h, null if that cannot be done */
++	public static SkiaCanvas createRecorder(int w, int h) {
++		if (!picturesWithSkia())
++			return null;
++		SkiaCanvas c = new SkiaCanvas(true, w, h);
++		return c.ctx == 0 ? null : c;
++	}
++
++	/* ---- render nodes (android.graphics.RenderNode, Compose's layers): recorded by Skia into live drawables ---- */
++
++	public static long atlNodeCreate() {
++		return nNodeCreate();
++	}
++
++	/** android.view.RenderNode and android.graphics.RenderNode: a node whose properties go to its native Skia node */
++	public interface NodeOwner {
++		void atlPushSkiaProps();
++	}
++
++	private static final ArrayList<NodeOwner> DIRTY_NODES = new ArrayList<>();
++
++	/** a node's properties changed: they are pushed before the next Skia node is drawn (atlFlushNodes) */
++	public static void atlNodeDirty(NodeOwner n) {
++		synchronized (DIRTY_NODES) {
++			DIRTY_NODES.add(n);
++		}
++	}
++
++	/** the properties of every node changed since the last call go to their native nodes; called before a Skia node is
++	 * drawn, as a recorded parent draws its children (live references) without Java */
++	public static void atlFlushNodes() {
++		NodeOwner[] nodes;
++		synchronized (DIRTY_NODES) {
++			if (DIRTY_NODES.isEmpty())
++				return;
++			nodes = DIRTY_NODES.toArray(new NodeOwner[0]);
++			DIRTY_NODES.clear();
++		}
++		for (NodeOwner n : nodes)
++			n.atlPushSkiaProps();
++	}
++
++	private static float density = 0;
++
++	/**
++	 * The properties of a node to its native node. f: NP_LEFT..NP_Z (0..12) set by the caller, the rest is filled here
++	 * (the order of NP_* in atlskia.cpp); clip: f[14..17] is the clip rect; ip: 3 ints of scratch.
++	 */
++	public static void atlPushNode(long node, float[] f, int[] ip, boolean clip, android.graphics.Outline o,
++	                               boolean clipToOutline, int ambient, int spot) {
++		if (node == 0)
++			return;
++		if (density == 0) {
++			try {
++				density = android.content.res.Resources.getSystem().getDisplayMetrics().density;
++			} catch (Throwable t) {
++			}
++			if (!(density > 0))
++				density = 1;
++		}
++		f[13] = density;
++		int flags = clip ? 1 : 0;
++		long gskPath = 0;
++		int fillRule = 0;
++		if (o != null && o.mMode == android.graphics.Outline.MODE_ROUND_RECT && !o.mRect.isEmpty()) {
++			flags |= 4;
++			f[18] = o.mRect.left;
++			f[19] = o.mRect.top;
++			f[20] = o.mRect.right;
++			f[21] = o.mRect.bottom;
++			f[22] = o.mRadius > 0 ? o.mRadius : 0;
++		} else if (o != null && o.mMode == android.graphics.Outline.MODE_PATH && o.mPath != null && !o.mPath.isEmpty()) {
++			flags |= 8;
++			gskPath = o.mPath.getGskPath();
++			fillRule = o.mPath.atlFillRule();
++		}
++		if ((flags & 12) != 0) {
++			f[23] = o.mAlpha;
++			if (clipToOutline)
++				flags |= 2;
++			if (f[12] > 0)
++				flags |= 16;
++		}
++		ip[0] = flags;
++		ip[1] = ambient;
++		ip[2] = spot;
++		nNodeProps(node, f, ip, gskPath, fillRule);
++	}
++
++	public static void atlNodeUnref(long node) {
++		nNodeUnref(node);
++	}
++
++	public static void atlNodeProps(long node, float[] fp, int[] ip, long gskPath, int fillRule) {
++		nNodeProps(node, fp, ip, gskPath, fillRule);
++	}
++
++	public static void atlNodeDiscard(long node) {
++		nNodeDiscard(node);
++	}
++
++	/** a node's content rasterized at w x h into a GdkTexture (one reference) for a GSK canvas, 0 on failure */
++	public static long atlNodeTexture(long node, int w, int h) {
++		return nNodeTexture(node, w, h);
++	}
++
++	/** ends the recording of a recorder canvas into a node's content; the canvas cannot be used after this */
++	public void atlFinishNode(long node) {
++		if (!recorder || ctx == 0)
++			return;
++		nNodeEnd(ctx, node);
++		nDestroy(ctx);
++		ctx = 0;
++	}
++
++	/** ends the recording of a recorder canvas: the native picture (one reference for the caller), 0 if none */
++	public long atlFinishRecording() {
++		return recorder && ctx != 0 ? nRecFinish(ctx) : 0;
++	}
++
++	public static void atlPicRef(long pic) {
++		nPicRef(pic);
++	}
++
++	public static void atlPicUnref(long pic) {
++		nPicUnref(pic);
++	}
++
++	/** draws a picture recorded by Skia: Skia replays it (blend modes, layers and all) */
++	public void atlDrawPicture(long pic) {
++		if (skia())
++			nDrawPicture(ctx, pic);
++	}
++
++	/** the picture rasterized at w x h into a GdkTexture (one reference) for the canvases that are not Skia's, 0 on failure */
++	public static long atlPictureTexture(long pic, int w, int h) {
++		return load() ? nPicTexture(pic, w, h) : 0;
++	}
++
++	private long ctx;
++	private final float[] fp = new float[SkiaPaint.FP_LEN];
++	private final int[] ip = new int[SkiaPaint.IP_LEN];
++	private final float[] m9 = new float[9];
++	private final float[] b4 = new float[4];
++	private static final Paint DEFAULT_PAINT = new Paint();
++
++	/* what GTK's snapshot must get to look like the Skia canvas: the clips since each save, with the matrix they were made under */
++	private static final class Clip {
++		final Matrix matrix;
++		final int kind; /* 0 rect, 1 path, 2 path out */
++		final float l, t, r, b;
++		final Path path;
++
++		Clip(Matrix m, int kind, float l, float t, float r, float b, Path path) {
++			this.matrix = m;
++			this.kind = kind;
++			this.l = l;
++			this.t = t;
++			this.r = r;
++			this.b = b;
++			this.path = path;
++		}
++	}
++	private final ArrayList<Clip> clips = new ArrayList<>();
++	private int[] saveMarks = new int[16]; /* clips.size() at each save */
++	private int saves = 0;
++	private boolean gskSynced = false;
++	/* GskCanvas' own save/restore/clip code asks getSaveCount(): while it runs for the sync it must get its own count */
++	private boolean gskMode = false;
++
++	/* a recorder has no pixel buffer and no GTK snapshot: it records into an SkPicture, everything is drawn by Skia */
++	private final boolean recorder;
++	private final int recWidth, recHeight;
++
++	private SkiaCanvas(boolean recorder, int w, int h) {
++		super(0);
++		this.recorder = recorder;
++		this.recWidth = w;
++		this.recHeight = h;
++		ctx = recorder ? nRecCreate(w, h) : nCreate();
++	}
++
++	@Override
++	public int getWidth() {
++		return recorder ? recWidth : super.getWidth();
++	}
++
++	@Override
++	public int getHeight() {
++		return recorder ? recHeight : super.getHeight();
++	}
++
++	/* ---- the draw cycle, called by the view's wrapper widget (WrapperWidget.c) ---- */
++
++	/** a view of w x h is about to draw into `snapshot` */
++	public boolean atlBegin(int w, int h) {
++		gskSynced = false;
++		clips.clear();
++		saves = 0;
++		return nBegin(ctx, w, h);
++	}
++
++	/** the view has drawn: what is pending goes into the snapshot, the pixel buffer goes back to the pool */
++	public void atlEnd() {
++		unsync();
++		nEnd(ctx, snapshot);
++		clips.clear();
++		saves = 0;
++	}
++
++	@Override
++	protected void finalize() throws Throwable {
++		try {
++			if (ctx != 0)
++				nDestroy(ctx);
++			ctx = 0;
++		} finally {
++			super.finalize();
++		}
++	}
++
++	/* ---- hand over to GTK ---- */
++
++	/**
++	 * The snapshot for something GTK draws (a background, a drawable, a Pango layout, child widgets): what Skia has drawn so
++	 * far is in it, and it has the canvas' matrix and clips. Valid until the next operation on this canvas.
++	 */
++	/** a recorder canvas (a RenderNode's recording): no GTK snapshot, child widgets cannot be drawn into it */
++	public boolean atlIsRecorder() {
++		return recorder && ctx != 0;
++	}
++
++	/**
++	 * marks a video view (SurfaceView, TextureView: View.widget) of w x h at the current matrix in a recording: when the
++	 * window is drawn, the mark clears the area while the view's hardware video plays in a hole (atlskia VideoMark)
++	 */
++	public void atlMarkVideo(float w, float h, long widget) {
++		if (recorder && ctx != 0 && widget != 0)
++			nMarkVideo(ctx, w, h, widget);
++	}
++
++	@Override
++	public long atlSnapshot() {
++		if (ctx == 0 || snapshot == 0)
++			return snapshot;
++		if (!gskSynced) {
++			if (nPending(ctx))
++				nFlush(ctx, snapshot);
++			sync();
++		}
++		return snapshot;
++	}
++
++	private void sync() {
++		gskMode = true;
++		try {
++			syncImpl();
++		} finally {
++			gskMode = false;
++		}
++	}
++
++	private void syncImpl() {
++		super.save();
++		Matrix current = new Matrix();
++		Matrix inv = new Matrix();
++		for (int i = 0; i < clips.size(); i++) {
++			Clip c = clips.get(i);
++			toMatrix(c.matrix, current, inv);
++			switch (c.kind) {
++			case 0:
++				super.clipRect(c.l, c.t, c.r, c.b);
++				break;
++			case 1:
++				super.clipPath(c.path);
++				break;
++			default:
++				super.clipOutPath(c.path);
++				break;
++			}
++			current.set(c.matrix);
++		}
++		nGetMatrix(ctx, m9);
++		Matrix total = new Matrix();
++		total.setValues(m9);
++		toMatrix(total, current, inv);
++		gskSynced = true;
++	}
++
++	/* concat to GSK what takes its matrix `current` (updated by the caller) to `target` */
++	private void toMatrix(Matrix target, Matrix current, Matrix inv) {
++		if (current.equals(target))
++			return;
++		Matrix delta = new Matrix();
++		if (current.isIdentity())
++			delta.set(target);
++		else if (current.invert(inv)) {
++			delta.set(inv);
++			delta.preConcat(target);
++		} else
++			delta.set(target);
++		super.concat(delta);
++		current.set(target);
++	}
++
++	private void unsync() {
++		if (gskSynced) {
++			gskSynced = false;
++			gskMode = true;
++			try {
++				super.restore();
++			} finally {
++				gskMode = false;
++			}
++		}
++	}
++
++	/* the next Skia operation: GTK's state goes back to what it was (the identity of the view) first */
++	/* ATL_SKIA_TRACE=1: every operation of the canvas goes to the log (for finding what an app draws) */
++	private static final boolean TRACE = "1".equals(System.getenv("ATL_SKIA_TRACE"));
++
++	private boolean skia() {
++		if (TRACE)
++			Log.i(TAG, "  " + (recorder ? "rec " : "") + new Throwable().getStackTrace()[1].getMethodName());
++		if (ctx == 0)
++			return false;
++		if (gskSynced)
++			unsync();
++		return true;
++	}
++
++	/* ---- state ---- */
++
++	@Override
++	public int save() {
++		if (!skia())
++			return 1;
++		pushMark();
++		return nSave(ctx);
++	}
++
++	private void pushMark() {
++		if (saves == saveMarks.length)
++			saveMarks = java.util.Arrays.copyOf(saveMarks, saves * 2);
++		saveMarks[saves++] = clips.size();
++	}
++
++	@Override
++	public void restore() {
++		if (!skia())
++			return;
++		if (nSaveCount(ctx) <= 1)
++			throw new IllegalStateException("No more saves to restore");
++		nRestore(ctx);
++		if (saves > 0) {
++			int mark = saveMarks[--saves];
++			while (clips.size() > mark)
++				clips.remove(clips.size() - 1);
++		}
++	}
++
++	@Override
++	public int getSaveCount() {
++		if (gskMode)
++			return super.getSaveCount();
++		return skia() ? nSaveCount(ctx) : 1;
++	}
++
++	@Override
++	public void restoreToCount(int count) {
++		if (count < 1)
++			throw new IllegalArgumentException("count must be >= 1");
++		while (getSaveCount() > count)
++			restore();
++	}
++
++	@Override
++	public void translate(float dx, float dy) {
++		if (skia())
++			nTranslate(ctx, dx, dy);
++	}
++
++	@Override
++	public void scale(float sx, float sy) {
++		if (skia())
++			nScale(ctx, sx, sy);
++	}
++
++	@Override
++	public void rotate(float degrees) {
++		if (skia())
++			nRotate(ctx, degrees);
++	}
++
++	@Override
++	public void concat(Matrix matrix) {
++		if (matrix == null || !skia())
++			return;
++		matrix.getValues(m9);
++		nConcat(ctx, m9);
++	}
++
++	@Override
++	public void setMatrix(Matrix matrix) {
++		if (!skia())
++			return;
++		if (matrix == null) {
++			Matrix id = new Matrix();
++			id.getValues(m9);
++		} else {
++			matrix.getValues(m9);
++		}
++		nSetMatrix(ctx, m9);
++	}
++
++	@Override
++	public void getMatrix(Matrix matrix) {
++		if (!skia()) {
++			matrix.reset();
++			return;
++		}
++		nGetMatrix(ctx, m9);
++		matrix.setValues(m9);
++	}
++
++	@Override
++	public Matrix getMatrix() {
++		Matrix m = new Matrix();
++		getMatrix(m);
++		return m;
++	}
++
++	/* ---- clips ---- */
++
++	private Matrix currentMatrix() {
++		nGetMatrix(ctx, m9);
++		Matrix m = new Matrix();
++		m.setValues(m9);
++		return m;
++	}
++
++	@Override
++	public boolean clipRect(float left, float top, float right, float bottom) {
++		if (!skia())
++			return true;
++		clips.add(new Clip(currentMatrix(), 0, left, top, right, bottom, null));
++		return nClipRect(ctx, left, top, right, bottom, false);
++	}
++
++	@Override
++	public boolean clipOutRect(float left, float top, float right, float bottom) {
++		Path p = new Path();
++		p.addRect(left, top, right, bottom, Path.Direction.CW);
++		return clipOutPath(p);
++	}
++
++	@Override
++	public boolean clipPath(Path path) {
++		if (!skia() || path == null)
++			return true;
++		if (path.isInverseFillType())
++			return clipOutPath(path);
++		clips.add(new Clip(currentMatrix(), 1, 0, 0, 0, 0, new Path(path)));
++		return nClipPath(ctx, path.getGskPath(), path.atlFillRule(), false);
++	}
++
++	@Override
++	public boolean clipOutPath(Path path) {
++		if (!skia() || path == null)
++			return true;
++		clips.add(new Clip(currentMatrix(), 2, 0, 0, 0, 0, new Path(path)));
++		return nClipPath(ctx, path.getGskPath(), path.atlFillRule(), true);
++	}
++
++	@Override
++	public boolean getClipBounds(Rect outRect) {
++		if (!skia())
++			return false;
++		boolean ok = nClipBounds(ctx, b4);
++		outRect.set((int)Math.floor(b4[0]), (int)Math.floor(b4[1]), (int)Math.ceil(b4[2]), (int)Math.ceil(b4[3]));
++		return ok;
++	}
++
++	@Override
++	public boolean quickReject(float left, float top, float right, float bottom, EdgeType edgeType) {
++		return skia() && nQuickReject(ctx, left, top, right, bottom);
++	}
++
++	/* ---- layers ---- */
++
++	@Override
++	public int saveLayer(RectF bounds, Paint paint, int flags) {
++		return saveLayer(bounds, paint);
++	}
++
++	@Override
++	public int saveLayer(RectF bounds, Paint paint) {
++		if (bounds == null)
++			return layer(false, 0, 0, 0, 0, paint, -1);
++		return layer(true, bounds.left, bounds.top, bounds.right, bounds.bottom, paint, -1);
++	}
++
++	@Override
++	public int saveLayer(float left, float top, float right, float bottom, Paint paint) {
++		return layer(true, left, top, right, bottom, paint, -1);
++	}
++
++	@Override
++	public int saveLayer(float left, float top, float right, float bottom, Paint paint, int saveFlags) {
++		return layer(true, left, top, right, bottom, paint, -1);
++	}
++
++	@Override
++	public int saveLayerAlpha(RectF bounds, int alpha, int saveFlags) {
++		return saveLayerAlpha(bounds, alpha);
++	}
++
++	@Override
++	public int saveLayerAlpha(RectF bounds, int alpha) {
++		if (bounds == null)
++			return layer(false, 0, 0, 0, 0, null, alpha);
++		return layer(true, bounds.left, bounds.top, bounds.right, bounds.bottom, null, alpha);
++	}
++
++	@Override
++	public int saveLayerAlpha(float left, float top, float right, float bottom, int alpha, int saveFlags) {
++		return layer(true, left, top, right, bottom, null, alpha);
++	}
++
++	@Override
++	public int saveLayerAlpha(float left, float top, float right, float bottom, int alpha) {
++		return layer(true, left, top, right, bottom, null, alpha);
++	}
++
++	private int layer(boolean hasBounds, float l, float t, float r, float b, Paint paint, int alpha) {
++		if (!skia())
++			return 1;
++		paint(paint, true);
++		pushMark();
++		return nSaveLayer(ctx, hasBounds, l, t, r, b, paint != null, alpha);
++	}
++
++	/* ---- drawing ---- */
++
++	/* the paint to the native canvas; the default paint when null */
++	private void paint(Paint paint, boolean nullIsNone) {
++		if (nullIsNone && paint == null) {
++			SkiaPaint.pack(null, fp, ip);
++			nPaint(ctx, fp, ip, 0);
++			return;
++		}
++		long tex = SkiaPaint.pack(paint != null ? paint : DEFAULT_PAINT, fp, ip);
++		nPaint(ctx, fp, ip, tex);
++	}
++
++	@Override
++	public void drawRect(float left, float top, float right, float bottom, Paint paint) {
++		if (!skia())
++			return;
++		paint(paint, false);
++		nDrawRect(ctx, left, top, right, bottom);
++	}
++
++	@Override
++	public void drawRoundRect(float left, float top, float right, float bottom, float rx, float ry, Paint paint) {
++		if (!skia())
++			return;
++		paint(paint, false);
++		nDrawRoundRect(ctx, left, top, right, bottom, rx, ry);
++	}
++
++	@Override
++	public void drawCircle(float cx, float cy, float radius, Paint paint) {
++		if (!skia())
++			return;
++		paint(paint, false);
++		nDrawCircle(ctx, cx, cy, radius);
++	}
++
++	@Override
++	public void drawOval(float left, float top, float right, float bottom, Paint paint) {
++		if (!skia())
++			return;
++		paint(paint, false);
++		nDrawOval(ctx, left, top, right, bottom);
++	}
++
++	@Override
++	public void drawArc(float left, float top, float right, float bottom, float startAngle, float sweepAngle, boolean useCenter, Paint paint) {
++		if (!skia())
++			return;
++		paint(paint, false);
++		nDrawArc(ctx, left, top, right, bottom, startAngle, sweepAngle, useCenter);
++	}
++
++	@Override
++	public void drawLine(float startX, float startY, float stopX, float stopY, Paint paint) {
++		if (!skia())
++			return;
++		paint(paint, false);
++		nDrawLine(ctx, startX, startY, stopX, stopY);
++	}
++
++	@Override
++	public void drawLines(float[] points, int offset, int count, Paint paint) {
++		if (offset + count < 0 /* overflow */ || offset + count > points.length)
++			throw new ArrayIndexOutOfBoundsException();
++		if (!skia())
++			return;
++		paint(paint, false);
++		nDrawPoints(ctx, 1, points, offset, count);
++	}
++
++	@Override
++	public void drawPoint(float x, float y, Paint paint) {
++		drawPoints(new float[] {x, y}, 0, 2, paint);
++	}
++
++	@Override
++	public void drawPoints(float[] pts, Paint paint) {
++		drawPoints(pts, 0, pts.length, paint);
++	}
++
++	/* count is the number of values (two per point), as in AOSP */
++	@Override
++	public void drawPoints(float[] pts, int offset, int count, Paint paint) {
++		if (offset + count < 0 || offset + count > pts.length)
++			throw new ArrayIndexOutOfBoundsException();
++		if (!skia())
++			return;
++		paint(paint, false);
++		nDrawPoints(ctx, 0, pts, offset, count);
++	}
++
++	@Override
++	public void drawPath(Path path, Paint paint) {
++		if (path == null || !skia())
++			return;
++		paint(paint, false);
++		nDrawPath(ctx, path.getGskPath(), path.atlFillRule());
++	}
++
++	@Override
++	public void drawPaint(Paint paint) {
++		if (!skia())
++			return;
++		paint(paint, false);
++		nDrawPaint(ctx);
++	}
++
++	@Override
++	public void drawColor(int color) {
++		if (skia())
++			nDrawColor(ctx, color, SkiaPaint.SK_SRC_OVER);
++	}
++
++	@Override
++	public void drawColor(int color, PorterDuff.Mode mode) {
++		if (skia())
++			nDrawColor(ctx, color, SkiaPaint.blendIndex(mode));
++	}
++
++	public void drawColor(int color, BlendMode mode) {
++		if (skia())
++			nDrawColor(ctx, color, SkiaPaint.blendIndex(mode));
++	}
++
++	@Override
++	public void drawARGB(int a, int r, int g, int b) {
++		drawColor(Color.argb(a, r, g, b));
++	}
++
++	@Override
++	public void drawBitmap(Bitmap bitmap, Rect src, Rect dst, Paint paint) {
++		if (bitmap == null || dst == null || !skia())
++			return;
++		bitmapOp(bitmap, src, dst.left, dst.top, dst.right, dst.bottom, paint);
++	}
++
++	@Override
++	public void drawBitmap(Bitmap bitmap, Rect src, RectF dst, Paint paint) {
++		if (bitmap == null || dst == null || !skia())
++			return;
++		bitmapOp(bitmap, src, dst.left, dst.top, dst.right, dst.bottom, paint);
++	}
++
++	@Override
++	public void drawBitmap(Bitmap bitmap, float left, float top, Paint paint) {
++		if (bitmap == null || !skia())
++			return;
++		bitmapOp(bitmap, null, left, top, left + bitmap.getWidth(), top + bitmap.getHeight(), paint);
++	}
++
++	@Override
++	public void drawBitmap(Bitmap bitmap, Matrix matrix, Paint paint) {
++		if (bitmap == null || !skia())
++			return;
++		int n = save();
++		if (matrix != null)
++			concat(matrix);
++		bitmapOp(bitmap, null, 0, 0, bitmap.getWidth(), bitmap.getHeight(), paint);
++		restoreToCount(n);
++	}
++
++	private static String cfString(ColorFilter cf) {
++		if (cf instanceof PorterDuffColorFilter)
++			return "PD(" + Integer.toHexString(((PorterDuffColorFilter)cf).getColor()) + "," + ((PorterDuffColorFilter)cf).getMode() + ")";
++		return String.valueOf(cf);
++	}
++
++	private void bitmapOp(Bitmap bitmap, Rect src, float dl, float dt, float dr, float db, Paint paint) {
++		long tex = bitmap.getTexture();
++		if (TRACE)
++			Log.i(TAG, "    bitmap " + bitmap.getWidth() + "x" + bitmap.getHeight() + " " + bitmap.getConfig() + " alpha=" + bitmap.hasAlpha()
++			    + " tex=" + tex + " px=" + Integer.toHexString(bitmap.getPixel(bitmap.getWidth() / 2, bitmap.getHeight() / 2))
++			    + " dst=" + dl + "," + dt + "," + dr + "," + db + " paint(color=" + Integer.toHexString(paint == null ? 0 : paint.getColor())
++			    + " alpha=" + (paint == null ? -1 : paint.getAlpha()) + " cf=" + cfString(paint == null ? null : paint.getColorFilter()) + ")"
++			    + " px(5,5)=" + Integer.toHexString(bitmap.getPixel(5, 5)) + " px(30,30)=" + Integer.toHexString(bitmap.getPixel(30, 30))
++			    + " px(60,60)=" + Integer.toHexString(bitmap.getPixel(60, 60)) + " px(85,85)=" + Integer.toHexString(bitmap.getPixel(85, 85)));
++		if (tex == 0)
++			return;
++		/* a BitmapShader on the paint is not what an image draws with */
++		paint(paint, false);
++		if (src == null)
++			nDrawBitmap(ctx, tex, 0, 0, 0, 0, dl, dt, dr, db);
++		else
++			nDrawBitmap(ctx, tex, src.left, src.top, src.right, src.bottom, dl, dt, dr, db);
++	}
++
++	@Override
++	public void drawText(String text, float x, float y, Paint paint) {
++		if (text == null) {
++			new Exception("drawText: text is null; stack trace:").printStackTrace();
++			return;
++		}
++		if (text.length() == 0)
++			return;
++		if (!recorder && needsShaping(text)) {
++			/* Pango shapes it: through GTK, in the right place of the drawing order */
++			atlSnapshot();
++			gskMode = true;
++			try {
++				super.drawText(text, x, y, paint);
++			} finally {
++				gskMode = false;
++			}
++			return;
++		}
++		if (!skia())
++			return;
++		paint(paint, false);
++		nDrawText(ctx, text, x, y);
++	}
++
++	/* scripts whose letters change shape with their neighbours, need reordering or stack marks: Skia here draws code
++	 * points one by one (Hebrew .. Indic .. Thai .. Khmer, Arabic presentation forms, combining marks) */
++	static boolean needsShaping(String s) {
++		for (int i = 0; i < s.length(); i++) {
++			char c = s.charAt(i);
++			if (c < 0x300)
++				continue;
++			if ((c >= 0x300 && c <= 0x36F) || (c >= 0x590 && c <= 0x1DFF && !(c >= 0x1100 && c <= 0x11FF)) || (c >= 0x200E && c <= 0x200F)
++			    || (c >= 0x202A && c <= 0x202E) || (c >= 0x20D0 && c <= 0x20FF) || (c >= 0xFB1D && c <= 0xFEFF))
++				return true;
++		}
++		return false;
++	}
++
++	/* ---- what GSK has to draw: render nodes (hardware layers) ---- */
++
++	@Override
++	public void drawRenderNode(RenderNode node) {
++		long sk = node.atlSkiaNode();
++		if (sk != 0) {
++			atlFlushNodes();
++			if (skia())
++				nDrawNode(ctx, sk);
++			return;
++		}
++		if (recorder)
++			return;
++		atlSnapshot();
++		gskMode = true;
++		try {
++			super.drawRenderNode(node);
++		} finally {
++			gskMode = false;
++		}
++	}
++
++	@Override
++	public void drawRenderNode(android.graphics.RenderNode node) {
++		long sk = node.atlSkiaNode();
++		if (sk != 0) {
++			/* recorded by Skia: drawn by Skia (in a recording, kept as a live reference to the node) */
++			atlFlushNodes();
++			if (skia())
++				nDrawNode(ctx, sk);
++			return;
++		}
++		drawRenderNode(node.getViewRenderNode());
++	}
++
++	/* ---- Skia, see runtime-build/build/32/atlskia/atlskia.cpp ---- */
++	private static native long nCreate();
++	private static native void nTrim(int level);
++	private static native long nRecCreate(int w, int h);
++	private static native void nMarkVideo(long ctx, float w, float h, long widget);
++	private static native long nRecFinish(long ctx);
++	private static native void nPicRef(long pic);
++	private static native void nPicUnref(long pic);
++	private static native void nDrawPicture(long ctx, long pic);
++	private static native long nPicTexture(long pic, int w, int h);
++	private static native long nNodeCreate();
++	private static native void nNodeUnref(long node);
++	private static native void nNodeProps(long node, float[] fp, int[] ip, long gskPath, int fillRule);
++	private static native void nNodeEnd(long ctx, long node);
++	private static native void nNodeDiscard(long node);
++	private static native void nDrawNode(long ctx, long node);
++	private static native long nNodeTexture(long node, int w, int h);
++	private static native void nDestroy(long ctx);
++	private static native boolean nBegin(long ctx, int w, int h);
++	private static native void nFlush(long ctx, long snapshot);
++	private static native void nEnd(long ctx, long snapshot);
++	private static native boolean nActive(long ctx);
++	private static native boolean nPending(long ctx);
++	private static native void nReadPixels(long ctx, int[] out);
++	private static native void nPaint(long ctx, float[] fp, int[] ip, long texture);
++	private static native int nSave(long ctx);
++	private static native int nSaveLayer(long ctx, boolean hasBounds, float l, float t, float r, float b, boolean usePaint, int alpha);
++	private static native void nRestore(long ctx);
++	private static native int nSaveCount(long ctx);
++	private static native void nRestoreToCount(long ctx, int count);
++	private static native void nTranslate(long ctx, float dx, float dy);
++	private static native void nScale(long ctx, float sx, float sy);
++	private static native void nRotate(long ctx, float degrees);
++	private static native void nConcat(long ctx, float[] m9);
++	private static native void nSetMatrix(long ctx, float[] m9);
++	private static native void nGetMatrix(long ctx, float[] m9);
++	private static native boolean nClipRect(long ctx, float l, float t, float r, float b, boolean out);
++	private static native boolean nClipPath(long ctx, long gskPath, int fillRule, boolean out);
++	private static native boolean nClipBounds(long ctx, float[] out4);
++	private static native boolean nQuickReject(long ctx, float l, float t, float r, float b);
++	private static native void nDrawRect(long ctx, float l, float t, float r, float b);
++	private static native void nDrawRoundRect(long ctx, float l, float t, float r, float b, float rx, float ry);
++	private static native void nDrawOval(long ctx, float l, float t, float r, float b);
++	private static native void nDrawCircle(long ctx, float cx, float cy, float r);
++	private static native void nDrawArc(long ctx, float l, float t, float r, float b, float start, float sweep, boolean center);
++	private static native void nDrawLine(long ctx, float x0, float y0, float x1, float y1);
++	private static native void nDrawPoints(long ctx, int mode, float[] pts, int offset, int count);
++	private static native void nDrawPath(long ctx, long gskPath, int fillRule);
++	private static native void nDrawPaint(long ctx);
++	private static native void nDrawColor(long ctx, int color, int blend);
++	private static native void nDrawText(long ctx, String text, float x, float y);
++	private static native void nDrawBitmap(long ctx, long texture, int sl, int st, int sr, int sb, float dl, float dt, float dr, float db);
++}

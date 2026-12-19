@@ -1,0 +1,1220 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: NDK EGL
+
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 30ba80507c77da59fa52454044acff10da27616e..a698fd379e96c681b7a1e7256f9a1f8b0107dab9 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -84,11 +84,225 @@ EGLBoolean bionic_eglPresentationTimeANDROID(EGLDisplay dpy, EGLSurface surface,
+ 	return EGL_TRUE;
+ }
+ 
++EGLDisplay bionic_eglGetDisplay(EGLNativeDisplayType native_display);
++EGLBoolean bionic_eglChooseConfig(EGLDisplay display, EGLint *attrib_list, EGLConfig *configs, EGLint config_size, EGLint *num_config);
++EGLSurface bionic_eglCreatePbufferSurface(EGLDisplay display, EGLConfig config, EGLint const *attrib_list);
++EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, struct ANativeWindow *native_window, EGLint const *attrib_list);
++EGLBoolean bionic_eglDestroySurface(EGLDisplay display, EGLSurface surface);
++EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context);
++EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface);
++EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint attribute, EGLint *value);
++EGLSurface bionic_eglGetCurrentSurface(EGLint readdraw);
++void bionic_glBindFramebuffer(GLenum target, GLuint framebuffer);
++void bionic_glTexParameteriv(GLenum target, GLenum pname, const GLint *params);
++void bionic_glDrawTexiOES(GLint x, GLint y, GLint z, GLint w, GLint h);
++void bionic_glDrawTexfOES(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h);
++void bionic_glDrawTexsOES(GLshort x, GLshort y, GLshort z, GLshort w, GLshort h);
++void bionic_glDrawTexxOES(GLint x, GLint y, GLint z, GLint w, GLint h);
++void bionic_glDrawTexivOES(const GLint *coords);
++void bionic_glDrawTexfvOES(const GLfloat *coords);
++void bionic_glDrawTexsvOES(const GLshort *coords);
++void bionic_glDrawTexxvOES(const GLint *coords);
++
++/* webosATL fix64 g3 round 5: the damage variants must not reach Mesa with an ATLSurface (not a Mesa EGLSurface) */
++static bool is_atl_surface(EGLSurface surface)
++{
++	return !getenv("ATL_DIRECT_EGL") && egl_surface_hashtable && g_hash_table_lookup(egl_surface_hashtable, surface);
++}
++
++static EGLBoolean bionic_eglSwapBuffersWithDamage(EGLDisplay display, EGLSurface surface, const EGLint *rects, EGLint n_rects)
++{
++	static PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC real;
++	if (is_atl_surface(surface))
++		return bionic_eglSwapBuffers(display, surface);
++	if (!real)
++		real = (PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC)eglGetProcAddress("eglSwapBuffersWithDamageKHR");
++	return real ? real(display, surface, rects, n_rects) : eglSwapBuffers(display, surface);
++}
++
++static EGLBoolean bionic_eglSetDamageRegionKHR(EGLDisplay display, EGLSurface surface, EGLint *rects, EGLint n_rects)
++{
++	static PFNEGLSETDAMAGEREGIONKHRPROC real;
++	if (is_atl_surface(surface))
++		return EGL_TRUE;
++	if (!real)
++		real = (PFNEGLSETDAMAGEREGIONKHRPROC)eglGetProcAddress("eglSetDamageRegionKHR");
++	return real ? real(display, surface, rects, n_rects) : EGL_FALSE;
++}
++
++/* GameMaker's YoYo runner resolves GL
++ * functions with dlsym/eglGetProcAddress and strlen()s the strings
++ * glGetString returns; ATL's host EGL returns NULL for VERSION/VENDOR
++ * (no current context in the library the app resolved, or a surfaceless
++ * one), so RunnerJNILib.Startup SEGVs in libc (fault addr nil) on the
++ * first draw. Return plausible fallback strings instead of NULL for the
++ * well-known names; anything else passes through untouched (a NULL there
++ * is spec-correct: unknown enum). NOTE: this must NOT be static: the
++ * bionic linker/dlsym wrap mechanism finds ATL overrides by looking up
++ * "bionic_<name>" in RTLD_DEFAULT, so a static function is invisible to
++ * dlsym users and the app silently gets Mesa's NULL-returning version. */
++const GLubyte *bionic_glGetString(GLenum name)
++{
++	const GLubyte *s = glGetString(name);
++	if (s)
++		return s;
++	static int logged = 0;
++	if (!logged) {
++		logged = 1;
++		printf("bionic_glGetString: host EGL returned NULL, using ATL fallback strings\n");
++	}
++	switch (name) {
++	case GL_VENDOR:
++		return (const GLubyte *)"ATL";
++	case GL_RENDERER:
++		return (const GLubyte *)"ATL Software Renderer";
++	case GL_VERSION:
++		return (const GLubyte *)"OpenGL ES 2.0";
++	case GL_SHADING_LANGUAGE_VERSION:
++		return (const GLubyte *)"OpenGL ES GLSL ES 1.00";
++	case GL_EXTENSIONS:
++		return (const GLubyte *)"";
++	default:
++		return NULL;
++	}
++}
++
++/* the runner's OpenGL ES 1
++ * renderer binds framebuffers through the OES_framebuffer_object entry
++ * points, which do not exist on ATL's desktop-GL 4.5 context, so the
++ * import leaves them NULL and bindFBO() jumps to address 0 (pc=0,
++ * TexturesM.cpp:440). Provide them as thin aliases to the core GL
++ * functions, which are identical in signature and semantics (the OES
++ * extension was promoted to core in GL 3.0 / ES 2.0). glDiscardFrame-
++ * bufferEXT maps to glInvalidateFramebuffer (GL 4.3 core, same
++ * signature). Non-static for the same dlsym-wrap reason as above. */
++void bionic_glGenFramebuffersOES(GLsizei n, GLuint *framebuffers)
++{
++	glGenFramebuffers(n, framebuffers);
++}
++
++void bionic_glBindFramebufferOES(GLenum target, GLuint framebuffer)
++{
++	bionic_glBindFramebuffer(target, framebuffer);
++}
++
++void bionic_glFramebufferTexture2DOES(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level)
++{
++	glFramebufferTexture2D(target, attachment, textarget, texture, level);
++}
++
++void bionic_glDeleteFramebuffersOES(GLsizei n, const GLuint *framebuffers)
++{
++	glDeleteFramebuffers(n, framebuffers);
++}
++
++GLenum bionic_glCheckFramebufferStatusOES(GLenum target)
++{
++	return glCheckFramebufferStatus(target);
++}
++
++void bionic_glGenRenderbuffersOES(GLsizei n, GLuint *renderbuffers)
++{
++	glGenRenderbuffers(n, renderbuffers);
++}
++
++void bionic_glBindRenderbufferOES(GLenum target, GLuint renderbuffer)
++{
++	glBindRenderbuffer(target, renderbuffer);
++}
++
++void bionic_glRenderbufferStorageOES(GLenum target, GLenum internalformat, GLsizei width, GLsizei height)
++{
++	glRenderbufferStorage(target, internalformat, width, height);
++}
++
++void bionic_glDeleteRenderbuffersOES(GLsizei n, const GLuint *renderbuffers)
++{
++	glDeleteRenderbuffers(n, renderbuffers);
++}
++
++void bionic_glFramebufferRenderbufferOES(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer)
++{
++	glFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer);
++}
++
++void bionic_glGetFramebufferAttachmentParameterivOES(GLenum target, GLenum attachment, GLenum pname, GLint *params)
++{
++	glGetFramebufferAttachmentParameteriv(target, attachment, pname, params);
++}
++
++extern void glInvalidateFramebuffer(GLenum target, GLsizei numAttachments, const GLenum *attachments);
++
++void bionic_glDiscardFramebufferEXT(GLenum target, GLsizei numAttachments, const GLenum *attachments)
++{
++	glInvalidateFramebuffer(target, numAttachments, attachments);
++}
++
+ void (*bionic_eglGetProcAddress(char const *procname))(void)
+ {
+ 	if (__unlikely__(!strcmp(procname, "eglPresentationTimeANDROID")))
+ 		return (void (*)(void))bionic_eglPresentationTimeANDROID;
+ 
++	/* webosATL fix64 g3 round 3 (a086 FLauncher, xg13 HTV: black frame): Flutter's Impeller GLES backend resolves
++	 * every GL function with eglGetProcAddress. Mesa returned the real glBindFramebuffer etc., so binding
++	 * framebuffer 0 bypassed bionic_glBindFramebuffer and the app drew into the surfaceless context instead of the
++	 * ATLSurface back buffer. Return ATL's wrappers for the functions it overrides, as the linker does for imports.
++	 * eglCreateImageKHR/eglDestroyImageKHR stay with Mesa (their bionic_ wrappers take EGLAttrib lists). */
++	static const struct {
++		const char *name;
++		void (*func)(void);
++	} overrides[] = {
++		{"glBindFramebuffer", (void (*)(void))bionic_glBindFramebuffer},
++		{"glGetString", (void (*)(void))bionic_glGetString},
++		{"glGenFramebuffersOES", (void (*)(void))bionic_glGenFramebuffersOES},
++		{"glBindFramebufferOES", (void (*)(void))bionic_glBindFramebufferOES},
++		{"glFramebufferTexture2DOES", (void (*)(void))bionic_glFramebufferTexture2DOES},
++		{"glDeleteFramebuffersOES", (void (*)(void))bionic_glDeleteFramebuffersOES},
++		{"glCheckFramebufferStatusOES", (void (*)(void))bionic_glCheckFramebufferStatusOES},
++		{"glGenRenderbuffersOES", (void (*)(void))bionic_glGenRenderbuffersOES},
++		{"glBindRenderbufferOES", (void (*)(void))bionic_glBindRenderbufferOES},
++		{"glRenderbufferStorageOES", (void (*)(void))bionic_glRenderbufferStorageOES},
++		{"glDeleteRenderbuffersOES", (void (*)(void))bionic_glDeleteRenderbuffersOES},
++		{"glFramebufferRenderbufferOES", (void (*)(void))bionic_glFramebufferRenderbufferOES},
++		{"glGetFramebufferAttachmentParameterivOES", (void (*)(void))bionic_glGetFramebufferAttachmentParameterivOES},
++		{"glDiscardFramebufferEXT", (void (*)(void))bionic_glDiscardFramebufferEXT},
++		{"eglGetDisplay", (void (*)(void))bionic_eglGetDisplay},
++		{"eglChooseConfig", (void (*)(void))bionic_eglChooseConfig},
++		{"eglCreatePbufferSurface", (void (*)(void))bionic_eglCreatePbufferSurface},
++		{"eglCreateWindowSurface", (void (*)(void))bionic_eglCreateWindowSurface},
++		{"eglDestroySurface", (void (*)(void))bionic_eglDestroySurface},
++		{"eglMakeCurrent", (void (*)(void))bionic_eglMakeCurrent},
++		{"eglSwapBuffers", (void (*)(void))bionic_eglSwapBuffers},
++		{"eglQuerySurface", (void (*)(void))bionic_eglQuerySurface},
++		{"eglGetCurrentSurface", (void (*)(void))bionic_eglGetCurrentSurface},
++		/* round 5: Flutter's AndroidEGLSurfaceDamage swaps through these when Mesa lists the extensions */
++		{"eglSwapBuffersWithDamageKHR", (void (*)(void))bionic_eglSwapBuffersWithDamage},
++		{"eglSwapBuffersWithDamageEXT", (void (*)(void))bionic_eglSwapBuffersWithDamage},
++		{"eglSetDamageRegionKHR", (void (*)(void))bionic_eglSetDamageRegionKHR},
++		/* native glDrawTex*OES emulation + crop-rect capture, see below */
++		{"glDrawTexiOES", (void (*)(void))bionic_glDrawTexiOES},
++		{"glDrawTexfOES", (void (*)(void))bionic_glDrawTexfOES},
++		{"glDrawTexsOES", (void (*)(void))bionic_glDrawTexsOES},
++		{"glDrawTexxOES", (void (*)(void))bionic_glDrawTexxOES},
++		{"glDrawTexivOES", (void (*)(void))bionic_glDrawTexivOES},
++		{"glDrawTexfvOES", (void (*)(void))bionic_glDrawTexfvOES},
++		{"glDrawTexsvOES", (void (*)(void))bionic_glDrawTexsvOES},
++		{"glDrawTexxvOES", (void (*)(void))bionic_glDrawTexxvOES},
++		{"glTexParameteriv", (void (*)(void))bionic_glTexParameteriv},
++	};
++	for (size_t i = 0; i < sizeof(overrides) / sizeof(overrides[0]); i++) {
++		if (!strcmp(procname, overrides[i].name)) {
++			static int logged;
++			if (!logged++)
++				fprintf(stderr, "bionic_eglGetProcAddress: returning ATL's wrapper for %s (and the other overridden EGL/GL functions)\n", procname);
++			return overrides[i].func;
++		}
++	}
++
++	if (!strcmp(procname, "glGetIntegerv")) { /* see bionic_glGetIntegerv */
++		extern void bionic_glGetIntegerv(GLenum pname, GLint *data);
++		return (void (*)(void))bionic_glGetIntegerv;
++	}
+ 	return eglGetProcAddress(procname);
+ }
+ 
+@@ -191,6 +405,15 @@ EGLSurface bionic_eglCreatePbufferSurface(EGLDisplay display, EGLConfig config,
+ 
+ #define NUM_BUFFERS 3
+ 
++/* a frame downloaded with glReadPixels in the swap,
++ * handed to queue_texture when the EGLImage import fails. */
++struct atl_fallback_frame {
++	guchar *pixels;
++	gsize size;
++	int width;
++	int height;
++};
++
+ struct _ATLSurface {
+ 	GObject parent;
+ 	int width;
+@@ -208,17 +431,66 @@ struct _ATLSurface {
+ 		uint32_t gl_framebuffer;
+ 	} buffers[NUM_BUFFERS];
+ 	struct atl_surface_buffer *back_buffer;
+-	struct atl_surface_buffer *front_buffer;
+ 	GAsyncQueue *vsync;
+ 	GAsyncQueue *unused_buffers;
++	gint import_failed; /* set atomically when the EGLImage import fails in queue_texture; swaps then download frames */
++	GAsyncQueue *fallback_frames; /* glReadPixels frames (swap thread) for queue_texture to show as memory textures */
+ 	gboolean destroyed;
+ };
+ G_DECLARE_FINAL_TYPE(ATLSurface, atl_surface, ATL, SURFACE, GObject);
++/* free the GDK textures of a destroyed surface without
++ * breaking the caller's EGL state. The last unref usually happens inside the
++ * app's eglDestroySurface on the app's GL thread. Before, dispose created a
++ * fresh GdkGLContext there and made it current: when the SurfaceView widget
++ * was already unrealized (no GtkNative), the context was NULL, nothing was
++ * current and glDeleteTextures aborted in libepoxy ("Couldn't find current
++ * GLX or EGL context"); when it worked, the app's own context was left
++ * un-current on its thread. Now: realize-checked context, GL only while it is
++ * current, the context is released, and the app's context/surfaces are
++ * restored. The textures leak only when no GL context can be had at all. */
++static void atl_surface_release_textures(ATLSurface *atl_surface)
++{
++	gboolean have_textures = FALSE;
++	for (int i = 0; i < NUM_BUFFERS; i++)
++		if (atl_surface->buffers[i].texture_builder)
++			have_textures = TRUE;
++	if (!have_textures)
++		return;
++	EGLDisplay prev_display = eglGetCurrentDisplay();
++	EGLContext prev_context = eglGetCurrentContext();
++	EGLSurface prev_draw = eglGetCurrentSurface(EGL_DRAW);
++	EGLSurface prev_read = eglGetCurrentSurface(EGL_READ);
++	GtkNative *native = atl_surface->surface_view_widget ? gtk_widget_get_native(GTK_WIDGET(atl_surface->surface_view_widget)) : NULL;
++	GdkSurface *gdk_surface = native ? gtk_native_get_surface(native) : NULL;
++	GdkGLContext *gl_context = gdk_surface ? gdk_surface_create_gl_context(gdk_surface, NULL) : NULL;
++	gboolean current = FALSE;
++	if (gl_context && gdk_gl_context_realize(gl_context, NULL)) {
++		gdk_gl_context_make_current(gl_context);
++		current = gdk_gl_context_get_current() == gl_context;
++	}
++	for (int i = 0; i < NUM_BUFFERS; i++) {
++		if (atl_surface->buffers[i].texture_builder) {
++			if (current) {
++				GLuint texture_id = gdk_gl_texture_builder_get_id(atl_surface->buffers[i].texture_builder);
++				glDeleteTextures(1, &texture_id);
++			}
++			g_object_unref(atl_surface->buffers[i].texture_builder);
++			atl_surface->buffers[i].texture_builder = NULL;
++		}
++	}
++	if (gl_context) {
++		if (current)
++			gdk_gl_context_clear_current();
++		g_object_unref(gl_context);
++	}
++	if (prev_context != EGL_NO_CONTEXT)
++		eglMakeCurrent(prev_display, prev_draw, prev_read, prev_context);
++}
++
+ static void atl_surface_dispose(GObject *object)
+ {
+ 	ATLSurface *atl_surface = ATL_SURFACE(object);
+-	GdkGLContext *gtk_gl_context = gdk_surface_create_gl_context(gtk_native_get_surface(gtk_widget_get_native(GTK_WIDGET(atl_surface->surface_view_widget))), NULL);
+-	gdk_gl_context_make_current(gtk_gl_context);
++	atl_surface_release_textures(atl_surface);
+ 	for (int i = 0; i < NUM_BUFFERS; i++) {
+ 		if (atl_surface->buffers[i].texture_builder) {
+ 			GLuint texture_id = gdk_gl_texture_builder_get_id(atl_surface->buffers[i].texture_builder);
+@@ -226,6 +498,14 @@ static void atl_surface_dispose(GObject *object)
+ 			g_object_unref(atl_surface->buffers[i].texture_builder);
+ 		}
+ 	}
++	if (atl_surface->fallback_frames) {
++		struct atl_fallback_frame *frame;
++		while ((frame = g_async_queue_try_pop(atl_surface->fallback_frames))) {
++			g_free(frame->pixels);
++			g_free(frame);
++		}
++		g_async_queue_unref(atl_surface->fallback_frames);
++	}
+ 	g_async_queue_unref(atl_surface->unused_buffers);
+ 	g_async_queue_unref(atl_surface->vsync);
+ 	g_object_unref(atl_surface->surface_view_widget);
+@@ -364,6 +644,7 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
+ 		atl_surface->vsync = g_async_queue_new();
+ 		g_async_queue_push(atl_surface->vsync, GINT_TO_POINTER(1));
+ 		atl_surface->unused_buffers = g_async_queue_new();
++		atl_surface->fallback_frames = g_async_queue_new();
+ 		GLint previousTexture;
+ 		glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture); // Save current binding
+ 		if (atl_surface->renderbuffer_format) {
+@@ -404,6 +685,29 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
+ 	return ret;
+ }
+ 
++/* the default framebuffer reads back as 0, as on Android. glBindFramebuffer(0) is redirected
++ * to the ATLSurface's current back-buffer FBO, but glGetIntegerv(GL_FRAMEBUFFER_BINDING) returned that FBO's real
++ * name. Engines that cache "the default framebuffer" that way (793 PewPew Live / GameActivity) then always drew into
++ * one of the NUM_BUFFERS buffers, so only every third swap showed the frame and the others were black. Report 0
++ * for any of the current surface's buffer FBOs; any other FBO is the app's own and is reported unchanged. */
++void bionic_glGetIntegerv(GLenum pname, GLint *data)
++{
++	glGetIntegerv(pname, data);
++	if (!data || getenv("ATL_DIRECT_EGL") || !draw_surface_hashtable)
++		return;
++	if (pname != GL_FRAMEBUFFER_BINDING && pname != 0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */)
++		return;
++	ATLSurface *atl_surface = g_hash_table_lookup(draw_surface_hashtable, eglGetCurrentContext());
++	if (!atl_surface || *data == 0)
++		return;
++	for (int i = 0; i < NUM_BUFFERS; i++) {
++		if (atl_surface->buffers[i].gl_framebuffer && (GLuint)*data == atl_surface->buffers[i].gl_framebuffer) {
++			*data = 0;
++			return;
++		}
++	}
++}
++
+ /* runs on main thread */
+ static void destroy_texture(void *data)
+ {
+@@ -417,38 +721,161 @@ static void frame_callback(SurfaceViewWidget *surface_view_widget)
+ 	g_async_queue_push(surface_view_widget->frame_callback_data, GINT_TO_POINTER(1));
+ }
+ 
++static gint atl_swap_count; /* round 6: swaps so far, for the queue_texture lines */
++static gint atl_queued_count; /* frames handed to GTK, for the SWAPDIAG lines */
++
++/* the EGLImage import fails in the GTK context, so
++ * the swap downloads the frame with glReadPixels and queues it here. Take the
++ * newest queued frame (dropping stale ones) and wrap it in a memory texture;
++ * the GBytes owns the pixels. Returns NULL if no frame arrived yet. */
++static GdkTexture *atl_fallback_texture(ATLSurface *atl_surface)
++{
++	struct atl_fallback_frame *frame = NULL, *old;
++	if (!atl_surface->fallback_frames)
++		return NULL;
++	while ((old = g_async_queue_try_pop(atl_surface->fallback_frames))) {
++		if (frame) {
++			g_free(frame->pixels);
++			g_free(frame);
++		}
++		frame = old;
++	}
++	if (!frame)
++		return NULL;
++	GBytes *bytes = g_bytes_new_take(frame->pixels, frame->size);
++	GdkTexture *texture = gdk_memory_texture_new(frame->width, frame->height, GDK_MEMORY_R8G8B8A8, bytes, (gsize)frame->width * 4);
++	g_bytes_unref(bytes);
++	static int fallback_logged;
++	if (!fallback_logged++)
++		fprintf(stderr, "fixer91: first fallback frame shown (%dx%d)\n", frame->width, frame->height);
++	g_free(frame);
++	return texture;
++}
++
++/* The memory texture has no destroy notify, so a weak ref returns the buffer
++ * to the pool (and drops queue_texture's surface ref) when the widget drops it. */
++static void atl_fallback_texture_finalized(gpointer data, GObject *object)
++{
++	struct atl_surface_buffer *buffer = data;
++	(void)object;
++	g_async_queue_push(buffer->surface->unused_buffers, buffer);
++	g_object_unref(buffer->surface);
++}
++
+ static gboolean queue_texture(gpointer data)
+ {
+ 	static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES = NULL;
+-	ATLSurface *atl_surface = data;
++	struct atl_surface_buffer *buffer = data;
++	ATLSurface *atl_surface = buffer->surface;
+ 	if (atl_surface->destroyed) {
+ 		g_object_unref(atl_surface);
+ 		return G_SOURCE_REMOVE;
+ 	}
+-	struct atl_surface_buffer *buffer = atl_surface->front_buffer;
+-	if (!buffer->texture_builder) {
++	GdkGLContext *gtk_gl_context = NULL;
++	if (!g_atomic_int_get(&atl_surface->import_failed) && !buffer->texture_builder) {
++		GtkNative *native = gtk_widget_get_native(GTK_WIDGET(atl_surface->surface_view_widget));
++		GdkSurface *gdk_surface = native ? gtk_native_get_surface(native) : NULL;
++		gtk_gl_context = gdk_surface ? gdk_surface_create_gl_context(gdk_surface, NULL) : NULL;
++		if (gtk_gl_context && gdk_gl_context_realize(gtk_gl_context, NULL))
++			gdk_gl_context_make_current(gtk_gl_context);
++		if (!gtk_gl_context || gdk_gl_context_get_current() != gtk_gl_context) {
++			/* GTK has no GL context to import the frame into (no GL for GDK: Xvfb, cairo; or the driver refused
++			 * one: "gdk_gl_context_make_current() failed" on the TV's PowerVR). The GL calls below then aborted the
++			 * app in libepoxy ("Couldn't find current GLX or EGL context", SIGABRT). Show the frames through the
++			 * glReadPixels download instead, as when the EGLImage import fails. */
++			g_atomic_int_set(&atl_surface->import_failed, 1);
++			fprintf(stderr, "queue_texture: no GL context for GTK, falling back to glReadPixels download\n");
++			g_clear_object(&gtk_gl_context);
++		}
++	}
++	if (gtk_gl_context) {
+ 		GLuint texture_id;
+-		GdkGLContext *gtk_gl_context = gdk_surface_create_gl_context(gtk_native_get_surface(gtk_widget_get_native(GTK_WIDGET(atl_surface->surface_view_widget))), NULL);
+-		gdk_gl_context_make_current(gtk_gl_context);
+ 		glGenTextures(1, &texture_id);
+ 		glBindTexture(GL_TEXTURE_2D, texture_id);
+ 		if (!glEGLImageTargetTexture2DOES)
+ 			glEGLImageTargetTexture2DOES = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
++		while (glGetError() != GL_NO_ERROR)
++			;
+ 		glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, buffer->egl_image);
++		/* the import fails with GL_INVALID_VALUE
++		   0x501 on this app (cross-display EGLImage), while the back buffer
++		   holds real pixels. Flag the surface so the swap downloads frames
++		   with glReadPixels and the queue shows them as memory textures. */
++		GLenum imp_err = glGetError();
++		if (imp_err != GL_NO_ERROR) {
++			if (!g_atomic_int_get(&atl_surface->import_failed)) {
++				g_atomic_int_set(&atl_surface->import_failed, 1);
++				fprintf(stderr, "fixer91: EGLImage import failed, falling back to glReadPixels download\n");
++			}
++			glDeleteTextures(1, &texture_id);
++		}
+ 		glBindTexture(GL_TEXTURE_2D, 0);
+ 		eglDestroyImage(eglGetCurrentDisplay(), buffer->egl_image);
+ 		buffer->egl_image = NULL;
+-		buffer->texture_builder = gdk_gl_texture_builder_new();
+-		gdk_gl_texture_builder_set_context(buffer->texture_builder, gtk_gl_context);
+-		gdk_gl_texture_builder_set_id(buffer->texture_builder, texture_id);
+-		gdk_gl_texture_builder_set_format(buffer->texture_builder, GDK_MEMORY_R8G8B8A8_PREMULTIPLIED);
+-		gdk_gl_texture_builder_set_width(buffer->texture_builder, atl_surface->width);
+-		gdk_gl_texture_builder_set_height(buffer->texture_builder, atl_surface->height);
++		if (!g_atomic_int_get(&atl_surface->import_failed)) {
++			buffer->texture_builder = gdk_gl_texture_builder_new();
++			gdk_gl_texture_builder_set_context(buffer->texture_builder, gtk_gl_context);
++			gdk_gl_texture_builder_set_id(buffer->texture_builder, texture_id);
++			gdk_gl_texture_builder_set_format(buffer->texture_builder, GDK_MEMORY_R8G8B8A8_PREMULTIPLIED);
++			gdk_gl_texture_builder_set_width(buffer->texture_builder, atl_surface->width);
++			gdk_gl_texture_builder_set_height(buffer->texture_builder, atl_surface->height);
++		}
+ 		gdk_gl_context_clear_current();
++		/* the texture builder (and every texture built from it) holds its own reference to the context; this
++		 * one is ours. Before, it was never dropped, so each buffer of each surface kept a GL context alive
++		 * after the surface was gone (driver memory on every SurfaceView/GLSurfaceView/video start). */
++		g_object_unref(gtk_gl_context);
+ 	}
+ 	atl_surface->surface_view_widget->frame_callback_data = atl_surface->vsync;
+ 	atl_surface->surface_view_widget->frame_callback = frame_callback;
+-	surface_view_widget_set_texture(atl_surface->surface_view_widget, gdk_gl_texture_builder_build(buffer->texture_builder, destroy_texture, buffer), TRUE);
++	GdkTexture *texture = NULL;
++	if (!g_atomic_int_get(&atl_surface->import_failed))
++		texture = gdk_gl_texture_builder_build(buffer->texture_builder, destroy_texture, buffer);
++	if (!texture) {
++		/* fixer91 fallback: latest downloaded frame as a memory texture
++		   (needs_flip: glReadPixels rows are bottom-up, like a GL texture). */
++		texture = atl_fallback_texture(atl_surface);
++		if (texture)
++			g_object_weak_ref(G_OBJECT(texture), atl_fallback_texture_finalized, buffer);
++		else {
++			/* No downloaded frame yet (first frames after the import failed):
++			   hand the buffer back and drop this call's surface ref, as no
++			   texture will do it later. */
++			g_async_queue_push(buffer->surface->unused_buffers, buffer);
++			g_object_unref(atl_surface);
++			return G_SOURCE_REMOVE;
++		}
++	}
++	/* webosATL fix64 g3 round 5 (Flutter black frame): show whether the posted frame reaches a visible widget */
++	static int queue_logged;
++	if (queue_logged < 3) {
++		queue_logged++;
++		GtkWidget *w = GTK_WIDGET(atl_surface->surface_view_widget);
++		double opacity = 1;
++		GString *chain = g_string_new(NULL);
++		for (GtkWidget *a = w; a; a = gtk_widget_get_parent(a)) {
++			opacity *= gtk_widget_get_opacity(a);
++			if (gtk_widget_get_opacity(a) < 1 || !gtk_widget_get_visible(a) || !gtk_widget_get_child_visible(a))
++				g_string_append_printf(chain, " [%s opacity %.2f visible %d child_visible %d]", G_OBJECT_TYPE_NAME(a),
++				                       gtk_widget_get_opacity(a), gtk_widget_get_visible(a), gtk_widget_get_child_visible(a));
++		}
++		guint32 px = 0;
++		if (queue_logged == 2) { /* the second frame: is the imported texture black? */
++			gsize stride = (gsize)atl_surface->width * 4;
++			guchar *data = g_malloc(stride * atl_surface->height);
++			gdk_texture_download(texture, data, stride);
++			memcpy(&px, data + (atl_surface->height / 2) * stride + (atl_surface->width / 2) * 4, 4);
++			g_free(data);
++		}
++		fprintf(stderr, "queue_texture #%d (after swap #%d): widget %dx%d mapped %d, effective opacity %.2f%s%s, texture %dx%d, center ARGB 0x%08x%s\n",
++		        queue_logged, g_atomic_int_get(&atl_swap_count), gtk_widget_get_width(w), gtk_widget_get_height(w), gtk_widget_get_mapped(w), opacity,
++		        chain->len ? ", not shown by:" : "", chain->str, atl_surface->width, atl_surface->height, px,
++		        queue_logged == 2 ? "" : " (read on #2 only)");
++		g_string_free(chain, TRUE);
++	}
++	g_object_set_data(G_OBJECT(texture), "atl-egl-frame", GINT_TO_POINTER(1));
++	g_atomic_int_inc(&atl_queued_count);
++	surface_view_widget_set_texture(atl_surface->surface_view_widget, texture, TRUE);
+ 	// atl_surface reference will be dropped in destroy_texture
+ 	return G_SOURCE_REMOVE;
+ }
+@@ -463,12 +890,127 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ 	}
+ 	ATLSurface *atl_surface = surface;
+ 
++	/* webosATL fix64 g3 round 3: one line per process, so a black window shows whether frames are posted at all */
++	static int swap_logged;
++	g_atomic_int_inc(&atl_swap_count);
++	if (!swap_logged++)
++		fprintf(stderr, "bionic_eglSwapBuffers: first frame posted (surface %p, %dx%d, back buffer %p)\n",
++		        surface, atl_surface->width, atl_surface->height, (void *)atl_surface->back_buffer);
++	/* round 5: count the swaps, and read 5 pixels of the back buffer on the first 3 (does the app draw black?) */
++	static gint64 first_swap_us;
++	if (swap_logged == 1)
++		first_swap_us = g_get_monotonic_time();
++	if (swap_logged <= 3 && atl_surface->back_buffer) {
++		GLint prev_fb = 0, pack_buffer = 0;
++		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
++		glGetIntegerv(0x88ED /* GL_PIXEL_PACK_BUFFER_BINDING, ES 3 only */, &pack_buffer);
++		while (glGetError() != GL_NO_ERROR)
++			;
++		if (!pack_buffer) {
++			int w = atl_surface->width, h = atl_surface->height;
++			int pts[5][2] = {{w / 2, h / 2}, {w / 4, h / 4}, {3 * w / 4, h / 4}, {w / 4, 3 * h / 4}, {3 * w / 4, 3 * h / 4}};
++			unsigned char px[5][4] = {{0}};
++			glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer->gl_framebuffer);
++			for (int i = 0; i < 5; i++)
++				glReadPixels(pts[i][0], pts[i][1], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[i]);
++			GLenum err = glGetError();
++			glBindFramebuffer(GL_FRAMEBUFFER, prev_fb);
++			fprintf(stderr, "bionic_eglSwapBuffers #%d: back buffer RGBA center %02x%02x%02x%02x, quarters %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x (app fb %d, GL error 0x%x)\n",
++			        swap_logged, px[0][0], px[0][1], px[0][2], px[0][3], px[1][0], px[1][1], px[1][2], px[1][3],
++			        px[2][0], px[2][1], px[2][2], px[2][3], px[3][0], px[3][1], px[3][2], px[3][3],
++			        px[4][0], px[4][1], px[4][2], px[4][3], prev_fb, err);
++		}
++	} else if (swap_logged == 10 || swap_logged == 100 || swap_logged == 1000 || swap_logged % 10000 == 0) {
++		fprintf(stderr, "bionic_eglSwapBuffers: %d frames posted in %.1f s\n", swap_logged,
++		        (g_get_monotonic_time() - first_swap_us) / 1e6);
++	}
++	/* a hash of 18 full
++	 * rows of the back buffer, logged when it differs from the last swap (at most 150 lines, swaps 4..5000) */
++	static guint32 last_hash;
++	static int hash_lines;
++	/* off unless ATL_SWAPDIAG=1 (the manager's Extra logging): each hashed swap reads 18 rows of the back buffer,
++	 * so the app waits for the GPU on those frames */
++	static int swapdiag = -1;
++	if (swapdiag < 0) {
++		const char *e = getenv("ATL_SWAPDIAG");
++		swapdiag = e && *e && strcmp(e, "0") != 0;
++	}
++	if (swapdiag && swap_logged > 3 && swap_logged <= 5000 && hash_lines < 150 && atl_surface->back_buffer) {
++		GLint prev_fb = 0, pack_buffer = 0;
++		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
++		glGetIntegerv(0x88ED /* GL_PIXEL_PACK_BUFFER_BINDING */, &pack_buffer);
++		while (glGetError() != GL_NO_ERROR)
++			;
++		int w = atl_surface->width, h = atl_surface->height;
++		if (!pack_buffer && w > 0 && h > 0 && w <= 8192) {
++			static unsigned char *row;
++			static int row_w;
++			if (row_w < w) {
++				g_free(row);
++				row = g_malloc((gsize)w * 4);
++				row_w = w;
++			}
++			guint32 hsh = 2166136261u;
++			glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer->gl_framebuffer);
++			for (int k = 1; k <= 18; k++) {
++				glReadPixels(0, (h * k) / 19, w, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
++				for (int i = 0; i < w * 4; i++)
++					hsh = (hsh ^ row[i]) * 16777619u;
++			}
++			GLenum err = glGetError();
++			glBindFramebuffer(GL_FRAMEBUFFER, prev_fb);
++			if (hsh != last_hash) {
++				hash_lines++;
++				fprintf(stderr, "SWAPDIAG #%d t=%.1f s content %08x (was %08x, GL error 0x%x), %d frames shown\n", swap_logged,
++				        (g_get_monotonic_time() - first_swap_us) / 1e6, hsh, last_hash, err, g_atomic_int_get(&atl_queued_count));
++				last_hash = hsh;
++			}
++		}
++	}
++
+ 	glFlush();
+ 	if (atl_surface->back_buffer) {
+ 		g_async_queue_timeout_pop(atl_surface->vsync, 50000); // 50ms
+-		atl_surface->front_buffer = atl_surface->back_buffer;
++		struct atl_surface_buffer *posted = atl_surface->back_buffer;
+ 		atl_surface->back_buffer = NULL;
+-		g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, queue_texture, g_object_ref(atl_surface), NULL);
++		/* the EGLImage import fails in the GTK context
++		   (0x501), so queue_texture cannot show the frame. Once flagged, download
++		   the just-rendered front buffer here (app context, its FBO still bound)
++		   and hand the pixels to queue_texture as a memory texture. Only the
++		   failing app pays the readback; at most 2 frames are queued. */
++		if (g_atomic_int_get(&atl_surface->import_failed)) {
++			int w = atl_surface->width, h = atl_surface->height;
++			if (w > 0 && h > 0 && atl_surface->fallback_frames &&
++			    g_async_queue_length(atl_surface->fallback_frames) < 2) {
++				GLint prev_fb = 0, pack_buffer = 0;
++				glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
++				glGetIntegerv(0x88ED /* GL_PIXEL_PACK_BUFFER_BINDING, ES 3 only */, &pack_buffer);
++				while (glGetError() != GL_NO_ERROR)
++					;
++				if (!pack_buffer) {
++					struct atl_fallback_frame *frame = g_new(struct atl_fallback_frame, 1);
++					frame->width = w;
++					frame->height = h;
++					frame->size = (gsize)w * h * 4;
++					frame->pixels = g_malloc(frame->size);
++					glBindFramebuffer(GL_FRAMEBUFFER, posted->gl_framebuffer);
++					glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, frame->pixels);
++					if (glGetError() == GL_NO_ERROR)
++						g_async_queue_push(atl_surface->fallback_frames, frame);
++					else {
++						g_free(frame->pixels);
++						g_free(frame);
++					}
++					glBindFramebuffer(GL_FRAMEBUFFER, prev_fb);
++				}
++			}
++		}
++		/* Publish after the readback. Otherwise GTK can drain an empty
++		 * queue and a render-on-demand app never shows its last frame.
++		 * Pass the exact buffer: a later swap may run before the idle.
++		 * Default priority keeps continuous Java/ALooper work from starving it. */
++		g_object_ref(atl_surface);
++		g_idle_add_full(G_PRIORITY_DEFAULT, queue_texture, posted, NULL);
+ 	}
+ 	atl_surface->back_buffer = g_async_queue_timeout_pop(atl_surface->unused_buffers, 100000); // 100ms
+ 	if (atl_surface->back_buffer)
+@@ -490,6 +1032,8 @@ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint
+ 		*value = native_window->width;
+ 	} else if (attribute == EGL_HEIGHT) {
+ 		*value = native_window->height;
++	} else if (attribute == 0x313D /* EGL_BUFFER_AGE_EXT */) {
++		*value = 0; /* round 5: contents unknown, the app redraws everything (Mesa does not know an ATLSurface) */
+ 	} else {
+ 		printf("bionic_eglQuerySurface(%p, %p, %d, %p): attribute not implemented\n", display, surface, attribute, value);
+ 		return eglQuerySurface(display, surface, attribute, value);
+@@ -515,5 +1059,212 @@ void bionic_glBindFramebuffer(GLenum target, GLuint framebuffer)
+ 	if (getenv("ATL_DIRECT_EGL") || framebuffer != 0)
+ 		return glBindFramebuffer(target, framebuffer);
+ 	ATLSurface *atl_surface = g_hash_table_lookup(draw_surface_hashtable, eglGetCurrentContext());
+-	return glBindFramebuffer(target, atl_surface ? atl_surface->back_buffer->gl_framebuffer : 0);
++	return glBindFramebuffer(target, atl_surface && atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0);
++}
++
++/* native glDrawTex*OES emulation.
++ *
++ * SDL 1.2's GLES1 renderer draws its whole frame with a single glDrawTexiOES
++ * call (after glTexParameteriv(GL_TEXTURE_CROP_RECT_OES, ...)). Two things
++ * conspire to make that call a silent no-op on this runtime:
++ *  - Mesa is built with -Dgles1=disabled, so eglCreateContext falls back to a
++ *    desktop GL compatibility context (see the "Creating desktop GL
++ *    compatibility context" HACK in EGLImpl.c); desktop GL has no
++ *    GL_OES_draw_texture, and Mesa's glDrawTex*OES entry points are stubs that
++ *    do nothing and report no error.
++ *  - the native call bypasses the Java-side emulation in GLImpl_gen.c
++ *    (atl_draw_tex), which only runs for javax.microedition.khronos.opengles
++ *    GL10 calls; native code linked against libGLESv1_CM.so calls Mesa
++ *    directly, and bionic_eglGetProcAddress had no DrawTex override.
++ *
++ * The bionic linker hooks any native glDrawTex*OES / glTexParameteriv call
++ * (bionic_<name>, see apkenv_reloc_library) to the functions below, which
++ * draw the same screen-aligned textured quad the Java emulation draws
++ * (crop rect, viewport-relative mapping, vertical flip for a negative crop
++ * height). Always emulate: trying the real entry point first would accept
++ * Mesa's no-op stub as success (it returns GL_NO_ERROR). The crop rect is
++ * swallowed like the Java wrapper does -- desktop GL would raise
++ * GL_INVALID_ENUM for it, and the emulation reads the recorded rect itself.
++ * General fix (AOSP behaviour, no app or package checks); the same code
++ * path serves every GLES1 app that draws with glDrawTex*OES. */
++#ifndef GL_TEXTURE_CROP_RECT_OES
++#define GL_TEXTURE_CROP_RECT_OES 0x8B9D
++#endif
++#ifndef GLfixed
++typedef GLint GLfixed;
++#endif
++
++static GLint atl_native_crop[4];
++static bool atl_native_crop_set;
++
++static int atl_native_tex_crop(GLenum pname, const GLint *v)
++{
++	if (pname != GL_TEXTURE_CROP_RECT_OES || !v)
++		return 0;
++	atl_native_crop[0] = v[0];
++	atl_native_crop[1] = v[1];
++	atl_native_crop[2] = v[2];
++	atl_native_crop[3] = v[3];
++	atl_native_crop_set = true;
++	return 1;
++}
++
++static void atl_native_draw_tex(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h)
++{
++	GLint vp[4];
++	GLfloat tw = 1.0f, th = 1.0f;
++	GLint twi = 0, thi = 0;
++	GLint tex = 0;
++	GLfloat x0, x1, y0, y1, u_left, u_right, v_bottom, v_top, zz;
++	GLfloat verts[12];
++	GLfloat uvs[8];
++	GLint abuf = 0;
++	static int logged;
++
++	if (!logged++) {
++		fprintf(stderr, "bionic_glDrawTexiOES: emulating draw at (%.0f,%.0f) %.0fx%.0f, crop %d,%d %dx%d (set %d)\n",
++		        x, y, w, h, atl_native_crop[0], atl_native_crop[1], atl_native_crop[2], atl_native_crop[3],
++		        (int)atl_native_crop_set);
++	}
++
++	glGetIntegerv(GL_VIEWPORT, vp);
++	glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
++	if (tex) {
++		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &twi);
++		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &thi);
++	}
++	if (twi > 0)
++		tw = (GLfloat)twi;
++	if (thi > 0)
++		th = (GLfloat)thi;
++
++	if (atl_native_crop_set) {
++		/* The crop rect is in texture space (v=0 is the first uploaded row,
++		 * i.e. the SDL surface's top row). A negative crop width/height
++		 * mirrors the image (GL_OES_draw_texture): the crop's lower edge maps
++		 * to the window's far edge. SDL 1.2 crops (0, 480, 854, -480), so the
++		 * negative height flips v -- the SDL top row (v=0) lands at the
++		 * screen top. Assigning bottom<->v0 unconditionally (as the Java
++		 * emulation does) draws the game upside-down; verified by flipping
++		 * the 757 title screenshot, which then reads perfectly. */
++		GLfloat u0c = (GLfloat)atl_native_crop[0] / tw;
++		GLfloat u1c = (GLfloat)(atl_native_crop[0] + atl_native_crop[2]) / tw;
++		GLfloat v0c, v1c;
++		if (atl_native_crop[3] < 0) {
++			v0c = (GLfloat)(atl_native_crop[1] + atl_native_crop[3]) / th;
++			v1c = (GLfloat)atl_native_crop[1] / th;
++		} else {
++			v0c = (GLfloat)atl_native_crop[1] / th;
++			v1c = (GLfloat)(atl_native_crop[1] + atl_native_crop[3]) / th;
++		}
++		if (atl_native_crop[2] < 0) {
++			u_left = u1c;
++			u_right = u0c;
++		} else {
++			u_left = u0c;
++			u_right = u1c;
++		}
++		if (atl_native_crop[3] < 0) {
++			v_bottom = v1c;
++			v_top = v0c;
++		} else {
++			v_bottom = v0c;
++			v_top = v1c;
++		}
++	} else {
++		u_left = 0.0f;
++		u_right = 1.0f;
++		v_bottom = 0.0f;
++		v_top = 1.0f;
++	}
++
++	/* glDrawTex*OES takes window coordinates (y up, origin bottom-left);
++	 * map them to NDC through the current viewport, like the Java emulation. */
++	x0 = vp[2] ? 2.0f * (x - (GLfloat)vp[0]) / (GLfloat)vp[2] - 1.0f : -1.0f;
++	x1 = vp[2] ? 2.0f * (x + w - (GLfloat)vp[0]) / (GLfloat)vp[2] - 1.0f : 1.0f;
++	y0 = vp[3] ? 2.0f * (y - (GLfloat)vp[1]) / (GLfloat)vp[3] - 1.0f : -1.0f;
++	y1 = vp[3] ? 2.0f * (y + h - (GLfloat)vp[1]) / (GLfloat)vp[3] - 1.0f : 1.0f;
++	zz = z <= 0.0f ? -1.0f : (z >= 1.0f ? 1.0f : 2.0f * z - 1.0f);
++
++	verts[0] = x0; verts[1] = y0; verts[2] = zz;
++	verts[3] = x1; verts[4] = y0; verts[5] = zz;
++	verts[6] = x1; verts[7] = y1; verts[8] = zz;
++	verts[9] = x0; verts[10] = y1; verts[11] = zz;
++	uvs[0] = u_left; uvs[1] = v_bottom;
++	uvs[2] = u_right; uvs[3] = v_bottom;
++	uvs[4] = u_right; uvs[5] = v_top;
++	uvs[6] = u_left; uvs[7] = v_top;
++
++	glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abuf);
++	if (abuf)
++		glBindBuffer(GL_ARRAY_BUFFER, 0);
++	glMatrixMode(GL_PROJECTION);
++	glPushMatrix();
++	glLoadIdentity();
++	glMatrixMode(GL_MODELVIEW);
++	glPushMatrix();
++	glLoadIdentity();
++	glPushClientAttrib(GL_CLIENT_ALL_ATTRIB_BITS);
++	glDisableClientState(GL_COLOR_ARRAY);
++	glDisableClientState(GL_NORMAL_ARRAY);
++	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++	glEnableClientState(GL_VERTEX_ARRAY);
++	glVertexPointer(3, GL_FLOAT, 0, verts);
++	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++	glTexCoordPointer(2, GL_FLOAT, 0, uvs);
++	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
++	glPopClientAttrib();
++	glMatrixMode(GL_MODELVIEW);
++	glPopMatrix();
++	glMatrixMode(GL_PROJECTION);
++	glPopMatrix();
++	if (abuf)
++		glBindBuffer(GL_ARRAY_BUFFER, abuf);
++}
++
++void bionic_glTexParameteriv(GLenum target, GLenum pname, const GLint *params)
++{
++	if (atl_native_tex_crop(pname, params))
++		return;
++	glTexParameteriv(target, pname, params);
++}
++
++void bionic_glDrawTexiOES(GLint x, GLint y, GLint z, GLint w, GLint h)
++{
++	atl_native_draw_tex((GLfloat)x, (GLfloat)y, (GLfloat)z, (GLfloat)w, (GLfloat)h);
++}
++
++void bionic_glDrawTexfOES(GLfloat x, GLfloat y, GLfloat z, GLfloat w, GLfloat h)
++{
++	atl_native_draw_tex(x, y, z, w, h);
++}
++
++void bionic_glDrawTexsOES(GLshort x, GLshort y, GLshort z, GLshort w, GLshort h)
++{
++	atl_native_draw_tex((GLfloat)x, (GLfloat)y, (GLfloat)z, (GLfloat)w, (GLfloat)h);
++}
++
++void bionic_glDrawTexxOES(GLfixed x, GLfixed y, GLfixed z, GLfixed w, GLfixed h)
++{
++	atl_native_draw_tex(x / 65536.0f, y / 65536.0f, z / 65536.0f, w / 65536.0f, h / 65536.0f);
++}
++
++void bionic_glDrawTexivOES(const GLint *coords)
++{
++	atl_native_draw_tex((GLfloat)coords[0], (GLfloat)coords[1], (GLfloat)coords[2], (GLfloat)coords[3], (GLfloat)coords[4]);
++}
++
++void bionic_glDrawTexfvOES(const GLfloat *coords)
++{
++	atl_native_draw_tex(coords[0], coords[1], coords[2], coords[3], coords[4]);
++}
++
++void bionic_glDrawTexsvOES(const GLshort *coords)
++{
++	atl_native_draw_tex((GLfloat)coords[0], (GLfloat)coords[1], (GLfloat)coords[2], (GLfloat)coords[3], (GLfloat)coords[4]);
++}
++
++void bionic_glDrawTexxvOES(const GLfixed *coords)
++{
++	atl_native_draw_tex(coords[0] / 65536.0f, coords[1] / 65536.0f, coords[2] / 65536.0f, coords[3] / 65536.0f, coords[4] / 65536.0f);
+ }
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index 8e213095e75bb902ef317e0a189c8162fe84ded2..4fa6ba3ff8165b421fe237f2546bde141038cd14 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -52,6 +52,9 @@
+ 
+ // FIXME: put the header in a common place
+ #include "../api-impl-jni/defines.h"
++#include "../api-impl-jni/widgets/android_view_SurfaceView.h"
++
++#include <string.h>
+ 
+ #include "native_window.h"
+ 
+@@ -116,8 +119,14 @@ void ANativeWindow_acquire(struct ANativeWindow *native_window)
+ 
+ void ANativeWindow_release(struct ANativeWindow *native_window)
+ {
++	/* ANativeWindow_fromSurface can now return NULL (detached
++	 * surface); the EGLImpl caller releases unconditionally, so guard here. */
++	if (!native_window)
++		return;
+ 	native_window->refcount--;
+ 	if (native_window->refcount == 0) {
++		free(native_window->lock_bits);
++		native_window->lock_bits = NULL;
+ 		g_clear_signal_handler(&native_window->resize_handler, native_window->surface_view_widget);
+ 		if (native_window->wayland_display) {
+ 			wl_egl_window_destroy((struct wl_egl_window *)native_window->egl_window);
+@@ -146,6 +155,9 @@ int32_t ANativeWindow_getHeight(struct ANativeWindow *native_window)
+  */
+ int32_t ANativeWindow_getFormat(ANativeWindow *window)
+ {
++	/* report the format setBuffersGeometry was last given; -1 when unset, as before. */
++	if (window && window->format != 0)
++		return window->format;
+ 	return -1;
+ }
+ 
+@@ -169,7 +181,41 @@ int32_t ANativeWindow_getFormat(ANativeWindow *window)
+ int32_t ANativeWindow_setBuffersGeometry(ANativeWindow *window,
+                                          int32_t width, int32_t height, int32_t format)
+ {
+-	return -1;
++	/* webosATL fix64 g3 round 3 (a054 Kodi, black window): accept the call as Android does. The EGL path sizes its
++	 * buffers from the SurfaceView widget, so the requested size and format are not applied. */
++	/* the software path (ANativeWindow_lock) DOES use the requested
++	 * geometry, so record it; 0 keeps the window's base size in force. */
++	if (window && width > 0 && height > 0) {
++		window->lock_width = width;
++		window->lock_height = height;
++		window->lock_format = format;
++	}
++	/* the EGL path ALSO needs the requested geometry: egl.c sizes its surface
++	 * from window->width/height, which fromSurface filled from the then-tiny widget, so a video client
++	 * could never get its requested buffers (libvlc: "requested 3 got 1"). Honor it here: per the NDK
++	 * doc width/height are both zero (base value comes back in force: the live widget size) or both
++	 * non-zero; a 0 format likewise reverts to unset. The platform EGL window follows the new size,
++	 * as on_resize does for widget resizes. */
++	if (!window)
++		return 0;
++	if (width < 0 || height < 0 || (width == 0) != (height == 0))
++		return -1;
++	if (width == 0) {
++		window->width = gtk_widget_get_width(window->surface_view_widget);
++		window->height = gtk_widget_get_height(window->surface_view_widget);
++		window->format = 0;
++	} else {
++		window->width = width;
++		window->height = height;
++		window->format = format;
++	}
++	if (window->wayland_display && window->egl_window)
++		wl_egl_window_resize((struct wl_egl_window *)window->egl_window, window->width, window->height, 0, 0);
++	else if (window->x11_display && window->egl_window)
++		XResizeWindow(window->x11_display, (Window)window->egl_window, window->width, window->height);
++	fprintf(stderr, "ANativeWindow_setBuffersGeometry(%p, %d, %d, %d): buffers now %dx%d\n", window, width, height,
++	        format, window->width, window->height);
++	return 0;
+ }
+ 
+ /**
+@@ -183,12 +229,96 @@ int32_t ANativeWindow_setBuffersGeometry(ANativeWindow *window,
+  * \return 0 for success, or a negative value on error.
+  */
+ 
+-typedef void ARect;
++/* AOSP android/native_window.h: ARect is {left, top, right, bottom}. */
++typedef struct {
++	int32_t left;
++	int32_t top;
++	int32_t right;
++	int32_t bottom;
++} ARect;
++
++/* the stubs above returned -1 unconditionally, so any
++ * app that draws with ANativeWindow_lock (SDL software renderer, VCMI's
++ * libvcmiclient, which logs "ANativeWindow_lock() failed! error= -1" forever)
++ * could never paint. lock() hands out a persistent RGBA_8888 CPU buffer;
++ * unlockAndPost() copies it and presents it as a GdkTexture on the
++ * SurfaceViewWidget via the main loop -- the same present primitive the EGL
++ * path (egl.c queue_texture) and MediaCodec use. The buffer format is always
++ * RGBA_8888 (AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM = 1): callers decide how
++ * to write from outBuffer->format, so returning 1 is the contract. */
++struct atl_lock_post {
++	SurfaceViewWidget *widget;
++	GBytes *bytes;
++	int32_t width;
++	int32_t height;
++	int32_t stride;
++};
++
++static gboolean atl_lock_post_idle(gpointer data)
++{
++	struct atl_lock_post *post = data;
++	GdkTexture *texture = gdk_memory_texture_new(post->width, post->height,
++	                                             GDK_MEMORY_R8G8B8A8, post->bytes,
++	                                             (gsize)post->stride * 4);
++	/* surface_view_widget_set_texture() takes ownership of the texture
++	 * reference (same contract as egl.c queue_texture: it stores the pointer
++	 * without refing it and unrefs the previous texture on the next call).
++	 * Unrefing here freed the texture the widget holds, so the next snapshot
++	 * drew a dangling pointer (GDK_IS_TEXTURE failed) and the process segfaulted
++	 * dereferencing offset 4 of the freed object. */
++	surface_view_widget_set_texture(post->widget, texture, FALSE);
++	g_object_unref(post->widget);
++	g_bytes_unref(post->bytes);
++	g_free(post);
++	return G_SOURCE_REMOVE;
++}
+ 
+ int32_t ANativeWindow_lock(ANativeWindow *window, ANativeWindow_Buffer *outBuffer,
+                            ARect *inOutDirtyBounds)
+ {
+-	return -1;
++	if (!window || !outBuffer)
++		return -1;
++	int32_t w = window->lock_width > 0 ? window->lock_width : window->width;
++	int32_t h = window->lock_height > 0 ? window->lock_height : window->height;
++	if (w <= 0 || h <= 0) {
++		w = gtk_widget_get_width(window->surface_view_widget);
++		h = gtk_widget_get_height(window->surface_view_widget);
++	}
++	if (w <= 0 || h <= 0 || w > 8192 || h > 8192)
++		return -1;
++	if (window->locked) {
++		/* Already locked: hand back the same buffer. Android leaves this
++		 * undefined and SDL never double-locks; failing here would only
++		 * break a caller that locks once per dirty rect. */
++		outBuffer->width = window->lock_buf_width;
++		outBuffer->height = window->lock_buf_height;
++		outBuffer->stride = window->lock_buf_width;
++		outBuffer->format = 1; /* AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM */
++		outBuffer->bits = window->lock_bits;
++		return 0;
++	}
++	if (!window->lock_bits || window->lock_buf_width != w || window->lock_buf_height != h) {
++		free(window->lock_bits);
++		window->lock_bits = calloc((size_t)w * h, 4);
++		if (!window->lock_bits)
++			return -1;
++		window->lock_buf_width = w;
++		window->lock_buf_height = h;
++	}
++	window->locked = 1;
++	outBuffer->width = w;
++	outBuffer->height = h;
++	outBuffer->stride = w;
++	outBuffer->format = 1; /* AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM */
++	outBuffer->bits = window->lock_bits;
++	if (inOutDirtyBounds) {
++		ARect *r = (ARect *)inOutDirtyBounds;
++		r->left = 0;
++		r->top = 0;
++		r->right = w;
++		r->bottom = h;
++	}
++	return 0;
+ }
+ 
+ /**
+@@ -199,7 +329,24 @@ int32_t ANativeWindow_lock(ANativeWindow *window, ANativeWindow_Buffer *outBuffe
+  */
+ int32_t ANativeWindow_unlockAndPost(ANativeWindow *window)
+ {
+-	return -1;
++	if (!window || !window->locked || !window->lock_bits || !window->surface_view_widget)
++		return -1;
++	window->locked = 0;
++	/* Copy the buffer: the app may rewrite it on the next lock() while GTK
++	 * still holds the texture, so the posted frame needs its own bytes. */
++	size_t size = (size_t)window->lock_buf_width * window->lock_buf_height * 4;
++	void *copy = g_malloc(size);
++	if (!copy)
++		return -1;
++	memcpy(copy, window->lock_bits, size);
++	struct atl_lock_post *post = g_new0(struct atl_lock_post, 1);
++	post->widget = SURFACE_VIEW_WIDGET(g_object_ref(window->surface_view_widget));
++	post->bytes = g_bytes_new_take(copy, size);
++	post->width = window->lock_buf_width;
++	post->height = window->lock_buf_height;
++	post->stride = window->lock_buf_width;
++	g_idle_add_full(G_PRIORITY_DEFAULT, atl_lock_post_idle, post, NULL);
++	return 0;
+ }
+ 
+ int32_t ANativeWindow_setFrameRate(ANativeWindow *window, float frameRate, int8_t compatibility)
+@@ -218,6 +365,17 @@ int32_t ANativeWindow_setBuffersTransform(ANativeWindow *window, int32_t transfo
+ 	return -1;
+ }
+ 
++/* the data space is not applied */
++int32_t ANativeWindow_setBuffersDataSpace(ANativeWindow *window, int32_t dataSpace)
++{
++	return 0;
++}
++
++int32_t ANativeWindow_getBuffersDataSpace(ANativeWindow *window)
++{
++	return 0; /* ADATASPACE_UNKNOWN */
++}
++
+ void wl_registry_global_handler(void *data, struct wl_registry *registry, uint32_t name, const char *interface, uint32_t version)
+ {
+ 	struct wl_subcompositor **subcompositor = data;
+@@ -242,6 +400,9 @@ void wl_registry_global_remove_handler(void *data, struct wl_registry *registry,
+ 
+ static void on_resize(GtkWidget *self, gint width, gint height, ANativeWindow *native_window)
+ {
++	/* keep the window size current for ANativeWindow_lock */
++	native_window->width = width;
++	native_window->height = height;
+ 	if (native_window->wayland_display) {
+ 		wl_egl_window_resize((struct wl_egl_window *)native_window->egl_window, width, height, 0, 0);
+ 	} else if (native_window->x11_display) {
+@@ -268,17 +429,60 @@ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
+ 	};
+ 
+ 	GtkWidget *surface_view_widget = gtk_widget_get_first_child(_PTR(_GET_LONG_FIELD(surface, "widget")));
+-	GtkWidget *window = GTK_WIDGET(gtk_widget_get_native(surface_view_widget));
+-	while ((width = gtk_widget_get_width(surface_view_widget)) == 0) {
+-		// FIXME: UGLY: this loop waits until the SurfaceView widget gets mapped
+-		if (g_thread_self() == main_thread_id)
++	/* wait until the SurfaceView widget is laid out. On another thread (a player's render thread) this spun at full
++	 * CPU without sleeping, and when the main thread was meanwhile waiting for that player (its surface attach
++	 * waits for its video thread) the widget was never laid out: the app hung on a black screen with one core busy.
++	 * Off the main thread the wait now sleeps and ends after 1 s; the window then gets the toplevel's size and
++	 * follows the widget's size when it is laid out (on_resize). */
++	gboolean unsized = FALSE;
++	for (int waited_ms = 0; (width = gtk_widget_get_width(surface_view_widget)) == 0;) {
++		if (g_thread_self() == main_thread_id) {
+ 			g_main_context_iteration(g_main_context_default(), false);
++			continue;
++		}
++		if (waited_ms >= 1000) {
++			unsized = TRUE;
++			break;
++		}
++		g_usleep(2000);
++		waited_ms += 2;
+ 	}
+ 	height = gtk_widget_get_height(surface_view_widget);
+ 
++	/* the widget's native must be read AFTER the wait above,
++	 * not before it - a SurfaceView that attaches during the wait used to keep the
++	 * stale NULL native captured at entry. And a widget that was laid out and then
++	 * detached again (navigation/teardown racing the app's render thread - the
++	 * AssTexRenderThr SIGABRT at d05: width was 1240 but get_native() was NULL)
++	 * has no native at all. Real Android returns an error for a dead surface;
++	 * ATL used to assert() here (native_window.c:296) and kill the whole process.
++	 * Return NULL instead so eglCreateWindowSurface reports EGL_NO_SURFACE. */
++	GtkWidget *window = GTK_WIDGET(gtk_widget_get_native(surface_view_widget));
++	if (unsized) {
++		width = window ? gtk_widget_get_width(window) : 0;
++		height = window ? gtk_widget_get_height(window) : 0;
++		if (width <= 0 || height <= 0)
++			width = 1920, height = 1080;
++		fprintf(stderr, "ANativeWindow_fromSurface: SurfaceView widget %p not laid out after 1 s (main thread busy): %dx%d until it is\n",
++		        (void *)surface_view_widget, width, height);
++	}
++	if (!window) {
++		fprintf(stderr, "fixer102: ANativeWindow_fromSurface: SurfaceView widget %p has no native (detached, %dx%d), returning NULL\n",
++		        (void *)surface_view_widget, width, height);
++		return NULL;
++	}
++
+ 	// get position of the SurfaceView widget wrt the toplevel window
+ 	ret = gtk_widget_compute_point(surface_view_widget, window, &GRAPHENE_POINT_INIT(0, 0), &pos);
+-	assert(ret);
++	if (!ret && unsized) {
++		pos.x = pos.y = 0;
++		ret = TRUE;
++	}
++	if (!ret) {
++		fprintf(stderr, "fixer102: ANativeWindow_fromSurface: gtk_widget_compute_point failed for widget %p, returning NULL\n",
++		        (void *)surface_view_widget);
++		return NULL;
++	}
+ 	// compensate for offset between the widget coordinates and the surface coordinates
+ 	gtk_native_get_surface_transform(GTK_NATIVE(window), &off_x, &off_y);
+ 	pos.x += off_x;
+diff --git a/src/libandroid/native_window.h b/src/libandroid/native_window.h
+index de8186f73147804855523faf2c9d74de739f15e0..afe6c8882f5080d81b2c1c6f294d8316070f3a91 100644
+--- a/src/libandroid/native_window.h
++++ b/src/libandroid/native_window.h
+@@ -15,6 +15,15 @@ struct ANativeWindow {
+ 	int refcount;
+ 	int width;
+ 	int height;
++	/* software rendering via ANativeWindow_lock */
++	int32_t lock_format;
++	int32_t lock_width;
++	int32_t lock_height;
++	void *lock_bits;
++	int32_t lock_buf_width;
++	int32_t lock_buf_height;
++	int locked;
++	int format; /* last ANativeWindow_setBuffersGeometry format, 0 = unset */
+ };
+ 
+ struct ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface);

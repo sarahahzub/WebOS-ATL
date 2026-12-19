@@ -1,0 +1,1579 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Runtime startup
+
+diff --git a/doc/Envs.md b/doc/Envs.md
+index 531b90bfcd69778cc1b671cb94d016f253a6e6f3..f90579145f099551135aeb70dd46b80d86101556 100644
+--- a/doc/Envs.md
++++ b/doc/Envs.md
+@@ -66,7 +66,24 @@ The following environment variables are recognized by the main executable:
+                    but (on Gtk < 4.22 and on X11) does not allow the application to render other Views on top of
+                    the SurfaceView
+ 
+-                   On Gtk >= 4.22, we punch a hole through the Gtk scene graph and (on Wayland) put the native surface below the Gtk window.
++                   When GTK provides gsk_composite_node_new (Gtk >= 4.22, or 4.18.6 with the
++                   composite-node backport, detected by meson as HAVE_GSK_COMPOSITE_NODE), we punch
++                   a hole through the Gtk scene graph and (on Wayland) put the native surface below
++                   the Gtk window.
++
++---
++
++`ATL_HWDEC_KEY` - how a hardware-decoded video's SurfaceView is keyed when no real hole
++                  is available (or when forced): `magenta` (default) paints the SurfaceView opaque
++                  magenta for xdgshim to key out; `0` draws nothing (older behaviour, the shim's
++                  luminance key). With the composite-node backport (HAVE_GSK_COMPOSITE_NODE),
++                  `magenta` forces the old colour-key path instead of the real transparent hole
++                  (A/B tests, escape hatch).
++
++---
++
++`ATL_HOLE_TEST` - if set (and not `0`), every SurfaceView punches its video hole even with
++                  no decoder attached (twin test hook for the transparent hole; inert unless set).
+ 
+ ---
+ 
+diff --git a/src/main-executable/actions.c b/src/main-executable/actions.c
+index 0d2be48f8f9702149cc15c4fd75c2ae7f09ce248..218ece2e1b39aae043448a7b51f7156e1c413136 100644
+--- a/src/main-executable/actions.c
++++ b/src/main-executable/actions.c
+@@ -12,7 +12,7 @@ static void action_start_activity(GSimpleAction *action, GVariant *parameter, gp
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallVoidMethod(env, context, handle_cache.context.startActivity, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	}
+ }
+ 
+@@ -24,7 +24,7 @@ static void action_start_service(GSimpleAction *action, GVariant *parameter, gpo
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallObjectMethod(env, context, handle_cache.context.startService, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	}
+ }
+ 
+@@ -36,7 +36,7 @@ static void action_send_broadcast(GSimpleAction *action, GVariant *parameter, gp
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallVoidMethod(env, context, handle_cache.context.sendBroadcast, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	}
+ }
+ 
+diff --git a/src/main-executable/bionic_pthread_exit.c b/src/main-executable/bionic_pthread_exit.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..fcea4ebbe308a50a6c382fff3350c19bf7a35749
+--- /dev/null
++++ b/src/main-executable/bionic_pthread_exit.c
+@@ -0,0 +1,116 @@
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <pthread.h>
++#include <setjmp.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++#include "../api-impl-jni/util.h"
++
++/* bionic's pthread_exit() runs the thread's cleanup handlers and ends the thread without unwinding the stack.
++ * glibc's pthread_exit() does a forced unwind (libgcc_s) through the app's NDK frames, and when that fails (a
++ * noexcept frame or unwind info libgcc cannot use) __pthread_unwind() calls abort() without a message: a075
++ * GeForce NOW's libNvTelemetry ends its worker threads with pthread_exit(NULL) and died with SIGABRT on the
++ * "TelemetryHandle" thread. The bionic linker resolves bionic_<symbol> with dlsym(RTLD_DEFAULT) first, and the
++ * executable is linked with -rdynamic, so these come before libpthread_bio's: threads that bionic code creates
++ * start in a trampoline with a jump buffer, and bionic_pthread_exit() jumps back to it, so the thread returns its
++ * value to glibc's start_thread() as if the start routine had returned. Other threads (ART, glib) keep glibc's
++ * pthread_exit(). */
++
++/* Auto-attach for threads created by app native code (PairIP second blocker).
++ * PairIP's native VM (libpairipcore.so) spawns worker threads with pthread_create and calls back into Java from
++ * them (e.g. Context.createApplication). On real Android such libs attach their threads with AttachCurrentThread;
++ * on ATL the attach never happens, so the first JNI call aborts in ART's ScopedThreadStateChange CHECK
++ * (Thread::Current() == nullptr) while the runtime is running. The CHECK itself is NOT weakened (unsafe).
++ * Instead, threads created through bionic_pthread_create are attached to the JVM on entry and detached on exit
++ * — but only if they arrive unattached (GetEnv gate). Threads that are already attached when the trampoline runs
++ * (ART's own, NativeActivity's, ...) are left alone and never detached by us. The global `jvm` (util.h) is set
++ * by main() once the runtime exists; threads created before that (jvm == NULL) keep the old behaviour.
++ * Plain AttachCurrentThread, matching the AudioTrack precedent
++ * (src/api-impl-jni/audio/android_media_AudioTrack.c): non-daemon, and the trampoline detaches on thread exit,
++ * so the shutdown block is bounded. Attach failure only logs once and proceeds unattached (status quo ante).
++ * Detach runs on both exit paths (normal return and the bionic_pthread_exit longjmp path), and only if the
++ * thread is still attached then — the start routine may have detached itself already, and
++ * DetachCurrentThread on an unattached thread is FATAL. A thread that exits via pthread_cancel() unwinds past
++ * the trampoline, so its detach is skipped (same leak as a raw JNI attach without detach); PairIP's VM threads
++ * exit via return/pthread_exit, not cancel. */
++
++static void atl_thread_detach_if_attached(int attached_here)
++{
++	JNIEnv *env = NULL;
++	if (!attached_here || !jvm)
++		return;
++	/* The start routine may have detached itself already; DetachCurrentThread
++	 * on an unattached thread is FATAL, so re-check first. */
++	if ((*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6) == JNI_OK)
++		(*jvm)->DetachCurrentThread(jvm);
++}
++
++struct atl_thread_start {
++	void *(*start)(void *);
++	void *arg;
++};
++
++static __thread jmp_buf *atl_thread_exit_buf;
++static __thread void *atl_thread_exit_value;
++
++static void *atl_thread_trampoline(void *data)
++{
++	struct atl_thread_start s = *(struct atl_thread_start *)data;
++	free(data);
++	/* volatile: set before setjmp, read on the longjmp path; the value must survive the jump. */
++	volatile int attached_here = 0;
++	JNIEnv *env = NULL;
++	if (jvm && (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
++		if ((*jvm)->AttachCurrentThread(jvm, (void **)&env, NULL) == JNI_OK) {
++			attached_here = 1;
++		} else {
++			static int attach_failed_logged = 0;
++			if (!attach_failed_logged) {
++				attach_failed_logged = 1;
++				fprintf(stderr, "ATL: bionic_pthread_create: AttachCurrentThread failed, thread stays unattached\n");
++			}
++		}
++	}
++	jmp_buf buf;
++	if (setjmp(buf)) {
++		atl_thread_exit_buf = NULL;
++		atl_thread_detach_if_attached(attached_here);
++		return atl_thread_exit_value;
++	}
++	atl_thread_exit_buf = &buf;
++	void *ret = s.start(s.arg);
++	atl_thread_exit_buf = NULL;
++	atl_thread_detach_if_attached(attached_here);
++	return ret;
++}
++
++int bionic_pthread_create(void *thread, const void *attr, void *(*start)(void *), void *arg)
++{
++	static int (*real)(void *, const void *, void *(*)(void *), void *) = NULL;
++	if (!real) {
++		real = dlsym(RTLD_NEXT, "bionic_pthread_create");
++		if (!real) {
++			fprintf(stderr, "ATL: bionic_pthread_create: %s\n", dlerror());
++			abort();
++		}
++	}
++	struct atl_thread_start *s = malloc(sizeof(*s));
++	if (!s)
++		return real(thread, attr, start, arg);
++	s->start = start;
++	s->arg = arg;
++	int ret = real(thread, attr, atl_thread_trampoline, s);
++	if (ret)
++		free(s);
++	return ret;
++}
++
++void bionic_pthread_exit(void *value)
++{
++	if (atl_thread_exit_buf) {
++		atl_thread_exit_value = value;
++		longjmp(*atl_thread_exit_buf, 1);
++	}
++	pthread_exit(value);
++}
+diff --git a/src/main-executable/cmdline_override.c b/src/main-executable/cmdline_override.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..f62e59f21b4eb74f5aabdfb6366c12a60252d42e
+--- /dev/null
++++ b/src/main-executable/cmdline_override.c
+@@ -0,0 +1,73 @@
++/* meson adds -D_FILE_OFFSET_BITS=64 (fcntl.h would then redirect open to open64) and a build may add
++ * _FORTIFY_SOURCE (fcntl2.h inline open): both would clash with the definitions below */
++/* 32-bit: _TIME_BITS=64 requires _FILE_OFFSET_BITS=64 in glibc headers, so drop both (no time_t used here) */
++#undef _TIME_BITS
++#undef _FILE_OFFSET_BITS
++#undef _FORTIFY_SOURCE
++#define _GNU_SOURCE
++#include <fcntl.h>
++#include <stdarg.h>
++#include <string.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++/* glibc-linked code (libopenjdk's FileInputStream/FileOutputStream open0 -> handleOpen -> open64, so every Java
++ * file open) does not go through libc_bio's apply_path_overrides(). The executable is linked with -rdynamic, so
++ * these definitions interpose glibc's open/open64/openat/openat64 for the whole process. They only change the
++ * path for /proc/self/cmdline and /proc/<own pid>/cmdline (see set_cmdline() in main.c) and call the syscall
++ * directly otherwise, so no dlsym is needed this early. */
++
++extern char *atl_cmdline_override;
++extern char *atl_cmdline_override_pid;
++
++static const char *cmdline_path(const char *path)
++{
++	if (atl_cmdline_override && path && path[0] == '/' &&
++	    (!strcmp(path, "/proc/self/cmdline") || !strcmp(path, "/proc/thread-self/cmdline") ||
++	     (atl_cmdline_override_pid && !strcmp(path, atl_cmdline_override_pid))))
++		return atl_cmdline_override;
++	return path;
++}
++
++/* /data/data/<own package>/... -> the app data dir (data_dir_override.c) */
++const char *atl_map_data_path(const char *path, char *buf, size_t n);
++
++static int do_openat(int dirfd, const char *path, int flags, mode_t mode)
++{
++	char buf[4096];
++	return syscall(SYS_openat, dirfd, atl_map_data_path(cmdline_path(path), buf, sizeof(buf)), flags, mode);
++}
++
++#define GET_MODE(flags)                                          \
++	mode_t mode = 0;                                         \
++	if ((flags) & O_CREAT || ((flags) & O_TMPFILE) == O_TMPFILE) { \
++		va_list ap;                                      \
++		va_start(ap, flags);                             \
++		mode = va_arg(ap, mode_t);                       \
++		va_end(ap);                                      \
++	}
++
++int open(const char *path, int flags, ...)
++{
++	GET_MODE(flags);
++	return do_openat(AT_FDCWD, path, flags, mode);
++}
++
++/* 32-bit: glibc's open64/openat64 add O_LARGEFILE (open/openat do not), so files over 2 GB keep working */
++int open64(const char *path, int flags, ...)
++{
++	GET_MODE(flags);
++	return do_openat(AT_FDCWD, path, flags | O_LARGEFILE, mode);
++}
++
++int openat(int dirfd, const char *path, int flags, ...)
++{
++	GET_MODE(flags);
++	return do_openat(dirfd, path, flags, mode);
++}
++
++int openat64(int dirfd, const char *path, int flags, ...)
++{
++	GET_MODE(flags);
++	return do_openat(dirfd, path, flags | O_LARGEFILE, mode);
++}
+diff --git a/src/main-executable/data_dir_override.c b/src/main-executable/data_dir_override.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4c95dc86957f577d58c2021c94d4ea18b5fcd3f
+--- /dev/null
++++ b/src/main-executable/data_dir_override.c
+@@ -0,0 +1,121 @@
++/* Android apps (and SDKs in them) build paths from the package name: JUCE, inside comScore's
++ * analytics library, reads /proc/self/cmdline and writes its helper dex to /data/data/<package>/code_cache, then
++ * loads it with DexClassLoader. ATL keeps the app's data elsewhere (get_app_data_dir()), so the dex was never
++ * written, FindClass(com/rmsl/juce/JuceInvocationHandler) returned NULL and ART aborted on GetMethodID(NULL)
++ * (625 apps 061 VUDU, 236 Fox News, 249 Flipboard). Map /data/data/<own package>, /data/user/0/<own package> and
++ * /data/user_de/0/<own package> to the app data dir for the whole process: the executable is linked with -rdynamic,
++ * so these definitions interpose glibc's for glibc-linked code (libopenjdk's File, ART's dex loading) and for
++ * bionic_translation's wrappers. Only paths of the app's own package change. No system headers that declare
++ * the stat family are included here (their _FILE_OFFSET_BITS/_TIME_BITS redirects would clash). */
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <errno.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#define ATL_AT_FDCWD -100
++#define ATL_AT_REMOVEDIR 0x200
++
++extern char *atl_package_name; /* main.c set_cmdline() */
++extern char *get_app_data_dir(void);
++
++const char *atl_map_data_path(const char *path, char *buf, size_t n)
++{
++	static const char *const prefixes[] = {"/data/data/", "/data/user/0/", "/data/user_de/0/"};
++	const char *pkg = atl_package_name;
++	if (!pkg || !path || path[0] != '/' || path[1] != 'd')
++		return path;
++	size_t pkg_len = strlen(pkg);
++	const char *rest = NULL;
++	for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]) && !rest; i++) {
++		size_t l = strlen(prefixes[i]);
++		if (!strncmp(path, prefixes[i], l) && !strncmp(path + l, pkg, pkg_len) &&
++		    (path[l + pkg_len] == '\0' || path[l + pkg_len] == '/'))
++			rest = path + l + pkg_len;
++	}
++	const char *dir = rest ? get_app_data_dir() : NULL;
++	if (!dir)
++		return path;
++	size_t dir_len = strlen(dir);
++	while (dir_len > 1 && dir[dir_len - 1] == '/')
++		dir_len--;
++	if ((size_t)snprintf(buf, n, "%.*s%s", (int)dir_len, dir, rest) >= n)
++		return path;
++	return buf;
++}
++
++#define MAP(var, p) char var##_buf[4096]; const char *var = atl_map_data_path(p, var##_buf, sizeof(var##_buf))
++
++int mkdir(const char *path, unsigned int mode)
++{
++	MAP(p, path);
++	return syscall(SYS_mkdirat, ATL_AT_FDCWD, p, mode);
++}
++
++int rmdir(const char *path)
++{
++	MAP(p, path);
++	return syscall(SYS_unlinkat, ATL_AT_FDCWD, p, ATL_AT_REMOVEDIR);
++}
++
++int unlink(const char *path)
++{
++	MAP(p, path);
++	return syscall(SYS_unlinkat, ATL_AT_FDCWD, p, 0);
++}
++
++int rename(const char *from, const char *to)
++{
++	MAP(f, from);
++	MAP(t, to);
++	return syscall(SYS_renameat, ATL_AT_FDCWD, f, ATL_AT_FDCWD, t);
++}
++
++int access(const char *path, int mode)
++{
++	MAP(p, path);
++	return syscall(SYS_faccessat, ATL_AT_FDCWD, p, mode);
++}
++
++/* the stat family: forward to glibc's own definition with the mapped path */
++#define FORWARD_PATH_BUF(name)                                         \
++	int name(const char *path, void *buf)                          \
++	{                                                              \
++		static int (*real)(const char *, void *);              \
++		if (!real)                                             \
++			real = dlsym(RTLD_NEXT, #name);                \
++		if (!real) {                                           \
++			errno = ENOSYS;                                \
++			return -1;                                     \
++		}                                                      \
++		MAP(p, path);                                          \
++		return real(p, buf);                                   \
++	}
++#define FORWARD_AT(name)                                               \
++	int name(int dirfd, const char *path, void *buf, int flags)    \
++	{                                                              \
++		static int (*real)(int, const char *, void *, int);    \
++		if (!real)                                             \
++			real = dlsym(RTLD_NEXT, #name);                \
++		if (!real) {                                           \
++			errno = ENOSYS;                                \
++			return -1;                                     \
++		}                                                      \
++		MAP(p, path);                                          \
++		return real(dirfd, p, buf, flags);                     \
++	}
++
++FORWARD_PATH_BUF(stat)
++FORWARD_PATH_BUF(stat64)
++FORWARD_PATH_BUF(lstat)
++FORWARD_PATH_BUF(lstat64)
++#ifndef __LP64__
++FORWARD_PATH_BUF(__stat64_time64)
++FORWARD_PATH_BUF(__lstat64_time64)
++FORWARD_AT(__fstatat64_time64)
++#endif
++FORWARD_AT(fstatat)
++FORWARD_AT(fstatat64)
+diff --git a/src/main-executable/libc_bio_path_overrides.c b/src/main-executable/libc_bio_path_overrides.c
+index e055ce092dc4a7b75fad9791a19ac731c3082028..68d9994d101b3bb8aecaa585da529f2bd637c6ac 100644
+--- a/src/main-executable/libc_bio_path_overrides.c
++++ b/src/main-executable/libc_bio_path_overrides.c
+@@ -1,3 +1,4 @@
++#include <errno.h>
+ #include <stdbool.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -84,16 +85,352 @@ static char *fonts_overrides[] = {
+ 	NULL,
+ };
+ 
++static bool is_font_file(const char *file)
++{
++	return ends_with(file, ".ttf") || ends_with(file, ".otf") || ends_with(file, ".ttc") ||
++	       ends_with(file, ".TTF") || ends_with(file, ".OTF") || ends_with(file, ".TTC");
++}
++
++static void append_font(GString *xml, FcPattern *font, const char *basename)
++{
++	int weight = FC_WEIGHT_REGULAR;
++	int slant = FC_SLANT_ROMAN;
++	FcPatternGetInteger(font, FC_WEIGHT, 0, &weight);
++	FcPatternGetInteger(font, FC_SLANT, 0, &slant);
++	weight = FcWeightToOpenType(weight);
++	if (weight < 100 || weight > 1000)
++		weight = 400;
++	char *escaped = g_markup_escape_text(basename, -1);
++	g_string_append_printf(xml, "        <font weight=\"%d\" style=\"%s\">%s</font>\n",
++	                       weight, slant > FC_SLANT_ROMAN ? "italic" : "normal", escaped);
++	g_free(escaped);
++}
++
++/* Native code that uses Skia's Android font manager (Flutter: a086 FLauncher, xg13 HTV) parses /system/etc/fonts.xml and
++ * opens every font as /system/fonts/<file>; when no font is left it crashes on a NULL typeface. ATL's own fonts.xml is
++ * not found in the runtime image (INSTALL_DATADIR is the build prefix) and names Roboto/Noto files that a webOS TV does
++ * not have. So write a fonts.xml from the fonts fontconfig knows: the family fontconfig picks for "sans-serif" first
++ * (the default), then each other font as a fallback family. The /system/fonts/ override below resolves the files. */
++static char *get_generated_fonts_xml(void)
++{
++	static char *xml_path = NULL;
++	static bool tried = false;
++
++	if (tried)
++		return xml_path;
++	tried = true;
++
++	if (!FcInit())
++		return NULL;
++
++	FcPattern *all = FcPatternCreate();
++	FcObjectSet *object_set = FcObjectSetBuild(FC_FILE, FC_FAMILY, FC_WEIGHT, FC_SLANT, NULL);
++	FcFontSet *font_set = FcFontList(NULL, all, object_set);
++	FcObjectSetDestroy(object_set);
++	FcPatternDestroy(all);
++	if (!font_set)
++		return NULL;
++
++	FcChar8 *default_family = NULL;
++	FcPattern *wanted = FcNameParse((const FcChar8 *)"sans-serif");
++	FcPattern *match = NULL;
++	if (wanted) {
++		FcResult result;
++		FcConfigSubstitute(NULL, wanted, FcMatchPattern);
++		FcDefaultSubstitute(wanted);
++		match = FcFontMatch(NULL, wanted, &result);
++		if (match)
++			FcPatternGetString(match, FC_FAMILY, 0, &default_family);
++	}
++
++	GString *xml = g_string_new("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
++	                            "<!-- written by android_translation_layer from the fontconfig font list -->\n"
++	                            "<familyset version=\"22\">\n    <family name=\"sans-serif\">\n");
++	GHashTable *seen = g_hash_table_new(g_str_hash, g_str_equal);
++	int n_default = 0, n_fallback = 0;
++
++	/* pass 0: the default family; pass 1: every other font, one fallback family each */
++	for (int pass = 0; pass < 2; pass++) {
++		for (int i = 0; i < font_set->nfont; i++) {
++			FcPattern *font = font_set->fonts[i];
++			FcChar8 *file = NULL, *family = NULL;
++			if (FcPatternGetString(font, FC_FILE, 0, &file) != FcResultMatch || !file || !is_font_file((char *)file))
++				continue;
++			FcPatternGetString(font, FC_FAMILY, 0, &family);
++			bool is_default = default_family && family && !strcmp((char *)family, (char *)default_family);
++			/* if fontconfig named no usable default family, the first font's family is the default */
++			if (pass == 0 && !n_default && !default_family && family)
++				default_family = family, is_default = true;
++			if ((pass == 0) != is_default)
++				continue;
++			const char *basename = strrchr((char *)file, '/');
++			basename = basename ? basename + 1 : (char *)file;
++			if (g_hash_table_contains(seen, basename))
++				continue;
++			g_hash_table_add(seen, (gpointer)basename);
++			if (pass == 0) {
++				append_font(xml, font, basename);
++				n_default++;
++			} else {
++				g_string_append(xml, "    <family>\n");
++				append_font(xml, font, basename);
++				g_string_append(xml, "    </family>\n");
++				n_fallback++;
++			}
++		}
++		if (pass == 0 && !n_default && default_family) {
++			/* fontconfig's "sans-serif" family has no TrueType/OpenType file: use the first font's family */
++			default_family = NULL;
++			pass = -1;
++			continue;
++		}
++		if (pass == 0)
++			g_string_append(xml, "    </family>\n");
++	}
++	g_string_append(xml, "</familyset>\n");
++	g_hash_table_destroy(seen);
++
++	const char *base_dirs[] = {g_get_user_cache_dir(), g_get_tmp_dir()};
++	for (int i = 0; n_default && !xml_path && i < 2; i++) {
++		char *dir = g_build_filename(base_dirs[i], "android_translation_layer", NULL);
++		char *file = g_build_filename(dir, "fonts.xml", NULL);
++		GError *error = NULL;
++		if (g_mkdir_with_parents(dir, 0700) == 0 && g_file_set_contents(file, xml->str, xml->len, &error)) {
++			xml_path = file;
++			fprintf(stderr, "%s: /system/etc/fonts.xml -> %s (default family \"%s\": %d fonts, %d fallback fonts)\n",
++			        __func__, file, (char *)default_family, n_default, n_fallback);
++		} else {
++			fprintf(stderr, "%s: cannot write %s: %s\n", __func__, file, error ? error->message : g_strerror(errno));
++			g_clear_error(&error);
++			g_free(file);
++		}
++		g_free(dir);
++	}
++
++	g_string_free(xml, TRUE);
++	if (match)
++		FcPatternDestroy(match);
++	if (wanted)
++		FcPatternDestroy(wanted);
++	FcFontSetDestroy(font_set);
++	return xml_path;
++}
++
++/* Android keeps its trusted roots in /system/etc/security/cacerts, one PEM file per certificate named
++ * like an OpenSSL hash directory (<hash>.<n>). Flutter's dart:io (BoringSSL) loads its roots only from there
++ * ("TlsException: Failed to find root cert cache"), as do some NDK libcurl/OpenSSL builds. Build such a directory
++ * once from the runtime's PEM bundle (SSL_CERT_FILE). The files are named by the "old" subject hash
++ * (X509_NAME_hash_old: MD5 of the subject's DER), which BoringSSL and OpenSSL's hash-dir lookup try next to the new
++ * one, and which needs no name canonicalisation. */
++#define ANDROID_CACERTS "/system/etc/security/cacerts"
++
++/* DER TLV header at p (n bytes available): header length, 0 on error */
++static size_t der_header(const guchar *p, size_t n, guint8 *tag, size_t *len)
++{
++	if (n < 2)
++		return 0;
++	*tag = p[0];
++	size_t l = p[1], h = 2;
++	if (l & 0x80) {
++		int k = l & 0x7f;
++		if (k < 1 || k > 4 || n < 2 + (size_t)k)
++			return 0;
++		l = 0;
++		for (int i = 0; i < k; i++)
++			l = (l << 8) | p[2 + i];
++		h += k;
++	}
++	if (l > n - h)
++		return 0;
++	*len = l;
++	return h;
++}
++
++/* the subject Name (whole DER TLV) of an X.509 certificate */
++static bool cert_subject(const guchar *der, size_t n, const guchar **subject, size_t *subject_len)
++{
++	guint8 tag;
++	size_t len, h;
++	for (int i = 0; i < 2; i++) { /* Certificate, tbsCertificate */
++		if (!(h = der_header(der, n, &tag, &len)) || tag != 0x30)
++			return false;
++		der += h;
++		n = len;
++	}
++	/* [0] version (optional), serialNumber, signature, issuer, validity, subject */
++	for (int field = 0;; field++) {
++		if (!(h = der_header(der, n, &tag, &len)))
++			return false;
++		if (field == 0 && tag != 0xa0)
++			field++;
++		if (field == 5) {
++			*subject = der;
++			*subject_len = h + len;
++			return tag == 0x30;
++		}
++		der += h + len;
++		n -= h + len;
++	}
++}
++
++static char *build_cacerts_dir(void)
++{
++	const char *bundle = getenv("SSL_CERT_FILE");
++	if (!bundle || !*bundle)
++		bundle = "/etc/ssl/certs/ca-certificates.crt";
++	char *dir = g_build_filename(g_get_user_cache_dir(), "android_translation_layer", "cacerts", NULL);
++	char *stamp = g_build_filename(dir, ".complete", NULL);
++	if (file_exists(stamp)) {
++		g_free(stamp);
++		return dir;
++	}
++	g_free(stamp);
++
++	gchar *pem = NULL;
++	gsize pem_len = 0;
++	if (!g_file_get_contents(bundle, &pem, &pem_len, NULL)) {
++		fprintf(stderr, "%s: no PEM bundle %s, %s stays missing\n", __func__, bundle, ANDROID_CACERTS);
++		g_free(dir);
++		return NULL;
++	}
++	char *tmp = g_strdup_printf("%s.tmp-%d", dir, (int)getpid());
++	if (g_mkdir_with_parents(tmp, 0700) != 0) {
++		fprintf(stderr, "%s: cannot create %s: %s\n", __func__, tmp, g_strerror(errno));
++		g_free(pem), g_free(tmp), g_free(dir);
++		return NULL;
++	}
++	static const char begin[] = "-----BEGIN CERTIFICATE-----", end[] = "-----END CERTIFICATE-----";
++	GHashTable *used = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
++	int n_certs = 0;
++	for (char *b = strstr(pem, begin); b; b = strstr(b, begin)) {
++		char *e = strstr(b, end);
++		if (!e)
++			break;
++		e += sizeof(end) - 1;
++		char *body = g_strndup(b + sizeof(begin) - 1, e - (sizeof(end) - 1) - (b + sizeof(begin) - 1));
++		gsize der_len = 0;
++		guchar *der = g_base64_decode(body, &der_len);
++		const guchar *subject;
++		size_t subject_len;
++		if (der && cert_subject(der, der_len, &subject, &subject_len)) {
++			guint8 md5[16];
++			gsize md5_len = sizeof(md5);
++			GChecksum *sum = g_checksum_new(G_CHECKSUM_MD5);
++			g_checksum_update(sum, subject, subject_len);
++			g_checksum_get_digest(sum, md5, &md5_len);
++			g_checksum_free(sum);
++			guint32 hash = md5[0] | (md5[1] << 8) | (md5[2] << 16) | ((guint32)md5[3] << 24);
++			for (int suffix = 0;; suffix++) {
++				char *name = g_strdup_printf("%08x.%d", hash, suffix);
++				if (g_hash_table_contains(used, name)) {
++					g_free(name);
++					continue;
++				}
++				char *file = g_build_filename(tmp, name, NULL);
++				char *text = g_strdup_printf("%.*s\n", (int)(e - b), b);
++				if (g_file_set_contents(file, text, -1, NULL))
++					n_certs++;
++				g_free(text);
++				g_free(file);
++				g_hash_table_add(used, name);
++				break;
++			}
++		}
++		g_free(der);
++		g_free(body);
++		b = e;
++	}
++	g_hash_table_destroy(used);
++	g_free(pem);
++
++	char *tmp_stamp = g_build_filename(tmp, ".complete", NULL);
++	g_file_set_contents(tmp_stamp, "", 0, NULL);
++	g_free(tmp_stamp);
++	char *result;
++	if (rename(tmp, dir) == 0) {
++		result = dir;
++		g_free(tmp);
++	} else { /* another process was first, or an old incomplete directory is in the way: use ours */
++		result = tmp;
++		g_free(dir);
++	}
++	fprintf(stderr, "%s: %s -> %s (%d certificates from %s)\n", __func__, ANDROID_CACERTS, result, n_certs, bundle);
++	return result;
++}
++
++static const char *get_cacerts_dir(void)
++{
++	static gsize once = 0;
++	static char *dir = NULL;
++	if (g_once_init_enter(&once)) {
++		dir = build_cacerts_dir();
++		g_once_init_leave(&once, 1);
++	}
++	return dir;
++}
++/* Qt for Android reads its fonts from the directory in QT_ANDROID_FONT_LOCATION (default /system/fonts) and
++ * qFatal()s "QFontDatabase: Cannot find font directory /system/fonts - is Qt installed correctly?" when it does not
++ * exist (625 app 680 LetiHome, SIGABRT on the QML thread). QDir does not go through the open() overrides, so point the
++ * variable at the directory of the font fontconfig picks for sans-serif (it lists *.ttf/*.otf/*.ttc there). */
++static char *atl_font_dir; /* the directory /system/fonts itself maps to */
++
++void atl_set_qt_font_location(void)
++{
++	if (!FcInit())
++		return;
++	FcPattern *wanted = FcNameParse((const FcChar8 *)"sans-serif");
++	if (!wanted)
++		return;
++	FcConfigSubstitute(NULL, wanted, FcMatchPattern);
++	FcDefaultSubstitute(wanted);
++	FcResult result;
++	FcPattern *match = FcFontMatch(NULL, wanted, &result);
++	FcChar8 *file = NULL;
++	if (match && FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch && file) {
++		char *dir = g_path_get_dirname((const char *)file);
++		if (g_file_test(dir, G_FILE_TEST_IS_DIR)) {
++			setenv("QT_ANDROID_FONT_LOCATION", dir, 0);
++			atl_font_dir = dir;
++		} else {
++			g_free(dir);
++		}
++	}
++	if (match)
++		FcPatternDestroy(match);
++	FcPatternDestroy(wanted);
++}
++
+ extern char *get_app_data_dir(void);
++extern char *atl_cmdline_override;     /* main.c set_cmdline() */
++extern char *atl_cmdline_override_pid;
+ 
+ bool apply_path_overrides(char **path)
+ {
+ 	bool free_path = false;
+ 
++	/* the process name is the package name, as on Android */
++	if (atl_cmdline_override && (!strcmp(*path, "/proc/self/cmdline") || !strcmp(*path, atl_cmdline_override_pid))) {
++		*path = atl_cmdline_override;
++		return false;
++	}
++
++	/* Android's root certificate directory (and the files in it) */
++	size_t cacerts_len = sizeof(ANDROID_CACERTS) - 1;
++	if (!strncmp(*path, ANDROID_CACERTS, cacerts_len) && ((*path)[cacerts_len] == '\0' || (*path)[cacerts_len] == '/')) {
++		const char *dir = get_cacerts_dir();
++		if (dir) {
++			*path = g_strconcat(dir, *path + cacerts_len, NULL);
++			return true;
++		}
++	}
++
+ 	/* TODO: read the overrides from a config file */
+ 	/* TODO: compare with canonicalized path */
+ 	if (!strcmp(*path, "/system/etc/fonts.xml")) {
+-		for (char **override = fonts_overrides; *override; override++) {
++		char *generated = get_generated_fonts_xml();
++		if (generated)
++			*path = generated;
++		else for (char **override = fonts_overrides; *override; override++) {
+ 			if (file_exists(*override)) {
+ 				*path = *override;
+ 				break;
+@@ -101,6 +438,14 @@ bool apply_path_overrides(char **path)
+ 		}
+ 	}
+ 
++	/* the font directory itself. Qt for Android checks QDir("/system/fonts").exists() and lists it
++	 * (QT_ANDROID_FONT_LOCATION did not reach 680 LetiHome's Qt, which still qFatal()ed "Cannot find font directory
++	 * /system/fonts"); the files in it are resolved by the rule below. */
++	if (atl_font_dir && (!strcmp(*path, "/system/fonts") || !strcmp(*path, "/system/fonts/"))) {
++		*path = atl_font_dir;
++		return free_path;
++	}
++
+ 	/* AOSP seems to put all the fonts in `/system/fonts`. On a standard Linux distro, the font
+ 	 * could be anywhere, so we need to get all the fonts fontconfig knows about and check
+ 	 * if the filename matches. */
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 17bc210ca3b703e1ffb2f21e59357f57cf6fb7ed..3d316397e7a99a6709d0d33ce391b2190d474c6a 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -17,6 +17,7 @@
+ 
+ #include <dlfcn.h>
+ #include <errno.h>
++#include <malloc.h>
+ #include <libgen.h>
+ #include <locale.h>
+ #include <stdio.h>
+@@ -87,13 +88,85 @@ char *construct_classpath(char *prefix, char **cp_array, size_t len)
+ #define JDWP_ARG    "-XjdwpOptions:transport=dt_socket,server=y,suspend=y,address="
+ #define SDK_INT_ARG "-DBuild.VERSION.SDK_INT="
+ 
++#include <sys/mman.h>
++
++/* -Xmx: ART reserves the whole heap at start as one private read-write mapping. 512 MB fails on some TVs (webOS 4.4,
++ * LG C8: "Failed anonymous mmap(... 536870912 ...): Cannot allocate memory", the app ended within 3 s on every start
++ * and the launcher took it for a GPU failure). The largest of 512, 384, 256 and 192 MB that can be mapped with room
++ * for ART's other spaces (128 MB more) is used. ATL_HEAP_MB=<MB> sets it. */
++static const char *atl_heap_option(void)
++{
++	static char opt[32];
++	const char *e = getenv("ATL_HEAP_MB");
++	if (e && atoi(e) >= 64) {
++		snprintf(opt, sizeof(opt), "-Xmx%dm", atoi(e));
++		return opt;
++	}
++	static const int sizes[] = {512, 384, 256, 192};
++	int mb = 128;
++	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
++		size_t len = (size_t)(sizes[i] + 128) << 20;
++		void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++		if (p != MAP_FAILED) {
++			munmap(p, len);
++			mb = sizes[i];
++			break;
++		}
++	}
++	if (mb != 512)
++		fprintf(stderr, "ATL: Java heap limited to %d MB (512 MB cannot be mapped on this TV)\n", mb);
++	snprintf(opt, sizeof(opt), "-Xmx%dm", mb);
++	return opt;
++}
++
++/* TVs under 2 GB of RAM: ART keeps its heap closer to what the app uses. HeapTargetUtilization 0.9 (ART's default:
++ * 0.75) leaves less free space after a GC, and ForegroundHeapGrowthMultiplier 1 (default 2) drops the extra free
++ * space ART grants an app in front (ATL apps always are). A Compose app on the harness: 59.3 -> 54.6-55.1 MB of private
++ * memory; the price is more frequent (concurrent) GCs. ATL_HEAP_TIGHT=0 turns it off, =1 on whatever the RAM. */
++static int atl_heap_tight(void)
++{
++	const char *e = getenv("ATL_HEAP_TIGHT");
++	if (e)
++		return strcmp(e, "0") != 0;
++	long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
++	return pages > 0 && page > 0 && (unsigned long long)pages * page < (2ULL << 30);
++}
++
++/* glibc gives a thread that finds every arena busy an arena of its own (up to 8 per core), and memory freed in one
++ * arena serves no other: a React Native app's 50 threads spread its C heap over some 20 mappings of a few MB, most of them
++ * pushed to swap. Two arenas on a TV under 2 GB keep it in one heap that malloc_trim can hand back (a 1.2 GB TV: about
++ * 7 MB more free memory while the app ran). More arenas mean less lock contention, so this is only for small TVs;
++ * ATL_MALLOC_ARENAS=<n> sets another limit and =0 leaves glibc's default. Must run before the first thread starts. */
++static void atl_malloc_arenas(void)
++{
++	const char *e = getenv("ATL_MALLOC_ARENAS");
++	int n = e ? atoi(e) : (atl_heap_tight() ? 2 : 0);
++	if (n > 0)
++		mallopt(M_ARENA_MAX, n);
++}
++
++/* ATL_TIMING=1: what each part of the start costs. Printed as ms since the first marker (main) and since the previous
++ * one; the launcher's own log (run/nr.log) times everything before main. */
++void atl_timing(const char *stage)
++{
++	static gint64 t0, last;
++	gint64 now;
++	if (!getenv("ATL_TIMING"))
++		return;
++	now = g_get_monotonic_time();
++	if (!t0)
++		t0 = last = now;
++	fprintf(stderr, "ATL timing: %-16s %6.0f ms (+%.0f)\n", stage, (now - t0) / 1000.0, (now - last) / 1000.0);
++	last = now;
++}
++
+ JNIEnv *create_vm(char *api_impl_jar, char *apk_classpath, char *framework_res_apk, char *test_runner_jar, char *api_impl_natives_dir, char *app_lib_dir, char *sdk_int, char **extra_jvm_options)
+ {
+ 	JavaVM *jvm;
+ 	JNIEnv *env;
+ 	JavaVMInitArgs args = {
+ 		.version = JNI_VERSION_1_6,
+-		.nOptions = 5,
++		.nOptions = 6,
+ 	};
+ 	JavaVMOption *options;
+ 
+@@ -110,6 +183,11 @@ JNIEnv *create_vm(char *api_impl_jar, char *apk_classpath, char *framework_res_a
+ 		args.nOptions += 1;
+ 	if (extra_jvm_options)
+ 		args.nOptions += g_strv_length(extra_jvm_options);
++	if (getenv("ATL_NOJIT"))
++		args.nOptions += 1;
++	int tight = atl_heap_tight();
++	if (tight)
++		args.nOptions += 2;
+ 	options = malloc(sizeof(JavaVMOption) * args.nOptions);
+ 
+ 	if (getenv("RUN_FROM_BUILDDIR")) {
+@@ -123,7 +201,10 @@ JNIEnv *create_vm(char *api_impl_jar, char *apk_classpath, char *framework_res_a
+ 	// ATLLoadedApp relies on the first element in atl.app.class.path being the main apk
+ 	options[2].optionString = construct_classpath("-Datl.app.class.path=", (char *[]){apk_classpath}, 1);
+ 	options[3].optionString = construct_classpath("-Datl.app.library.path=", (char *[]){api_impl_natives_dir, app_lib_dir}, 2);
+-	options[4].optionString = "-Xcheck:jni";
++	// release Android apps run without CheckJNI; it aborts on app-native JNI misuse that Android tolerates
++	// (e.g. NewGlobalRef with a pending exception). ATL_CHECKJNI=1 turns it back on for debugging.
++	options[4].optionString = getenv("ATL_CHECKJNI") ? "-Xcheck:jni" : "-Datl.checkjni=off";
++	options[5].optionString = (char *)atl_heap_option();
+ 	if (jdwp_port) {
+ 		strncat(jdwp_option_string, jdwp_port, 5); // 5 chars is enough for a port number, and won't overflow our array
+ 		options[option_counter++].optionString = "-XjdwpProvider:internal";
+@@ -135,6 +216,19 @@ JNIEnv *create_vm(char *api_impl_jar, char *apk_classpath, char *framework_res_a
+ 		options[option_counter++].optionString = sdk_int_option_string;
+ 	}
+ 
++	// ATL_NOJIT=1 runs the ART VM interpreter-only (-Xint): no JIT
++	// compiler. Opt-in escape hatch for apps whose startup trips a
++	// JIT compiler crash (seen: SIGBUS in libart-compiler.so while
++	// compiling the BouncyCastle init path). Video decode is native,
++	// so playback is unaffected; only Java execution gets slower.
++	if (getenv("ATL_NOJIT"))
++		options[option_counter++].optionString = "-Xint";
++
++	if (tight) {
++		options[option_counter++].optionString = "-XX:HeapTargetUtilization=0.9";
++		options[option_counter++].optionString = "-XX:ForegroundHeapGrowthMultiplier=1.0";
++	}
++
+ 	while (extra_jvm_options && *extra_jvm_options) {
+ 		options[option_counter++].optionString = *(extra_jvm_options++);
+ 	}
+@@ -153,6 +247,144 @@ JNIEnv *create_vm(char *api_impl_jar, char *apk_classpath, char *framework_res_a
+ 	return env;
+ }
+ 
++/* the start splash. LG closes its launch splash at this window's first frame; an app that needs
++ * seconds more to draw (Flow: 12 s of its light window background) showed a blank window that long. With
++ * ATL_START_SPLASH=<png> the same picture covers the activity stack until a painted frame shows content: the stack
++ * rendered at 64x36 has more than 2% of pixels away from its top-left colour. An inline dialog over it, or 20 s,
++ * removes it as well. */
++static GtkWidget *atl_splash;
++static GtkWidget *atl_splash_stack;
++static gint64 atl_splash_t0, atl_splash_checked;
++static gulong atl_splash_paint_id;
++static guint atl_splash_later_id; /* a check waiting for its 200 ms */
++static GdkFrameClock *atl_splash_clock;
++
++static void atl_splash_remove(const char *why)
++{
++	if (!atl_splash)
++		return;
++	GtkWidget *ov = gtk_widget_get_parent(atl_splash);
++	if (ov)
++		gtk_overlay_remove_overlay(GTK_OVERLAY(ov), atl_splash);
++	atl_splash = NULL;
++	if (atl_splash_later_id)
++		g_source_remove(atl_splash_later_id);
++	atl_splash_later_id = 0;
++	if (atl_splash_clock && atl_splash_paint_id)
++		g_signal_handler_disconnect(atl_splash_clock, atl_splash_paint_id);
++	atl_splash_paint_id = 0;
++	fprintf(stderr, "ATL: start splash removed after %.1f s (%s)\n", (g_get_monotonic_time() - atl_splash_t0) / 1e6, why);
++}
++
++static gboolean atl_splash_timeout(gpointer data)
++{
++	atl_splash_remove("20 s");
++	return G_SOURCE_REMOVE;
++}
++
++static gboolean atl_splash_has_content(void)
++{
++	GtkWidget *w = atl_splash_stack;
++	GtkNative *native = gtk_widget_get_native(w);
++	GskRenderer *r = native ? gtk_native_get_renderer(native) : NULL;
++	int ww = gtk_widget_get_width(w), wh = gtk_widget_get_height(w);
++	if (!r || !gtk_widget_get_mapped(w) || ww <= 0 || wh <= 0)
++		return FALSE;
++	/* The stack is rendered at half its size and sampled on a 64x36 grid. It was rendered at 64x36: GTK's GL renderer
++	 * then mipmaps every texture drawn at less than half its size, into a copy it keeps as long as that texture lives.
++	 * With ATL_SKIA=1 the window is one 1080p texture, new each frame: each check (every 200 ms until the app showed
++	 * content) made such a copy, and a React Native app's GPU memory rose by 11-12 MB a check, 100 MB in its first 10 s on a
++	 * 1.2 GB TV (none of it with the splash off). At half size nothing of the window's size is mipmapped. */
++	enum { GW = 64, GH = 36 };
++	int W = (ww + 1) / 2, H = (wh + 1) / 2;
++	GdkPaintable *p = gtk_widget_paintable_new(w);
++	GtkSnapshot *s = gtk_snapshot_new();
++	gdk_paintable_snapshot(p, GDK_SNAPSHOT(s), W, H);
++	GskRenderNode *node = gtk_snapshot_free_to_node(s);
++	g_object_unref(p);
++	if (!node)
++		return FALSE;
++	GdkTexture *t = gsk_renderer_render_texture(r, node, &GRAPHENE_RECT_INIT(0, 0, W, H));
++	gsk_render_node_unref(node);
++	if (!t)
++		return FALSE;
++	guchar *px = g_malloc((gsize)W * H * 4);
++	gdk_texture_download(t, px, W * 4);
++	g_object_unref(t);
++#define SAMPLE(gx, gy) (px + ((gsize)(((gy) * 2 + 1) * H / (GH * 2)) * W + ((gx) * 2 + 1) * W / (GW * 2)) * 4)
++	const guchar *c0 = SAMPLE(0, 0); /* the top-left colour */
++	int differ = 0;
++	for (int gy = 0; gy < GH; gy++)
++		for (int gx = 0; gx < GW; gx++) {
++			const guchar *c = SAMPLE(gx, gy);
++			int d = abs(c[0] - c0[0]) + abs(c[1] - c0[1]) + abs(c[2] - c0[2]) + abs(c[3] - c0[3]);
++			if (d > 48)
++				differ++;
++		}
++#undef SAMPLE
++	g_free(px);
++	return differ > GW * GH / 50;
++}
++
++static void atl_splash_after_paint(GdkFrameClock *clock, gpointer data);
++
++static gboolean atl_splash_later(gpointer data)
++{
++	atl_splash_later_id = 0;
++	atl_splash_after_paint(NULL, NULL);
++	return G_SOURCE_REMOVE;
++}
++
++/* after each painted frame, at most every 200 ms. A frame inside those 200 ms is checked when they are over: the
++ * frame skipped was often the app's first screen, after which a still app paints nothing more, and the splash then
++ * stayed over a loaded app until it happened to redraw or for the full 20 s. */
++static void atl_splash_after_paint(GdkFrameClock *clock, gpointer data)
++{
++	if (!atl_splash)
++		return;
++	if (gtk_widget_get_last_child(gtk_widget_get_parent(atl_splash)) != atl_splash) {
++		atl_splash_remove("an overlay opened over it");
++		return;
++	}
++	gint64 now = g_get_monotonic_time();
++	if (now - atl_splash_checked < 200000) {
++		if (!atl_splash_later_id)
++			atl_splash_later_id = g_timeout_add(MAX(1, (int)((atl_splash_checked + 200000 - now) / 1000)), atl_splash_later, NULL);
++		return;
++	}
++	atl_splash_checked = now;
++	if (atl_splash_has_content())
++		atl_splash_remove("the app drew its content");
++}
++
++static void atl_splash_add(GtkOverlay *overlay, GtkWidget *stack)
++{
++	const char *png = getenv("ATL_START_SPLASH");
++	if (!png || !*png || !g_file_test(png, G_FILE_TEST_IS_REGULAR))
++		return;
++	GtkWidget *pic = gtk_picture_new_for_filename(png);
++	gtk_picture_set_content_fit(GTK_PICTURE(pic), GTK_CONTENT_FIT_COVER);
++	gtk_widget_set_can_target(pic, FALSE);
++	gtk_widget_set_can_focus(pic, FALSE);
++	gtk_widget_set_hexpand(pic, TRUE);
++	gtk_widget_set_vexpand(pic, TRUE);
++	gtk_overlay_add_overlay(overlay, pic);
++	atl_splash = pic;
++	atl_splash_stack = stack;
++	atl_splash_t0 = g_get_monotonic_time();
++}
++
++/* after the window is presented (realized): check the frames GTK paints */
++static void atl_splash_watch(GtkWidget *window)
++{
++	if (!atl_splash)
++		return;
++	atl_splash_clock = gtk_widget_get_frame_clock(window);
++	if (atl_splash_clock)
++		atl_splash_paint_id = g_signal_connect(atl_splash_clock, "after-paint", G_CALLBACK(atl_splash_after_paint), NULL);
++	g_timeout_add_seconds(20, atl_splash_timeout, NULL);
++}
++
+ void icon_override(GtkWidget *window, GList *icon_list)
+ {
+ 	GdkSurface *window_surface = gtk_native_get_surface(GTK_NATIVE(window));
+@@ -242,6 +474,32 @@ struct jni_callback_data {
+ 
+ static char *uri_option = NULL;
+ 
++/* On Android /proc/self/cmdline is the process name, which is the package name. Apps read it (Firebase names its
++ * DataStore files after it: with ATL's long command line the name was over 255 bytes, p039 aha). The real command
++ * line stays (the manager finds the ATL processes by it); apply_path_overrides() points the app's opens of
++ * /proc/self/cmdline and /proc/<pid>/cmdline at a file holding "<package>\0". */
++char *atl_cmdline_override = NULL;
++char *atl_cmdline_override_pid = NULL;
++char *atl_package_name = NULL; /* data_dir_override.c maps /data/data/<package> */
++
++static void set_cmdline(const char *name)
++{
++	if (name && !atl_package_name)
++		atl_package_name = g_strdup(name);
++	if (!name || getenv("ATL_KEEP_CMDLINE"))
++		return;
++	char *file = g_build_filename(get_app_data_dir(), ".atl_cmdline", NULL);
++	GError *error = NULL;
++	if (!g_file_set_contents(file, name, strlen(name) + 1, &error)) {
++		fprintf(stderr, "ATL: cannot write %s: %s\n", file, error->message);
++		g_error_free(error);
++		g_free(file);
++		return;
++	}
++	atl_cmdline_override_pid = g_strdup_printf("/proc/%d/cmdline", getpid());
++	atl_cmdline_override = file;
++}
++
+ static void parse_string_extras(JNIEnv *env, char **extra_string_keys, jobject intent)
+ {
+ 	GError *error = NULL;
+@@ -278,7 +536,7 @@ static gboolean on_drop(GtkDropTarget *target, const GValue *value, double x, do
+ 
+ 	jobject activity = (*env)->CallStaticObjectMethod(env, handle_cache.context.class, handle_cache.context.resolveActivityInternal, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	}
+ 	if (!activity) {
+ 		fprintf(stderr, "failed to resolve activity to handle URI: %s\n", data);
+@@ -352,7 +610,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		                                                  _STATIC_METHOD(handle_cache.activity.class, "createMainActivity", "(Ljava/lang/String;JLjava/lang/String;)Landroid/app/Activity;"),
+ 		                                                  _JSTRING(d->apk_main_activity_class), _INTPTR(window), _JSTRING(uri));
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 		activity_start(env, activity);
+ 		return;
+ 	}
+@@ -403,7 +661,9 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		const char *user_data_dir = g_get_user_data_dir();
+ 		if (user_data_dir) {
+ 			app_data_dir_base = g_strdup_printf("%s/android_translation_layer", user_data_dir);
+-			ret = mkdir(app_data_dir_base, DEFFILEMODE | S_IXUSR | S_IXGRP | S_IXOTH);
++			/* with parents (mkdir -p). A fresh HOME has no .local/share, so the plain mkdir
++			 * failed with ENOENT and the process exited (the no-root manager's own window, HOME=run/). */
++			ret = g_mkdir_with_parents(app_data_dir_base, DEFFILEMODE | S_IXUSR | S_IXGRP | S_IXOTH);
+ 			if (ret) {
+ 				if (errno != EEXIST) {
+ 					fprintf(stderr, "error: ANDROID_APP_DATA_DIR not set, and the default directory (%s) couldn't be created (error: %s)\n", app_data_dir_base, strerror(errno));
+@@ -421,7 +681,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	// !IMPORTANT! Unity can't comprehend that a directory name could end in .apk, so we have to avoid that here by adding `_`
+ 	app_data_dir = g_strdup_printf("%s/%s_/", app_data_dir_base, apk_name);
+ 
+-	ret = mkdir(app_data_dir, DEFFILEMODE | S_IXUSR | S_IXGRP | S_IXOTH);
++	ret = g_mkdir_with_parents(app_data_dir, DEFFILEMODE | S_IXUSR | S_IXGRP | S_IXOTH); /* as above, for ANDROID_APP_DATA_DIR */
+ 	if (ret && errno != EEXIST) {
+ 		fprintf(stderr, "can't create app data dir %s (%s)\n", app_data_dir, strerror(errno));
+ 		exit(1);
+@@ -451,13 +711,87 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	dl_parse_library_path(ld_path, ":");
+ 	g_free(ld_path);
+ 
++	atl_timing("before VM");
+ 	JNIEnv *env = create_vm(api_impl_jar, apk_classpath, framework_res_apk, test_runner_jar, api_impl_natives_dir, app_lib_dir, d->sdk_int, d->extra_jvm_options);
++	atl_timing("VM created");
++
++	/* libcore reads time zones from $ANDROID_DATA/misc/zoneinfo/current/tzdata or $ANDROID_ROOT/usr/share/zoneinfo/tzdata
++	 * (System.getenv is read live). Point ANDROID_DATA at the tzdata we ship (share/atl/android_data) when it is not set.
++	 * Set after the VM is up, so ART's own ANDROID_DATA uses (dalvik-cache) at startup stay as they were. */
++	if (!getenv("ANDROID_DATA")) {
++		char *android_data = g_strdup_printf("%s/../../../share/atl/android_data", dex_install_dir);
++		char *tzdata = g_strdup_printf("%s/misc/zoneinfo/current/tzdata", android_data);
++		if (access(tzdata, R_OK) == 0)
++			setenv("ANDROID_DATA", android_data, 0);
++		g_free(tzdata);
++		g_free(android_data);
++	}
+ 
+ 	free(app_lib_dir);
+ 
++	/* Apps and SDKs run Android tools by name with Runtime.exec ("logcat", "getprop"); with no such program the
++	 * IOException "Cannot run program" is often uncaught on a worker thread (283 Channels: exit). Put tiny
++	 * stand-ins (no output, exit 0) in <app data dir>/.atl_bin and append that to PATH before any app code runs
++	 * (libcore reads PATH when java.lang.UNIXProcess is first used). Absolute /system/bin paths are not covered. */
++	{
++		char *bin_dir = g_build_filename(app_data_dir, ".atl_bin", NULL);
++		if (g_mkdir_with_parents(bin_dir, 0755) == 0) {
++			/* getprop answers like Android's: no argument lists a few [name]: [value] lines, one name prints
++			 * its value or an empty line, a second argument is the default. The silent stand-in gave Scanner.next()
++			 * NoSuchElementException in RootBeer.propsReader (068 Crave, uncaught in MainActivity.onCreate) and
++			 * BufferedReader.readLine() null in Braze's log-level check. */
++			static const char getprop_sh[] =
++			    "#!/bin/sh\n"
++			    "v() { case \"$1\" in\n"
++			    "  ro.debuggable) echo 0;; ro.secure) echo 1;; ro.build.type) echo user;; ro.build.tags) echo release-keys;;\n"
++			    "  ro.product.manufacturer) echo LGE;; ro.product.brand) echo lge;; ro.product.model) echo webOS TV;;\n"
++			    "  ro.build.version.sdk) echo 29;; ro.build.version.release) echo 10;; *) return 1;; esac; }\n"
++			    "if [ $# -eq 0 ]; then\n"
++			    "  for p in ro.build.tags ro.build.type ro.build.version.release ro.build.version.sdk ro.debuggable ro.product.brand ro.product.manufacturer ro.product.model ro.secure; do\n"
++			    "    echo \"[$p]: [$(v $p)]\"; done; exit 0; fi\n"
++			    "v \"$1\" || echo \"$2\"\n"
++			    "exit 0\n";
++			static const char *const tools[] = {"logcat", "getprop"};
++			const char *const scripts[] = {"#!/bin/sh\nexit 0\n", getprop_sh};
++			for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
++				char *tool = g_build_filename(bin_dir, tools[i], NULL);
++				char *old = NULL;
++				if ((!g_file_get_contents(tool, &old, NULL, NULL) || strcmp(old, scripts[i]) != 0) && g_file_set_contents(tool, scripts[i], -1, NULL))
++					chmod(tool, 0755);
++				g_free(old);
++				g_free(tool);
++			}
++			const char *path = getenv("PATH");
++			char *new_path = g_strdup_printf("%s:%s", path && *path ? path : "/usr/bin:/bin", bin_dir);
++			setenv("PATH", new_path, 1);
++			g_free(new_path);
++		}
++		g_free(bin_dir);
++	}
++
++	/* on a TV the window fills the screen, but Display/DisplayMetrics reported the 960x540 default
++	 * window size while the views are laid out in a 1920x1080 window (OneTrust TV sheets sized from heightPixels
++	 * were half height with their buttons off screen; Qt drew into the top-left quarter). Without an explicit
++	 * -w/-h, report the monitor size (GTK logical pixels = Android pixels). */
++	int display_width = d->window_width, display_height = d->window_height;
++	if (getenv("ATL_IS_TELEVISION") && display_width == 960 && display_height == 540) {
++		GdkDisplay *gdk_display = gdk_display_get_default();
++		GListModel *monitors = gdk_display ? gdk_display_get_monitors(gdk_display) : NULL;
++		GdkMonitor *monitor = (monitors && g_list_model_get_n_items(monitors) > 0) ? g_list_model_get_item(monitors, 0) : NULL;
++		if (monitor) {
++			GdkRectangle geometry;
++			gdk_monitor_get_geometry(monitor, &geometry);
++			if (geometry.width > 0 && geometry.height > 0) {
++				display_width = geometry.width;
++				display_height = geometry.height;
++			}
++			g_object_unref(monitor);
++		}
++		fprintf(stderr, "tv32: display size %dx%d\n", display_width, display_height);
++	}
+ 	jclass display_class = (*env)->FindClass(env, "android/view/Display");
+-	_SET_STATIC_INT_FIELD(display_class, "window_width", d->window_width);
+-	_SET_STATIC_INT_FIELD(display_class, "window_height", d->window_height);
++	_SET_STATIC_INT_FIELD(display_class, "window_width", display_width);
++	_SET_STATIC_INT_FIELD(display_class, "window_height", display_height);
+ 
+ 	/* -- register our JNI library under the appropriate classloader -- */
+ 
+@@ -473,6 +807,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	/* this method is private, but it seems we get away with calling it from C */
+ 	jmethodID loadLibrary_with_classloader = _METHOD(java_runtime_class, "loadLibrary", "(Ljava/lang/String;Ljava/lang/ClassLoader;)V");
+ 	(*env)->CallVoidMethod(env, java_runtime, loadLibrary_with_classloader, _JSTRING("translation_layer_main"), class_loader);
++	atl_timing("JNI library");
+ 
+ 	// some apps need the apk path since they directly read their apk
+ 	apk_path = strdup(apk_classpath);
+@@ -491,7 +826,20 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	gtk_window_set_child(GTK_WINDOW(window), atl_overlay);
+ 	g_object_set_data(G_OBJECT(window), "atl-stack", stack);
+ 	g_object_set_data(G_OBJECT(window), "atl-overlay", atl_overlay);
++	atl_splash_add(GTK_OVERLAY(atl_overlay), stack); /* start splash until content */
+ 	activity_install_key_controller(GTK_WINDOW(window));
++	activity_install_touch_controller(GTK_WINDOW(window)); /* unhandled touches -> Activity */
++	atl_timing("window");
++
++	/* NOTE the 90440 attempt to disable tooltips here
++	 * with "gtk-enable-tooltips" was dead code -- that GtkSettings
++	 * property was removed in GTK 3.10 and does not exist in GTK 4
++	 * (it logs a CRITICAL on every launch). Tooltips are instead killed
++	 * per-dialog in android_app_Activity.c (filechooser_disable_tooltips):
++	 * hovering a widget for ~500 ms makes GTK create an xdg_popup
++	 * tooltip; the Wayland proxy hides popups and never sends them a
++	 * configure, and GTK then blocks waiting for it, freezing all input
++	 * until the app is killed. */
+ 
+ 	const char *disable_decoration_env = getenv("ATL_DISABLE_WINDOW_DECORATIONS");
+ 	gboolean decorated;
+@@ -520,26 +868,77 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	prepare_main_looper(env);
+ 
+ 	/* extract native libraries from apk*/
+-	if (!getenv("ATL_SKIP_NATIVES_EXTRACTION"))
++	if (!getenv("ATL_SKIP_NATIVES_EXTRACTION")) {
+ 		extract_from_apk("lib/" NATIVE_ARCH "/", "lib/");
++		/* fall back to lib/armeabi/ for apps that ship
++		 * native libs only under the legacy ABI dir (e.g. libmmkv.so). extractFromAPK
++		 * skips a target that already exists and is newer than the APK, so the
++		 * armeabi-v7a libs extracted above are never overwritten by armeabi ones. */
++		extract_from_apk("lib/armeabi/", "lib/");
++	}
++	atl_timing("app libraries");
++
++	/* /proc/self/cmdline reads the package name from here on, before the Application is created: apps check
++	 * their process name in Application.attachBaseContext, which runs inside createApplication. Instagram
++	 * (com.instagram.airwave) read the loader's command line there, decided it was not its main process, skipped
++	 * all of its setup and crashed in its first Activity ("AppContext.set has not been invoked"). The package is
++	 * the parsed manifest's (ATLLoadedApp.getPrimaryApplication().pkg.packageName); set_cmdline below runs again
++	 * with the same name. */
++	{
++		jclass la = (*env)->FindClass(env, "android/atl/ATLLoadedApp");
++		jmethodID gp = la ? (*env)->GetStaticMethodID(env, la, "getPrimaryApplication", "()Landroid/atl/ATLLoadedApp;") : NULL;
++		jobject primary = gp ? (*env)->CallStaticObjectMethod(env, la, gp) : NULL;
++		jfieldID pf = primary ? (*env)->GetFieldID(env, la, "pkg", "Landroid/content/pm/PackageParser$Package;") : NULL;
++		jobject pkg = pf ? (*env)->GetObjectField(env, primary, pf) : NULL;
++		jclass pc = pkg ? (*env)->GetObjectClass(env, pkg) : NULL;
++		jfieldID nf = pc ? (*env)->GetFieldID(env, pc, "packageName", "Ljava/lang/String;") : NULL;
++		jstring early_pkg = nf ? (*env)->GetObjectField(env, pkg, nf) : NULL;
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionDescribe(env);
++			(*env)->ExceptionClear(env);
++		} else if (early_pkg) {
++			set_cmdline(_CSTRING(early_pkg));
++		}
++	}
+ 
+ 	// construct Application
+ 	application_object = (*env)->CallStaticObjectMethod(env, handle_cache.context.class,
+ 	                                                    _STATIC_METHOD(handle_cache.context.class, "createApplication", "(J)Landroid/app/Application;"), _INTPTR(window));
+-	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++	if ((*env)->ExceptionCheck(env)) {
++		/* Application creation failed. Calling FindClass for the providers
++		 * with the exception still pending makes ART abort a second time. */
++		atl_describe_and_clear_exception(env, __func__);
++		fflush(stderr);
++		_exit(EXIT_FAILURE);
++	}
++	atl_timing("Application");
++
++	/* before the content providers (FirebaseInitProvider) and Application.onCreate run; cmdline_override.c covers
++	 * the glibc opens (libopenjdk FileInputStream), libc_bio_path_overrides.c the bionic ones */
++	if (application_object) {
++		jstring pkg_jstr = (*env)->CallObjectMethod(env, application_object, handle_cache.context.get_package_name);
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_exception(env, __func__);
++		else if (pkg_jstr) {
++			set_cmdline(_CSTRING(pkg_jstr));
++			/* Per-app switches the runtime cannot detect by itself (apps whose main UI is a WebView, ...) come from the
++			 * manager: rt/app-env.conf, applied by AppRun before ATL starts. */
++		}
++	}
+ 
+ 	jclass content_provider = (*env)->FindClass(env, "android/content/ContentProvider");
+ 	(*env)->CallStaticVoidMethod(env, content_provider, _STATIC_METHOD(content_provider, "createContentProviders", "()V"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
++	atl_timing("providers + Application.onCreate");
+ 
+-	jmethodID on_create_method = _METHOD(handle_cache.application.class, "onCreate", "()V");
+-	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
+-	(*env)->CallVoidMethod(env, application_object, on_create_method);
+-	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++	/* do NOT call Application.onCreate()
++	 * here. It already ran (once, guarded, exception-contained) in
++	 * ContentProvider.createContentProviders(), after the providers
++	 * installed, via ATLLoadedApp.callApplicationOnCreateOnce(). Calling
++	 * it again via JNI breaks apps that do once-only init there, and a
++	 * throw here leaves a pending JNI exception that aborts the runtime
++	 * (ZDF: SIGSEGV, rc -11). */
+ 
+ 	if (d->apk_instrumentation_class) {
+ 		if (d->apk_main_activity_class) {
+@@ -559,7 +958,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		                               _JSTRING(d->apk_instrumentation_class), intent);
+ 
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 	}
+ 
+ 	// construct main Activity
+@@ -568,7 +967,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		                                                 _STATIC_METHOD(handle_cache.activity.class, "createMainActivity", "(Ljava/lang/String;JLjava/lang/String;)Landroid/app/Activity;"),
+ 		                                                 _JSTRING(d->apk_main_activity_class), _INTPTR(window), (uri_option && *uri_option) ? _JSTRING(uri_option) : NULL);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 		if (uri_option)
+ 			g_free(uri_option);
+ 
+@@ -584,13 +983,13 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		jstring package_name_jstr = (*env)->CallObjectMethod(env, application_object, handle_cache.context.get_package_name);
+ 		package_name = package_name_jstr ? _CSTRING(package_name_jstr) : NULL;
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 	}
+ 
+ 	jstring app_icon_path_jstr = (*env)->CallObjectMethod(env, application_object, handle_cache.application.get_app_icon_path);
+ 	const char *app_icon_path = app_icon_path_jstr ? _CSTRING(app_icon_path_jstr) : NULL;
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	if (d->install || d->install_internal) {
+ 		if (d->apk_instrumentation_class) {
+@@ -602,7 +1001,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 
+ 		const char *app_label = _CSTRING((*env)->CallObjectMethod(env, application_object, _METHOD(handle_cache.application.class, "get_app_label", "()Ljava/lang/String;")));
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 
+ 		GVariant *icon_serialized = NULL;
+ 		if (!d->install_internal) {
+@@ -658,7 +1057,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		jstring supported_mime_types_jstr = (*env)->CallObjectMethod(env, application_object, get_supported_mime_types);
+ 		const char *supported_mime_types = supported_mime_types_jstr ? _CSTRING(supported_mime_types_jstr) : NULL;
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 
+ 		GString *exec_cmd = g_string_new("env ");
+ 		if (getenv("RUN_FROM_BUILDDIR")) {
+@@ -715,6 +1114,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	g_signal_connect(drop_target, "drop", G_CALLBACK(on_drop), NULL);
+ 	gtk_widget_add_controller(window, GTK_EVENT_CONTROLLER(drop_target));
+ 	gtk_window_present(GTK_WINDOW(window));
++	atl_splash_watch(window);
+ 
+ 	// set package name as application id for window icon on Wayland. Needs a {package_name}.desktop file defining the icon
+ 	const char *app_id = g_application_get_application_id(G_APPLICATION(app));
+@@ -754,7 +1154,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 
+ 		(*env)->CallVoidMethod(env, input_queue_callback, handle_cache.input_queue_callback.onInputQueueCreated, input_queue);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 	}
+ 
+ 	if (strcmp(app_id, "com.example.demo_application")) {
+@@ -816,6 +1216,7 @@ void remove_ongoing_notifications();
+ 
+ typedef bool(apply_path_overrides_func_type)(char **);
+ void libc_bio_set_apply_path_overrides_func(apply_path_overrides_func_type *func);
++void atl_set_qt_font_location(void);
+ 
+ /*
+  * The main thread's stack is initialized to 128KiB by Linux.
+@@ -936,8 +1337,25 @@ int main(int argc, char **argv)
+ 	GtkApplication *app;
+ 	int status;
+ 
++	atl_timing("main");
++	atl_malloc_arenas();
++
++	/* webosATL fix64 g3 round 6: line-buffered stdout, so ATL's printf lines (SurfaceView widget, EGL:::) reach the log
++	 * in order and are not lost when the app crashes (a054 Kodi, a079 Parsec logs ended before them) */
++	setvbuf(stdout, NULL, _IOLBF, 0);
++
+ 	pregrow_stack();
+ 
++	/* liblog (fake log device) writes to fileno(stderr). Some apps point fd 1 and 2 at a pipe that a thread reads and
++	 * passes to __android_log_write (Tauri/tao and ndk-glue, tag RustStdoutStderr). With stderr on fd 2 every line
++	 * goes round that loop forever and the log goes silent. Keep stderr on its own copy of the original fd 2. */
++	int log_fd = dup(STDERR_FILENO);
++	FILE *log_file = log_fd >= 0 ? fdopen(log_fd, "w") : NULL;
++	if (log_file) {
++		setvbuf(log_file, NULL, _IONBF, 0);
++		stderr = log_file;
++	}
++
+ 	glfwd_setup();
+ 
+ 	/* this has to be done in the main executable, so might as well do it here */
+@@ -947,6 +1365,17 @@ int main(int argc, char **argv)
+ 	// for correct functionality
+ 	setenv("LC_ALL", "C.UTF-8", 1);
+ 
++	/* webOS launches ATL with
++	 * SDL_VIDEODRIVER=wayland in the environment (its Qt/Wayland apps need it), and ATL passes the host
++	 * environment through to the Android app process. On real Android SDL_VIDEODRIVER is never set, so
++	 * SDL picks its default driver (android). With it set to "wayland", SDL demands a wayland video
++	 * driver that its Android build does not have (android/dummy/offscreen only) and SDL_Init(SDL_INIT_VIDEO)
++	 * fails with "wayland not available" -- OpenRCT2 (761) aborts in SDL_Init right after launch, as do
++	 * SuperTuxKart (752) and Liri (867). Unset it so SDL falls back to its default driver, like the
++	 * LC_ALL fix above restores Android's locale. */
++	unsetenv("SDL_VIDEODRIVER");
++	atl_set_qt_font_location(); /* Qt apps qFatal without a font directory, see libc_bio_path_overrides.c */
++
+ 	libc_bio_set_apply_path_overrides_func(apply_path_overrides);
+ 
+ 	struct jni_callback_data *callback_data = malloc(sizeof(struct jni_callback_data));
+diff --git a/src/main-executable/openmaxal_stub.c b/src/main-executable/openmaxal_stub.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f0b476d14339fb748d092d3be62424f603db964
+--- /dev/null
++++ b/src/main-executable/openmaxal_stub.c
+@@ -0,0 +1,59 @@
++/* Android's libOpenMAXAL.so (NDK OpenMAX AL 1.0.1, media playback) has no counterpart in ATL, so a
++ * native library that links against it failed to load ('cannot locate symbol "xaCreateEngine"', 625 app 226
++ * ProgTV). The executable is linked with -rdynamic, so these definitions are found by bionic_translation's
++ * global-scope lookup. No engine can be created: xaCreateEngine reports XA_RESULT_FEATURE_UNSUPPORTED, as on a
++ * device without OpenMAX AL, and apps fall back to their other playback paths. */
++#include <stddef.h>
++#include <stdint.h>
++
++typedef uint32_t XAresult;
++typedef uint32_t XAuint32;
++typedef uint32_t XAboolean;
++struct XAInterfaceID_ {
++	uint32_t time_low;
++	uint16_t time_mid;
++	uint16_t time_hi_and_version;
++	uint16_t clock_seq;
++	uint8_t node[6];
++};
++typedef const struct XAInterfaceID_ *XAInterfaceID;
++
++#define XA_RESULT_FEATURE_UNSUPPORTED ((XAresult)0x0000000C)
++
++#define ATL_XA_IID(name, n)                                                                  \
++	static const struct XAInterfaceID_ name##_value = {0xa7a1f000 + (n), 0x0001, 0x0001, 0x0001, {0, 0, 0, 0, 0, (n)}}; \
++	__attribute__((visibility("default"))) const XAInterfaceID name = &name##_value;
++
++ATL_XA_IID(XA_IID_NULL, 1)
++ATL_XA_IID(XA_IID_OBJECT, 2)
++ATL_XA_IID(XA_IID_ENGINE, 3)
++ATL_XA_IID(XA_IID_PLAY, 4)
++ATL_XA_IID(XA_IID_SEEK, 5)
++ATL_XA_IID(XA_IID_VOLUME, 6)
++ATL_XA_IID(XA_IID_PREFETCHSTATUS, 7)
++ATL_XA_IID(XA_IID_STREAMINFORMATION, 8)
++ATL_XA_IID(XA_IID_DYNAMICINTERFACEMANAGEMENT, 9)
++ATL_XA_IID(XA_IID_VIDEODECODERCAPABILITIES, 10)
++ATL_XA_IID(XA_IID_AUDIODECODERCAPABILITIES, 11)
++ATL_XA_IID(XA_IID_ANDROIDBUFFERQUEUESOURCE, 12)
++
++__attribute__((visibility("default"))) XAresult xaCreateEngine(void **pEngine, XAuint32 numOptions, const void *pEngineOptions,
++                                                               XAuint32 numInterfaces, const XAInterfaceID *pInterfaceIds,
++                                                               const XAboolean *pInterfaceRequired)
++{
++	if (pEngine)
++		*pEngine = NULL;
++	return XA_RESULT_FEATURE_UNSUPPORTED;
++}
++
++__attribute__((visibility("default"))) XAresult xaQueryNumSupportedEngineInterfaces(XAuint32 *pNumSupportedInterfaces)
++{
++	if (pNumSupportedInterfaces)
++		*pNumSupportedInterfaces = 0;
++	return XA_RESULT_FEATURE_UNSUPPORTED;
++}
++
++__attribute__((visibility("default"))) XAresult xaQuerySupportedEngineInterfaces(XAuint32 index, XAInterfaceID *pInterfaceId)
++{
++	return XA_RESULT_FEATURE_UNSUPPORTED;
++}
+diff --git a/src/main-executable/webkit_exec_path.c b/src/main-executable/webkit_exec_path.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a34a30688609ddcef4b1e47d14f1fe513425ae0
+--- /dev/null
++++ b/src/main-executable/webkit_exec_path.c
+@@ -0,0 +1,51 @@
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <stddef.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <gio/gio.h>
++
++/* WebKitGTK starts its helper processes (WebKitNetworkProcess, WebKitWebProcess, WebKitGPUProcess) from the
++ * PKGLIBEXECDIR compiled into libwebkitgtk-6.0 (Debian armel: /usr/lib/arm-linux-gnueabi/webkitgtk-6.0); a release
++ * build ignores WEBKIT_EXEC_PATH. A relocated runtime (the runtime32 image ships them in atl/sys/lib/webkitgtk-6.0
++ * and AppRun points WEBKIT_EXEC_PATH there) has no such directory on the TV, so every WebView aborted with
++ * "Unable to spawn a new child process: Failed to spawn child process .../WebKitNetworkProcess (No such file or
++ * directory)" (g_error, SIGTRAP). WebKit spawns them with g_subprocess_launcher_spawnv(); the executable is linked
++ * with -rdynamic, so this definition interposes GIO's for libwebkitgtk. Only when argv[0] is a missing
++ * .../webkitgtk-6.0/WebKit* program and $WEBKIT_EXEC_PATH has a program of that name is argv[0] replaced;
++ * everything else goes to GIO unchanged. */
++GSubprocess *g_subprocess_launcher_spawnv(GSubprocessLauncher *self, const gchar *const *argv, GError **error)
++{
++	static GSubprocess *(*real)(GSubprocessLauncher *, const gchar *const *, GError **);
++	if (!real)
++		real = (GSubprocess * (*)(GSubprocessLauncher *, const gchar *const *, GError **))dlsym(RTLD_NEXT, "g_subprocess_launcher_spawnv");
++	if (!real) {
++		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "atl: g_subprocess_launcher_spawnv not found");
++		return NULL;
++	}
++
++	const char *dir = getenv("WEBKIT_EXEC_PATH");
++	const char *base = (argv && argv[0]) ? strrchr(argv[0], '/') : NULL;
++	static const char libexec[] = "/webkitgtk-6.0";
++	size_t n = sizeof(libexec) - 1;
++	if (!dir || !*dir || !base || base - argv[0] < (ptrdiff_t)n || strncmp(base - n, libexec, n) ||
++	    strncmp(base + 1, "WebKit", 6) || !access(argv[0], X_OK))
++		return real(self, argv, error);
++
++	char *path = g_build_filename(dir, base + 1, NULL);
++	if (access(path, X_OK)) {
++		g_free(path);
++		return real(self, argv, error);
++	}
++	guint argc = g_strv_length((gchar **)argv);
++	const gchar **args = g_new(const gchar *, argc + 1);
++	memcpy(args, argv, (argc + 1) * sizeof(*args));
++	args[0] = path;
++	g_debug("atl: WebKit helper %s -> %s (WEBKIT_EXEC_PATH)", argv[0], path);
++	GSubprocess *process = real(self, args, error);
++	g_free(args);
++	g_free(path);
++	return process;
++}

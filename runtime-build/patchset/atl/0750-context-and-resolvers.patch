@@ -1,0 +1,1520 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Context and resolvers
+
+diff --git a/src/api-impl/android/content/ActivityNotFoundException.java b/src/api-impl/android/content/ActivityNotFoundException.java
+index 1febd57757323549ec95212a34b7b4ba11110b75..422ee9a375d667d6a96e150812f18e36925bcfb5 100644
+--- a/src/api-impl/android/content/ActivityNotFoundException.java
++++ b/src/api-impl/android/content/ActivityNotFoundException.java
+@@ -1,4 +1,13 @@
+ package android.content;
+ 
+-public class ActivityNotFoundException extends Exception {
++/* a RuntimeException as in AOSP (Twine RSS: the verifier rejected app code that throws/handles it as
++ * a RuntimeException: "register v7 has type ActivityNotFoundException but expected RuntimeException") */
++public class ActivityNotFoundException extends RuntimeException {
++	public ActivityNotFoundException() {
++		super();
++	}
++
++	public ActivityNotFoundException(String name) {
++		super(name);
++	}
+ }
+diff --git a/src/api-impl/android/content/AsyncTaskLoader.java b/src/api-impl/android/content/AsyncTaskLoader.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..63e56f13f5cf7adbcbb4396850fbe09769ecacd4
+--- /dev/null
++++ b/src/api-impl/android/content/AsyncTaskLoader.java
+@@ -0,0 +1,68 @@
++package android.content;
++
++import android.os.Handler;
++import android.os.Looper;
++
++/**
++ * A Loader that runs loadInBackground() on a worker thread and delivers the
++ * result back on the main thread. ATL stubbed forceLoad() to a no-op, so
++ * loaders built on it never produced data.
++ */
++public abstract class AsyncTaskLoader<D> extends Loader<D> {
++
++	private volatile boolean mCancelled = false;
++	private final Handler mHandler = new Handler(Looper.getMainLooper());
++
++	public AsyncTaskLoader(Context context) {
++		super(context);
++	}
++
++	public abstract D loadInBackground();
++
++	protected D onLoadInBackground() {
++		return loadInBackground();
++	}
++
++	@Override
++	protected void onForceLoad() {
++		mCancelled = false;
++		Thread worker = new Thread(new Runnable() {
++			@Override
++			public void run() {
++				final D data;
++				try {
++					data = onLoadInBackground();
++				} catch (Throwable t) {
++					return;
++				}
++				mHandler.post(new Runnable() {
++					@Override
++					public void run() {
++						if (mCancelled) {
++							onCanceled(data);
++						} else {
++							deliverResult(data);
++						}
++					}
++				});
++			}
++		}, "AsyncTaskLoader");
++		worker.start();
++	}
++
++	@Override
++	protected boolean onCancelLoad() {
++		mCancelled = true;
++		return true;
++	}
++
++	public void cancelLoadInBackground() {}
++
++	public boolean isLoadInBackgroundCanceled() {
++		return mCancelled;
++	}
++
++	public void onCanceled(D data) {}
++
++	public void setUpdateThrottle(long delayMS) {}
++}
+diff --git a/src/api-impl/android/content/ComponentCallbacks2.java b/src/api-impl/android/content/ComponentCallbacks2.java
+index 3e03f2832eddd2cf8717c0d5f91f80d594fc630e..88db06e20c598085de4e3c0153d5240efd505496 100644
+--- a/src/api-impl/android/content/ComponentCallbacks2.java
++++ b/src/api-impl/android/content/ComponentCallbacks2.java
+@@ -1,3 +1,11 @@
+ package android.content;
+ 
+-public interface ComponentCallbacks2 extends ComponentCallbacks {}
++public interface ComponentCallbacks2 extends ComponentCallbacks {
++	static final int TRIM_MEMORY_COMPLETE = 80;
++	static final int TRIM_MEMORY_MODERATE = 60;
++	static final int TRIM_MEMORY_BACKGROUND = 40;
++	static final int TRIM_MEMORY_UI_HIDDEN = 20;
++	static final int TRIM_MEMORY_RUNNING_CRITICAL = 15;
++	static final int TRIM_MEMORY_RUNNING_LOW = 10;
++	static final int TRIM_MEMORY_RUNNING_MODERATE = 5;
++}
+diff --git a/src/api-impl/android/content/ComponentName.java b/src/api-impl/android/content/ComponentName.java
+index ddff73458db176a81d8876fa5d13c59f820f0794..e6fe581cf20435f969357dfade5fa6ebf444817f 100644
+--- a/src/api-impl/android/content/ComponentName.java
++++ b/src/api-impl/android/content/ComponentName.java
+@@ -16,6 +16,7 @@
+ 
+ package android.content;
+ 
++import android.os.Parcel;
+ import android.os.Parcelable;
+ import java.io.PrintWriter;
+ import java.lang.Comparable;
+@@ -268,4 +269,33 @@ public final class ComponentName implements Cloneable, Comparable<ComponentName>
+ 	public int describeContents() {
+ 		return 0;
+ 	}
++
++	/*
++	 * the parcel form (AOSP order: package, class). ComponentName
++	 * implemented Parcelable but had no writeToParcel and no CREATOR, so any
++	 * readParcelable(ComponentName) -- including the one in the AIDL
++	 * Stubs/Proxies for IDreamManager -- threw BadParcelableException.
++	 * With this, ComponentName[] and single ComponentNames cross Parcels
++	 * like they do on real Android.
++	 */
++	public ComponentName(Parcel in) {
++		mPackage = in.readString();
++		mClass = in.readString();
++	}
++
++	public void writeToParcel(Parcel dest, int flags) {
++		dest.writeString(mPackage);
++		dest.writeString(mClass);
++	}
++
++	public static final Parcelable.Creator<ComponentName> CREATOR =
++			new Parcelable.Creator<ComponentName>() {
++		public ComponentName createFromParcel(Parcel in) {
++			return new ComponentName(in);
++		}
++
++		public ComponentName[] newArray(int size) {
++			return new ComponentName[size];
++		}
++	};
+ }
+diff --git a/src/api-impl/android/content/ContentProvider.java b/src/api-impl/android/content/ContentProvider.java
+index 6b56ae9241e0e9a2f420e1522e6568a374ea7490..129ecb99c8f8f48eb133437020bd168fa263ba4e 100644
+--- a/src/api-impl/android/content/ContentProvider.java
++++ b/src/api-impl/android/content/ContentProvider.java
+@@ -1,8 +1,10 @@
+ package android.content;
+ 
++import android.atl.ATLDocumentsProvider;
+ import android.atl.ATLLoadedApp;
+ import android.atl.ATLMediaContentProvider;
+ import android.atl.ATLProvider;
++import android.atl.ATLTVContentProvider;
+ import android.content.pm.PackageParser;
+ import android.content.pm.ProviderInfo;
+ import android.content.res.AssetFileDescriptor;
+@@ -17,12 +19,32 @@ import java.util.function.Predicate;
+ 
+ public abstract class ContentProvider {
+ 
+-	static final HashMap<String, ATLProvider> atl_providers = new HashMap<>();
++	static final HashMap<String, ATLProvider> atl_providers = new LinkedHashMap<>();
+ 
+ 	static void createContentProviders() {
+ 		atl_providers.put("media", new ATLProvider(new ATLMediaContentProvider()));
++		atl_providers.put("android.media.tv", new ATLProvider(new ATLTVContentProvider()));
++		atl_providers.put("com.google.android.gms.chimera", new ATLProvider(new android.atl.ATLChimeraContentProvider()));
+ 		ATLLoadedApp primary = ATLLoadedApp.getPrimaryApplication();
+-		for (PackageParser.Provider provider_parsed : primary.pkg.providers) {
++		/* filesystem-backed SAF provider (no DocumentsUI app on ATL) */
++		atl_providers.put(ATLDocumentsProvider.AUTHORITY, new ATLProvider(new ATLDocumentsProvider()));
++		/* Android installs providers by android:initOrder, highest first (stable for equal values, manifest order).
++		 * The HashMap below lost every order, so e.g. ReactNativeFirebase*InitProvider or a coroutine started by
++		 * androidx-startup ran before FirebaseInitProvider (initOrder 100): "Default FirebaseApp is not initialized" */
++		java.util.ArrayList<PackageParser.Provider> ordered = new java.util.ArrayList<>(primary.pkg.providers);
++		java.util.Collections.sort(ordered, new java.util.Comparator<PackageParser.Provider>() {
++			@Override
++			public int compare(PackageParser.Provider a, PackageParser.Provider b) {
++				return Integer.compare(b.info.initOrder, a.info.initOrder);
++			}
++		});
++		for (PackageParser.Provider provider_parsed : ordered) {
++			if (!provider_parsed.info.enabled) {
++				/* android:enabled="false": Android does not start it (an app that removes FirebaseInitProvider this
++				 * way initializes Firebase itself, and a second initializeApp throws "already exists") */
++				System.out.println("not creating provider " + provider_parsed.className + ", it is disabled in the manifest");
++				continue;
++			}
+ 			String process_name = provider_parsed.info.processName;
+ 			if (process_name != null && process_name.contains(":")) {
+ 				/* NOTE: even if it doesn't contain `:`, if it's not null we probably
+@@ -31,8 +53,22 @@ public abstract class ContentProvider {
+ 				System.out.println("not creating provider " + provider_parsed.className + ", it wants to be started in a new process (" + process_name + ")");
+ 				continue;
+ 			}
+-			atl_providers.put(provider_parsed.info.authority,
+-			                  new ATLProvider(primary, provider_parsed));
++			/* 96681 - a <provider> may declare several
++			 * authorities separated by ';' (Nova's VideoProvider declares
++			 * "com.archos.media.videocommunity;com.archos.media.scrapercommunity").
++			 * Android registers the provider under EACH authority; ATL put the
++			 * combined string in as one map key, so a query to either authority
++			 * missed in atl_get_content_provider and ContentResolver.query
++			 * returned null (Nova's import crashed on Cursor.getCount() of the
++			 * null cursor, and its MainFragment loaders got null cursors).
++			 * Register the same ATLProvider under each authority. */
++			ATLProvider atlProvider = new ATLProvider(primary, provider_parsed);
++			String authority = provider_parsed.info.authority;
++			if (authority != null) {
++				for (String single : authority.split(";")) {
++					atl_providers.put(single, atlProvider);
++				}
++			}
+ 		}
+ 		// getContentProvider() initializes the content providers,
+ 		// we also opportunistically remove the ones that failed to load
+@@ -42,6 +78,20 @@ public abstract class ContentProvider {
+ 				return atlProvider.getContentProvider() == null;
+ 			}
+ 		});
++		/* Wave-6 GMS stub (auth): registered last so 99931's chimera hunk
++		 * (media put + following lines) still applies -- this line must not sit
++		 * between createContentProviders() { and the media put. Order in the map
++		 * does not matter (lookup is by authority key). */
++		atl_providers.put("com.google.android.gms.auth.accounts", new ATLProvider(new android.atl.ATLAuthAccountsProvider()));
++
++		/* AOSP order is attach -> providers
++		 * -> Application.onCreate, so onCreate runs here, once all providers
++		 * are installed -- never in getApplicationUnsafe() before them
++		 * (the first 99933 version did that and broke ZDF, whose
++		 * App.onCreate reads a provider-initialised lateinit). The native
++		 * onCreate call in main.c is dropped by this same patch, so
++		 * onCreate runs exactly once. */
++		primary.callApplicationOnCreateOnce();
+ 	}
+ 
+ 	static ContentProvider atl_get_content_provider(String authority) {
+@@ -57,15 +107,66 @@ public abstract class ContentProvider {
+ 
+ 	public abstract Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder);
+ 
++	public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder, android.os.CancellationSignal cancellationSignal) {
++		return query(uri, projection, selection, selectionArgs, sortOrder);
++	}
++
++	/* API 26+ overload; default extracts the SQL args from the Bundle like AOSP's ContentProvider.query(Bundle).
++	 * Room, Paging and MediaStore reach providers through this; StubGen returned null and lost the result set. */
++	public Cursor query(Uri uri, String[] projection, android.os.Bundle queryArgs, android.os.CancellationSignal cancellationSignal) {
++		String selection = queryArgs == null ? null : queryArgs.getString(ContentResolver.QUERY_ARG_SQL_SELECTION);
++		String[] selectionArgs = queryArgs == null ? null : queryArgs.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS);
++		String sortOrder = queryArgs == null ? null : queryArgs.getString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER);
++		return query(uri, projection, selection, selectionArgs, sortOrder, cancellationSignal);
++	}
++
+ 	public abstract Uri insert(Uri uri, ContentValues values);
+ 
++	public int bulkInsert(Uri uri, ContentValues[] values) {
++		int inserted = 0;
++		for (ContentValues value : values) {
++			if (insert(uri, value) != null)
++				inserted++;
++		}
++		return inserted;
++	}
++
++	public ContentProviderResult[] applyBatch(java.util.ArrayList<ContentProviderOperation> operations) throws OperationApplicationException {
++		final int numOperations = operations.size();
++		final ContentProviderResult[] results = new ContentProviderResult[numOperations];
++		for (int i = 0; i < numOperations; i++)
++			results[i] = operations.get(i).apply(this, results, i);
++		return results;
++	}
++
++	public ContentProviderResult[] applyBatch(String authority, java.util.ArrayList<ContentProviderOperation> operations) throws OperationApplicationException {
++		return applyBatch(operations);
++	}
++
++	/* call() is how apps reach a provider for RPC-style work (e.g. androidx SavedState, GMS). Default returns
++	 * null and is overridden by the provider; the authority overload (API 29) delegates to the 3-arg one. */
++	public android.os.Bundle call(String method, String arg, android.os.Bundle extras) {
++		return null;
++	}
++
++	public android.os.Bundle call(String authority, String method, String arg, android.os.Bundle extras) {
++		return call(method, arg, extras);
++	}
++
+ 	public abstract int update(Uri uri, ContentValues values, String selection, String[] selectionArgs);
+ 
+ 	public abstract int delete(Uri uri, String selection, String[] selectionArgs);
+ 
+ 	public abstract String getType(Uri uri);
+ 
+-	public abstract ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException;
++	public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
++		/* Readify - AOSP openFile is concrete and throws
++		 * FileNotFoundException when the provider serves no files; ATL declared it
++		 * abstract, so any provider that does not override it (the normal case for
++		 * a SQLite provider) died with AbstractMethodError the first time anything
++		 * called ContentResolver.openFileDescriptor on it. */
++		throw new FileNotFoundException("No files supported by provider at " + uri);
++	}
+ 
+ 	public AssetFileDescriptor openAssetFile(Uri uri, String mode) throws FileNotFoundException {
+ 		ParcelFileDescriptor fd = openFile(uri, mode);
+diff --git a/src/api-impl/android/content/ContentProviderClient.java b/src/api-impl/android/content/ContentProviderClient.java
+index b3be679c044166759e5d1018c731b2ada733365d..81559f91e292189a6cffafa32cf088aa8f67ad71 100644
+--- a/src/api-impl/android/content/ContentProviderClient.java
++++ b/src/api-impl/android/content/ContentProviderClient.java
+@@ -3,6 +3,7 @@ package android.content;
+ import android.content.res.AssetFileDescriptor;
+ import android.database.Cursor;
+ import android.net.Uri;
++import android.os.Bundle;
+ import android.os.ParcelFileDescriptor;
+ import android.os.RemoteException;
+ import java.io.FileNotFoundException;
+@@ -24,6 +25,18 @@ public class ContentProviderClient implements AutoCloseable {
+ 		return contentProvider.query(url, projection, selection, selectionArgs, sortOrder);
+ 	}
+ 
++	public Cursor query(Uri url, String[] projection, String selection, String[] selectionArgs, String sortOrder, android.os.CancellationSignal cancellationSignal) throws RemoteException {
++		return contentProvider.query(url, projection, selection, selectionArgs, sortOrder, cancellationSignal);
++	}
++
++	public Bundle call(String method, String arg, Bundle extras) throws RemoteException {
++		return contentProvider.call(method, arg, extras);
++	}
++
++	public Bundle call(String authority, String method, String arg, Bundle extras) throws RemoteException {
++		return contentProvider.call(authority, method, arg, extras);
++	}
++
+ 	public String getType(Uri url) throws RemoteException {
+ 		return contentProvider.getType(url);
+ 	}
+@@ -58,6 +71,14 @@ public class ContentProviderClient implements AutoCloseable {
+ 		return fd != null ? new ParcelFileDescriptor.AutoCloseOutputStream(fd) : null;
+ 	}
+ 
++	public ContentProviderResult[] applyBatch(java.util.ArrayList<ContentProviderOperation> operations) throws RemoteException, OperationApplicationException {
++		return getLocalContentProvider().applyBatch(operations);
++	}
++
++	public ContentProviderResult[] applyBatch(String authority, java.util.ArrayList<ContentProviderOperation> operations) throws RemoteException, OperationApplicationException {
++		return getLocalContentProvider().applyBatch(authority, operations);
++	}
++
+ 	public boolean release() {
+ 		return true;
+ 	}
+diff --git a/src/api-impl/android/content/ContentProviderOperation.java b/src/api-impl/android/content/ContentProviderOperation.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9eaa5161143e1c524eff02539d6e1ba0b3ea8a65
+--- /dev/null
++++ b/src/api-impl/android/content/ContentProviderOperation.java
+@@ -0,0 +1,314 @@
++package android.content;
++
++import android.database.Cursor;
++import android.net.Uri;
++import java.util.ArrayList;
++import java.util.Map;
++
++/**
++ * One insert, update, delete or assert against a ContentProvider, used with
++ * ContentResolver.applyBatch / ContentProvider.applyBatch. Follows AOSP (API 29 subset):
++ * values, selection and back references (results of earlier operations in the batch).
++ */
++public class ContentProviderOperation {
++	public static final int TYPE_INSERT = 1;
++	public static final int TYPE_UPDATE = 2;
++	public static final int TYPE_DELETE = 3;
++	public static final int TYPE_ASSERT = 4;
++
++	private final int mType;
++	private final Uri mUri;
++	private final String mSelection;
++	private final String[] mSelectionArgs;
++	private final ContentValues mValues;
++	private final Integer mExpectedCount;
++	private final ContentValues mValuesBackReferences;
++	private final Map<Integer, Integer> mSelectionArgsBackReferences;
++	private final boolean mYieldAllowed;
++	private final boolean mExceptionAllowed;
++
++	private ContentProviderOperation(Builder builder) {
++		mType = builder.mType;
++		mUri = builder.mUri;
++		mValues = builder.mValues;
++		mSelection = builder.mSelection;
++		mSelectionArgs = builder.mSelectionArgs;
++		mExpectedCount = builder.mExpectedCount;
++		mSelectionArgsBackReferences = builder.mSelectionArgsBackReferences;
++		mValuesBackReferences = builder.mValuesBackReferences;
++		mYieldAllowed = builder.mYieldAllowed;
++		mExceptionAllowed = builder.mExceptionAllowed;
++	}
++
++	public static Builder newInsert(Uri uri) {
++		return new Builder(TYPE_INSERT, uri);
++	}
++
++	public static Builder newUpdate(Uri uri) {
++		return new Builder(TYPE_UPDATE, uri);
++	}
++
++	public static Builder newDelete(Uri uri) {
++		return new Builder(TYPE_DELETE, uri);
++	}
++
++	public static Builder newAssertQuery(Uri uri) {
++		return new Builder(TYPE_ASSERT, uri);
++	}
++
++	public Uri getUri() {
++		return mUri;
++	}
++
++	public int getType() {
++		return mType;
++	}
++
++	public boolean isYieldAllowed() {
++		return mYieldAllowed;
++	}
++
++	public boolean isExceptionAllowed() {
++		return mExceptionAllowed;
++	}
++
++	public boolean isInsert() {
++		return mType == TYPE_INSERT;
++	}
++
++	public boolean isUpdate() {
++		return mType == TYPE_UPDATE;
++	}
++
++	public boolean isDelete() {
++		return mType == TYPE_DELETE;
++	}
++
++	public boolean isAssertQuery() {
++		return mType == TYPE_ASSERT;
++	}
++
++	public boolean isWriteOperation() {
++		return mType == TYPE_DELETE || mType == TYPE_INSERT || mType == TYPE_UPDATE;
++	}
++
++	public boolean isReadOperation() {
++		return mType == TYPE_ASSERT;
++	}
++
++	public ContentProviderResult apply(ContentProvider provider, ContentProviderResult[] backRefs, int numBackRefs) throws OperationApplicationException {
++		ContentValues values = resolveValueBackReferences(backRefs, numBackRefs);
++		String[] selectionArgs = resolveSelectionArgsBackReferences(backRefs, numBackRefs);
++
++		if (mType == TYPE_INSERT) {
++			Uri newUri = provider.insert(mUri, values);
++			if (newUri == null)
++				throw new OperationApplicationException("insert failed");
++			return new ContentProviderResult(newUri);
++		}
++
++		int numRows;
++		if (mType == TYPE_DELETE) {
++			numRows = provider.delete(mUri, mSelection, selectionArgs);
++		} else if (mType == TYPE_UPDATE) {
++			numRows = provider.update(mUri, values, mSelection, selectionArgs);
++		} else if (mType == TYPE_ASSERT) {
++			String[] projection = null;
++			if (values != null) {
++				ArrayList<String> projectionList = new ArrayList<String>();
++				for (Map.Entry<String, Object> entry : values.valueSet())
++					projectionList.add(entry.getKey());
++				projection = projectionList.toArray(new String[projectionList.size()]);
++			}
++			Cursor cursor = provider.query(mUri, projection, mSelection, selectionArgs, null);
++			if (cursor == null)
++				throw new OperationApplicationException("assert query returned no cursor");
++			try {
++				numRows = cursor.getCount();
++				if (projection != null) {
++					while (cursor.moveToNext()) {
++						for (int i = 0; i < projection.length; i++) {
++							String cursorValue = cursor.getString(i);
++							Object expected = values.get(projection[i]);
++							String expectedValue = expected == null ? null : expected.toString();
++							if (cursorValue == null ? expectedValue != null : !cursorValue.equals(expectedValue))
++								throw new OperationApplicationException("Found value " + cursorValue + " when expected " + expectedValue + " for column " + projection[i]);
++						}
++					}
++				}
++			} finally {
++				cursor.close();
++			}
++		} else {
++			throw new IllegalStateException("bad type, " + mType);
++		}
++
++		if (mExpectedCount != null && mExpectedCount != numRows)
++			throw new OperationApplicationException("wrong number of rows: " + numRows);
++		return new ContentProviderResult(numRows);
++	}
++
++	public ContentValues resolveValueBackReferences(ContentProviderResult[] backRefs, int numBackRefs) {
++		if (mValuesBackReferences == null)
++			return mValues;
++		ContentValues values = mValues == null ? new ContentValues() : new ContentValues(mValues);
++		for (Map.Entry<String, Object> entry : mValuesBackReferences.valueSet()) {
++			String key = entry.getKey();
++			Integer backRefIndex = mValuesBackReferences.getAsInteger(key);
++			if (backRefIndex == null)
++				throw new IllegalArgumentException("values backref " + key + " is not an integer");
++			values.put(key, backRefToValue(backRefs, numBackRefs, backRefIndex));
++		}
++		return values;
++	}
++
++	public String[] resolveSelectionArgsBackReferences(ContentProviderResult[] backRefs, int numBackRefs) {
++		if (mSelectionArgsBackReferences == null)
++			return mSelectionArgs;
++		String[] newArgs = new String[mSelectionArgs.length];
++		System.arraycopy(mSelectionArgs, 0, newArgs, 0, mSelectionArgs.length);
++		for (Map.Entry<Integer, Integer> entry : mSelectionArgsBackReferences.entrySet())
++			newArgs[entry.getKey()] = String.valueOf(backRefToValue(backRefs, numBackRefs, entry.getValue()));
++		return newArgs;
++	}
++
++	private long backRefToValue(ContentProviderResult[] backRefs, int numBackRefs, Integer backRefIndex) {
++		if (backRefIndex >= numBackRefs)
++			throw new ArrayIndexOutOfBoundsException("asked for back ref " + backRefIndex + " but there are only " + numBackRefs + " back refs");
++		ContentProviderResult backRef = backRefs[backRefIndex];
++		if (backRef.uri != null)
++			return ContentUris.parseId(backRef.uri);
++		return backRef.count;
++	}
++
++	@Override
++	public String toString() {
++		return "mType: " + mType + ", mUri: " + mUri + ", mSelection: " + mSelection + ", mExpectedCount: " + mExpectedCount + ", mYieldAllowed: " + mYieldAllowed + ", mValues: " + mValues;
++	}
++
++	public static class Builder {
++		private final int mType;
++		private final Uri mUri;
++		private String mSelection;
++		private String[] mSelectionArgs;
++		private ContentValues mValues;
++		private Integer mExpectedCount;
++		private ContentValues mValuesBackReferences;
++		private Map<Integer, Integer> mSelectionArgsBackReferences;
++		private boolean mYieldAllowed;
++		private boolean mExceptionAllowed;
++
++		private Builder(int type, Uri uri) {
++			if (uri == null)
++				throw new IllegalArgumentException("uri must not be null");
++			mType = type;
++			mUri = uri;
++		}
++
++		public ContentProviderOperation build() {
++			if (mType == TYPE_UPDATE) {
++				if ((mValues == null || mValues.size() == 0) && (mValuesBackReferences == null || mValuesBackReferences.size() == 0))
++					throw new IllegalArgumentException("Empty values");
++			}
++			if (mType == TYPE_ASSERT) {
++				if ((mValues == null || mValues.size() == 0) && (mValuesBackReferences == null || mValuesBackReferences.size() == 0) && (mExpectedCount == null))
++					throw new IllegalArgumentException("Empty values");
++			}
++			return new ContentProviderOperation(this);
++		}
++
++		public Builder withValueBackReferences(ContentValues backReferences) {
++			if (mType != TYPE_INSERT && mType != TYPE_UPDATE && mType != TYPE_ASSERT)
++				throw new IllegalArgumentException("only inserts, updates, and asserts can have value back-references");
++			mValuesBackReferences = backReferences;
++			return this;
++		}
++
++		public Builder withValueBackReference(String key, int previousResult) {
++			if (mType != TYPE_INSERT && mType != TYPE_UPDATE && mType != TYPE_ASSERT)
++				throw new IllegalArgumentException("only inserts, updates, and asserts can have value back-references");
++			if (mValuesBackReferences == null)
++				mValuesBackReferences = new ContentValues();
++			mValuesBackReferences.put(key, previousResult);
++			return this;
++		}
++
++		public Builder withSelectionBackReference(int selectionArgIndex, int previousResult) {
++			if (mType != TYPE_UPDATE && mType != TYPE_DELETE && mType != TYPE_ASSERT)
++				throw new IllegalArgumentException("only updates, deletes, and asserts can have selection back-references");
++			if (mSelectionArgsBackReferences == null)
++				mSelectionArgsBackReferences = new java.util.HashMap<Integer, Integer>();
++			mSelectionArgsBackReferences.put(selectionArgIndex, previousResult);
++			return this;
++		}
++
++		public Builder withValues(ContentValues values) {
++			if (mType != TYPE_INSERT && mType != TYPE_UPDATE && mType != TYPE_ASSERT)
++				throw new IllegalArgumentException("only inserts, updates, and asserts can have values");
++			if (mValues == null)
++				mValues = new ContentValues();
++			mValues.putAll(values);
++			return this;
++		}
++
++		public Builder withValue(String key, Object value) {
++			if (mType != TYPE_INSERT && mType != TYPE_UPDATE && mType != TYPE_ASSERT)
++				throw new IllegalArgumentException("only inserts and updates can have values");
++			if (mValues == null)
++				mValues = new ContentValues();
++			if (value == null)
++				mValues.putNull(key);
++			else if (value instanceof String)
++				mValues.put(key, (String)value);
++			else if (value instanceof Byte)
++				mValues.put(key, (Byte)value);
++			else if (value instanceof Short)
++				mValues.put(key, (Short)value);
++			else if (value instanceof Integer)
++				mValues.put(key, (Integer)value);
++			else if (value instanceof Long)
++				mValues.put(key, (Long)value);
++			else if (value instanceof Float)
++				mValues.put(key, (Float)value);
++			else if (value instanceof Double)
++				mValues.put(key, (Double)value);
++			else if (value instanceof Boolean)
++				mValues.put(key, (Boolean)value);
++			else if (value instanceof byte[])
++				mValues.put(key, (byte[])value);
++			else
++				throw new IllegalArgumentException("bad value type: " + value.getClass().getName());
++			return this;
++		}
++
++		public Builder withSelection(String selection, String[] selectionArgs) {
++			if (mType != TYPE_UPDATE && mType != TYPE_DELETE && mType != TYPE_ASSERT)
++				throw new IllegalArgumentException("only updates, deletes, and asserts can have selections");
++			mSelection = selection;
++			if (selectionArgs == null) {
++				mSelectionArgs = null;
++			} else {
++				mSelectionArgs = new String[selectionArgs.length];
++				System.arraycopy(selectionArgs, 0, mSelectionArgs, 0, selectionArgs.length);
++			}
++			return this;
++		}
++
++		public Builder withExpectedCount(int count) {
++			if (mType != TYPE_UPDATE && mType != TYPE_DELETE && mType != TYPE_ASSERT)
++				throw new IllegalArgumentException("only updates, deletes, and asserts can have expected counts");
++			mExpectedCount = count;
++			return this;
++		}
++
++		public Builder withYieldAllowed(boolean yieldAllowed) {
++			mYieldAllowed = yieldAllowed;
++			return this;
++		}
++
++		public Builder withExceptionAllowed(boolean exceptionAllowed) {
++			mExceptionAllowed = exceptionAllowed;
++			return this;
++		}
++	}
++}
+diff --git a/src/api-impl/android/content/ContentProviderResult.java b/src/api-impl/android/content/ContentProviderResult.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..330dd686d48e541d4b73923ca950622b1609b0ce
+--- /dev/null
++++ b/src/api-impl/android/content/ContentProviderResult.java
+@@ -0,0 +1,53 @@
++package android.content;
++
++import android.net.Uri;
++import android.os.Bundle;
++
++/**
++ * The result of applying a {@link ContentProviderOperation}: a uri (insert), a count (update,
++ * delete, assert), an extras Bundle (call) or an exception.
++ */
++public class ContentProviderResult {
++	public final Uri uri;
++	public final Integer count;
++	public final Bundle extras;
++	public final Throwable exception;
++
++	public ContentProviderResult(Uri uri) {
++		this(uri, null, null, null);
++	}
++
++	public ContentProviderResult(int count) {
++		this(null, count, null, null);
++	}
++
++	public ContentProviderResult(Bundle extras) {
++		this(null, null, extras, null);
++	}
++
++	public ContentProviderResult(Throwable exception) {
++		this(null, null, null, exception);
++	}
++
++	public ContentProviderResult(Uri uri, Integer count, Bundle extras, Throwable exception) {
++		this.uri = uri;
++		this.count = count;
++		this.extras = extras;
++		this.exception = exception;
++	}
++
++	@Override
++	public String toString() {
++		StringBuilder sb = new StringBuilder("ContentProviderResult(");
++		if (uri != null)
++			sb.append("uri=").append(uri).append(' ');
++		if (count != null)
++			sb.append("count=").append(count).append(' ');
++		if (extras != null)
++			sb.append("extras=").append(extras).append(' ');
++		if (exception != null)
++			sb.append("exception=").append(exception).append(' ');
++		sb.setLength(sb.length() - 1);
++		return sb.append(')').toString();
++	}
++}
+diff --git a/src/api-impl/android/content/ContentResolver.java b/src/api-impl/android/content/ContentResolver.java
+index 05b64c50eeae651a1a9f352825b13cb31678e7fe..2e700e7f8eba2c50d54017f77ebbb8ae039b3482 100644
+--- a/src/api-impl/android/content/ContentResolver.java
++++ b/src/api-impl/android/content/ContentResolver.java
+@@ -134,6 +134,13 @@ public class ContentResolver {
+ 		return fd != null ? new ParcelFileDescriptor.AutoCloseOutputStream(fd) : null;
+ 	}
+ 
++	/* mode "w", "wt" (truncate), "wa" (append), "rw", "rwt". It was a stub that returned null: an app that saves through
++	 * it (mpvEx writing mpv.conf into a picked folder) showed "saved" but wrote nothing. */
++	public OutputStream openOutputStream(Uri uri, String mode) throws FileNotFoundException {
++		ParcelFileDescriptor fd = openFileDescriptor(uri, mode != null && !mode.isEmpty() ? mode : "w");
++		return fd != null ? new ParcelFileDescriptor.AutoCloseOutputStream(fd) : null;
++	}
++
+ 	public Cursor query(Uri uri, String[] projection, Bundle queryArgs, CancellationSignal cancellationSignal) {
+ 		ContentProvider provider = ContentProvider.atl_get_content_provider(uri.getAuthority());
+ 		if (provider != null) {
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index f3336f438cd1643e18cbf78cf4c4bedcd9029f36..d4a0668529b88f6890b4ae0e9a178c4d5d926ad1 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -166,6 +166,7 @@ public abstract class Context {
+ 	protected static native void nativeStartExternalService(Intent service);
+ 
+ 	static Application createApplication(long native_window) throws Exception {
++		android.atl.ATLTimeZone.init();  // before any app code: the jail has no /etc/timezone
+ 		Application application = ATLLoadedApp.getPrimaryApplication().getApplication();
+ 		application.native_window = native_window;
+ 		this_application = application;
+@@ -203,6 +204,19 @@ public abstract class Context {
+ 	public abstract Object getSystemService(Class<?> serviceClass) throws InstantiationException, IllegalAccessException, InvocationTargetException;
+ 
+ 	public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter) {
++		if (filter != null && filter.hasAction("android.media.action.HDMI_AUDIO_PLUG")) {
++			/* sticky: what the TV's output takes, which ExoPlayer reads for passthrough on Android before 10. AC-3
++			 * and E-AC-3 only where they go into the TV's pipeline as they are (Mode B, android.media.AtlEncodedTrack);
++			 * otherwise no broadcast, as before (PCM) */
++			if (android.media.AudioTrack.isDirectPlaybackSupported(new android.media.AudioFormat.Builder().setEncoding(6).build(), null)) {
++				if (receiver != null)
++					receiverMap.put(filter, receiver);
++				return new Intent("android.media.action.HDMI_AUDIO_PLUG")
++				    .putExtra("android.media.extra.AUDIO_PLUG_STATE", 1)
++				    .putExtra("android.media.extra.ENCODINGS", new int[] {2, 5, 6})
++				    .putExtra("android.media.extra.MAX_CHANNEL_COUNT", 8);
++			}
++		}
+ 		if (filter != null && filter.hasAction(Intent.ACTION_BATTERY_CHANGED)) {
+ 			// sticky broadcast: a TV has no battery and runs on mains power (AOSP BatteryService without a battery)
+ 			if (receiver != null)
+diff --git a/src/api-impl/android/content/ContextWrapper.java b/src/api-impl/android/content/ContextWrapper.java
+index 1dfe5085309c0e9b1b745d5060ccc1f3d04cfa64..7d36ef68cb0fd1cb7f33a1026f419eb30c42252b 100644
+--- a/src/api-impl/android/content/ContextWrapper.java
++++ b/src/api-impl/android/content/ContextWrapper.java
+@@ -4,6 +4,7 @@ import android.atl.ATLLoadedApp;
+ import android.content.pm.ApplicationInfo;
+ import android.content.res.Configuration;
+ import android.content.res.Resources;
++import android.os.Bundle;
+ import android.view.Display;
+ import java.lang.reflect.InvocationTargetException;
+ import java.util.Objects;
+@@ -76,6 +77,11 @@ public class ContextWrapper extends Context {
+ 		this.baseContext.startActivity(intent);
+ 	}
+ 
++	@Override
++	public void startActivity(Intent intent, Bundle options) {
++		this.baseContext.startActivity(intent, options);
++	}
++
+ 	@Override
+ 	public void setTheme(int resId) {
+ 		this.baseContext.setTheme(resId);
+diff --git a/src/api-impl/android/content/CursorLoader.java b/src/api-impl/android/content/CursorLoader.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d7da12f1c0b4cd614ab6889a56c09d570ecc85d5
+--- /dev/null
++++ b/src/api-impl/android/content/CursorLoader.java
+@@ -0,0 +1,114 @@
++package android.content;
++
++import android.database.Cursor;
++import android.net.Uri;
++import android.os.CancellationSignal;
++
++/**
++ * An AsyncTaskLoader that queries a ContentResolver and returns a Cursor.
++ */
++public class CursorLoader extends AsyncTaskLoader<Cursor> {
++
++	private Uri mUri;
++	private String[] mProjection;
++	private String mSelection;
++	private String[] mSelectionArgs;
++	private String mSortOrder;
++	private Cursor mCursor;
++	private CancellationSignal mCancellationSignal;
++
++	public CursorLoader(Context context) {
++		super(context);
++	}
++
++	public CursorLoader(Context context, Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
++		super(context);
++		mUri = uri;
++		mProjection = projection;
++		mSelection = selection;
++		mSelectionArgs = selectionArgs;
++		mSortOrder = sortOrder;
++	}
++
++	@Override
++	public Cursor loadInBackground() {
++		synchronized (this) {
++			mCancellationSignal = new CancellationSignal();
++		}
++		try {
++			Cursor cursor = getContext().getContentResolver().query(mUri, mProjection, mSelection, mSelectionArgs, mSortOrder, mCancellationSignal);
++			if (cursor != null) {
++				/* ensure the window is filled */
++				cursor.getCount();
++			}
++			return cursor;
++		} finally {
++			synchronized (this) {
++				mCancellationSignal = null;
++			}
++		}
++	}
++
++	@Override
++	public void cancelLoadInBackground() {
++		super.cancelLoadInBackground();
++		synchronized (this) {
++			if (mCancellationSignal != null)
++				mCancellationSignal.cancel();
++		}
++	}
++
++	@Override
++	public void deliverResult(Cursor cursor) {
++		if (isReset()) {
++			if (cursor != null && !cursor.isClosed())
++				cursor.close();
++			return;
++		}
++		Cursor oldCursor = mCursor;
++		mCursor = cursor;
++		if (isStarted())
++			super.deliverResult(cursor);
++		if (oldCursor != null && oldCursor != cursor && !oldCursor.isClosed())
++			oldCursor.close();
++	}
++
++	@Override
++	protected void onStartLoading() {
++		if (mCursor != null)
++			deliverResult(mCursor);
++		if (takeContentChanged() || mCursor == null)
++			forceLoad();
++	}
++
++	@Override
++	protected void onStopLoading() {
++		cancelLoad();
++	}
++
++	@Override
++	public void onCanceled(Cursor cursor) {
++		if (cursor != null && !cursor.isClosed())
++			cursor.close();
++	}
++
++	@Override
++	protected void onReset() {
++		super.onReset();
++		onStopLoading();
++		if (mCursor != null && !mCursor.isClosed())
++			mCursor.close();
++		mCursor = null;
++	}
++
++	public Uri getUri() { return mUri; }
++	public void setUri(Uri uri) { mUri = uri; }
++	public String[] getProjection() { return mProjection; }
++	public void setProjection(String[] projection) { mProjection = projection; }
++	public String getSelection() { return mSelection; }
++	public void setSelection(String selection) { mSelection = selection; }
++	public String[] getSelectionArgs() { return mSelectionArgs; }
++	public void setSelectionArgs(String[] selectionArgs) { mSelectionArgs = selectionArgs; }
++	public String getSortOrder() { return mSortOrder; }
++	public void setSortOrder(String sortOrder) { mSortOrder = sortOrder; }
++}
+diff --git a/src/api-impl/android/content/Intent.java b/src/api-impl/android/content/Intent.java
+index 1c63fe682c659862e9320e725c7e36ebc7c462dd..2a9f67ec6cc7f04f2d2f18d37a360c8ed10853ad 100644
+--- a/src/api-impl/android/content/Intent.java
++++ b/src/api-impl/android/content/Intent.java
+@@ -19,6 +19,7 @@ import org.xmlpull.v1.XmlPullParser;
+ public class Intent implements Parcelable {
+ 	public static final int FLAG_ACTIVITY_CLEAR_TOP = 1 << 26;
+ 	public static final int FLAG_ACTIVITY_NEW_TASK = 1 << 28;
++	public static final int FLAG_ACTIVITY_SINGLE_TOP = 1 << 29;
+ 
+ 	public static final String ACTION_ACTIVITY_RECOGNIZER = "android.intent.action.ACTIVITY_RECOGNIZER";
+ 	public static final String ACTION_ADVANCED_SETTINGS_CHANGED = "android.intent.action.ADVANCED_SETTINGS";
+@@ -491,13 +492,21 @@ public class Intent implements Parcelable {
+ 	private String type;
+ 	private String packageName;
+ 	private Intent selector;
++	/* categories were dropped (addCategory was a no-op, getCategories an empty set). STARZ's
++	 * SplashActivity accepts only a launch with exactly one (LEANBACK_)LAUNCHER category and otherwise restarts
++	 * itself with one: it restarted itself about 12800 times until ART's weak global table overflowed (625 app
++	 * 052). As in AOSP, getCategories() is null when there are none. */
++	private java.util.HashSet<String> categories;
+ 
+ 	public Intent() {}
+ 	public Intent(Intent o) {
+ 		this.action = o.action;
+ 		this.data = o.data;
+-		this.extras = o.extras;
++		/* a copy of the extras, as AOSP (shared, a putExtra on the copy changed the original) */
++		this.extras = o.extras != null ? new Bundle(o.extras) : null;
+ 		this.component = o.component;
++		if (o.categories != null)
++			this.categories = new java.util.HashSet<String>(o.categories);
+ 	}
+ 	public Intent(String action) {
+ 		this.action = action;
+@@ -658,20 +667,27 @@ public class Intent implements Parcelable {
+ 		return this;
+ 	}
+ 
++	/* putExtras adds the given extras to this Intent's own Bundle, as AOSP. It used to make the
++	 * caller's Bundle this Intent's extras: the next putExtra wrote into it, e.g. into the immutable Bundle.EMPTY
++	 * (386 Metrolist / 449 Listen.moe: every Media3 MediaSessionService.updateNotification failed in
++	 * createMediaButtonIntent -> Intent.putExtra -> ArrayMap.put "Attempt to get length of null array"). */
+ 	public Intent putExtras(Intent src) {
+-		// FIXME HACK
+-		this.extras = src.getExtras();
+-		return this;
++		Bundle e = src.getExtras();
++		return e != null ? putExtras(e) : this;
+ 	}
+ 
+ 	public Intent putExtras(Bundle extras) {
+-		// FIXME HACK
+-		this.extras = extras;
++		if (extras == null)
++			return this;
++		if (this.extras == null)
++			this.extras = new Bundle(extras);
++		else
++			this.extras.putAll(extras);
+ 		return this;
+ 	}
+ 
+ 	public Intent replaceExtras(Bundle extras) {
+-		this.extras = extras;
++		this.extras = extras != null ? new Bundle(extras) : null;
+ 		return this;
+ 	}
+ 
+@@ -762,15 +778,137 @@ public class Intent implements Parcelable {
+ 		return extras;
+ 	}
+ 
+-	public Intent addCategory(String action) {
++	public Intent addCategory(String category) {
++		if (categories == null)
++			categories = new java.util.HashSet<String>();
++		categories.add(category.intern());
+ 		return this;
+ 	}
+ 
++	public void removeCategory(String category) {
++		if (categories != null) {
++			categories.remove(category);
++			if (categories.isEmpty())
++				categories = null;
++		}
++	}
++
+ 	@Override
+ 	public String toString() {
+ 		return "Intent [component=" + component + ", extras=" + extras + ", action=" + action + ", type=" + type + ", uri=" + data + "]";
+ 	}
+ 
++	public static final int URI_INTENT_SCHEME = 1;
++	public static final int URI_ANDROID_APP_SCHEME = 2;
++	public static final int URI_ALLOW_UNSAFE = 4;
++
++	/* 99837 845 - Intent.toUri(int) was an ATLSTUB returning null, so
++	 * Uri.parse(new Intent(ctx, ActivityMain.class).toUri(1)) threw NPE ("uriString") in
++	 * AMARadioApp.onCreate (s61 building a TV preview-channel app_link_intent_uri); the
++	 * app caught it ("onCreate failed") but its DI never initialised trackHistoryRepository,
++	 * so the ViewModel rk5 crashed on navigation and ART aborted (exit -11). AOSP
++	 * implementation (frameworks/base Intent.toUri), adapted to ATL fields: ATL keeps
++	 * categories (9113) but has no ClipData/sourceBounds/identifier, so those are omitted. */
++	public String toUri(int flags) {
++		StringBuilder uri = new StringBuilder(128);
++		if ((flags & URI_INTENT_SCHEME) != 0) {
++			uri.append("intent:");
++			if (data != null) {
++				uri.append(data.toString());
++			}
++			uri.append("#Intent;");
++			if (packageName != null) {
++				uri.append("package=").append(packageName).append(';');
++			}
++			if (component != null) {
++				uri.append("component=").append(component.flattenToShortString()).append(';');
++			}
++			if (action != null) {
++				uri.append("action=").append(Uri.encode(action)).append(';');
++			}
++			if (categories != null) {
++				for (String category : categories) {
++					uri.append("category=").append(Uri.encode(category)).append(';');
++				}
++			}
++			if (type != null) {
++				uri.append("type=").append(Uri.encode(type, "/")).append(';');
++			}
++			if (this.flags != 0) {
++				uri.append("launchFlags=0x").append(Integer.toHexString(this.flags)).append(';');
++			}
++			if (selector != null) {
++				uri.append("SEL;").append(selector.toUri(flags)).append(';');
++			}
++			if (extras != null) {
++				for (String key : extras.keySet()) {
++					Object value = extras.get(key);
++					char entryType =
++							value instanceof String ? 'S' :
++							value instanceof Boolean ? 'B' :
++							value instanceof Byte ? 'b' :
++							value instanceof Character ? 'c' :
++							value instanceof Double ? 'd' :
++							value instanceof Float ? 'f' :
++							value instanceof Integer ? 'i' :
++							value instanceof Long ? 'l' :
++							value instanceof Short ? 's' : '\0';
++					if (entryType != '\0') {
++						uri.append(entryType);
++						uri.append('.');
++						uri.append(Uri.encode(key));
++						uri.append('=');
++						uri.append(Uri.encode(value.toString()));
++						uri.append(';');
++					}
++				}
++			}
++			uri.append("end");
++		} else if ((flags & URI_ANDROID_APP_SCHEME) != 0) {
++			if (packageName == null) {
++				throw new IllegalArgumentException("Intent must include an explicit package name to build an android-app: " + this);
++			}
++			uri.append("android-app://");
++			uri.append(packageName);
++			uri.append('/');
++			if (data != null) {
++				String dataString = data.toString();
++				int colon = dataString.indexOf(':');
++				if (colon >= 0) {
++					uri.append(dataString.substring(0, colon));
++					String rest = dataString.substring(colon + 1);
++					if (rest.startsWith("//")) {
++						uri.append(rest);
++					} else {
++						uri.append('/').append(rest);
++					}
++				} else {
++					uri.append(dataString);
++				}
++			}
++		} else {
++			if (data != null) {
++				uri.append(data.toString());
++			}
++		}
++		return uri.toString();
++	}
++
++	/* were ATLSTUBs returning null (625 app 745 Simon Tatham's Puzzles: TaskStackBuilder.addParentStack ->
++	 * NavUtils getComponent() NPE); AOSP: ACTION_MAIN + CATEGORY_LAUNCHER for the component */
++	public static Intent makeMainActivity(ComponentName mainActivity) {
++		Intent intent = new Intent(ACTION_MAIN);
++		intent.setComponent(mainActivity);
++		intent.addCategory(CATEGORY_LAUNCHER);
++		return intent;
++	}
++
++	public static Intent makeRestartActivityTask(ComponentName mainActivity) {
++		Intent intent = makeMainActivity(mainActivity);
++		intent.addFlags(0x10000000 | 0x00008000); /* FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TASK */
++		return intent;
++	}
++
+ 	public static Intent createChooser(Intent target, CharSequence title) {
+ 		return target;
+ 	}
+@@ -849,7 +987,7 @@ public class Intent implements Parcelable {
+ 	}
+ 
+ 	public Set<String> getCategories() {
+-		return Collections.emptySet();
++		return categories;
+ 	}
+ 
+ 	public byte[] getByteArrayExtra(String name) {
+@@ -937,7 +1075,7 @@ public class Intent implements Parcelable {
+ 	}
+ 
+ 	public boolean hasCategory(String category) {
+-		return getCategories().contains(category);
++		return categories != null && categories.contains(category);
+ 	}
+ 
+ 	public static String normalizeMimeType(String mimeType) {
+diff --git a/src/api-impl/android/content/IntentFilter.java b/src/api-impl/android/content/IntentFilter.java
+index ebe639d446b451374a541499a816026e72ef9490..43204e8a44b505724b5700ccfc28234b8212ed37 100644
+--- a/src/api-impl/android/content/IntentFilter.java
++++ b/src/api-impl/android/content/IntentFilter.java
+@@ -1,6 +1,7 @@
+ package android.content;
+ 
+ import android.net.Uri;
++import android.os.PatternMatcher;
+ import java.util.ArrayList;
+ import java.util.HashSet;
+ import java.util.Iterator;
+@@ -40,6 +41,10 @@ public class IntentFilter {
+ 		return categories.contains(category);
+ 	}
+ 
++	public final Iterator<String> categoriesIterator() {
++		return categories.iterator();
++	}
++
+ 	public String getAction(int index) {
+ 		return actions.get(index);
+ 	}
+@@ -50,9 +55,55 @@ public class IntentFilter {
+ 		dataSchemes.add(dataScheme);
+ 	}
+ 
+-	public void addDataAuthority(String host, String port) {}
++	/* hosts are kept for matching an app's own deep links (ContextImpl.resolveOwnActivity) */
++	private List<String> dataHosts = new ArrayList<>();
++
++	public void addDataAuthority(String host, String port) {
++		if (host != null)
++			dataHosts.add(host);
++	}
++
++	public int countDataAuthorities() {
++		return dataHosts.size();
++	}
++
++	/** @hide true when the filter names no host, or names this one ("*.example.com" matches subdomains) */
++	public boolean atlMatchesHost(String host) {
++		if (dataHosts.isEmpty())
++			return true;
++		if (host == null)
++			return false;
++		for (String h : dataHosts) {
++			if (h.equals("*") || h.equalsIgnoreCase(host))
++				return true;
++			if (h.startsWith("*") && host.toLowerCase().endsWith(h.substring(1).toLowerCase()))
++				return true;
++		}
++		return false;
++	}
+ 
+-	public void addDataPath(String path, int type) {}
++	/* data paths are kept for matching an app's own deep links
++	 * (ContextImpl.resolveOwnActivity): a filter that declares android:path /
++	 * pathPrefix / pathPattern only matches a URI whose path matches one of them */
++	private List<PatternMatcher> dataPaths = new ArrayList<>();
++
++	public void addDataPath(String path, int type) {
++		if (path != null)
++			dataPaths.add(new PatternMatcher(path, type));
++	}
++
++	/** @hide true when the filter declares no path, or one of its paths matches this one */
++	public boolean atlMatchesPath(String path) {
++		if (dataPaths.isEmpty())
++			return true;
++		if (path == null)
++			return false;
++		for (PatternMatcher p : dataPaths) {
++			if (p.match(path))
++				return true;
++		}
++		return false;
++	}
+ 
+ 	public final void addDataSchemeSpecificPart(String ssp, int type) {
+ 		/* FIXME */
+diff --git a/src/api-impl/android/content/Loader.java b/src/api-impl/android/content/Loader.java
+index 48f4fb899e728b298d8272d44b41a7d9acbd1b26..0d563ce80ff222108e142192bd9f48a04782ab2f 100644
+--- a/src/api-impl/android/content/Loader.java
++++ b/src/api-impl/android/content/Loader.java
+@@ -1,7 +1,170 @@
+ package android.content;
+ 
+-public class Loader<T> {
+-	interface OnLoadCompleteListener<D> {
+-		void onLoadComplete(Loader<D> completedLoader, D data);
++import java.io.FileDescriptor;
++import java.io.PrintWriter;
++
++/**
++ * Minimal but working port of the framework Loader. ATL only had the empty
++ * OnLoadCompleteListener interface, so getLoaderManager()/initLoader() apps
++ * (e.g. the Readify RSS reader) got a null manager and crashed.
++ */
++public class Loader<D> {
++
++	int mId;
++	OnLoadCompleteListener<D> mListener;
++	OnLoadCanceledListener<D> mOnLoadCanceledListener;
++	Context mContext;
++	boolean mStarted = false;
++	boolean mAbandoned = false;
++	boolean mReset = true;
++	boolean mContentChanged = false;
++	boolean mProcessingChange = false;
++
++	public interface OnLoadCompleteListener<D> {
++		void onLoadComplete(Loader<D> loader, D data);
++	}
++
++	public interface OnLoadCanceledListener<D> {
++		void onLoadCanceled(Loader<D> loader);
++	}
++
++	public Loader(Context context) {
++		mContext = context != null ? context.getApplicationContext() : null;
++	}
++
++	public void deliverResult(D data) {
++		if (mListener != null)
++			mListener.onLoadComplete(this, data);
++	}
++
++	public void deliverCancellation() {
++		if (mOnLoadCanceledListener != null)
++			mOnLoadCanceledListener.onLoadCanceled(this);
++	}
++
++	public Context getContext() {
++		return mContext;
++	}
++
++	public int getId() {
++		return mId;
+ 	}
++
++	public void registerListener(int id, OnLoadCompleteListener<D> listener) {
++		if (mListener != null)
++			throw new IllegalStateException("There is already a listener registered");
++		mListener = listener;
++		mId = id;
++	}
++
++	public void unregisterListener(OnLoadCompleteListener<D> listener) {
++		if (mListener == null)
++			throw new IllegalStateException("No listener register");
++		if (mListener != listener)
++			throw new IllegalArgumentException("Attempting to unregister the wrong listener");
++		mListener = null;
++	}
++
++	public void registerOnLoadCanceledListener(OnLoadCanceledListener<D> listener) {
++		if (mOnLoadCanceledListener != null)
++			throw new IllegalStateException("There is already a listener registered");
++		mOnLoadCanceledListener = listener;
++	}
++
++	public void unregisterOnLoadCanceledListener(OnLoadCanceledListener<D> listener) {
++		if (mOnLoadCanceledListener == null)
++			throw new IllegalStateException("No listener register");
++		if (mOnLoadCanceledListener != listener)
++			throw new IllegalArgumentException("Attempting to unregister the wrong listener");
++		mOnLoadCanceledListener = null;
++	}
++
++	public boolean isStarted() {
++		return mStarted;
++	}
++
++	public boolean isAbandoned() {
++		return mAbandoned;
++	}
++
++	public boolean isReset() {
++		return mReset;
++	}
++
++	public final void startLoading() {
++		mStarted = true;
++		mReset = false;
++		mAbandoned = false;
++		onStartLoading();
++	}
++
++	protected void onStartLoading() {}
++
++	public boolean cancelLoad() {
++		return onCancelLoad();
++	}
++
++	protected boolean onCancelLoad() {
++		return false;
++	}
++
++	public void forceLoad() {
++		onForceLoad();
++	}
++
++	protected void onForceLoad() {}
++
++	public void stopLoading() {
++		mStarted = false;
++		onStopLoading();
++	}
++
++	protected void onStopLoading() {}
++
++	public void abandon() {
++		mAbandoned = true;
++		onAbandon();
++	}
++
++	protected void onAbandon() {}
++
++	public void reset() {
++		onReset();
++		mReset = true;
++		mStarted = false;
++		mAbandoned = false;
++		mContentChanged = false;
++		mProcessingChange = false;
++	}
++
++	protected void onReset() {}
++
++	public boolean takeContentChanged() {
++		boolean res = mContentChanged;
++		mContentChanged = false;
++		mProcessingChange |= res;
++		return res;
++	}
++
++	public void commitContentChanged() {
++		mProcessingChange = false;
++	}
++
++	public void rollbackContentChanged() {
++		if (mProcessingChange)
++			mContentChanged = true;
++	}
++
++	public void onContentChanged() {
++		if (mStarted)
++			forceLoad();
++		else
++			mContentChanged = true;
++	}
++
++	public String dataToString(D data) {
++		return String.valueOf(data);
++	}
++
++	public void dump(String prefix, FileDescriptor fd, PrintWriter writer, String[] args) {}
+ }
+diff --git a/src/api-impl/android/content/RestrictionsManager.java b/src/api-impl/android/content/RestrictionsManager.java
+index bdbdb82decc83e4aaef4aa4def7a5bae3dccb5c5..0957c9e3f2b7c3e623cde18743ef74089acc3191 100644
+--- a/src/api-impl/android/content/RestrictionsManager.java
++++ b/src/api-impl/android/content/RestrictionsManager.java
+@@ -1,4 +1,29 @@
+ package android.content;
+ 
++import android.os.Bundle;
++import android.os.PersistableBundle;
++
++/* no device policy on a TV: no application restrictions (AOSP returns an empty Bundle, never null) and no
++ * restrictions provider. getApplicationRestrictions was an ATLSTUB returning null (625 apps 722/724 TeamViewer:
++ * BaseBundle.containsKey NPE in Application.onCreate). */
+ public class RestrictionsManager {
++	public static final String ACTION_PERMISSION_RESPONSE_RECEIVED = "android.content.action.PERMISSION_RESPONSE_RECEIVED";
++	public static final String ACTION_REQUEST_PERMISSION = "android.content.action.REQUEST_PERMISSION";
++	public static final String ACTION_REQUEST_LOCAL_APPROVAL = "android.content.action.REQUEST_LOCAL_APPROVAL";
++
++	public Bundle getApplicationRestrictions() {
++		return new Bundle();
++	}
++
++	public boolean hasRestrictionsProvider() {
++		return false;
++	}
++
++	public Intent createLocalApprovalIntent() {
++		return null;
++	}
++
++	public void requestPermission(String requestType, String requestId, PersistableBundle request) {}
++
++	public void notifyPermissionResponse(String packageName, PersistableBundle response) {}
+ }
+diff --git a/src/api-impl/android/content/SearchRecentSuggestionsProvider.java b/src/api-impl/android/content/SearchRecentSuggestionsProvider.java
+index eed249929c18e19df0d777e5ed0ae8c7dc01aa67..48a3f35b6487447cfe63205da35e7cc951ba7b08 100644
+--- a/src/api-impl/android/content/SearchRecentSuggestionsProvider.java
++++ b/src/api-impl/android/content/SearchRecentSuggestionsProvider.java
+@@ -10,28 +10,30 @@ public class SearchRecentSuggestionsProvider extends ContentProvider {
+ 	public void setupSuggestions(String s, int i) {}
+ 
+ 	@Override
++	/* no search history is kept: queries return an empty suggestions cursor, writes are accepted and dropped */
+ 	public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
+-		throw new UnsupportedOperationException("Unimplemented method 'query'");
++		return new android.database.MatrixCursor(projection != null ? projection : new String[] {
++		    "_id", "suggest_format", "suggest_icon_1", "suggest_text_1", "suggest_intent_query"});
+ 	}
+ 
+ 	@Override
+ 	public Uri insert(Uri uri, ContentValues values) {
+-		throw new UnsupportedOperationException("Unimplemented method 'insert'");
++		return null;
+ 	}
+ 
+ 	@Override
+ 	public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
+-		throw new UnsupportedOperationException("Unimplemented method 'update'");
++		return 0;
+ 	}
+ 
+ 	@Override
+ 	public int delete(Uri uri, String selection, String[] selectionArgs) {
+-		throw new UnsupportedOperationException("Unimplemented method 'delete'");
++		return 0;
+ 	}
+ 
+ 	@Override
+ 	public String getType(Uri uri) {
+-		throw new UnsupportedOperationException("Unimplemented method 'getType'");
++		return "vnd.android.cursor.dir/vnd.android.search.suggest";
+ 	}
+ 
+ 	@Override
+diff --git a/src/api-impl/android/database/AbstractCursor.java b/src/api-impl/android/database/AbstractCursor.java
+index 7f0c2aa3f9ea190880557b3f69d73030700a2d37..cc8d8ec1222b1412033c552cea69ccb5110f713b 100644
+--- a/src/api-impl/android/database/AbstractCursor.java
++++ b/src/api-impl/android/database/AbstractCursor.java
+@@ -285,6 +285,14 @@ public abstract class AbstractCursor implements CrossProcessCursor {
+ 				return i;
+ 			}
+ 		}
++		/* a projection entry "<expr> AS <alias>" is named <alias> (SQLite); our cursors keep the whole entry */
++		for (int i = 0; i < length; i++) {
++			String n = columnNames[i];
++			int as = n != null ? n.toLowerCase(java.util.Locale.ROOT).lastIndexOf(" as ") : -1;
++			if (as != -1 && n.substring(as + 4).trim().equalsIgnoreCase(columnName)) {
++				return i;
++			}
++		}
+ 		if (false) {
+ 			if (getCount() > 0) {
+ 				Log.w("AbstractCursor", "Unknown column " + columnName);

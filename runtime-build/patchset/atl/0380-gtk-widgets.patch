@@ -1,0 +1,2001 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: GTK widgets
+
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index fe789dc114efc93326f48c0983ef9edf1640fd97..3bee62a6ba424396ae33bdb72ae0503bec31366b 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -1,3 +1,4 @@
++#include <dlfcn.h>
+ #include <gtk/gtk.h>
+ 
+ #include "../defines.h"
+@@ -6,6 +7,7 @@
+ #include "../generated_headers/android_view_View.h"
+ 
+ #include "WrapperWidget.h"
++#include "android_view_SurfaceView.h"
+ #include "src/api-impl-jni/views/AndroidLayout.h"
+ 
+ G_DEFINE_TYPE(WrapperWidget, wrapper_widget, GTK_TYPE_WIDGET)
+@@ -41,7 +43,7 @@ static void wrapper_widget_get_property(GObject *object, guint property_id, GVal
+ 		case ATL_ID: {
+ 			jint id_jint = (*env)->CallIntMethod(env, jobj, handle_cache.view.getId);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 
+ 			const char *id = g_markup_printf_escaped("0x%08x", id_jint);
+ 			g_value_set_string(value, id);
+@@ -51,7 +53,7 @@ static void wrapper_widget_get_property(GObject *object, guint property_id, GVal
+ 		case ATL_ID_NAME: {
+ 			jstring id_name_jstring = (*env)->CallObjectMethod(env, jobj, handle_cache.view.getIdName);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 
+ 			const char *id_name = (*env)->GetStringUTFChars(env, id_name_jstring, NULL);
+ 			g_value_set_string(value, id_name);
+@@ -63,7 +65,7 @@ static void wrapper_widget_get_property(GObject *object, guint property_id, GVal
+ 		case ATL_CLASS_NAME: {
+ 			jstring class_name_jstring = (*env)->CallObjectMethod(env, class, _METHOD(_CLASS(class), "getName", "()Ljava/lang/String;"));
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 
+ 			const char *class_name = (*env)->GetStringUTFChars(env, class_name_jstring, NULL);
+ 			g_value_set_string(value, class_name);
+@@ -75,7 +77,7 @@ static void wrapper_widget_get_property(GObject *object, guint property_id, GVal
+ 		case ATL_SUPER_CLASS_NAMES: {
+ 			jstring super_classes_names_obj = (*env)->CallObjectMethod(env, jobj, handle_cache.view.getAllSuperClasses);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 
+ 			const char *super_classes_names = (*env)->GetStringUTFChars(env, super_classes_names_obj, NULL);
+ 			g_value_set_string(value, super_classes_names);
+@@ -111,6 +113,8 @@ static void wrapper_widget_dispose(GObject *wrapper_widget)
+ 			_WEAK_UNREF(wrapper->jobj);
+ 		if (wrapper->canvas)
+ 			_UNREF(wrapper->canvas);
++		if (wrapper->canvas_gsk)
++			_UNREF(wrapper->canvas_gsk);
+ 	}
+ 	G_OBJECT_CLASS(wrapper_widget_parent_class)->dispose(wrapper_widget);
+ }
+@@ -124,7 +128,9 @@ GtkSizeRequestMode wrapper_widget_get_request_mode(GtkWidget *widget)
+ void wrapper_widget_measure(GtkWidget *widget, GtkOrientation orientation, int for_size, int *minimum, int *natural, int *minimum_baseline, int *natural_baseline)
+ {
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(widget);
++	wrapper->busy++;
+ 	gtk_widget_measure(wrapper->child, orientation, for_size, minimum, natural, minimum_baseline, natural_baseline);
++	wrapper->busy--;
+ 	if (orientation == GTK_ORIENTATION_HORIZONTAL && (wrapper->layout_width > 0)) {
+ 		*minimum = *natural = wrapper->layout_width;
+ 	} else if (orientation == GTK_ORIENTATION_VERTICAL && (wrapper->layout_height > 0)) {
+@@ -146,6 +152,7 @@ void wrapper_widget_allocate(GtkWidget *widget, int width, int height, int basel
+ 		.height = height,
+ 	};
+ 
++	wrapper->busy++; /* see atl_size_allocate_later */
+ 	if (wrapper->computeScroll_method) {
+ 		// The child needs to know its size before calling computeScroll, so we allocate it twice.
+ 		// second allocate will not trigger onLayout, because of unchanged size
+@@ -155,7 +162,7 @@ void wrapper_widget_allocate(GtkWidget *widget, int width, int height, int basel
+ 		(*wrapper->jvm)->GetEnv(wrapper->jvm, (void **)&env, JNI_VERSION_1_6);
+ 		(*env)->CallVoidMethod(env, wrapper->jobj, wrapper->computeScroll_method);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 		allocation.x = -(*env)->CallIntMethod(env, wrapper->jobj, handle_cache.view.getScrollX);
+ 		allocation.y = -(*env)->CallIntMethod(env, wrapper->jobj, handle_cache.view.getScrollY);
+ 	}
+@@ -177,11 +184,149 @@ void wrapper_widget_allocate(GtkWidget *widget, int width, int height, int basel
+ 	}
+ 	if (wrapper->background)
+ 		gtk_widget_size_allocate(wrapper->background, &allocation, baseline);
++	wrapper->busy--;
++}
++
++/* the view's size as View.getWidth()/getHeight() see it. The wrapper's own GTK size is often
++ * 0x0 while the view widget inside it (and real_width/real_height) has the real size (see 8942), so testing only the
++ * wrapper skipped draw() of every such view: Compose content was never painted (302 MLB showed only the window
++ * background while its Welcome screen took focus and keys). */
++static gboolean wrapper_widget_empty(WrapperWidget *wrapper)
++{
++	GtkWidget *w = GTK_WIDGET(wrapper);
++	if (wrapper->real_width > 0 && wrapper->real_height > 0)
++		return FALSE;
++	if (gtk_widget_get_width(w) > 0 && gtk_widget_get_height(w) > 0)
++		return FALSE;
++	GtkWidget *c = wrapper->child;
++	if (c && gtk_widget_get_width(c) > 0 && gtk_widget_get_height(c) > 0)
++		return FALSE;
++	return TRUE;
++}
++
++/* View.getWidth()/getHeight() (right - left, bottom - top) <= 0 */
++static gboolean wrapper_java_size_empty(WrapperWidget *wrapper)
++{
++	JNIEnv *env = get_jni_env();
++	if (!wrapper->jobj)
++		return TRUE;
++	jint w = _GET_INT_FIELD(wrapper->jobj, "right") - _GET_INT_FIELD(wrapper->jobj, "left");
++	jint h = _GET_INT_FIELD(wrapper->jobj, "bottom") - _GET_INT_FIELD(wrapper->jobj, "top");
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		return FALSE;
++	}
++	return w <= 0 || h <= 0;
++}
++
++/* ATL_SKIA=1 (the app's "Skia drawing" setting): views draw through android.atl.SkiaCanvas (libatlskia.so) */
++static gboolean atl_skia_enabled(void)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		const char *v = getenv("ATL_SKIA");
++		enabled = v && v[0] == '1';
++	}
++	return enabled;
++}
++
++/* the GskCanvas of a view whose draw is not done by Skia */
++static jobject atl_wrapper_gsk_canvas(JNIEnv *env, WrapperWidget *wrapper)
++{
++	if (!wrapper->canvas_gsk) {
++		jclass canvas_class = (*env)->FindClass(env, "android/atl/GskCanvas");
++		jmethodID canvas_constructor = _METHOD(canvas_class, "<init>", "(J)V");
++		wrapper->canvas_gsk = _REF((*env)->NewObject(env, canvas_class, canvas_constructor, (jlong)0));
++		(*env)->DeleteLocalRef(env, canvas_class);
++	}
++	return wrapper->canvas_gsk;
+ }
+ 
+ /* this is used to avoid queing layout changes in the middle of snapshotting */
+ int snapshot_in_progress = 0;
++static void wrapper_widget_snapshot_view(GtkWidget *widget, GdkSnapshot *snapshot);
++
++/* ATL_SKIA=1: a window's views are drawn whole by Skia, as Android draws a window into one buffer. The outermost view
++ * of a window (a decor view, a dialog's or a popup's content) snapshots its tree as usual into a snapshot of its own;
++ * views that draw through Skia record pictures meanwhile, and libatlskia.so draws the resulting render nodes, pictures
++ * included, into one surface that goes into the window's snapshot as one texture (atlroot.inc). Before, each such view
++ * handed GTK a texture of its own. ATL_SKIA_ROOT=0: views draw one by one, as before. */
++static int skia_root_active = 0;
++static int (*skia_root_begin)(void);
++static void (*skia_root_end)(void);
++static int (*skia_root_render)(void *node, void *snapshot, int w, int h, int scale);
++static void *(*skia_render_texture)(void *node, int w, int h);
++/* video views drawn into recordings (android_view_SurfaceView.c): atlskia asks whether a marked view's hole is open, and
++ * gets the open holes under the window's outermost view before it draws the window */
++static void (*skia_root_video_holes)(const int *xywh, int n);
++
++static gboolean skia_root_ready(void)
++{
++	static int state = 0; /* 1 found, -1 off */
++	if (state)
++		return state > 0;
++	if (!atl_skia_enabled()) {
++		state = -1;
++		return FALSE;
++	}
++	const char *e = getenv("ATL_SKIA_ROOT");
++	if (e && !strcmp(e, "0")) {
++		state = -1;
++		return FALSE;
++	}
++	/* loaded by the first SkiaCanvas (android.atl.SkiaCanvas.load): until then the window draws as before */
++	void *lib = dlopen("libatlskia.so", RTLD_NOW | RTLD_NOLOAD);
++	if (!lib)
++		return FALSE;
++	skia_root_begin = dlsym(lib, "atlskia_root_begin");
++	skia_root_end = dlsym(lib, "atlskia_root_end");
++	skia_root_render = dlsym(lib, "atlskia_root_render");
++	skia_render_texture = dlsym(lib, "atlskia_render_texture");
++	skia_root_video_holes = dlsym(lib, "atlskia_root_video_holes");
++	void (*set_video_hole_fn)(int (*)(void *)) = dlsym(lib, "atlskia_set_video_hole_fn");
++	if (set_video_hole_fn)
++		set_video_hole_fn(atl_video_view_hole);
++	dlclose(lib); /* NOLOAD took a reference; Java keeps the library loaded */
++	state = skia_root_begin && skia_root_end && skia_root_render ? 1 : -1;
++	if (state < 0)
++		fprintf(stderr, "ATL: libatlskia.so has no whole-window drawing: views draw one by one\n");
++	return state > 0;
++}
++
++/* a Bitmap's render nodes drawn by Skia (views drawn into a Bitmap: their nodes can hold pictures that only Skia draws,
++ * see android_graphics_Bitmap.c); NULL when whole-window drawing is off, the caller renders with GSK */
++GdkTexture *atl_skia_render_texture(GskRenderNode *node, int width, int height)
++{
++	if (!skia_root_ready() || !skia_render_texture)
++		return NULL;
++	return skia_render_texture(node, width, height);
++}
++
+ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
++{
++	int w = gtk_widget_get_width(widget), h = gtk_widget_get_height(widget);
++	if (skia_root_active == 0 && w > 0 && h > 0 && skia_root_ready() && skia_root_begin()) {
++		GtkSnapshot *inner = gtk_snapshot_new();
++		skia_root_active++;
++		wrapper_widget_snapshot_view(widget, inner);
++		skia_root_active--;
++		skia_root_end();
++		GskRenderNode *node = gtk_snapshot_free_to_node(inner);
++		if (node && skia_root_video_holes) {
++			int xywh[4 * 8];
++			skia_root_video_holes(xywh, atl_video_holes_under(widget, xywh, 8));
++		}
++		if (node) {
++			if (!skia_root_render(node, snapshot, w, h, gtk_widget_get_scale_factor(widget)))
++				gtk_snapshot_append_node(snapshot, node);
++			gsk_render_node_unref(node);
++		}
++		return;
++	}
++	wrapper_widget_snapshot_view(widget, snapshot);
++}
++
++static void wrapper_widget_snapshot_view(GtkWidget *widget, GdkSnapshot *snapshot)
+ {
+ 	snapshot_in_progress++;
+ 
+@@ -189,12 +334,73 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 	if (wrapper->real_height > 0 && wrapper->real_width > 0) {
+ 		gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(0, 0, wrapper->real_width, wrapper->real_height));
+ 	}
+-	if (wrapper->draw_method) {
++	if (wrapper->draw_method && wrapper_widget_empty(wrapper) && wrapper_java_size_empty(wrapper)) {
++		/* AOSP never calls draw() for a view with an empty rect (ViewGroup.drawChild -> quickReject). Views that
++		 * size their drawing from getWidth()/getHeight() threw on 0 (458 Lexica LexicaLogo Random.nextInt(bound <= 0),
++		 * JNI abort in the snapshot). the rect is the view's own (getWidth/getHeight, as AOSP);
++		 * the GTK size alone is 0 for many drawn views and skipped whole windows (790 617 745 557: only the window
++		 * background and the D-pad frame were visible on the merged image) */
++	} else if (wrapper->draw_method) {
+ 		JNIEnv *env = get_jni_env();
+-		_SET_LONG_FIELD(wrapper->canvas, "snapshot", _INTPTR(snapshot));
+-		(*env)->CallVoidMethod(env, wrapper->jobj, wrapper->draw_method, wrapper->canvas);
+-		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++		/* ATL_SKIA: the Skia canvas draws the outermost draw() of a view with a size; any other (nested, or the
++		 * GTK size is 0 and the view draws by its Java size) goes to a plain GskCanvas, as without the switch */
++		jobject canvas = wrapper->canvas;
++		gboolean use_skia = FALSE;
++		if (wrapper->skia) {
++			use_skia = wrapper->draw_depth == 0 && wrapper->real_width > 0 && wrapper->real_height > 0;
++			if (!use_skia)
++				canvas = atl_wrapper_gsk_canvas(env, wrapper);
++		}
++		if (use_skia) {
++			/* false: no pixel buffer for this view (much larger than the screen, or out of memory): GSK draws it */
++			static jmethodID begin;
++			if (!begin)
++				begin = _METHOD(_CLASS(canvas), "atlBegin", "(II)Z");
++			if (!(*env)->CallBooleanMethod(env, canvas, begin, (jint)wrapper->real_width, (jint)wrapper->real_height)) {
++				if ((*env)->ExceptionCheck(env))
++					(*env)->ExceptionClear(env);
++				use_skia = FALSE;
++				canvas = atl_wrapper_gsk_canvas(env, wrapper);
++			}
++		}
++		wrapper->draw_depth++;
++		/* the view can be snapshotted again while its draw() runs: it draws the window into a Bitmap (blur
++		 * views, screenshots, PixelCopy) and the window contains the view. The nested call must hand the canvas
++		 * back its outer snapshot, or the rest of the outer draw() went into the Bitmap's snapshot. */
++		jlong outer_snapshot = _GET_LONG_FIELD(canvas, "snapshot");
++		_SET_LONG_FIELD(canvas, "snapshot", _INTPTR(snapshot));
++		(*env)->CallVoidMethod(env, wrapper->jobj, wrapper->draw_method, canvas);
++		jthrowable exception = (*env)->ExceptionOccurred(env);
++		if (exception)
++			(*env)->ExceptionClear(env);
++		if (use_skia) {
++			/* what Skia drew goes into the snapshot now, before the outer snapshot is put back */
++			static jmethodID end;
++			if (!end)
++				end = _METHOD(_CLASS(canvas), "atlEnd", "()V");
++			(*env)->CallVoidMethod(env, canvas, end);
++			if ((*env)->ExceptionCheck(env))
++				(*env)->ExceptionClear(env);
++		}
++		/* the view may have clipped without a save(): GTK's state stack must be balanced before this snapshot
++		 * becomes a node, or GTK warns and wraps the frame in every clip left open (GskCanvas.atlEndDraw) */
++		if (!use_skia && wrapper->draw_depth == 1) {
++			static jmethodID end_draw;
++			if (!end_draw)
++				end_draw = _METHOD(_CLASS(canvas), "atlEndDraw", "()V");
++			(*env)->CallVoidMethod(env, canvas, end_draw);
++			if ((*env)->ExceptionCheck(env))
++				(*env)->ExceptionClear(env);
++		}
++		_SET_LONG_FIELD(canvas, "snapshot", outer_snapshot);
++		wrapper->draw_depth--;
++		if (exception) {
++			/* logged and cleared: GTK called us, nobody up the stack can handle it, and left pending it made the next
++			 * JNI call abort the app (activity_key: "JNI DETECTED ERROR ... java_object == null", issue #17) */
++			(*env)->Throw(env, exception);
++			(*env)->DeleteLocalRef(env, exception);
++			atl_describe_and_clear_exception(env, __func__);
++		}
+ 	} else {
+ 		GtkWidget *widget = &wrapper->parent_instance;
+ 		GtkWidget *child = gtk_widget_get_first_child(widget);
+@@ -290,9 +496,27 @@ void wrapper_widget_set_child(WrapperWidget *parent, GtkWidget *child) // TODO:
+ 	parent->child = child;
+ }
+ 
++/* AOSP's invalidate() always reaches the root and schedules a frame. GTK's
++ * gtk_widget_queue_draw() stops at the first widget that already has its draw-needed flag set, assuming a redraw of
++ * it is pending. ATL's Java-driven snapshots (draw()/dispatchDraw(), quickReject, empty views) do not snapshot every
++ * child on every frame, so a child that was skipped keeps the flag forever and every later queue_draw from it or its
++ * subtree stopped right there: the window was never re-rendered. Video kept decoding and audio kept playing, but the
++ * picture and the player's time label stayed frozen until a key press relaid out the window (236 Fox News: textures
++ * set 30/s, SurfaceView snapshotted 6 times in 3 min). Queue the draw on every ancestor; each call returns at once
++ * where the flag is already set, so this costs O(depth). */
++void atl_queue_draw_chain(GtkWidget *widget)
++{
++	GtkNative *native = widget ? gtk_widget_get_native(widget) : NULL;
++	for (; widget; widget = gtk_widget_get_parent(widget))
++		gtk_widget_queue_draw(widget);
++	/* the native's own flag can be stuck too (set while it was not realized); ask its surface for a frame directly */
++	if (native && gtk_widget_get_realized(GTK_WIDGET(native)))
++		gdk_surface_queue_render(gtk_native_get_surface(native));
++}
++
+ static guint queue_queue_redraw(GtkWidget *widget)
+ {
+-	gtk_widget_queue_draw(widget);
++	atl_queue_draw_chain(widget);
+ 	g_object_unref(widget);
+ 	return G_SOURCE_REMOVE;
+ }
+@@ -306,7 +530,7 @@ void wrapper_widget_queue_draw(WrapperWidget *wrapper)
+ 	}
+ 
+ 	if (wrapper->child)
+-		gtk_widget_queue_draw(wrapper->child);
++		atl_queue_draw_chain(wrapper->child);
+ 	if (wrapper->computeScroll_method) {
+ 		atl_safe_gtk_widget_queue_allocate(GTK_WIDGET(wrapper));
+ 	}
+@@ -318,7 +542,7 @@ static bool on_click(GtkGestureClick *gesture, int n_press, double x, double y,
+ 
+ 	bool ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.performClick);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	return ret;
+ }
+@@ -401,6 +625,7 @@ static int map_key_code(int key_code)
+ 			return KEYCODE_RIGHT_BRACKET;
+ 		case GDK_KEY_backslash:
+ 			return KEYCODE_BACKSLASH;
++		case GDK_KEY_colon:
+ 		case GDK_KEY_semicolon:
+ 			return KEYCODE_SEMICOLON;
+ 		case GDK_KEY_apostrophe:
+@@ -426,7 +651,7 @@ static int map_key_code(int key_code)
+ 		case GDK_KEY_Insert:
+ 			return KEYCODE_INSERT;
+ 		default:
+-			return key_code;
++			return 0; /* KEYCODE_UNKNOWN, never a raw GDK keysym */
+ 	}
+ }
+ 
+@@ -440,6 +665,7 @@ static int map_tv_evdev(guint evdev)
+ 			return 4;   /* KEYCODE_BACK */
+ 		case 352: /* KEY_OK */
+ 		case 353: /* KEY_SELECT */
++		case 96:  /* KEY_KPENTER: the TV keyboard's Enter (xdgshim) when no input connection takes it, an OK as before */
+ 			return 23;  /* KEYCODE_DPAD_CENTER */
+ 		case 139: /* KEY_MENU */
+ 		case 127: /* KEY_COMPOSE */
+@@ -466,13 +692,25 @@ static int map_tv_evdev(guint evdev)
+ 		case 167: return 130; /* KEY_RECORD -> MEDIA_RECORD */
+ 		case 370: return 175; /* KEY_SUBTITLE -> CAPTIONS */
+ 		case 392: return 222; /* KEY_AUDIO -> MEDIA_AUDIO_TRACK */
++		case 362: /* LG Guide */
+ 		case 365: return 172; /* KEY_EPG -> GUIDE */
+ 		case 377: return 170; /* KEY_TV -> TV */
+ 		case 388: return 233; /* KEY_TEXT -> TV_TELETEXT */
+ 		case 113: return 164; /* KEY_MUTE -> VOLUME_MUTE */
+ 		case 115: return 24;  /* KEY_VOLUMEUP */
+ 		case 114: return 25;  /* KEY_VOLUMEDOWN */
+-		case 28:  /* KEY_ENTER: LG remote OK arrives as ENTER on some models; leave ENTER */
++		case 28:  /* KEY_ENTER: the LG TV remote's OK key arrives as evdev KEY_ENTER (GDK
++		             * Return, keyval 65293) on this model; on Android TV the remote OK is
++		             * KEYCODE_DPAD_CENTER - apps handle ENTER only in menus/text and use
++		             * DPAD_CENTER for play/pause/confirm (VLC: ENTER is ignored outside DVD
++		             * menus, DPAD_CENTER shows the overlay). A physical keyboard's Enter
++		             * also arrives as evdev 28, so it too becomes 23 at the Java KeyEvent
++		             * level; text entry is unaffected because GtkText still handles Return
++		             * itself (newline, and "activate" synthesizes a real KEYCODE_ENTER 66
++		             * for onEditorAction in android_widget_EditText.c), and every framework
++		             * confirm path (View.onKeyDown, ListView, AbsListView,
++		             * KeyEvent.isConfirmKey, DpadFocus.isConfirm) accepts 23 and 66 alike. */
++			return 23;  /* KEYCODE_DPAD_CENTER */
+ 		default:
+ 			return 0;
+ 	}
+@@ -535,47 +773,175 @@ static int map_meta_state(GdkModifierType state)
+ #define ACTION_DOWN 0
+ #define ACTION_UP   1
+ 
++void atl_key_trace(JNIEnv *env, const char *where, jobject target, jobject key_event, gboolean handled, GtkWidget *gtk_focus);
++gboolean atl_inline_dialog_blocks(GtkWidget *w);
++
++/* a key from GTK is a hardware key (remote/keyboard), not a soft-keyboard key: the KeyEvent
++ * constructor ATL uses sets deviceId KeyCharacterMap.VIRTUAL_KEYBOARD (-1). Flutter treats deviceId -1 as an IME key
++ * and then never switches FocusManager.highlightMode to traditional, so D-pad focus moved invisibly in every Flutter
++ * app (frames re-rendered, screen unchanged). Source KEYBOARD|DPAD (a TV remote), scan code = the Linux evdev code.
++ * the device id is 1, not 0. Apps treat device 0 as "no device" (Flycast 749:
++ * InputDeviceManager.createDevice returns false for id 0, so BaseGLActivity.onKeyDown drops every D-pad key and
++ * the game list never moves), and AOSP hands real devices non-zero ids. The remote is device 1, listed in
++ * InputDevice.getDeviceIds() (InputDevice.java). */
++void atl_key_event_set_hw(JNIEnv *env, jobject key_event, guint keycode)
++{
++	if (!key_event)
++		return;
++	_SET_INT_FIELD(key_event, "mDeviceId", 1); /* the TV remote (Flycast rejects id 0) */
++	_SET_INT_FIELD(key_event, "mSource", 0x00000101 | 0x00000201); /* SOURCE_KEYBOARD | SOURCE_DPAD */
++	_SET_INT_FIELD(key_event, "mScanCode", keycode >= 8 ? (int)keycode - 8 : 0);
++	if ((*env)->ExceptionCheck(env))
++		(*env)->ExceptionClear(env);
++}
++
++/* android.atl.DpadFocus.gtkKeySkip: the view holds the GTK focus, but the D-pad focus is on a view inside it. The
++ * window's dispatch passes the key down from the root to that view, through this one in Android's order; taken here
++ * too, the key reached this view and its parents twice, and before the focused view. */
++static gboolean dpad_focus_inside(JNIEnv *env, jobject view)
++{
++	static jclass cls;
++	static jmethodID skip;
++	static int tried;
++	if (!tried) {
++		tried = 1;
++		jclass c = (*env)->FindClass(env, "android/atl/DpadFocus");
++		if (c && !(*env)->ExceptionCheck(env)) {
++			cls = _REF(c);
++			skip = (*env)->GetStaticMethodID(env, cls, "gtkKeySkip", "(Landroid/view/View;)Z");
++		}
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionClear(env);
++			skip = NULL;
++		}
++	}
++	if (!skip)
++		return FALSE;
++	jboolean r = (*env)->CallStaticBooleanMethod(env, cls, skip, view);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		return FALSE;
++	}
++	return r;
++}
++
++/* android_app_Activity.c: the GTK focus is on this view, but the D-pad focus is on a view inside it */
++gboolean atl_wrapper_dpad_focus_inside(GtkWidget *widget)
++{
++	if (!widget || !WRAPPER_IS_WIDGET(widget) || !WRAPPER_WIDGET(widget)->jobj)
++		return FALSE;
++	return dpad_focus_inside(get_jni_env(), WRAPPER_WIDGET(widget)->jobj);
++}
++
++gboolean atl_ime_keyboard_enter(guint keycode, gboolean down);
++
++jobject atl_route_key(JNIEnv *, GtkEventControllerKey *, guint, guint, GdkModifierType, int);
++void atl_route_taken(GtkEventControllerKey *);
++
+ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, WrapperWidget *wrapper)
+ {
+ 	JNIEnv *env = get_jni_env();
++	if (atl_ime_keyboard_enter(keycode, TRUE))
++		return TRUE;
++	if (atl_inline_dialog_blocks(GTK_WIDGET(wrapper))) /* behind a shown dialog; the window passes the key to the dialog */
++		return FALSE;
++	if (dpad_focus_inside(env, wrapper->jobj)) /* the window's dispatch brings it here in order */
++		return FALSE;
+ 
+-	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0, ACTION_DOWN, atl_map_key_code(keyval, keycode), 0, map_meta_state(state));
+-	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
++	jobject key_event = atl_route_key(env, controller, keyval, keycode, state, ACTION_DOWN);
++	if (!key_event) return TRUE;
+ 	gboolean ret = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.dispatchKeyEvent, key_event);
+ 	if ((*env)->ExceptionCheck(env)) { /* ART keeps it pending after Describe: the next JNI call would abort */
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 		(*env)->ExceptionClear(env);
+ 		ret = FALSE; /* not consumed: the key bubbles on (window -> Activity: BACK -> onBackPressed) */
+ 	}
++	if (ret) {
++		atl_route_taken(controller);
++		if (keyval == GDK_KEY_Left || keyval == GDK_KEY_Right || keyval == GDK_KEY_Up || keyval == GDK_KEY_Down) {
++			jclass cls = (*env)->FindClass(env, "android/atl/DpadFocus");
++			if (cls) {
++				jmethodID mid = (*env)->GetStaticMethodID(env, cls, "innerKey", "(Landroid/view/View;)V");
++				if (mid) (*env)->CallStaticVoidMethod(env, cls, mid, wrapper->jobj);
++				(*env)->DeleteLocalRef(env, cls);
++			}
++			if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
++		}
++	}
++	atl_key_trace(env, "view", wrapper->jobj, key_event, ret, GTK_WIDGET(wrapper));
++	(*env)->DeleteLocalRef(env, key_event);
+ 	return ret;
+ }
+ 
+ static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, WrapperWidget *wrapper)
+ {
+ 	JNIEnv *env = get_jni_env();
++	if (atl_ime_keyboard_enter(keycode, FALSE))
++		return TRUE;
++	if (atl_inline_dialog_blocks(GTK_WIDGET(wrapper))) /* behind a shown dialog; the window passes the key to the dialog */
++		return FALSE;
++	if (dpad_focus_inside(env, wrapper->jobj))
++		return FALSE;
+ 
+-	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0, ACTION_UP, atl_map_key_code(keyval, keycode), 0, map_meta_state(state));
+-	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
++	jobject key_event = atl_route_key(env, controller, keyval, keycode, state, ACTION_UP);
++	if (!key_event) return TRUE;
+ 	gboolean ret = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.dispatchKeyEvent, key_event);
+ 	if ((*env)->ExceptionCheck(env)) { /* ART keeps it pending after Describe: the next JNI call would abort */
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 		(*env)->ExceptionClear(env);
+ 		ret = FALSE; /* not consumed: the key bubbles on (window -> Activity: BACK -> onBackPressed) */
+ 	}
++	if (ret) atl_route_taken(controller);
++	atl_key_trace(env, "view", wrapper->jobj, key_event, ret, GTK_WIDGET(wrapper));
++	(*env)->DeleteLocalRef(env, key_event);
+ 	return ret;
+ }
+ 
++/* GTK focus on a view with its own key handling (a requestFocus() grabbed it, or GTK moved it) is Android view
++ * focus too: onFocusChanged, which Compose needs before it takes keys (older Compose throws "Event can't be processed
++ * because we do not have an active focus target" without it) */
++static void on_has_focus(WrapperWidget *wrapper, GParamSpec *pspec, gpointer user_data)
++{
++	static jmethodID m;
++	JNIEnv *env = get_jni_env();
++	if (!m) {
++		m = _METHOD(handle_cache.view.class, "atlGtkFocusChanged", "(Z)V");
++		if (!m) {
++			(*env)->ExceptionClear(env);
++			return;
++		}
++	}
++	if (!wrapper->jobj || (*env)->IsSameObject(env, wrapper->jobj, NULL))
++		return; /* not set yet, or the view is gone */
++	(*env)->CallVoidMethod(env, wrapper->jobj, m, gtk_widget_has_focus(GTK_WIDGET(wrapper)));
++	if ((*env)->ExceptionCheck(env)) { /* ExceptionDescribe: the 64-bit tree has no atl_describe_exception */
++		(*env)->ExceptionDescribe(env);
++		(*env)->ExceptionClear(env);
++	}
++}
++
+ GtkWidget *currently_unmapping = NULL;
+ 
+ static void root_changed_cb(WrapperWidget *wrapper, GParamSpec *pspec, gpointer user_data)
+ {
+ 	GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(wrapper));
+ 	JNIEnv *env = get_jni_env();
++	/* 99461 903 - AOSP pairs onAttachedToWindow/onDetachedFromWindow:
++	 * a view that is not attached must not receive onDetachedFromWindow, and an
++	 * already-attached view must not receive onAttachedToWindow again. ATL fired the
++	 * callback on every notify::root, so a dialog view whose attach was missed (its
++	 * WrapperWidget was already rooted when the signal was connected) got
++	 * onDetachedFromWindow with no matching attach: the app's OnAttachStateChangeListener
++	 * found its state null and threw NPE (903 BottomDialogSheetBehaviorConfig.kt:12),
++	 * and the half-torn-down dialog then SIGSEGV'd. Only fire on a real transition. */
++	if (!!root == wrapper->attached)
++		return;
++	wrapper->attached = !!root;
+ 	if (!root)
+ 		currently_unmapping = wrapper->child;
+ 	(*env)->CallVoidMethod(env, wrapper->jobj, root ? handle_cache.view.onAttachedToWindow : handle_cache.view.onDetachedFromWindow);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	if (!root)
+ 		currently_unmapping = NULL;
+ }
+@@ -593,7 +959,23 @@ void wrapper_widget_set_jobject(WrapperWidget *wrapper, JNIEnv *env, jobject job
+ 		wrapper->draw_method = draw_method;
+ 		jclass canvas_class = (*env)->FindClass(env, "android/atl/GskCanvas");
+ 		jmethodID canvas_constructor = _METHOD(canvas_class, "<init>", "(J)V");
+-		wrapper->canvas = _REF((*env)->NewObject(env, canvas_class, canvas_constructor, (jlong)0));
++		wrapper->canvas = NULL;
++		if (atl_skia_enabled()) {
++			jclass skia_class = (*env)->FindClass(env, "android/atl/SkiaCanvas");
++			jmethodID create = skia_class ? (*env)->GetStaticMethodID(env, skia_class, "create", "()Landroid/atl/SkiaCanvas;") : NULL;
++			jobject skia = create ? (*env)->CallStaticObjectMethod(env, skia_class, create) : NULL;
++			if ((*env)->ExceptionCheck(env))
++				(*env)->ExceptionClear(env);
++			if (skia) {
++				wrapper->canvas = _REF(skia);
++				wrapper->skia = TRUE;
++				(*env)->DeleteLocalRef(env, skia);
++			}
++			if (skia_class)
++				(*env)->DeleteLocalRef(env, skia_class);
++		}
++		if (!wrapper->canvas)
++			wrapper->canvas = _REF((*env)->NewObject(env, canvas_class, canvas_constructor, (jlong)0));
+ 		(*env)->DeleteLocalRef(env, canvas_class);
+ 	}
+ 
+@@ -622,24 +1004,53 @@ void wrapper_widget_set_jobject(WrapperWidget *wrapper, JNIEnv *env, jobject job
+ 
+ 	jmethodID dispatch_key_event_method = _METHOD(_CLASS(jobj), "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
+ 	jmethodID on_key_down_method = _METHOD(_CLASS(jobj), "onKeyDown", "(ILandroid/view/KeyEvent;)Z");
+-	if (dispatch_key_event_method != handle_cache.view.dispatchKeyEvent || on_key_down_method != handle_cache.view.onKeyDown) {
++	/* ViewGroup.dispatchKeyEvent only passes keys down the D-pad focus chain: a class that has no other gets no key
++	 * controller (every ViewGroup would have become GTK-focusable) */
++	static jmethodID view_group_dispatch_key_event;
++	if (!view_group_dispatch_key_event)
++		view_group_dispatch_key_event = _METHOD(handle_cache.view_group.class, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
++	if ((dispatch_key_event_method != handle_cache.view.dispatchKeyEvent && dispatch_key_event_method != view_group_dispatch_key_event)
++	    || on_key_down_method != handle_cache.view.onKeyDown) {
+ 		GtkEventController *controller = GTK_EVENT_CONTROLLER(gtk_event_controller_key_new());
+ 		g_signal_connect(controller, "key-pressed", G_CALLBACK(on_key_pressed), wrapper);
+ 		g_signal_connect(controller, "key-released", G_CALLBACK(on_key_released), wrapper);
+ 		gtk_widget_add_controller(GTK_WIDGET(wrapper), controller);
+ 		gtk_widget_set_focusable(GTK_WIDGET(wrapper), TRUE);
++		g_signal_connect(wrapper, "notify::has-focus", G_CALLBACK(on_has_focus), NULL);
+ 	}
+ 	g_signal_connect(wrapper, "notify::root", G_CALLBACK(root_changed_cb), NULL);
+ }
+ 
++/* the GObject casts are unchecked in this build (G_DISABLE_CAST_CHECKS), so WRAPPER_WIDGET() of a
++ * View's parent that is not a WrapperWidget reads and writes another object's memory. The 625-app run had
++ * wrapper->background == (GtkWidget *)1 there: SIGSEGV at fault addr 0x1 in gtk_picture_set_paintable or
++ * gtk_widget_unparent, right after "gtk_widget_get_layout_manager: assertion 'GTK_IS_WIDGET (widget)' failed"
++ * from setLayoutParams reading the same object's "child". */
++gboolean atl_is_wrapper_widget(gpointer widget, const char *where)
++{
++	static int warned = 0;
++	if (widget && WRAPPER_IS_WIDGET(widget))
++		return TRUE;
++	if (warned < 8) {
++		warned++;
++		g_printerr("ATL: %s: parent %p is %s, not a WrapperWidget; ignored\n", where, widget,
++		        widget ? G_OBJECT_TYPE_NAME(widget) : "NULL");
++	}
++	return FALSE;
++}
++
+ void wrapper_widget_set_layout_params(WrapperWidget *wrapper, int width, int height)
+ {
++	if (!atl_is_wrapper_widget(wrapper, __func__))
++		return;
+ 	wrapper->layout_width = width;
+ 	wrapper->layout_height = height;
+ }
+ 
+ void wrapper_widget_set_background(WrapperWidget *wrapper, GdkPaintable *paintable)
+ {
++	if (!atl_is_wrapper_widget(wrapper, __func__))
++		return;
+ 	if (!paintable) {
+ 		if (wrapper->background) {
+ 			gtk_widget_unparent(wrapper->background);
+@@ -650,6 +1061,16 @@ void wrapper_widget_set_background(WrapperWidget *wrapper, GdkPaintable *paintab
+ 	if (!wrapper->background) {
+ 		wrapper->background = gtk_picture_new();
+ 		gtk_widget_set_can_target(wrapper->background, FALSE);  /* drawing only: never a click target */
++		/* a View background must fill the
++		 * view's bounds, as on Android — GtkPicture's default CONTAIN fit
++		 * instead scales the paintable to fit inside the allocation, so a
++		 * square layer-list (intrinsic 300x300) painted as a centred 1080x1080
++		 * square on a 1920x1080 window with GTK light bands at the sides
++		 * (proof cases A-E). FILL snapshots the paintable at the full
++		 * allocation, so the layer-list fills the window; its gravity layers
++		 * are still placed by LayerDrawable.onBoundsChange. Same call as
++		 * ImageView's FIT_XY. */
++		gtk_picture_set_content_fit(GTK_PICTURE(wrapper->background), GTK_CONTENT_FIT_FILL);
+ 		gtk_widget_insert_after(wrapper->background, GTK_WIDGET(wrapper), NULL);
+ 	}
+ 	gtk_picture_set_paintable(GTK_PICTURE(wrapper->background), paintable);
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 8e9906aed518bdee4c983159005ab70f0933e574..5ed0b20ea35f0f0d72f048dcbac8dd6ab854ca88 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -13,6 +13,9 @@ struct _WrapperWidget {
+ 	JavaVM *jvm;
+ 	jobject jobj;
+ 	jobject canvas;
++	jobject canvas_gsk; /* ATL_SKIA: the GskCanvas for the draws that are not Skia's (zero size, nested) */
++	gboolean skia;      /* ATL_SKIA: `canvas` is an android.atl.SkiaCanvas */
++	int draw_depth;     /* draw() of this view is running (nested snapshots of the same view) */
+ 	jmethodID draw_method;
+ 	jmethodID measure_method;
+ 	jmethodID computeScroll_method;
+@@ -21,6 +24,8 @@ struct _WrapperWidget {
+ 	int real_width;
+ 	int real_height;
+ 	gboolean needs_allocation;
++	int busy; /* GTK is measuring or allocating this wrapper (see atl_size_allocate_later) */
++	gboolean attached; /* 99461 - View is currently attached to a window */
+ 	gboolean intercepting_touch;
+ 	gboolean custom_dispatch_touch;
+ 	gboolean touch_declined;          /* ATL: transparent for picks around (declined_x, declined_y) */
+@@ -40,8 +45,12 @@ GtkWidget *wrapper_widget_new(void);
+ void wrapper_widget_set_child(WrapperWidget *parent, GtkWidget *child);
+ void wrapper_widget_set_jobject(WrapperWidget *wrapper, JNIEnv *env, jobject jobj);
+ void wrapper_widget_queue_draw(WrapperWidget *wrapper);
++void atl_queue_draw_chain(GtkWidget *widget);
+ void wrapper_widget_set_layout_params(WrapperWidget *wrapper, int width, int height);
+ void wrapper_widget_set_background(WrapperWidget *wrapper, GdkPaintable *paintable);
++/* TRUE if widget is a WrapperWidget; otherwise logs (first few times) what it is instead */
++gboolean atl_is_wrapper_widget(gpointer widget, const char *where);
++gboolean atl_wrapper_dpad_focus_inside(GtkWidget *widget);
+ void wrapper_widget_consume_touch_events(WrapperWidget *wrapper);
+ void wrapper_widget_register_invalidation_listener(WrapperWidget *wrapper);
+ 
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index b4c9b6df7ca415811946e4a48064c2c419ba8da1..de281f36724def9a3a0a90d966a03a783c7897e5 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -1,4 +1,5 @@
+ #include <gtk/gtk.h>
++#include <string.h>
+ 
+ #include "../defines.h"
+ #include "../util.h"
+@@ -11,8 +12,66 @@
+ 
+ G_DEFINE_TYPE(SurfaceViewWidget, surface_view_widget, GTK_TYPE_WIDGET)
+ 
++/* the live SurfaceView widgets (a TextureView's too), for atl_video_view_hole: a mark in a recording names its view by a
++ * pointer that may be gone by the time the recording is drawn, so it is only compared with these widgets' views */
++static GPtrArray *live_surface_views;
++
+ static void surface_view_widget_init(SurfaceViewWidget *surface_view_widget)
+ {
++	if (!live_surface_views)
++		live_surface_views = g_ptr_array_new();
++	g_ptr_array_add(live_surface_views, surface_view_widget);
++}
++
++static gboolean video_hole_open(SurfaceViewWidget *s)
++{
++	/* ATL_HOLE_TEST=1: every SurfaceView has its hole, as in the snapshot below (tests without a decoder) */
++	static int test = -1;
++	if (test < 0) {
++		const char *e = getenv("ATL_HOLE_TEST");
++		test = e && strcmp(e, "0");
++	}
++	return (s->hole_punch || test) && gtk_widget_get_mapped(GTK_WIDGET(s));
++}
++
++/* atlskia, while a recording is drawn: TRUE when the view (View.widget: the WrapperWidget above the offload above the
++ * SurfaceView widget) shows hardware video in a hole now. Main thread. */
++int atl_video_view_hole(void *view_widget)
++{
++	for (guint i = 0; live_surface_views && i < live_surface_views->len; i++) {
++		SurfaceViewWidget *s = g_ptr_array_index(live_surface_views, i);
++		GtkWidget *p = gtk_widget_get_parent(GTK_WIDGET(s));
++		for (int d = 0; p && d < 3; d++, p = gtk_widget_get_parent(p)) {
++			if ((void *)p != view_widget)
++				continue;
++			if (!video_hole_open(s))
++				return 0;
++			s->in_recording = TRUE;
++			return 1;
++		}
++	}
++	return 0;
++}
++
++/* the open holes of video views that were drawn into recordings, under a window's outermost view: x, y, w, h in its
++ * coordinates for each, at most max; the number found */
++int atl_video_holes_under(GtkWidget *root, int *xywh, int max)
++{
++	int n = 0;
++	for (guint i = 0; live_surface_views && i < live_surface_views->len && n < max; i++) {
++		SurfaceViewWidget *s = g_ptr_array_index(live_surface_views, i);
++		GtkWidget *w = GTK_WIDGET(s);
++		graphene_rect_t b;
++		if (!s->in_recording || !video_hole_open(s) || !gtk_widget_is_ancestor(w, root) ||
++		    !gtk_widget_compute_bounds(w, root, &b) || b.size.width <= 0 || b.size.height <= 0)
++			continue;
++		xywh[4 * n] = (int)b.origin.x;
++		xywh[4 * n + 1] = (int)b.origin.y;
++		xywh[4 * n + 2] = (int)(b.size.width + 0.5f);
++		xywh[4 * n + 3] = (int)(b.size.height + 0.5f);
++		n++;
++	}
++	return n;
+ }
+ 
+ // resize signal copied from GtkDrawingArea
+@@ -33,11 +92,38 @@ static void surface_view_widget_size_allocate(GtkWidget *widget, int width, int
+ 	}
+ }
+ 
++/* paint the opaque magenta colour key. One helper so the
++ * HAVE_GSK_COMPOSITE_NODE branch (ATL_HWDEC_KEY=magenta override) and the
++ * #else branch share the same code instead of duplicating it.
++ * ATL_HWDEC_KEY=0 draws nothing (older behaviour, the shim's luminance key). */
++static void surface_view_paint_magenta_key(GtkWidget *widget, GdkSnapshot *snapshot)
++{
++	const char *k = getenv("ATL_HWDEC_KEY");
++	if (!k || strcmp(k, "0")) {
++		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
++		gtk_snapshot_append_color(snapshot, &(GdkRGBA){1, 0, 1, 1}, &bounds);
++	}
++}
++
+ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ {
+ 	SurfaceViewWidget *surface_view_widget = SURFACE_VIEW_WIDGET(widget);
+-#if (GTK_MAJOR_VERSION >= 4 && GTK_MINOR_VERSION >= 22)
+-	if (surface_view_widget->hole_punch || getenv("ATL_DIRECT_EGL")) {
++	/* ATL_HOLE_TEST=1 punches the hole for every SurfaceView even with no decoder
++	 * (twin test hook, plan 5.2). Inert unless the variable is set (and not "0"). */
++	gboolean punch = surface_view_widget->hole_punch;
++	const char *hole_test = getenv("ATL_HOLE_TEST");
++	if (hole_test && strcmp(hole_test, "0"))
++		punch = TRUE;
++	/* ATL_HWDEC_KEY=magenta forces the old colour-key path (A/B tests, escape hatch). */
++	const char *hwdec_key = getenv("ATL_HWDEC_KEY");
++	gboolean force_magenta = hwdec_key && !strcmp(hwdec_key, "magenta");
++#ifdef HAVE_GSK_COMPOSITE_NODE
++	/* Real transparent hole: a transparent colour node composited with GSK_PORTER_DUFF_CLEAR
++	 * over a white mask of the widget bounds clears the SurfaceView rect to alpha 0, so the
++	 * hardware video plane behind the window shows through while anything drawn above it
++	 * (controls, scrims, subtitles) stays on top. Enabled by meson when GTK provides
++	 * gsk_composite_node_new (GTK >= 4.22, or 4.18.6 with the composite-node backport). */
++	if (!force_magenta && (punch || getenv("ATL_DIRECT_EGL"))) {
+ 		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
+ 		/* the exact color doesn't really matter with GSK_PORTER_DUFF_CLEAR */
+ 		GskRenderNode *hole = gsk_color_node_new(&(GdkRGBA){0, 0, 0, 0}, &bounds);
+@@ -46,6 +132,19 @@ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapsho
+ 		gtk_snapshot_append_node(snapshot, holepunch);
+ 		return;
+ 	}
++	if (punch) {
++		surface_view_paint_magenta_key(widget, snapshot);
++		return;
++	}
++#else
++	/* a hardware-decoded video's SurfaceView is painted opaque magenta.
++	 * It covers what the app drew below it (a thumbnail, a black shutter), as the hole does on Android, and the
++	 * webOS window shim (xdgshim) turns the key and the overlays mixed with it into alpha over the video plane.
++	 * ATL_HWDEC_KEY=0: draw nothing (older behaviour, the shim's luminance key). */
++	if (punch) {
++		surface_view_paint_magenta_key(widget, snapshot);
++		return;
++	}
+ #endif
+ 	if (surface_view_widget->texture) {
+ 		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
+@@ -67,18 +166,74 @@ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapsho
+ static void surface_view_widget_dispose(GObject *object)
+ {
+ 	SurfaceViewWidget *surface_view_widget = SURFACE_VIEW_WIDGET(object);
++	if (live_surface_views)
++		g_ptr_array_remove_fast(live_surface_views, surface_view_widget);
+ 	if (surface_view_widget->texture) {
+ 		g_object_unref(surface_view_widget->texture);
+ 		surface_view_widget->texture = NULL;
+ 	}
++	/* last-chance visual close. If the widget is finalized
++	 * with the video hole still open (its SurfaceView went away without the
++	 * codec ever being deleted, so no CLOSE ever reached the helper), the hole
++	 * flag must not survive on the disposed widget: the next snapshot would
++	 * punch the hole again over whatever the app draws next. No queue_draw:
++	 * the widget is being torn down and the window repaints anyway. The
++	 * session itself is closed by the unrealize path, which runs first. */
++	if (surface_view_widget->hole_punch) {
++		surface_view_widget->hole_punch = FALSE;
++		fprintf(stderr, "ATL_HWDEC: SurfaceView disposed with video hole still open, closing it (widget %p)\n", (void *)surface_view_widget);
++	}
+ 	G_OBJECT_CLASS(surface_view_widget_parent_class)->dispose(object);
+ }
+ 
++/* a SurfaceView's dummy widget had no GTK measure function, so its natural
++ * size was always 0x0. Activities never notice (the toplevel window force-allocates the decor
++ * full-size and Java layout propagates it down), but a Dialog has no such driver: a separate
++ * dialog window sizes to its content's natural size (0 -> a 0x0 window that never maps/realizes)
++ * and the inline overlay card gets height = natural 0 from its box, so the dummy never gets a
++ * non-zero size_allocate, its resize signal never fires with a valid size, and surfaceChanged
++ * (hence the video client's surface attach) never happens - even though Dialog.show() already
++ * measures/lays out the Java tree at the display size (vlc-pres-3 P2-B): GTK's own layout pass
++ * re-measures natural 0 and re-allocates the subtree to 0 on the next frame. Report the size
++ * Java already measured for this view (the same source of truth AndroidLayout uses), so GTK's
++ * own pass allocates the real size in every container. Minimum stays 0 (still shrinkable);
++ * unmeasured views report 0, exactly as before. */
++static void surface_view_widget_measure(GtkWidget *widget, GtkOrientation orientation, int for_size,
++                                        int *minimum, int *natural,
++                                        int *minimum_baseline, int *natural_baseline)
++{
++	(void)for_size;
++	*minimum = 0;
++	*natural = 0;
++	*minimum_baseline = -1;
++	*natural_baseline = -1;
++	/* dummy -> GtkGraphicsOffload -> WrapperWidget (holds the Java SurfaceView as jobj) */
++	GtkWidget *offload = gtk_widget_get_parent(widget);
++	GtkWidget *wrapper = offload ? gtk_widget_get_parent(offload) : NULL;
++	if (!wrapper || !WRAPPER_IS_WIDGET(wrapper))
++		return;
++	jobject jobj = WRAPPER_WIDGET(wrapper)->jobj;
++	if (!jobj)
++		return;
++	JNIEnv *env = get_jni_env();
++	if (!env)
++		return;
++	jint size = (*env)->CallIntMethod(env, jobj,
++	                                  orientation == GTK_ORIENTATION_HORIZONTAL
++	                                      ? handle_cache.view.getMeasuredWidth
++	                                      : handle_cache.view.getMeasuredHeight);
++	if ((*env)->ExceptionCheck(env))
++		(*env)->ExceptionClear(env);
++	else if (size > 0)
++		*natural = size;
++}
++
+ static void surface_view_widget_class_init(SurfaceViewWidgetClass *class)
+ {
+ 	GtkWidgetClass *widget_class = GTK_WIDGET_CLASS(class);
+ 
+ 	// resize signal copied from GtkDrawingArea
++	widget_class->measure = surface_view_widget_measure;
+ 	widget_class->size_allocate = surface_view_widget_size_allocate;
+ 	widget_class->snapshot = surface_view_widget_snapshot;
+ 	G_OBJECT_CLASS(class)->dispose = surface_view_widget_dispose;
+@@ -107,7 +262,24 @@ void surface_view_widget_set_texture(SurfaceViewWidget *surface_view_widget, Gdk
+ 		g_object_unref(surface_view_widget->texture);
+ 	surface_view_widget->texture = texture;
+ 	surface_view_widget->needs_flip = needs_flip;
+-	gtk_widget_queue_draw(GTK_WIDGET(surface_view_widget));
++	atl_queue_draw_chain(GTK_WIDGET(surface_view_widget)); /* see WrapperWidget.c */
++	/* AOSP's TextureView/SurfaceView frame update ends in View.invalidate() on the view
++	 * (TextureView.updateLayer), which walks the ViewParent chain. Compose's AndroidView host (AndroidViewsHandler)
++	 * draws interop views into its own cached layer and only re-records it on onDescendantInvalidated; without the
++	 * Java invalidate the layer kept the first video frame forever (236 Fox News: wrappers between the Compose host and
++	 * the TextureView were never re-rendered while textures were set 30/s). */
++	for (GtkWidget *w = GTK_WIDGET(surface_view_widget); w; w = gtk_widget_get_parent(w)) {
++		if (WRAPPER_IS_WIDGET(w) && WRAPPER_WIDGET(w)->jobj) {
++			JNIEnv *env = get_jni_env();
++			static jmethodID invalidate;
++			if (!invalidate)
++				invalidate = (*env)->GetMethodID(env, handle_cache.view.class, "invalidate", "()V");
++			(*env)->CallVoidMethod(env, WRAPPER_WIDGET(w)->jobj, invalidate);
++			if ((*env)->ExceptionCheck(env))
++				atl_describe_exception(env, __func__);
++			break;
++		}
++	}
+ }
+ 
+ // ---
+@@ -116,6 +288,7 @@ struct jni_callback_data {
+ 	JavaVM *jvm;
+ 	jobject this;
+ 	jclass this_class;
++	GtkWidget *widget; /* the dummy SurfaceViewWidget, for the unrealize path (vlc-fix-b1) */
+ 	gint resize_width;
+ 	gint resize_height;
+ };
+@@ -156,6 +329,48 @@ static void on_realize(GtkWidget *self, struct jni_callback_data *d)
+ 	g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, G_SOURCE_FUNC(on_realize_delayed), d, NULL);
+ }
+ 
++static gboolean on_unrealize_delayed(struct jni_callback_data *d)
++{
++	/* AOSP delivers SurfaceHolder.Callback.surfaceDestroyed
++	 * when the view's surface goes away (detach / window destroy); ATL never
++	 * did, so a player that tears its decoder down on surfaceDestroyed kept
++	 * decoding into a hole that was never closed (Back out of playback left
++	 * the video on screen under a see-through library). Close the hardware
++	 * sessions bound to this SurfaceView first (hole off, helper CLOSE), then
++	 * deliver surfaceDestroyed so the app can run its own teardown. Deferred
++	 * to idle like surfaceCreated, so no app code runs while GTK is
++	 * mid-unrealize. Each step logs (unrealize idle, session close, delivery)
++	 * so the path is observable on the twin, where no live session exists. */
++	fprintf(stderr, "ATL_HWDEC: SurfaceView unrealize idle, widget %p, closing sessions\n", (void *)d->widget);
++	if (d->widget && SURFACE_VIEW_IS_WIDGET(d->widget)) {
++		SurfaceViewWidget *w = SURFACE_VIEW_WIDGET(d->widget);
++		atl_ndk_hwdec_close_for_widget(w);
++		atl_hwdec_close_for_widget(w);
++	}
++	JNIEnv *env;
++	(*d->jvm)->GetEnv(d->jvm, (void **)&env, JNI_VERSION_1_6);
++
++	// NOTE: we want to call the private method of android.view.SurfaceView, not the related method with this name in the API
++	(*env)->CallVoidMethod(env, d->this, handle_cache.surface_view.surfaceDestroyed);
++	fprintf(stderr, "ATL_HWDEC: SurfaceView surfaceDestroyed delivered, widget %p\n", (void *)d->widget);
++	if ((*env)->ExceptionCheck(env)) {
++		fprintf(stderr, "ATL_HWDEC: SurfaceView surfaceDestroyed threw, widget %p\n", (void *)d->widget);
++		(*env)->ExceptionClear(env);
++	}
++
++	return G_SOURCE_REMOVE;
++}
++
++static void on_unrealize(GtkWidget *self, struct jni_callback_data *d)
++{
++	/* log the firing itself. The close functions
++	 * below only log when a live hardware session exists, which the twin
++	 * never has, so without this line the unrealize path is unobservable
++	 * there in either direction. One line per unrealize, always on. */
++	fprintf(stderr, "ATL_HWDEC: SurfaceView unrealize, widget %p\n", (void *)self);
++	g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, G_SOURCE_FUNC(on_unrealize_delayed), d, NULL);
++}
++
+ JNIEXPORT jlong JNICALL Java_android_view_SurfaceView_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+ 	GtkWidget *wrapper = g_object_ref(wrapper_widget_new());
+@@ -175,9 +390,11 @@ JNIEXPORT jlong JNICALL Java_android_view_SurfaceView_native_1constructor(JNIEnv
+ 	callback_data->jvm = jvm;
+ 	callback_data->this = _REF(this);
+ 	callback_data->this_class = _REF((*env)->FindClass(env, "android/view/SurfaceView"));
++	callback_data->widget = dummy;
+ 
+ 	g_signal_connect(dummy, "resize", G_CALLBACK(on_resize), callback_data);
+ 	g_signal_connect(dummy, "realize", G_CALLBACK(on_realize), callback_data);
++	g_signal_connect(dummy, "unrealize", G_CALLBACK(on_unrealize), callback_data);
+ 
+ 	return _INTPTR(graphics_offload);
+ }
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.h b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+index aa02e6f9bf32fcbcd209423d6335bfa13167c258..3dc6bebfb6afc200f8062e589bd1d5faf3781c8c 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.h
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+@@ -7,6 +7,7 @@ struct _SurfaceViewWidget {
+ 	GdkTexture *texture;
+ 	gboolean needs_flip;
+ 	gboolean hole_punch; /* video plane below (ATL_HWDEC): draw a transparent hole */
++	gboolean in_recording; /* its view was drawn into a Skia recording (atl_video_view_hole): the window's Skia drawing cuts its hole */
+ 	void (*frame_callback)(SurfaceViewWidget *surface_view_widget);
+ 	gpointer frame_callback_data;
+ };
+@@ -15,4 +16,19 @@ struct _SurfaceViewWidgetClass {
+ 	GtkWidgetClass parent_class;
+ };
+ 
++/* ATL_SKIA whole-window drawing and a video view inside a RenderNode recording (a view that Compose embeds): the
++ * recording cannot hold the view's widget, so atlskia marks the view in it and asks these (WrapperWidget.c hands them over) */
++int atl_video_view_hole(void *view_widget);
++int atl_video_holes_under(GtkWidget *root, int *xywh, int max);
++
+ void surface_view_widget_set_texture(SurfaceViewWidget *surface_view_widget, GdkTexture *texture, gboolean needs_flip);
++
++/* close every live hardware-decode session bound to a
++ * SurfaceView that is going away (helper gets CLOSE, video hole closes), so a
++ * caller that never deletes/releases its codec still stops decoding. The NDK
++ * one lives in src/libandroid/media.c (libandroid.so); the Java one in
++ * src/api-impl-jni/media/android_media_MediaCodec.c (same library as the
++ * widget). Both are no-ops when no session is bound to the widget, and both
++ * are idempotent. Called on the main thread when the widget unrealizes. */
++void atl_ndk_hwdec_close_for_widget(SurfaceViewWidget *surface_view_widget);
++void atl_hwdec_close_for_widget(SurfaceViewWidget *surface_view_widget);
+diff --git a/src/api-impl-jni/widgets/android_view_TextureView.c b/src/api-impl-jni/widgets/android_view_TextureView.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..f240f686a8b4007fe8c171e6dbce2daa27b2c9a8
+--- /dev/null
++++ b/src/api-impl-jni/widgets/android_view_TextureView.c
+@@ -0,0 +1,73 @@
++/* native side of android.view.TextureView. The same widget tree as SurfaceView (WrapperWidget ->
++ * GtkGraphicsOffload -> SurfaceViewWidget), so MediaCodec (software frames and the ATL_HWDEC hole punch) and
++ * ANativeWindow_fromSurface find a SurfaceViewWidget behind Surface.widget as they do for a SurfaceView.
++ * Realize and resize call TextureView.nativeSurfaceChanged(width, height), which makes the SurfaceTexture
++ * available and calls the app's SurfaceTextureListener. */
++#include <gtk/gtk.h>
++#include <stdlib.h>
++
++#include "../defines.h"
++#include "../util.h"
++
++#include "WrapperWidget.h"
++#include "android_view_SurfaceView.h"
++
++GtkWidget *surface_view_widget_new(void);
++
++struct texture_view_callback_data {
++	JavaVM *jvm;
++	jobject this;
++	jmethodID surface_changed;
++	gint width;
++	gint height;
++};
++
++static gboolean on_surface_changed_delayed(struct texture_view_callback_data *d)
++{
++	JNIEnv *env;
++	(*d->jvm)->GetEnv(d->jvm, (void **)&env, JNI_VERSION_1_6);
++
++	(*env)->CallVoidMethod(env, d->this, d->surface_changed, d->width, d->height);
++	if ((*env)->ExceptionCheck(env))
++		(*env)->ExceptionDescribe(env);
++
++	return G_SOURCE_REMOVE;
++}
++
++static void on_resize(GtkWidget *self, gint width, gint height, struct texture_view_callback_data *d)
++{
++	d->width = width;
++	d->height = height;
++	g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, G_SOURCE_FUNC(on_surface_changed_delayed), d, NULL);
++}
++
++static void on_realize(GtkWidget *self, struct texture_view_callback_data *d)
++{
++	d->width = gtk_widget_get_width(self);
++	d->height = gtk_widget_get_height(self);
++	g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, G_SOURCE_FUNC(on_surface_changed_delayed), d, NULL);
++}
++
++JNIEXPORT jlong JNICALL Java_android_view_TextureView_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
++{
++	GtkWidget *wrapper = g_object_ref(wrapper_widget_new());
++	GtkWidget *dummy = surface_view_widget_new();
++	gtk_widget_set_name(dummy, "dummy widget for TextureView");
++	GtkWidget *graphics_offload = gtk_graphics_offload_new(dummy);
++	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), graphics_offload);
++	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
++	gtk_widget_set_hexpand(wrapper, true);
++	gtk_widget_set_vexpand(wrapper, true);
++
++	struct texture_view_callback_data *d = calloc(1, sizeof(*d));
++	(*env)->GetJavaVM(env, &d->jvm);
++	d->this = _REF(this);
++	jclass class = (*env)->FindClass(env, "android/view/TextureView");
++	d->surface_changed = _METHOD(class, "nativeSurfaceChanged", "(II)V");
++	(*env)->DeleteLocalRef(env, class);
++
++	g_signal_connect(dummy, "resize", G_CALLBACK(on_resize), d);
++	g_signal_connect(dummy, "realize", G_CALLBACK(on_realize), d);
++
++	return _INTPTR(graphics_offload);
++}
+diff --git a/src/api-impl-jni/widgets/android_widget_Button.c b/src/api-impl-jni/widgets/android_widget_Button.c
+index 4edf242a60ab710a11b60d2be224b1b87ce7f9db..8df68c4bc3cf229c9d38a81813851c1d78fdcc4c 100644
+--- a/src/api-impl-jni/widgets/android_widget_Button.c
++++ b/src/api-impl-jni/widgets/android_widget_Button.c
+@@ -24,6 +24,10 @@ JNIEXPORT jlong JNICALL Java_android_widget_Button_native_1constructor(JNIEnv *e
+ 	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+ 	gtk_button_set_child(GTK_BUTTON(button), box);
+ 	gtk_box_append(GTK_BOX(box), gtk_label_new(text));
++	/* AOSP Button text is centred (Widget.Button gravity center); with the minWidth/minHeight now
++	 * applied the button is often wider/taller than its text, so centre the label box instead of packing it at the start */
++	gtk_widget_set_halign(box, GTK_ALIGN_CENTER);
++	gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
+ 	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), button);
+ 	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
+ 
+@@ -47,7 +51,7 @@ static void clicked_cb(GtkWidget *button, gpointer user_data)
+ 	(*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.performClick);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_Button_nativeSetOnClickListener(JNIEnv *env, jobject this, jlong widget_ptr)
+@@ -63,7 +67,7 @@ JNIEXPORT void JNICALL Java_android_widget_Button_nativeSetOnClickListener(JNIEn
+ JNIEXPORT jobject JNICALL Java_android_widget_Button_getText(JNIEnv *env, jobject this)
+ {
+ 	GtkButton *button = GTK_BUTTON(_PTR(_GET_LONG_FIELD(this, "widget")));
+-	return (*env)->NewStringUTF(env, gtk_label_get_text(box_get_label(env, gtk_button_get_child(button))));
++	return atl_jstring_from_utf8(env, gtk_label_get_text(box_get_label(env, gtk_button_get_child(button))));
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_Button_native_1setCompoundDrawables(JNIEnv *env, jobject this, jlong widget_ptr, jlong paintable_ptr)
+@@ -79,3 +83,88 @@ JNIEXPORT void JNICALL Java_android_widget_Button_native_1setCompoundDrawables(J
+ 		gtk_widget_insert_after(picture, box, NULL);
+ 	}
+ }
++
++/* a paintable shown at a fixed intrinsic size (the Android drawable bounds). A GtkPicture takes its
++ * natural size from the paintable, so a 1024x1024 vector icon with 36x36 bounds (MaterialButton iconSize) filled the
++ * whole button however small the size request; this wrapper reports the bounds and draws the drawable into them. */
++#define ATL_TYPE_SIZED_PAINTABLE (atl_sized_paintable_get_type())
++G_DECLARE_FINAL_TYPE(AtlSizedPaintable, atl_sized_paintable, ATL, SIZED_PAINTABLE, GObject)
++struct _AtlSizedPaintable {
++	GObject parent;
++	GdkPaintable *inner;
++	int width, height;
++};
++static void atl_sized_paintable_snapshot(GdkPaintable *paintable, GdkSnapshot *snapshot, double width, double height)
++{
++	gdk_paintable_snapshot(ATL_SIZED_PAINTABLE(paintable)->inner, snapshot, width, height);
++}
++static int atl_sized_paintable_get_intrinsic_width(GdkPaintable *paintable) { return ATL_SIZED_PAINTABLE(paintable)->width; }
++static int atl_sized_paintable_get_intrinsic_height(GdkPaintable *paintable) { return ATL_SIZED_PAINTABLE(paintable)->height; }
++/* no intrinsic aspect ratio, so the GtkPicture's natural size stays at the bounds for any width/height
++ * it is measured for; with the aspect ratio a top icon in the vertical box was scaled up to the button width */
++static double atl_sized_paintable_get_intrinsic_aspect_ratio(GdkPaintable *paintable) { return 0; }
++static void atl_sized_paintable_iface_init(GdkPaintableInterface *iface)
++{
++	iface->snapshot = atl_sized_paintable_snapshot;
++	iface->get_intrinsic_width = atl_sized_paintable_get_intrinsic_width;
++	iface->get_intrinsic_height = atl_sized_paintable_get_intrinsic_height;
++	iface->get_intrinsic_aspect_ratio = atl_sized_paintable_get_intrinsic_aspect_ratio;
++}
++G_DEFINE_TYPE_WITH_CODE(AtlSizedPaintable, atl_sized_paintable, G_TYPE_OBJECT,
++                        G_IMPLEMENT_INTERFACE(GDK_TYPE_PAINTABLE, atl_sized_paintable_iface_init))
++static void atl_sized_paintable_finalize(GObject *object)
++{
++	g_clear_object(&ATL_SIZED_PAINTABLE(object)->inner);
++	G_OBJECT_CLASS(atl_sized_paintable_parent_class)->finalize(object);
++}
++static void atl_sized_paintable_class_init(AtlSizedPaintableClass *class) { G_OBJECT_CLASS(class)->finalize = atl_sized_paintable_finalize; }
++static void atl_sized_paintable_init(AtlSizedPaintable *self) {}
++static GdkPaintable *atl_sized_paintable_new(GdkPaintable *inner, int width, int height)
++{
++	AtlSizedPaintable *self = g_object_new(ATL_TYPE_SIZED_PAINTABLE, NULL);
++	self->inner = g_object_ref(inner);
++	self->width = width;
++	self->height = height;
++	g_signal_connect_object(inner, "invalidate-contents", G_CALLBACK(gdk_paintable_invalidate_contents), self, G_CONNECT_SWAPPED);
++	return GDK_PAINTABLE(self);
++}
++
++/* the compound drawable's GtkPicture gets the drawable's bounds as its size (0 = its own size) */
++JNIEXPORT void JNICALL Java_android_widget_Button_native_1setCompoundDrawableSize(JNIEnv *env, jobject this, jlong widget_ptr, jint width, jint height)
++{
++	GtkWidget *button = GTK_WIDGET(_PTR(widget_ptr));
++	if (!GTK_IS_BUTTON(button))
++		return;
++	GtkWidget *box = gtk_button_get_child(GTK_BUTTON(button));
++	GtkWidget *picture = box ? gtk_widget_get_first_child(box) : NULL;
++	if (GTK_IS_PICTURE(picture)) {
++		gtk_widget_set_size_request(picture, width > 0 ? width : -1, height > 0 ? height : -1);
++		/* AOSP draws a compound drawable at exactly its bounds, centred on the text axis; a GtkPicture
++		 * fills (and scales its paintable up to) whatever the box gives it, so in a tall Button (the 850-px
++		 * MaterialButton cards of 458 Lexica) the 48-dp icon filled the whole card. Keep it at the requested size, centred. */
++		if (width > 0 && height > 0) {
++			GdkPaintable *paintable = gtk_picture_get_paintable(GTK_PICTURE(picture));
++			if (ATL_IS_SIZED_PAINTABLE(paintable))
++				paintable = ATL_SIZED_PAINTABLE(paintable)->inner;
++			if (paintable) {
++				GdkPaintable *sized = atl_sized_paintable_new(paintable, width, height);
++				gtk_picture_set_paintable(GTK_PICTURE(picture), sized);
++				g_object_unref(sized);
++			}
++			gtk_picture_set_can_shrink(GTK_PICTURE(picture), TRUE);
++			gtk_widget_set_halign(picture, GTK_ALIGN_CENTER);
++			gtk_widget_set_valign(picture, GTK_ALIGN_CENTER);
++		}
++	}
++}
++
++/* icon above the label (top compound drawable) */
++JNIEXPORT void JNICALL Java_android_widget_Button_native_1setCompoundDrawableVertical(JNIEnv *env, jobject this, jlong widget_ptr, jboolean vertical)
++{
++	GtkWidget *button = GTK_WIDGET(_PTR(widget_ptr));
++	if (!GTK_IS_BUTTON(button))
++		return;
++	GtkWidget *box = gtk_button_get_child(GTK_BUTTON(button));
++	if (GTK_IS_BOX(box))
++		gtk_orientable_set_orientation(GTK_ORIENTABLE(box), vertical ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL);
++}
+diff --git a/src/api-impl-jni/widgets/android_widget_DatePicker.c b/src/api-impl-jni/widgets/android_widget_DatePicker.c
+index 2544aff7124e322a724026e86abc8ed630530513..f78f34dc5a43e6161a81d973c54db915b5e45c8a 100644
+--- a/src/api-impl-jni/widgets/android_widget_DatePicker.c
++++ b/src/api-impl-jni/widgets/android_widget_DatePicker.c
+@@ -26,7 +26,7 @@ static void day_selected_cb(GtkWidget *calendar, gpointer user_data)
+ 	(*env)->CallVoidMethod(env, wrapper->jobj, handle_cache.date_picker.onDateChange);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_DatePicker_nativeSetOnDateChangedListener(JNIEnv *env, jobject this, jlong widget_ptr)
+diff --git a/src/api-impl-jni/widgets/android_widget_EditText.c b/src/api-impl-jni/widgets/android_widget_EditText.c
+index 5c29ffa2e94a9a2b12d5a1a2f0295a2c51733f34..cf0fd3b1a60d32f8a49d49df107c67cb89b0238d 100644
+--- a/src/api-impl-jni/widgets/android_widget_EditText.c
++++ b/src/api-impl-jni/widgets/android_widget_EditText.c
+@@ -7,6 +7,8 @@
+ 
+ #include "../generated_headers/android_widget_EditText.h"
+ 
++static void changed_cb(GtkEditable *self, jobject this_weak);
++
+ JNIEXPORT jlong JNICALL Java_android_widget_EditText_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+ 	GtkWidget *wrapper = g_object_ref(wrapper_widget_new());
+@@ -14,6 +16,7 @@ JNIEXPORT jlong JNICALL Java_android_widget_EditText_native_1constructor(JNIEnv
+ 	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), gtk_text);
+ 	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
+ 	wrapper_widget_register_invalidation_listener(WRAPPER_WIDGET(wrapper));
++	g_signal_connect(GTK_EDITABLE(gtk_text), "changed", G_CALLBACK(changed_cb), _WEAK_REF(this));
+ 	return _INTPTR(gtk_text);
+ }
+ 
+@@ -21,7 +24,7 @@ JNIEXPORT jstring JNICALL Java_android_widget_EditText_native_1getText(JNIEnv *e
+ {
+ 	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
+ 	const char *text = gtk_entry_buffer_get_text(gtk_text_get_buffer(gtk_text));
+-	return _JSTRING(text);
++	return atl_jstring_from_utf8(env, text);
+ }
+ 
+ struct changed_callback_data {
+@@ -31,50 +34,24 @@ struct changed_callback_data {
+ 	jmethodID getText;
+ };
+ 
+-static void changed_cb(GtkEditable *self, jobject listener)
++/* every change of the field: EditText.onNativeTextChanged calls the app's TextWatchers (before, on, after, with
++ * the changed range, as on Android). this_weak: a weak global ref to the EditText. */
++static void changed_cb(GtkEditable *self, jobject this_weak)
+ {
+ 	JNIEnv *env = get_jni_env();
++	static jmethodID on_changed;
+ 
+-	const char *text = gtk_editable_get_text(self);
+-	jclass spannable_string_builder = (*env)->FindClass(env, "android/text/SpannableStringBuilder");
+-	jmethodID spannable_string_builder_constructor = _METHOD(spannable_string_builder, "<init>", "(Ljava/lang/CharSequence;)V");
+-	jobject text_obj = (*env)->NewObject(env, spannable_string_builder, spannable_string_builder_constructor, _JSTRING(text));
+-	jmethodID onTextChanged = _METHOD(_CLASS(listener), "onTextChanged", "(Ljava/lang/CharSequence;III)V");
+-	(*env)->CallVoidMethod(env, listener, onTextChanged, text_obj, 0, 0, strlen(text));
+-	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
+-	jmethodID listener_method = _METHOD(_CLASS(listener), "afterTextChanged", "(Landroid/text/Editable;)V");
+-	(*env)->CallVoidMethod(env, listener, listener_method, text_obj);
+-	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_EditText_native_1addTextChangedListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
+-{
+-	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
+-	listener = _REF(listener);
+-
+-	GList *listeners = g_object_get_data(G_OBJECT(gtk_text), "text_changed_listeners");
+-	listeners = g_list_append(listeners, listener);
+-	g_object_set_data(G_OBJECT(gtk_text), "text_changed_listeners", listeners);
+-	g_signal_connect(GTK_EDITABLE(gtk_text), "changed", G_CALLBACK(changed_cb), listener);
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_EditText_native_1removeTextChangedListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
+-{
+-	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
+-
+-	GList *listeners = g_object_get_data(G_OBJECT(gtk_text), "text_changed_listeners");
+-	GList *l;
+-	for (l = listeners; l != NULL; l = l->next) {
+-		if ((*env)->IsSameObject(env, l->data, listener)) {
+-			g_signal_handlers_disconnect_by_func(GTK_EDITABLE(gtk_text), changed_cb, l->data);
+-			_UNREF(l->data);
+-			listeners = g_list_delete_link(listeners, l);
+-			break;
+-		}
++	jobject this = (*env)->NewLocalRef(env, this_weak);
++	if (!this)
++		return;
++	if (!on_changed)
++		on_changed = _METHOD((*env)->FindClass(env, "android/widget/EditText"), "onNativeTextChanged", "()V");
++	(*env)->CallVoidMethod(env, this, on_changed);
++	if ((*env)->ExceptionCheck(env)) {
++		atl_describe_exception(env, __func__);
++		(*env)->ExceptionClear(env); /* a GTK signal handler: nothing Java above it to take the exception */
+ 	}
+-	g_object_set_data(G_OBJECT(gtk_text), "text_changed_listeners", listeners);
++	(*env)->DeleteLocalRef(env, this);
+ }
+ 
+ #define IME_ACTION_SEARCH 3
+@@ -84,10 +61,13 @@ static void on_activate(GtkText *gtk_text, struct changed_callback_data *d)
+ {
+ 	JNIEnv *env = get_jni_env();
+ 
+-	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, (jlong)0, (jlong)0, IME_ACTION_SEARCH, KEYCODE_ENTER, 0, 0);
++	/* the KeyEvent's action was IME_ACTION_SEARCH (3, no valid KeyEvent action). AOSP TextView.onKeyDown
++	 * calls onEditorAction(this, EditorInfo.IME_NULL, <the ENTER ACTION_DOWN event>) for a hardware Enter. */
++	jlong now = g_get_monotonic_time() / 1000;
++	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, now, now, 0 /* ACTION_DOWN */, KEYCODE_ENTER, 0, 0);
+ 	(*env)->CallBooleanMethod(env, d->listener, d->listener_method, d->this, 0, key_event);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setOnEditorActionListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
+@@ -127,3 +107,29 @@ JNIEXPORT jstring JNICALL Java_android_widget_EditText_native_1getHint(JNIEnv *e
+ 	const char *text = gtk_text_get_placeholder_text(gtk_text);
+ 	return _JSTRING(text);
+ }
++
++/* EditText.setTextSize was an empty stub, so the GtkText kept GTK's default
++ * font and measured ~18 px tall. Set the font size with a per-widget CSS provider (the setTextColor
++ * pattern in TextView.c); size arrives in pixels. */
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setTextSize(JNIEnv *env, jobject this, jlong widget_ptr, jfloat size)
++{
++	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
++
++	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
++
++	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "text_size_style_provider");
++	if (old_provider)
++		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
++
++	GtkCssProvider *css_provider = gtk_css_provider_new();
++
++	char *css_string = g_strdup_printf("* { font-size: %fpx; }", (double) size);
++	gtk_css_provider_load_from_string(css_provider, css_string);
++	g_free(css_string);
++
++	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++	g_object_set_data(G_OBJECT(widget), "text_size_style_provider", css_provider);
++}
++#pragma GCC diagnostic pop
+diff --git a/src/api-impl-jni/widgets/android_widget_HorizontalScrollView.c b/src/api-impl-jni/widgets/android_widget_HorizontalScrollView.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..f63d655da5202f9ed03b1e15c24d86c7f6fcb795
+--- /dev/null
++++ b/src/api-impl-jni/widgets/android_widget_HorizontalScrollView.c
+@@ -0,0 +1,88 @@
++#include <gtk/gtk.h>
++
++#include "../defines.h"
++#include "../util.h"
++
++#include "WrapperWidget.h"
++
++#include "../generated_headers/android_widget_HorizontalScrollView.h"
++
++/* HorizontalScrollView: ScrollView (android_widget_ScrollView.c) sideways. The horizontal adjustment moved:
++ * HorizontalScrollView.atlScrolledNatively (scroll position, onScrollChanged) */
++static void on_hscroll(GtkAdjustment *a, gpointer weak)
++{
++	JNIEnv *env = get_jni_env();
++	jobject view = (*env)->NewLocalRef(env, (jweak)weak);
++	if (!view)
++		return;
++	static jmethodID m;
++	if (!m) {
++		jclass c = (*env)->FindClass(env, "android/widget/HorizontalScrollView");
++		if (c) {
++			m = (*env)->GetMethodID(env, c, "atlScrolledNatively", "(I)V");
++			(*env)->DeleteLocalRef(env, c);
++		}
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_and_clear_exception(env, __func__);
++	}
++	if (m) {
++		(*env)->CallVoidMethod(env, view, m, (jint)(gtk_adjustment_get_value(a) - gtk_adjustment_get_lower(a)));
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_and_clear_exception(env, __func__);
++	}
++	(*env)->DeleteLocalRef(env, view);
++}
++
++JNIEXPORT jlong JNICALL Java_android_widget_HorizontalScrollView_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
++{
++	GtkWidget *wrapper = g_object_ref(wrapper_widget_new());
++	GtkWidget *scrolled_window = gtk_scrolled_window_new();
++	GtkWidget *viewport = gtk_viewport_new(NULL, NULL);
++	gtk_scrollable_set_hscroll_policy(GTK_SCROLLABLE(viewport), GTK_SCROLL_NATURAL);
++	/* sideways only: as high as the child, as wide as the parent gives */
++	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled_window), GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER);
++	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), scrolled_window);
++	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled_window), viewport);
++	gtk_widget_set_name(scrolled_window, "HorizontalScrollView");
++	GtkAdjustment *ha = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(scrolled_window));
++	if (ha)
++		g_signal_connect(ha, "value-changed", G_CALLBACK(on_hscroll), (*env)->NewWeakGlobalRef(env, this));
++	return _INTPTR(scrolled_window);
++}
++
++JNIEXPORT void JNICALL Java_android_widget_HorizontalScrollView_native_1addView(JNIEnv *env, jobject this, jlong widget_ptr, jlong child_ptr, jint index, jobject params)
++{
++	GtkScrolledWindow *widget = _PTR(widget_ptr);
++	GtkWidget *viewport = gtk_scrolled_window_get_child(widget);
++	GtkWidget *child = gtk_widget_get_parent(_PTR(child_ptr));
++
++	gtk_viewport_set_child(GTK_VIEWPORT(viewport), child);
++}
++
++/* value, upper, page size of the horizontal adjustment (0 0 0 before the window has one) */
++JNIEXPORT void JNICALL Java_android_widget_HorizontalScrollView_native_1getHScroll(JNIEnv *env, jclass klass, jlong widget_ptr, jintArray out)
++{
++	GtkAdjustment *a = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(_PTR(widget_ptr)));
++	jint v[3] = {0, 0, 0};
++	if (a) {
++		v[0] = gtk_adjustment_get_value(a) - gtk_adjustment_get_lower(a);
++		v[1] = gtk_adjustment_get_upper(a) - gtk_adjustment_get_lower(a);
++		v[2] = gtk_adjustment_get_page_size(a);
++	}
++	(*env)->SetIntArrayRegion(env, out, 0, 3, v);
++}
++
++JNIEXPORT void JNICALL Java_android_widget_HorizontalScrollView_native_1setHScroll(JNIEnv *env, jclass klass, jlong widget_ptr, jint x)
++{
++	GtkAdjustment *a = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(_PTR(widget_ptr)));
++	if (a)
++		gtk_adjustment_set_value(a, gtk_adjustment_get_lower(a) + x); /* GTK clamps it to the range */
++}
++
++JNIEXPORT void JNICALL Java_android_widget_HorizontalScrollView_native_1removeView(JNIEnv *env, jobject this, jlong widget_ptr, jlong child_ptr)
++{
++	GtkScrolledWindow *widget = _PTR(widget_ptr);
++	GtkWidget *viewport = gtk_scrolled_window_get_child(widget);
++
++	gtk_viewport_set_child(GTK_VIEWPORT(viewport), NULL);
++}
+diff --git a/src/api-impl-jni/widgets/android_widget_ImageButton.c b/src/api-impl-jni/widgets/android_widget_ImageButton.c
+index a9b108bbfafd36ce910f94b8817a2cd651def0ab..752deb3b93d1d5d5671138fcdf520b7f796816a1 100644
+--- a/src/api-impl-jni/widgets/android_widget_ImageButton.c
++++ b/src/api-impl-jni/widgets/android_widget_ImageButton.c
+@@ -28,7 +28,7 @@ static void clicked_cb(GtkWidget *button, gpointer user_data)
+ 	(*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.performClick);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_ImageButton_nativeSetOnClickListener(JNIEnv *env, jobject this, jlong widget_ptr)
+diff --git a/src/api-impl-jni/widgets/android_widget_ImageView.c b/src/api-impl-jni/widgets/android_widget_ImageView.c
+index 93753b907b5914179e5567468e6b448375d8d9ec..0eaa8d7201c05b1f4e29090c8d2a69fcdaece514 100644
+--- a/src/api-impl-jni/widgets/android_widget_ImageView.c
++++ b/src/api-impl-jni/widgets/android_widget_ImageView.c
+@@ -32,6 +32,13 @@ JNIEXPORT void JNICALL Java_android_widget_ImageView_native_1setDrawable(JNIEnv
+ 	gtk_picture_set_paintable(picture, paintable);
+ }
+ 
++/* the image's opacity (ImageView.setImageAlpha): the picture inside the wrapper, so the view's background and alpha
++ * (on the wrapper) are not touched */
++JNIEXPORT void JNICALL Java_android_widget_ImageView_native_1setImageAlpha(JNIEnv *env, jobject this, jlong widget_ptr, jint alpha)
++{
++	gtk_widget_set_opacity(GTK_WIDGET(_PTR(widget_ptr)), alpha / 255.0);
++}
++
+ JNIEXPORT void JNICALL Java_android_widget_ImageView_native_1setScaleType(JNIEnv *env, jobject this, jlong widget_ptr, jint scale_type)
+ {
+ 	GtkPicture *picture = _PTR(widget_ptr);
+diff --git a/src/api-impl-jni/widgets/android_widget_PopupMenu.c b/src/api-impl-jni/widgets/android_widget_PopupMenu.c
+index 26f0e3b850b2c23802c9da3b117d01a9fd7c4d88..34b53d9ff3fc10d6ddb5862f4f55de7ed335fad8 100644
+--- a/src/api-impl-jni/widgets/android_widget_PopupMenu.c
++++ b/src/api-impl-jni/widgets/android_widget_PopupMenu.c
+@@ -44,7 +44,7 @@ static void popupmenu_activated(GSimpleAction *action, GVariant *parameter, gpoi
+ 	jmethodID onMenuItemClick = _METHOD(_CLASS(this), "menuItemClickCallback", "(I)V");
+ 	(*env)->CallVoidMethod(env, this, onMenuItemClick, id);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ static const GActionEntry action_entry = {"clicked", popupmenu_activated, "i", NULL, NULL};
+diff --git a/src/api-impl-jni/widgets/android_widget_PopupWindow.c b/src/api-impl-jni/widgets/android_widget_PopupWindow.c
+index b76e0ea7cdac7af8cce45cddd8b728a22676251c..67fe3a8e9b7426d6e16e6e351cc97d04979b45ef 100644
+--- a/src/api-impl-jni/widgets/android_widget_PopupWindow.c
++++ b/src/api-impl-jni/widgets/android_widget_PopupWindow.c
+@@ -7,6 +7,174 @@
+ 
+ #include "../generated_headers/android_widget_PopupWindow.h"
+ 
++#include <stdlib.h>
++#include <string.h>
++
++/* ---- tv: popups inside the main window ----
++ * A GtkPopover is its own xdg_popup surface: gtk_popover_present() then waits in wl_display_dispatch_queue for the
++ * compositor to configure it. The TV/twin compositor never does, so the main thread blocked for good on the first
++ * menu or spinner (poll(fd, 1, -1) right after onMenuOpened / ListPopupWindow.show). On a TV (ATL_IS_TELEVISION, or
++ * ATL_POPUP_INLINE=1) the popover only holds its child; the child is shown as an overlay of the main window, as the
++ * inline dialogs are, and a focusable PopupWindow gets the keys first (atl_inline_popup_top). */
++extern GtkWindow *window;
++static GList *inline_popups; /* GtkPopover*, topmost first */
++
++gboolean atl_popup_inline_enabled(void)
++{
++	static int on = -1;
++	if (on < 0) {
++		const char *e = getenv("ATL_POPUP_INLINE");
++		on = e ? strcmp(e, "0") != 0 : getenv("ATL_IS_TELEVISION") != NULL;
++		if (on) {
++			GtkCssProvider *css = gtk_css_provider_new();
++			gtk_css_provider_load_from_string(css, ".atl-popup { background-color: #fafafa; box-shadow: 0 2px 8px rgba(0,0,0,0.5); } .atl-popup.atl-popup-ownbg { background-color: transparent; }");
++			gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++		}
++	}
++	return on;
++}
++
++jobject atl_inline_popup_top(void)
++{
++	for (GList *l = inline_popups; l; l = l->next) {
++		jobject jobj = g_object_get_data(G_OBJECT(l->data), "atl-popup-jobj");
++		if (jobj)
++			return jobj;
++	}
++	return NULL;
++}
++
++gboolean atl_popup_inline_is_shown(GtkPopover *popover)
++{
++	return g_object_get_data(G_OBJECT(popover), "atl-inline-holder") != NULL;
++}
++
++/* gravity: android.view.Gravity bits; at_location: showAtLocation (x/y in the window), else below the anchor */
++void atl_popup_inline_show(GtkPopover *popover, GtkWidget *anchor, int x, int y, int gravity, gboolean at_location, jobject key_target)
++{
++	GtkWidget *overlay = g_object_get_data(G_OBJECT(window), "atl-overlay");
++	if (!overlay)
++		return;
++	GtkWidget *holder = g_object_get_data(G_OBJECT(popover), "atl-inline-holder");
++	if (!holder) {
++		holder = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
++		gtk_widget_add_css_class(holder, "atl-popup");
++		GtkWidget *child = gtk_popover_get_child(popover);
++		if (child) {
++			g_object_ref(child);
++			gtk_popover_set_child(popover, NULL);
++			gtk_box_append(GTK_BOX(holder), child);
++			g_object_unref(child);
++		}
++		gtk_overlay_add_overlay(GTK_OVERLAY(overlay), holder);
++		g_object_set_data(G_OBJECT(popover), "atl-inline-holder", holder);
++		inline_popups = g_list_prepend(inline_popups, popover);
++		if (key_target) {
++			JNIEnv *env = get_jni_env();
++			g_object_set_data(G_OBJECT(popover), "atl-popup-jobj", _REF(key_target));
++		}
++	}
++	int w = -1, h = -1;
++	gtk_widget_get_size_request(GTK_WIDGET(popover), &w, &h);
++	gtk_widget_set_size_request(holder, w, h);
++	int ow = gtk_widget_get_width(overlay), oh = gtk_widget_get_height(overlay);
++	graphene_rect_t b = GRAPHENE_RECT_INIT(0, 0, 0, 0);
++	if (anchor && !at_location && !gtk_widget_compute_bounds(anchor, overlay, &b))
++		b = GRAPHENE_RECT_INIT(0, 0, 0, 0);
++	gtk_widget_set_margin_start(holder, 0);
++	gtk_widget_set_margin_end(holder, 0);
++	gtk_widget_set_margin_top(holder, 0);
++	gtk_widget_set_margin_bottom(holder, 0);
++	int hg = gravity & 0x07, vg = gravity & 0x70; /* Gravity.HORIZONTAL_GRAVITY_MASK / VERTICAL_GRAVITY_MASK */
++	if (at_location) {
++		if (hg == 0x01) { /* CENTER_HORIZONTAL */
++			gtk_widget_set_halign(holder, GTK_ALIGN_CENTER);
++		} else if (hg == 0x05) { /* RIGHT */
++			gtk_widget_set_halign(holder, GTK_ALIGN_END);
++			gtk_widget_set_margin_end(holder, MAX(x, 0));
++		} else {
++			gtk_widget_set_halign(holder, GTK_ALIGN_START);
++			gtk_widget_set_margin_start(holder, MAX(x, 0));
++		}
++		if (vg == 0x10) { /* CENTER_VERTICAL */
++			gtk_widget_set_valign(holder, GTK_ALIGN_CENTER);
++		} else if (vg == 0x50) { /* BOTTOM */
++			gtk_widget_set_valign(holder, GTK_ALIGN_END);
++			gtk_widget_set_margin_bottom(holder, MAX(y, 0));
++		} else {
++			gtk_widget_set_valign(holder, GTK_ALIGN_START);
++			gtk_widget_set_margin_top(holder, MAX(y, 0));
++		}
++	} else {
++		/* drop-down: below the anchor; an anchor in the right half keeps the popup's right edge at its right edge
++		 * (overflow menus at the top right would run off the screen) */
++		int left = (int)b.origin.x + x, right = (int)(b.origin.x + b.size.width) + x;
++		if (ow > 0 && b.origin.x + b.size.width / 2 > ow / 2) {
++			gtk_widget_set_halign(holder, GTK_ALIGN_END);
++			gtk_widget_set_margin_end(holder, CLAMP(ow - right, 0, ow));
++		} else {
++			gtk_widget_set_halign(holder, GTK_ALIGN_START);
++			gtk_widget_set_margin_start(holder, CLAMP(left, 0, ow > 0 ? ow : left));
++		}
++		int top = (int)(b.origin.y + b.size.height) + y;
++		gtk_widget_set_valign(holder, GTK_ALIGN_START);
++		gtk_widget_set_margin_top(holder, CLAMP(top, 0, oh > 0 ? oh : top));
++	}
++	gtk_widget_set_visible(holder, TRUE);
++	if (key_target) { /* GTK focus off the widgets behind the popup (their own key controllers ran first) */
++		gtk_widget_set_focusable(holder, TRUE);
++		if (!gtk_widget_grab_focus(holder))
++			gtk_root_set_focus(GTK_ROOT(window), NULL);
++	}
++}
++
++gboolean atl_popup_inline_hide(GtkPopover *popover)
++{
++	GtkWidget *holder = g_object_get_data(G_OBJECT(popover), "atl-inline-holder");
++	if (!holder)
++		return FALSE;
++	GtkWidget *child = gtk_widget_get_first_child(holder);
++	if (child) {
++		g_object_ref(child);
++		gtk_box_remove(GTK_BOX(holder), child);
++		gtk_popover_set_child(popover, child);
++		g_object_unref(child);
++	}
++	gtk_overlay_remove_overlay(GTK_OVERLAY(g_object_get_data(G_OBJECT(window), "atl-overlay")), holder);
++	g_object_set_data(G_OBJECT(popover), "atl-inline-holder", NULL);
++	inline_popups = g_list_remove(inline_popups, popover);
++	jobject jobj = g_object_get_data(G_OBJECT(popover), "atl-popup-jobj");
++	if (jobj) {
++		JNIEnv *env = get_jni_env();
++		g_object_set_data(G_OBJECT(popover), "atl-popup-jobj", NULL);
++		_UNREF(jobj);
++	}
++	g_signal_emit_by_name(popover, "closed"); /* the OnDismissListener, as after gtk_popover_popdown */
++	return TRUE;
++}
++
++/* the child of a popover, also while it is shown inline */
++void atl_popup_inline_set_child(GtkPopover *popover, GtkWidget *child)
++{
++	GtkWidget *holder = g_object_get_data(G_OBJECT(popover), "atl-inline-holder");
++	if (!holder) {
++		gtk_popover_set_child(popover, child);
++		return;
++	}
++	GtkWidget *old = gtk_widget_get_first_child(holder);
++	if (old == child)
++		return;
++	if (old)
++		gtk_box_remove(GTK_BOX(holder), old);
++	if (child)
++		gtk_box_append(GTK_BOX(holder), child);
++}
++
++static gboolean popup_key_target(JNIEnv *env, jobject this)
++{
++	return _GET_BOOL_FIELD(this, "atlFocusable");
++}
++
+ JNIEXPORT jlong JNICALL Java_android_widget_PopupWindow_native_1constructor(JNIEnv *env, jobject this)
+ {
+ 	GtkWidget *popover = gtk_popover_new();
+@@ -18,8 +186,12 @@ JNIEXPORT jlong JNICALL Java_android_widget_PopupWindow_native_1constructor(JNIE
+ 
+ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1setContentView(JNIEnv *env, jobject this, jlong popover_ptr, jlong content_ptr)
+ {
++	if (!content_ptr) { /* setContentView(null) */
++		atl_popup_inline_set_child(GTK_POPOVER(_PTR(popover_ptr)), NULL);
++		return;
++	}
+ 	WrapperWidget *content = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(content_ptr))));
+-	gtk_popover_set_child(GTK_POPOVER(_PTR(popover_ptr)), GTK_WIDGET(content));
++	atl_popup_inline_set_child(GTK_POPOVER(_PTR(popover_ptr)), GTK_WIDGET(content));
+ }
+ 
+ static inline void set_offset(GtkPopover *popover, GtkWidget *anchor, int x, int y)
+@@ -34,6 +206,25 @@ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1showAsDropDown(JN
+ 	GtkPopover *popover = GTK_POPOVER(_PTR(popover_ptr));
+ 	WrapperWidget *anchor = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(anchor_ptr))));
+ 
++	if (atl_popup_inline_enabled()) {
++		atl_popup_inline_show(popover, GTK_WIDGET(anchor), x, y, gravity, _GET_BOOL_FIELD(this, "atlAtLocation"), popup_key_target(env, this) ? this : NULL);
++		GtkWidget *holder = g_object_get_data(G_OBJECT(popover), "atl-inline-holder");
++		if (holder && _GET_INT_FIELD(this, "atlWidth") == -1) /* MATCH_PARENT */
++			gtk_widget_set_halign(holder, GTK_ALIGN_FILL);
++		if (holder && _GET_INT_FIELD(this, "atlHeight") == -1)
++			gtk_widget_set_valign(holder, GTK_ALIGN_FILL);
++		if (holder) { /* the app set a popup background (on the content view): no #fafafa box around it */
++			GtkWidget *child = gtk_widget_get_first_child(holder);
++			if (_GET_BOOL_FIELD(this, "atlOwnBackground")) {
++				gtk_widget_add_css_class(holder, "atl-popup-ownbg");
++				if (child)
++					gtk_widget_set_vexpand(child, TRUE);
++			} else {
++				gtk_widget_remove_css_class(holder, "atl-popup-ownbg");
++			}
++		}
++		return;
++	}
+ 	gtk_widget_insert_before(GTK_WIDGET(popover), GTK_WIDGET(anchor), NULL);
+ 	set_offset(popover, GTK_WIDGET(anchor), x, y);
+ 	gtk_popover_present(GTK_POPOVER(popover));
+@@ -109,11 +300,15 @@ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_setOnDismissListener(JNIE
+ 
+ JNIEXPORT jboolean JNICALL Java_android_widget_PopupWindow_native_1isShowing(JNIEnv *env, jobject this, jlong popover_ptr)
+ {
++	if (atl_popup_inline_enabled())
++		return atl_popup_inline_is_shown(GTK_POPOVER(_PTR(popover_ptr)));
+ 	return gtk_widget_get_visible(GTK_WIDGET(_PTR(popover_ptr)));
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1dismiss(JNIEnv *env, jobject this, jlong popover_ptr)
+ {
++	if (atl_popup_inline_hide(GTK_POPOVER(_PTR(popover_ptr))))
++		return;
+ 	gtk_popover_popdown(GTK_POPOVER(_PTR(popover_ptr)));
+ }
+ 
+@@ -122,6 +317,11 @@ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1update(JNIEnv *en
+ 	GtkPopover *popover = GTK_POPOVER(_PTR(popover_ptr));
+ 	WrapperWidget *anchor = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(anchor_ptr))));
+ 	gtk_widget_set_size_request(GTK_WIDGET(popover), width, height);
++	if (atl_popup_inline_enabled()) {
++		if (atl_popup_inline_is_shown(popover)) /* update() only moves/resizes a shown popup */
++			atl_popup_inline_show(popover, GTK_WIDGET(anchor), x, y, 0, FALSE, NULL);
++		return;
++	}
+ 	set_offset(popover, GTK_WIDGET(anchor), x, y);
+ 	gtk_widget_insert_before(GTK_WIDGET(popover), GTK_WIDGET(anchor), NULL);
+ 	gtk_popover_present(GTK_POPOVER(popover));
+diff --git a/src/api-impl-jni/widgets/android_widget_ScrollView.c b/src/api-impl-jni/widgets/android_widget_ScrollView.c
+index 78f5eb894f8ebc15d67db716681021a3e280ac83..87064c40efbba141e1cab31daac67dd302346b3a 100644
+--- a/src/api-impl-jni/widgets/android_widget_ScrollView.c
++++ b/src/api-impl-jni/widgets/android_widget_ScrollView.c
+@@ -7,6 +7,31 @@
+ 
+ #include "../generated_headers/android_widget_ScrollView.h"
+ 
++/* the vertical adjustment moved: ScrollView.atlScrolledNatively (scroll position, onScrollChanged) */
++static void on_vscroll(GtkAdjustment *a, gpointer weak)
++{
++	JNIEnv *env = get_jni_env();
++	jobject view = (*env)->NewLocalRef(env, (jweak)weak);
++	if (!view)
++		return;
++	static jmethodID m;
++	if (!m) {
++		jclass c = (*env)->FindClass(env, "android/widget/ScrollView");
++		if (c) {
++			m = (*env)->GetMethodID(env, c, "atlScrolledNatively", "(I)V");
++			(*env)->DeleteLocalRef(env, c);
++		}
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_and_clear_exception(env, __func__);
++	}
++	if (m) {
++		(*env)->CallVoidMethod(env, view, m, (jint)(gtk_adjustment_get_value(a) - gtk_adjustment_get_lower(a)));
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_and_clear_exception(env, __func__);
++	}
++	(*env)->DeleteLocalRef(env, view);
++}
++
+ JNIEXPORT jlong JNICALL Java_android_widget_ScrollView_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+ 	GtkWidget *wrapper = g_object_ref(wrapper_widget_new());
+@@ -16,6 +41,9 @@ JNIEXPORT jlong JNICALL Java_android_widget_ScrollView_native_1constructor(JNIEn
+ 	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), scrolled_window);
+ 	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled_window), viewport);
+ 	gtk_widget_set_name(scrolled_window, "ScrollView");
++	GtkAdjustment *va = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scrolled_window));
++	if (va)
++		g_signal_connect(va, "value-changed", G_CALLBACK(on_vscroll), (*env)->NewWeakGlobalRef(env, this));
+ 	return _INTPTR(scrolled_window);
+ }
+ 
+@@ -28,6 +56,26 @@ JNIEXPORT void JNICALL Java_android_widget_ScrollView_native_1addView(JNIEnv *en
+ 	gtk_viewport_set_child(GTK_VIEWPORT(viewport), child);
+ }
+ 
++/* value, upper, page size of the vertical adjustment (0 0 0 before the window has one) */
++JNIEXPORT void JNICALL Java_android_widget_ScrollView_native_1getVScroll(JNIEnv *env, jclass klass, jlong widget_ptr, jintArray out)
++{
++	GtkAdjustment *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(_PTR(widget_ptr)));
++	jint v[3] = {0, 0, 0};
++	if (a) {
++		v[0] = gtk_adjustment_get_value(a) - gtk_adjustment_get_lower(a);
++		v[1] = gtk_adjustment_get_upper(a) - gtk_adjustment_get_lower(a);
++		v[2] = gtk_adjustment_get_page_size(a);
++	}
++	(*env)->SetIntArrayRegion(env, out, 0, 3, v);
++}
++
++JNIEXPORT void JNICALL Java_android_widget_ScrollView_native_1setVScroll(JNIEnv *env, jclass klass, jlong widget_ptr, jint y)
++{
++	GtkAdjustment *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(_PTR(widget_ptr)));
++	if (a)
++		gtk_adjustment_set_value(a, gtk_adjustment_get_lower(a) + y); /* GTK clamps it to the range */
++}
++
+ JNIEXPORT void JNICALL Java_android_widget_ScrollView_native_1removeView(JNIEnv *env, jobject this, jlong widget_ptr, jlong child_ptr)
+ {
+ 	GtkScrolledWindow *widget = _PTR(widget_ptr);
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index e59b652d08b8e4e6a3127f65cf1207a00c6d8614..ff826c58ee07bfa8f0c0663e60dae8b4ec8b36ba 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -1,3 +1,4 @@
++#include <math.h>
+ #include <gtk/gtk.h>
+ 
+ #include "../defines.h"
+@@ -9,6 +10,9 @@
+ 
+ static GtkLabel *box_get_label(JNIEnv *env, GtkWidget *box)
+ {
++	/* android.widget.Button is GtkButton > GtkBox > [GtkPicture] GtkLabel */
++	if (GTK_IS_BUTTON(box) && gtk_button_get_child(GTK_BUTTON(box)))
++		box = gtk_button_get_child(GTK_BUTTON(box));
+ 	GtkWidget *label = gtk_widget_get_last_child(GTK_WIDGET(box));
+ 	if (!GTK_IS_LABEL(label))
+ 		label = gtk_widget_get_prev_sibling(label);
+@@ -48,6 +52,17 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setText(JNIEnv *env,
+ 		(*env)->ReleaseStringUTFChars(env, charseq, text);
+ }
+ 
++/* gtk_label_set_text never parses Pango markup, so a Spanned converted to markup
++ * shows up literally (Nixplay login: "<span foreground=...>Username or email</span>"). Setting markup text
++ * needs gtk_label_set_markup, which parses it and enables use-markup. Same snapshot-safe deferral as set_text. */
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setMarkupText(JNIEnv *env, jobject this, jobject charseq)
++{
++	const char *text = charseq ? (*env)->GetStringUTFChars(env, charseq, NULL) : NULL;
++	atl_safe_gtk_label_set_markup(box_get_label(env, _PTR(_GET_LONG_FIELD(this, "widget"))), text ?: "");
++	if (text)
++		(*env)->ReleaseStringUTFChars(env, charseq, text);
++}
++
+ /* we kinda need per-widget css */
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+@@ -90,6 +105,23 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_setTextSize(JNIEnv *env, job
+ 	pango_attr_list_unref(attrs);
+ }
+ 
++/* TextView.setTextSize(COMPLEX_UNIT_PX, size): an absolute pixel size, like Paint.setTextSize */
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextSizePx(JNIEnv *env, jobject this, jfloat size)
++{
++	GtkLabel *label = box_get_label(env, _PTR(_GET_LONG_FIELD(this, "widget")));
++	PangoAttrList *old_attrs = gtk_label_get_attributes(label);
++	PangoAttrList *attrs = old_attrs ? pango_attr_list_copy(old_attrs) : pango_attr_list_new();
++	pango_attr_list_change(attrs, pango_attr_size_new_absolute(roundf(size * PANGO_SCALE)));
++	gtk_label_set_attributes(label, attrs);
++	pango_attr_list_unref(attrs);
++}
++
++/* non-virtual entry for TextView.setTextSize(int, float) when it is re-entered from a subclass */
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextSize(JNIEnv *env, jobject this, jfloat size)
++{
++	Java_android_widget_TextView_setTextSize(env, this, size);
++}
++
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1set_1markup(JNIEnv *env, jobject this, jint value)
+ {
+ 	GtkLabel *label = box_get_label(env, _PTR(_GET_LONG_FIELD(this, "widget")));
+@@ -120,3 +152,37 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setCompoundDrawables
+ 		gtk_widget_insert_before(picture, box, NULL);
+ 	}
+ }
++
++/* compound drawables are drawn at their bounds (0 = the paintable's own size), drawablePadding
++ * is the gap to the text (GtkBox spacing) */
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setCompoundDrawableLayout(JNIEnv *env, jobject this, jlong widget_ptr, jint padding, jint w1, jint h1, jint w2, jint h2)
++{
++	GtkWidget *box = GTK_WIDGET(_PTR(widget_ptr));
++	if (!GTK_IS_BOX(box))
++		return;
++	gtk_box_set_spacing(GTK_BOX(box), padding > 0 ? padding : 0);
++	GtkWidget *first = gtk_widget_get_first_child(box);
++	GtkWidget *last = gtk_widget_get_last_child(box);
++	if (GTK_IS_PICTURE(first))
++		gtk_widget_set_size_request(first, w1 > 0 ? w1 : -1, h1 > 0 ? h1 : -1);
++	if (last != first && GTK_IS_PICTURE(last))
++		gtk_widget_set_size_request(last, w2 > 0 ? w2 : -1, h2 > 0 ? h2 : -1);
++}
++
++/* TextView gravity -> label alignment (xalign < 0: leave the horizontal alignment alone) */
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setGravityAlign(JNIEnv *env, jobject this, jfloat xalign, jfloat yalign, jint justify)
++{
++	GtkWidget *box = GTK_WIDGET(_PTR(_GET_LONG_FIELD(this, "widget")));
++	if (!GTK_IS_BOX(box)) /* subclasses with their own widget (Button, EditText, ...) */
++		return;
++	GtkWidget *label = gtk_widget_get_last_child(box);
++	if (label && !GTK_IS_LABEL(label))
++		label = gtk_widget_get_prev_sibling(label);
++	if (!label || !GTK_IS_LABEL(label))
++		return;
++	if (xalign >= 0.f) {
++		gtk_label_set_xalign(GTK_LABEL(label), xalign);
++		gtk_label_set_justify(GTK_LABEL(label), (GtkJustification)justify);
++	}
++	gtk_label_set_yalign(GTK_LABEL(label), yalign);
++}
+diff --git a/src/api-impl-jni/widgets/android_widget_TimePicker.c b/src/api-impl-jni/widgets/android_widget_TimePicker.c
+index a968482749c2beabcb7955e4c547b2a7aa27c913..10f229fb08da79f7c91ddba96c9595079cc4d380 100644
+--- a/src/api-impl-jni/widgets/android_widget_TimePicker.c
++++ b/src/api-impl-jni/widgets/android_widget_TimePicker.c
+@@ -89,7 +89,7 @@ static void clicked_cb(GtkWidget *button, gpointer user_data)
+ 	(*env)->CallVoidMethod(env, wrapper->jobj, handle_cache.time_picker.onTimeChange);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_TimePicker_nativeSetOnTimeChangedListener(JNIEnv *env, jobject this, jlong widget_ptr)

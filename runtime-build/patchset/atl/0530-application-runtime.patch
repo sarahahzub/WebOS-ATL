@@ -1,0 +1,1588 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Application runtime
+
+diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..08c1fc3467ec4c6420e515f5ff9f47db56813bfa
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLExternalLaunch.java
+@@ -0,0 +1,59 @@
++package android.atl;
++
++import android.content.ComponentName;
++import android.content.Intent;
++import android.content.pm.PackageParser;
++import android.util.Slog;
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++
++/* an activity of another installed app runs in that app's own process.
++ * When every app is its own runtime process (webOS no-root: one wrapper app per APK), the
++ * launcher script names a request file in ATL_LAUNCH_REQ; an explicit intent for a visible
++ * peer package is written there as "<package>/<class>" and the script starts the peer app.
++ * Without ATL_LAUNCH_REQ nothing changes. */
++public final class ATLExternalLaunch {
++	private static final String TAG = "ATLExternalLaunch";
++
++	private ATLExternalLaunch() {}
++
++	/* true when the intent was handed to another app (the caller must not handle it) */
++	public static boolean tryLaunch(Intent intent) {
++		String req = System.getenv("ATL_LAUNCH_REQ");
++		if (req == null || req.isEmpty() || intent == null)
++			return false;
++		String pkgName = null, className = "";
++		ComponentName cn = intent.getComponent();
++		if (cn != null) {
++			pkgName = cn.getPackageName();
++			className = cn.getClassName();
++		} else if (intent.getPackage() != null) {
++			pkgName = intent.getPackage();
++		}
++		if (pkgName == null || pkgName.equals("atl") || pkgName.equals("android")
++		    || ATLLoadedApp.play_services.contains(pkgName))
++			return false;
++		ATLLoadedApp primary = ATLLoadedApp.getPrimaryApplication();
++		if (primary == null || primary.pkg == null || pkgName.equals(primary.pkg.packageName))
++			return false;
++		/* null when not installed or not visible to the caller (Android 11 rules) */
++		PackageParser.Package pkg = ATLLoadedAppManager.getPackageFromPackageName(pkgName);
++		if (pkg == null)
++			return false;
++		File f = new File(req), tmp = new File(req + ".tmp");
++		try (FileOutputStream out = new FileOutputStream(tmp)) {
++			out.write((pkgName + "/" + className + "\n").getBytes(StandardCharsets.UTF_8));
++		} catch (IOException e) {
++			Slog.w(TAG, "cannot write " + tmp + ": " + e);
++			return false;
++		}
++		if (!tmp.renameTo(f)) {
++			Slog.w(TAG, "cannot rename " + tmp);
++			return false;
++		}
++		Slog.i(TAG, "launch request " + pkgName + "/" + className + " for " + intent);
++		return true;
++	}
++}
+diff --git a/src/api-impl/android/atl/ATLGStub.java b/src/api-impl/android/atl/ATLGStub.java
+index 16c04bd6d2a509bff374cabd41a1200a6d4b797c..b3e8a3df7afec3c41eed5bfb19047c16c4e45e08 100644
+--- a/src/api-impl/android/atl/ATLGStub.java
++++ b/src/api-impl/android/atl/ATLGStub.java
+@@ -1,6 +1,7 @@
+ package android.atl;
+ 
+ import android.content.pm.ApplicationInfo;
++import android.content.pm.AtlGmsRegistry;
+ import android.content.pm.PackageParser;
+ import android.content.res.Resources;
+ import dalvik.system.PathClassLoader;
+@@ -14,7 +15,66 @@ final class ATLGStub {
+ 	private static final String VENDING_VERSION = "40.2.26";
+ 	private static final int GMS_VERSION_CODE = 250932030;
+ 	private static final int VENDING_VERSION_CODE = 84022630;
+-	private static final int GOOGLE_PLAY_SERVICES_VERSION_INT = 12451000;
++	/* was 12451000. The fake GMS package's own meta-data must be
++	 * at least the newest version any client was built against, or clients report
++	 * SERVICE_VERSION_UPDATE_REQUIRED. Dex RE 2026-11-13: every 2026 app checked
++	 * declares
++	 * com.google.android.gms.version = 12451000, so 250932000 (consistent with the
++	 * fake versionCode 250932030 above) is above every observed requirement. */
++	private static final int GOOGLE_PLAY_SERVICES_VERSION_INT = 250932000;
++
++	/*
++	 * Wave-6 GMS stub service registry — SINGLE SOURCE OF TRUTH (DESIGN.md §2).
++	 * Each row maps a GMS bind action to the stub service that implements it:
++	 *   { action, fake package name, stub service class (lives in gstub.jar) }.
++	 * Piece 7 (glue, 99696) declares pkg.services from this table; piece 6
++	 * (Chimera, 99694) routes serviceIntentCall from this table. A row in one
++	 * and not the other is a bug — never duplicate the mapping anywhere else.
++	 * Action strings are log-verified, not guessed (DESIGN.md §8 item 7):
++	 * appset / ads / common.telemetry from 139's wave-5 applog ("Dynamic lookup
++	 * for intent failed for action: ..."); measurement / phenotype / gass from
++	 * 139's "unable to connect to service: ..." lines; cast from 429's log.
++	 * Corrections to DESIGN.md's table: the telemetry action is
++	 * com.google.android.gms.common.telemetry.service.START (not
++	 * ...telemetry.service.START) and GASS is com.google.android.gms.gass.START
++	 * (not ...ads.service.GASS). The ads actions (ads.service.START,
++	 * ads.identifier.service.START, gass.START) and the IID action (piece 3)
++	 * have NO row yet: their service class is not named by any piece, and
++	 * routing them to an invented class name would be worse than the 99931
++	 * fallback (GMS would wait on a bind that can never connect instead of
++	 * failing fast). Add the row when the owning piece names the class.
++	 * Billing is NOT here: it binds directly to com.android.vending, never
++	 * via Chimera.
++	 */
++	static final String[][] GMS_SERVICES = {
++		{ "com.google.android.gms.appset.service.START",
++		  "com.google.android.gms",
++		  "com.google.android.gms.appset.internal.AtlAppSetService" },
++		{ "com.google.android.gms.measurement.START",
++		  "com.google.android.gms",
++		  "com.google.android.gms.measurement.internal.AtlMeasurementService" },
++		{ "com.google.android.gms.common.telemetry.service.START",
++		  "com.google.android.gms",
++		  "com.google.android.gms.telemetry.internal.AtlTelemetryService" },
++		{ "com.google.android.gms.phenotype.service.START",
++		  "com.google.android.gms",
++		  "com.google.android.gms.phenotype.internal.AtlPhenotypeService" },
++		{ "com.google.android.gms.cast.service.BIND_CAST_DEVICE_CONTROLLER_SERVICE",
++		  "com.google.android.gms",
++		  "com.google.android.gms.cast.framework.internal.AtlCastService" },
++	};
++
++	/* Look up a GMS bind action. Returns { packageName, serviceClassName } or null. */
++	static String[] resolveGmsService(String action) {
++		if (action == null)
++			return null;
++		for (String[] row : GMS_SERVICES) {
++			if (action.equals(row[0]))
++				return new String[] { row[1], row[2] };
++		}
++		return null;
++	}
++
+ 	private static final PathClassLoader pathClassLoader = new PathClassLoader(
+ 	    ATLPaths.gstub_jar.getPath(), null, ATLGStub.class.getClassLoader());
+ 
+@@ -33,6 +93,11 @@ final class ATLGStub {
+ 		PackageParser.Package pkg = makePackageBase("com.google.android.gms");
+ 		pkg.mVersionName = GMS_VERSION;
+ 		pkg.mVersionCode = GMS_VERSION_CODE;
++		/* declare the GMS services + sign-in activity from the
++		 * registry (AtlGmsRegistry). Until pieces 1/2/3/5 implement the service
++		 * classes, binds log "failed to start service" instead of "no matching
++		 * service found" -- that is the expected intermediate state. */
++		AtlGmsRegistry.populateGmsPackage(pkg);
+ 		return new ATLLoadedApp(Resources.getSystem(), pathClassLoader, pkg);
+ 	}
+ 
+@@ -45,6 +110,8 @@ final class ATLGStub {
+ 		PackageParser.Package pkg = makePackageBase("com.android.vending");
+ 		pkg.mVersionName = VENDING_VERSION;
+ 		pkg.mVersionCode = VENDING_VERSION_CODE;
++		/* declare the Billing service (piece 2 implements it). */
++		AtlGmsRegistry.populateVendingPackage(pkg);
+ 		return new ATLLoadedApp(Resources.getSystem(), pathClassLoader, pkg);
+ 	}
+ 
+diff --git a/src/api-impl/android/atl/ATLLoadedApp.java b/src/api-impl/android/atl/ATLLoadedApp.java
+index 0fba71cf3d46beab4e7adc9c684ba0ddc4e06395..ae0aba7df2574f92cee1b279d02cfedf9e2db5a6 100644
+--- a/src/api-impl/android/atl/ATLLoadedApp.java
++++ b/src/api-impl/android/atl/ATLLoadedApp.java
+@@ -2,6 +2,7 @@ package android.atl;
+ 
+ import android.annotation.NonNull;
+ import android.app.Activity;
++import android.app.AppComponentFactory;
+ import android.app.Application;
+ import android.app.ContextImpl;
+ import android.app.Service;
+@@ -17,7 +18,6 @@ import android.os.Looper;
+ import android.util.DisplayMetrics;
+ import android.util.Slog;
+ import dalvik.system.BaseDexClassLoader;
+-import dalvik.system.PathClassLoader;
+ import java.io.File;
+ import java.io.IOException;
+ import java.lang.reflect.Constructor;
+@@ -35,6 +35,13 @@ public final class ATLLoadedApp {
+ 	    "com.android.vending", "com.google.android.gms", "com.google.android.gsf"));
+ 	private static ATLLoadedApp system_application;
+ 	private static ATLLoadedApp primary_application;
++
++	/* Application classes whose onCreate()
++	 * already ran in this process. ATL can load the same APK into several
++	 * ATLLoadedApp instances; onCreate must still run exactly once (cf.
++	 * fixer19 99934). The flag is set before the call, so a throwing or
++	 * re-entrant onCreate is never retried. */
++	private static final java.util.Set<String> onCreateCalledClasses = new java.util.HashSet<String>();
+ 	public final Resources default_resources;
+ 	public final ClassLoader class_loader;
+ 	public final PackageParser.Package pkg;
+@@ -42,6 +49,8 @@ public final class ATLLoadedApp {
+ 	private final Object init_lock;
+ 	private final HashMap<String, Service> running_services;
+ 	private Application application;
++	private AppComponentFactory app_component_factory;
++	private boolean app_component_factory_tried;
+ 	private Resources.Theme default_theme;
+ 
+ 	ATLLoadedApp(Resources resources, ClassLoader classLoader,
+@@ -104,7 +113,10 @@ public final class ATLLoadedApp {
+ 			// Always load ghax.jar as the first element to override application library classes
+ 			classLoaderPath = ATLPaths.ghax_jar.getPath() + File.pathSeparator + classLoaderPath;
+ 		}
+-		BaseDexClassLoader classLoader = new PathClassLoader(
++		// resolve resources child-first so Class.getResource("/AndroidManifest.xml")
++		// finds the app's own manifest, not framework-res.apk (which is on java.class.path);
++		// PairIP VMRunner locates its APK that way and opens its obfuscated bytecode assets from it.
++		BaseDexClassLoader classLoader = new ATLPathClassLoader(
+ 		    classLoaderPath, nativePath, ATLLoadedApp.class.getClassLoader());
+ 		AssetManager assetManager = new AssetManager(classLoaderPath + ":" + System.getProperty("java.class.path"));
+ 		PackageParser packageParser = new PackageParser(mainApk);
+@@ -172,16 +184,36 @@ public final class ATLLoadedApp {
+ 			if (application != null)
+ 				return application;
+ 			if (applicationClassName != null) {
+-				Class<? extends Application> cls =
+-				    this.loadClass(pkg.applicationInfo.className)
+-					.asSubclass(Application.class);
+-				Constructor<? extends Application> constructor = cls.getConstructor();
+-				application = constructor.newInstance();
++				Application app = null;
++				AppComponentFactory factory = this.getAppComponentFactory();
++				if (factory != null) {
++					try {
++						app = factory.instantiateApplication(this.class_loader, applicationClassName);
++					} catch (Exception e) {
++						Slog.w(TAG, "appComponentFactory failed for Application, falling back", e);
++					}
++				}
++				if (app != null) {
++					application = app;
++				} else {
++					Class<? extends Application> cls =
++					    this.loadClass(pkg.applicationInfo.className)
++						.asSubclass(Application.class);
++					Constructor<? extends Application> constructor = cls.getConstructor();
++					application = constructor.newInstance();
++				}
+ 			} else {
+ 				application = new Application();
+ 			}
+-			application.atl_attach_base_context(new ContextImpl(
+-			    this.createDefaultResources(), this, pkg.applicationInfo.theme));
++			// AOSP sets LoadedApk.mApplication only after Application.attach: getApplicationContext() is null
++			// inside the app's attachBaseContext (apps fall back to the base context then)
++			application_attaching = true;
++			try {
++				application.atl_attach_base_context(new ContextImpl(
++				    this.createDefaultResources(), this, pkg.applicationInfo.theme));
++			} finally {
++				application_attaching = false;
++			}
+ 			// HACK: Set WhatsApp's custom logging mechanism to verbose for easier debugging.
+ 			// Should be removed again once WhatsApp is fully supported
+ 			try {
+@@ -192,10 +224,45 @@ public final class ATLLoadedApp {
+ 		return application;
+ 	}
+ 
++	/* call Application.onCreate() in AOSP
++	 * order -- AFTER the ContentProviders install, never before. The first
++	 * 99933 version called onCreate() in getApplicationUnsafe(), right
++	 * after attachBaseContext and before the providers (main.c calls
++	 * createContentProviders() only after createApplication()). Apps whose
++	 * onCreate reads provider-initialised state then die: ZDF reads
++	 * a provider-initialised lateinit environment, the early call throws
++	 * and poisons half-initialised state, and the second (native, in
++	 * main.c) call re-throws it as a pending JNI exception -> SIGSEGV.
++	 * This method is called from ContentProvider.createContentProviders()
++	 * once all providers are installed; the native call in main.c is
++	 * dropped by this same patch, so onCreate runs exactly once, after
++	 * the providers, before the first Activity. A throwing onCreate is
++	 * logged and swallowed (instead of killing the app), as 99933
++	 * originally intended. */
++	public void callApplicationOnCreateOnce() {
++		Application app = this.getApplication();
++		boolean callOnCreate;
++		synchronized (onCreateCalledClasses) {
++			callOnCreate = onCreateCalledClasses.add(app.getClass().getName());
++		}
++		if (!callOnCreate) {
++			System.err.println("ATLLoadedApp: skipping duplicate Application.onCreate() for " + app.getClass().getName());
++			return;
++		}
++		try {
++			app.onCreate();
++		} catch (Throwable t) {
++			System.err.println("ATLLoadedApp: Application.onCreate() threw, continuing: " + t);
++			t.printStackTrace();
++		}
++	}
++
+ 	public Class<?> loadClass(String name) throws ClassNotFoundException {
+ 		return Class.forName(name, false, class_loader);
+ 	}
+ 
++	public volatile boolean application_attaching;
++
+ 	public Application getApplication() {
+ 		try {
+ 			return this.getApplicationUnsafe();
+@@ -204,32 +271,100 @@ public final class ATLLoadedApp {
+ 		}
+ 	}
+ 
++	/* the app's MainActivity
++	 * has no no-arg ctor at all -- its only ctor takes a Metro DI
++	 * interface -- and the manifest declares appComponentFactory
++	 * dev.zacsweers.metrox.android.MetroAppComponentFactory, which stock
++	 * Android uses to instantiate such activities. ATL had no
++	 * AppComponentFactory and ignored the manifest attribute, so
++	 * createActivity threw NoSuchMethodException even with
++	 * getDeclaredConstructor. Route instantiation through the factory
++	 * when one is declared (same instance for Application + Activity,
++	 * like AOSP's LoadedApk); fall back to getDeclaredConstructor. */
++	private AppComponentFactory getAppComponentFactory() {
++		if (this.app_component_factory_tried)
++			return this.app_component_factory;
++		this.app_component_factory_tried = true;
++		String factoryClassName = this.pkg.applicationInfo.appComponentFactory;
++		if (factoryClassName == null)
++			return null;
++		try {
++			Class<? extends AppComponentFactory> cls =
++			    this.loadClass(factoryClassName).asSubclass(AppComponentFactory.class);
++			Constructor<? extends AppComponentFactory> constructor = cls.getDeclaredConstructor();
++			constructor.setAccessible(true);
++			this.app_component_factory = constructor.newInstance();
++		} catch (Exception e) {
++			Slog.w(TAG, "cannot instantiate appComponentFactory " + factoryClassName, e);
++		}
++		return this.app_component_factory;
++	}
++
+ 	public Activity createActivity(String className, Intent intent)
+ 	    throws ReflectiveOperationException {
++		/* z98740 637 XPlayer - an <activity-alias> name is not a class; instantiate its
++		 * android:targetActivity (AOSP resolves an alias to its target). Covers every internalCreateActivity
++		 * caller (ContextImpl.startActivity, Activity.startActivityForResult, Instrumentation.startActivitySync). */
++		for (PackageParser.Activity activity : pkg.activities) {
++			if (className.equals(activity.className) && activity.info.targetActivity != null) {
++				className = activity.info.targetActivity;
++				break;
++			}
++		}
+ 		int theme_res = 0;
+ 		int label_res = 0;
+ 		for (PackageParser.Activity activity : pkg.activities) {
+ 			if (className.equals(activity.className)) {
+ 				label_res = activity.info.labelRes;
+ 				theme_res = activity.info.getThemeResource();
++				if (activity.info.targetActivity != null) {
++					/* <activity-alias> has no class of
++					 * its own -- PackageParser stores the alias under its own name
++					 * with info.targetActivity set. Launching the alias name as a
++					 * class throws ClassNotFoundException (the alias name is not a
++					 * class); AOSP resolves it to the target activity. The alias
++					 * info already carries the target's label/theme (copied by
++					 * parseActivityAlias), so those stay as read above. */
++					Slog.i(TAG, "createActivity: resolving activity-alias " + className
++						+ " -> " + activity.info.targetActivity);
++					className = activity.info.targetActivity;
++				}
+ 				break;
+ 			}
+ 		}
+ 
+ 		theme_res = Resources.selectDefaultTheme(theme_res, this.effective_sdk_compat);
+ 
+-		Class<? extends Activity> cls = this.loadClass(className).asSubclass(Activity.class);
+-		Constructor<? extends Activity> constructor = cls.getConstructor();
+-		Activity activity = constructor.newInstance();
++		Activity activity = null;
++		AppComponentFactory factory = this.getAppComponentFactory();
++		if (factory != null) {
++			try {
++				activity = factory.instantiateActivity(this.class_loader, className, intent);
++			} catch (Exception e) {
++				Slog.w(TAG, "appComponentFactory failed for " + className + ", falling back", e);
++			}
++		}
++		if (activity == null) {
++			Class<? extends Activity> cls = this.loadClass(className).asSubclass(Activity.class);
++			Constructor<? extends Activity> constructor = cls.getDeclaredConstructor();
++			constructor.setAccessible(true);
++			activity = constructor.newInstance();
++		}
+ 		intent.setComponent(new ComponentName(pkg.packageName, className));
+ 		activity.intent = intent;
+ 		Resources r = this.createDefaultResources();
+ 		activity.atl_attach_base_context(new ContextImpl(r, this, theme_res));
++		// like Activity.attach on Android: set the label as the title without calling the app's setTitle override,
++		// which often touches views or an action bar that onCreate has not made yet
+ 		if (label_res != 0) {
+-			activity.setTitle(r.getText(label_res));
++			activity.atl_attach_title(r.getText(label_res));
+ 		} else if (pkg.applicationInfo.labelRes != 0) {
+-			activity.setTitle(r.getText(pkg.applicationInfo.labelRes));
++			activity.atl_attach_title(r.getText(pkg.applicationInfo.labelRes));
+ 		}
++		// created but not yet started; a
++		// SINGLE_TOP start arriving before nativeStartActivity runs must
++		// find this instance instead of creating a duplicate.
++		Activity.registerPending(className, activity);
+ 		return activity;
+ 	}
+ 
+@@ -249,11 +384,28 @@ public final class ATLLoadedApp {
+ 				}
+ 			}
+ 		}
++		// GMS stub services the fake GMS package
++		// does not (yet) declare -- the Identity Sign-In service has no
++		// registry row (sorts after this patch) and the Gass row
++		// declares the wrong action (ads.service.GASS; the dex binds
++		// gass.START). Resolve those actions to their gstub classes
++		// directly, as the 99882 ContextImpl shim does for
++		// app-set/measurement/telemetry. General: any GMS action in this
++		// table resolves to its stub service; declared services resolve
++		// via pkg.services above and never reach this fallback.
++		if (component == null && "com.google.android.gms".equals(pkg.packageName)) {
++			String gmsAction = intent.getAction();
++			if ("com.google.android.gms.auth.api.identity.service.signin.START".equals(gmsAction))
++				component = new ComponentName(pkg.packageName, "com.google.android.gms.auth.api.identity.internal.AtlIdentitySignInService");
++			else if ("com.google.android.gms.gass.START".equals(gmsAction))
++				component = new ComponentName(pkg.packageName, "com.google.android.gms.ads.internal.AtlGassService");
++		}
+ 		if (component == null) {
+ 			Slog.w(TAG, "startService: no matching service found for intent: " + intent);
+ 			return null;
+ 		}
+ 		final String className = component.getClassName();
++		final ComponentName resolvedComponent = component;
+ 
+ 		new Handler(Looper.getMainLooper()).post(new Runnable() {
+ 			@Override
+@@ -262,7 +414,9 @@ public final class ATLLoadedApp {
+ 					Service service = running_services.get(className);
+ 					if (service == null) {
+ 						Class<? extends Service> cls = ATLLoadedApp.this.loadClass(className).asSubclass(Service.class);
+-						service = cls.getConstructor().newInstance();
++						Constructor<? extends Service> serviceConstructor = cls.getDeclaredConstructor();
++						serviceConstructor.setAccessible(true);
++						service = serviceConstructor.newInstance();
+ 						service.attachBaseContext(new ContextImpl(
+ 						    ATLLoadedApp.this.createDefaultResources(), ATLLoadedApp.this,
+ 						    pkg.applicationInfo.theme));
+@@ -271,7 +425,7 @@ public final class ATLLoadedApp {
+ 					}
+ 
+ 					if (serviceConnection != null) {
+-						serviceConnection.onServiceConnected(intent.getComponent(), service.onBind(intent));
++						serviceConnection.onServiceConnected(resolvedComponent, service.onBind(intent));
+ 					} else {
+ 						service.onStartCommand(intent, 0, 0);
+ 					}
+@@ -288,16 +442,41 @@ public final class ATLLoadedApp {
+ 		if (intent.getComponent() == null)
+ 			return false;
+ 		String className = intent.getComponent().getClassName();
+-		Service service = running_services.get(className);
++		final Service service = running_services.get(className);
+ 		if (service == null)
+ 			return false;
+-		service.onDestroy();
+ 		running_services.remove(className);
++		/* as on AOSP, onDestroy runs on the main thread (File Commander calls stopService from an
++		 * AsyncTask; androidx LifecycleService.onDestroy then threw "handleLifecycleEvent must be called on the main
++		 * thread" and the app exited 10) */
++		if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
++			service.onDestroy();
++		} else {
++			new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
++				@Override
++				public void run() {
++					service.onDestroy();
++				}
++			});
++		}
+ 		return true;
+ 	}
+ 
+ 	public void receiveBroadcast(Context context, Intent intent) {
++		String component = intent.getComponent() != null ? intent.getComponent().getClassName() : null;
+ 		for (PackageParser.Activity receiver : pkg.receivers) {
++			if (component != null) {
++				// explicit broadcast: only the named receiver, no intent filter needed
++				if (!component.equals(receiver.className))
++					continue;
++				try {
++					Class<? extends BroadcastReceiver> cls = this.loadClass(receiver.className).asSubclass(BroadcastReceiver.class);
++					cls.newInstance().onReceive(context, intent);
++				} catch (ReflectiveOperationException e) {
++					Slog.e(TAG, "receiveBroadcast: failed to receive broadcast " + receiver.className, e);
++				}
++				continue;
++			}
+ 			if (receiver.intents == null)
+ 				continue;
+ 			for (PackageParser.IntentInfo intentInfo : receiver.intents) {
+diff --git a/src/api-impl/android/atl/ATLLoadedAppManager.java b/src/api-impl/android/atl/ATLLoadedAppManager.java
+index 28b05be9554f68a11b1755062ccf4d8edd5d20d2..ea4ef71cf2e3bc752374688537484429a00bf77c 100644
+--- a/src/api-impl/android/atl/ATLLoadedAppManager.java
++++ b/src/api-impl/android/atl/ATLLoadedAppManager.java
+@@ -1,12 +1,17 @@
+ package android.atl;
+ 
+ import android.annotation.Nullable;
++import android.content.ComponentName;
++import android.content.Intent;
++import android.content.ServiceConnection;
+ import android.content.pm.PackageParser;
+ import android.util.DisplayMetrics;
+ import android.util.Slog;
+ import java.io.File;
+ import java.io.IOException;
++import java.util.ArrayList;
+ import java.util.Arrays;
++import java.util.List;
+ import java.util.HashMap;
+ import java.util.HashSet;
+ 
+@@ -68,11 +73,46 @@ public final class ATLLoadedAppManager {
+ 		return loadApplication(packageName);
+ 	}
+ 
++	/* Wave-6 GMS stub: Firebase token (REGISTER) requests are answered
++	 * in-process by AtlInstanceIdService in the fake GMS package. Dex RE on 055/279/506
++	 * (DESIGN.md section 8 item 2) shows the apps send
++	 * Intent{action=com.google.android.c2dm.intent.REGISTER, package=com.google.android.gms}
++	 * and wait for a REGISTRATION reply carrying registration_id; the DBus gcm_service
++	 * the old code forwards to does not exist on the twin/TV (the com.google.android.gms
++	 * session-bus name is unowned), so requests vanished and the apps timed out
++	 * (MessengerIpcClient timeout, then SERVICE_NOT_AVAILABLE). Routing is by explicit
++	 * component, so no pkg.services declaration is needed (that declaration belongs to
++	 * piece 7's registry, 99696). These live here, not in ContextImpl, so no later
++	 * patch's ContextImpl context is disturbed by a helper block. */
++	public static boolean isFcmRegisterIntent(Intent intent) {
++		if (!"com.google.android.c2dm.intent.REGISTER".equals(intent.getAction()))
++			return false;
++		String pkg = intent.getPackage();
++		return pkg == null || "com.google.android.gms".equals(pkg);
++	}
++
++	public static ComponentName startFcmStubService(Intent intent, ServiceConnection serviceConnection) {
++		ATLLoadedApp gms = getAppFromPackageName("com.google.android.gms");
++		if (gms == null)
++			return null;
++		Intent stub = new Intent(intent);
++		stub.setComponent(new ComponentName("com.google.android.gms",
++		    "com.google.android.gms.iid.AtlInstanceIdService"));
++		return gms.startOrBindService(stub, serviceConnection);
++	}
++
+ 	private static PackageParser.Package loadPackage(String packageName) {
+ 		if (!isPackageVisible(ATLLoadedApp.getPrimaryApplication().pkg.packageName, packageName)) {
+ 			// No right to view this package.
+ 			return null;
+ 		}
++		return loadPackageUnchecked(packageName);
++	}
++
++	/* the same load, without the visibility gate. Used only by
++	 * the enumeration path (getInstalledPackages), which lists what the caller may
++	 * see and filters visibility itself. */
++	private static PackageParser.Package loadPackageUnchecked(String packageName) {
+ 		PackageParser.Package pkg;
+ 		synchronized (load_lock) {
+ 			ATLLoadedApp app = loaded_apps.get(packageName);
+@@ -83,8 +123,8 @@ public final class ATLLoadedAppManager {
+ 			if (pkg != null) {
+ 				return pkg;
+ 			}
+-			File installed_apk_location = new File(ATLPaths.installed_apks_dir, packageName + ".apk");
+-			if (!installed_apk_location.isFile()) {
++			File installed_apk_location = findInstalledApk(packageName);
++			if (installed_apk_location == null) {
+ 				if (ATLLoadedApp.play_services.contains(packageName)) {
+ 					return loadGStub(packageName).pkg;
+ 				}
+@@ -118,9 +158,9 @@ public final class ATLLoadedAppManager {
+ 				return app;
+ 			}
+ 			Slog.i(TAG, "Attempting to load " + packageName + " into " + ATLLoadedApp.getPrimaryApplication().pkg.packageName);
+-			File installed_apk_location = new File(ATLPaths.installed_apks_dir, packageName + ".apk");
++			File installed_apk_location = findInstalledApk(packageName);
+ 			File installed_lib_location = new File(ATLPaths.app_data_dir_base, packageName + "_/lib");
+-			if (!installed_apk_location.isFile()) {
++			if (installed_apk_location == null) {
+ 				if (ATLLoadedApp.play_services.contains(packageName)) {
+ 					return loadGStub(packageName);
+ 				}
+@@ -144,8 +184,242 @@ public final class ATLLoadedAppManager {
+ 		return app;
+ 	}
+ 
++	/* Android 11 package visibility. Before this, an app could
++	 * only see itself and the fake Play-services packages, so launchers (CouchyTV 833,
++	 * at4k ) enumerated zero apps: their queryIntentActivities(MAIN + LAUNCHER)
++	 * and getInstalledApplications() calls returned only the launcher itself. AOSP
++	 * makes a package visible when the caller holds QUERY_ALL_PACKAGES, targets below
++	 * API 30 (visibility predates Android 11), declares the package in <queries>, or
++	 * declares a <queries> intent the target's activities match. */
+ 	private static boolean isPackageVisible(String sourcePackageName, String targetPackageName) {
+-		return always_visible_packages.contains(targetPackageName) || always_allow_query_all_packages.contains(sourcePackageName);
++		if (always_visible_packages.contains(targetPackageName)
++		    || always_allow_query_all_packages.contains(sourcePackageName))
++			return true;
++		PackageParser.Package src = ATLLoadedApp.getPrimaryApplication().pkg;
++		if (src == null)
++			return false;
++		if (src.requestedPermissions.contains("android.permission.QUERY_ALL_PACKAGES"))
++			return true;
++		if (src.applicationInfo.targetSdkVersion < 30)
++			return true;
++		if (src.queriesPackages.contains(targetPackageName))
++			return true;
++		if (!src.queriesIntents.isEmpty()) {
++			PackageParser.Package tgt = loadPackageUnchecked(targetPackageName);
++			if (tgt != null) {
++				for (PackageParser.IntentInfo query : src.queriesIntents) {
++					for (PackageParser.Activity activity : tgt.activities) {
++						for (PackageParser.IntentInfo filter : activity.intents) {
++							if (queryMatchesFilter(query, filter))
++								return true;
++						}
++					}
++				}
++			}
++		}
++		return false;
++	}
++
++	/* Does every action/category of the <queries> intent appear in the target's
++	 * intent filter? (The query is the pattern, the filter is the candidate.) */
++	private static boolean queryMatchesFilter(PackageParser.IntentInfo query, PackageParser.IntentInfo filter) {
++		for (int i = 0; i < query.countActions(); i++) {
++			if (!filter.matchAction(query.getAction(i)))
++				return false;
++		}
++		java.util.Iterator<String> cats = query.categoriesIterator();
++		while (cats.hasNext()) {
++			if (!filter.hasCategory(cats.next()))
++				return false;
++		}
++		return true;
++	}
++
++	private static boolean visibilityProbeLogged = false;
++	public static boolean isPackageVisibleToCaller(String targetPackageName) {
++		if (!visibilityProbeLogged) {
++			visibilityProbeLogged = true;
++			PackageParser.Package src = ATLLoadedApp.getPrimaryApplication().pkg;
++			Slog.i(TAG, "fixer201 visibility caller=" + src.packageName + " targetSdk=" + src.applicationInfo.targetSdkVersion + " hasQueryAll=" + src.requestedPermissions.contains("android.permission.QUERY_ALL_PACKAGES") + " queriesPkgs=" + src.queriesPackages + " queriesIntents=" + src.queriesIntents.size());
++		}
++		return isPackageVisible(ATLLoadedApp.getPrimaryApplication().pkg.packageName, targetPackageName);
++	}
++
++	/* All packages installed on the device, parsed (not loaded: no code runs).
++	 * Two sources: the designed registry ATLPaths.installed_apks_dir (<package>.apk)
++	 * and atld's install dir <base>/apks/<label>.apk — the registry is never populated
++	 * on the twin/TV (no _installed_apks_ exists there), so without the second source
++	 * the enumeration would still be empty. The atld files are matched by parsing
++	 * their manifests; parsed packages are cached in loaded_packages. */
++	public static List<PackageParser.Package> getInstalledPackages() {
++		ArrayList<PackageParser.Package> out = new ArrayList<>();
++		HashSet<String> seen = new HashSet<>();
++		/* the primary app itself, even when its APK
++		 * lives in neither scanned directory (direct launch, desktop ATL). */
++		ATLLoadedApp primary = ATLLoadedApp.getPrimaryApplication();
++		if (primary != null && primary.pkg != null && seen.add(primary.pkg.packageName))
++			out.add(primary.pkg);
++		File[] regFiles = ATLPaths.installed_apks_dir.listFiles();
++		if (regFiles != null) {
++			for (File f : regFiles) {
++				if (!f.isFile() || !f.getName().endsWith(".apk"))
++					continue;
++				String name = f.getName().substring(0, f.getName().length() - 4);
++				PackageParser.Package p = loadPackageUnchecked(name);
++				if (p != null && seen.add(p.packageName))
++					out.add(p);
++			}
++		}
++		for (String name : peerApks().keySet()) {
++			PackageParser.Package p = loadPackageUnchecked(name);
++			if (p != null && seen.add(p.packageName))
++				out.add(p);
++		}
++		File apksDir = atldApksDir();
++		File[] files = apksDir.listFiles();
++		Slog.i(TAG, "fixer201 getInstalledPackages apksDir=" + apksDir.getAbsolutePath() + " files=" + (files == null ? "null" : files.length));
++		if (files != null) {
++			for (File f : files) {
++				if (!f.isFile() || !f.getName().endsWith(".apk"))
++					continue;
++				PackageParser.Package p = parseApkFile(f);
++				if (p != null && seen.add(p.packageName))
++					out.add(p);
++			}
++		}
++		/* also scan the directory holding the primary
++		 * app's APK. On the twin/TV this is the atld install dir scanned above,
++		 * but a direct/desktop launch can put the primary elsewhere. Parsed by
++		 * manifest (parseApkFile), so label-named APKs are found too; the seen
++		 * set and the parse cache make a re-scan of the same dir a no-op. */
++		if (primary != null && primary.pkg != null
++		    && primary.pkg.applicationInfo != null
++		    && primary.pkg.applicationInfo.sourceDir != null) {
++			File primaryDir = new File(primary.pkg.applicationInfo.sourceDir).getParentFile();
++			if (primaryDir != null) {
++				File[] primaryFiles = primaryDir.listFiles();
++				if (primaryFiles != null) {
++					for (File f : primaryFiles) {
++						if (!f.isFile() || !f.getName().endsWith(".apk"))
++							continue;
++						PackageParser.Package p = parseApkFile(f);
++						if (p != null && seen.add(p.packageName))
++							out.add(p);
++					}
++				}
++			}
++		}
++		Slog.i(TAG, "fixer201 getInstalledPackages returning " + out.size());
++		return out;
++	}
++
++	/* the other apps installed on this device when each app has its
++	 * own data dir (webOS no-root: one wrapper app per APK). The launcher script
++	 * writes the list (one "<package>\t<apk path>" line per app) and names it in
++	 * ATL_PEER_APPS. Read once per process. */
++	private static HashMap<String, File> peer_apks;
++
++	private static HashMap<String, File> peerApks() {
++		synchronized (load_lock) {
++			if (peer_apks != null)
++				return peer_apks;
++			peer_apks = new HashMap<>();
++			String list = System.getenv("ATL_PEER_APPS");
++			if (list == null || list.isEmpty())
++				return peer_apks;
++			try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(list))) {
++				String line;
++				while ((line = r.readLine()) != null) {
++					int tab = line.indexOf('\t');
++					if (tab <= 0)
++						continue;
++					File apk = new File(line.substring(tab + 1));
++					if (apk.isFile())
++						peer_apks.put(line.substring(0, tab), apk);
++				}
++			} catch (IOException e) {
++				Slog.w(TAG, "ATL_PEER_APPS " + list + ": " + e);
++			}
++			Slog.i(TAG, "peer apps: " + peer_apks.keySet());
++			return peer_apks;
++		}
++	}
++
++	/* Find the APK file for a package: the registry first, then atld's install dir
++	 * (matched by parsed package name). Returns null when not installed. */
++	private static File findInstalledApk(String packageName) {
++		File direct = new File(ATLPaths.installed_apks_dir, packageName + ".apk");
++		if (direct.isFile())
++			return direct;
++		File peer = peerApks().get(packageName);
++		if (peer != null)
++			return peer;
++		/* the directory holding the primary app's APK
++		 * (the twin launches every app directly from that directory). */
++		ATLLoadedApp primary = ATLLoadedApp.getPrimaryApplication();
++		if (primary != null && primary.pkg != null
++		    && primary.pkg.applicationInfo != null
++		    && primary.pkg.applicationInfo.sourceDir != null) {
++			File dir = new File(primary.pkg.applicationInfo.sourceDir).getParentFile();
++			if (dir != null) {
++				File f = new File(dir, packageName + ".apk");
++				if (f.isFile()) return f;
++			}
++		}
++		File apksDir = atldApksDir();
++		File[] files = apksDir.listFiles();
++		if (files == null)
++			return null;
++		for (File f : files) {
++			if (!f.isFile() || !f.getName().endsWith(".apk"))
++				continue;
++			PackageParser.Package p = parseApkFile(f);
++			if (p != null && packageName.equals(p.packageName))
++				return f;
++		}
++		return null;
++	}
++
++	/* atld install dir. app_data_dir_base is
++	 * .../home/data on the twin/TV (NOT .../home), so the APKs live at
++	 * ../../apks from it; try ../apks and apks too so the lookup survives
++	 * a different app_data_dir_base layout. Returns the first candidate
++	 * that lists. */
++	private static File atldApksDir() {
++		for (String rel : new String[] { "../../apks", "../apks", "apks" }) {
++			File dir = new File(ATLPaths.app_data_dir_base, rel);
++			if (dir.isDirectory() && dir.listFiles() != null)
++				return dir;
++		}
++		return new File(ATLPaths.app_data_dir_base, "../../apks");
++	}
++
++	/* Parse an APK's manifest into a Package (cached by APK path and package name).
++	 * No code runs. */
++	private static final HashMap<String, PackageParser.Package> parsed_apks_by_path = new HashMap<>();
++
++	private static PackageParser.Package parseApkFile(File apk) {
++		synchronized (load_lock) {
++			PackageParser.Package cached = parsed_apks_by_path.get(apk.getPath());
++			if (cached != null)
++				return cached;
++			PackageParser.Package pkg = null;
++			try {
++				PackageParser packageParser = new PackageParser(apk.getPath());
++				pkg = packageParser.parsePackage(apk, apk.getPath(), new DisplayMetrics(), 0);
++				if (pkg != null) {
++					packageParser.collectCertificates(pkg, 0);
++					loaded_packages.put(pkg.packageName, pkg);
++					parsed_apks_by_path.put(apk.getPath(), pkg);
++					Slog.i(TAG, "fixer201 parseApkFile OK " + pkg.packageName + " activities=" + pkg.activities.size());
++				} else {
++					Slog.w(TAG, "fixer201 parseApkFile NULL for " + apk);
++				}
++			} catch (Exception e) {
++				Slog.w(TAG, "parseApkFile failed for " + apk, e);
++			}
++			return pkg;
++		}
+ 	}
+ 
+ 	private static ATLLoadedApp loadGStub(String packageName) {
+diff --git a/src/api-impl/android/atl/ATLMemory.java b/src/api-impl/android/atl/ATLMemory.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c993a258605ad94b498a09e93c9d1729b1a2e58
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLMemory.java
+@@ -0,0 +1,271 @@
++package android.atl;
++
++import android.app.Activity;
++import android.app.ActivityManager;
++import android.app.Application;
++import android.content.ComponentCallbacks;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.Looper;
++import dalvik.system.VMRuntime;
++import java.io.BufferedReader;
++import java.io.FileReader;
++import java.lang.reflect.Method;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.IdentityHashMap;
++import java.util.Set;
++
++/* System memory for apps, as Android reports it.
++ *
++ * - ActivityManager.getMemoryInfo() fills real numbers from /proc/meminfo. It used to leave the caller's object
++ *   untouched: availMem and totalMem read as 10000 bytes and lowMemory as false.
++ * - Context.registerComponentCallbacks() keeps the callbacks (it was a no-op), and onTrimMemory/onLowMemory are
++ *   delivered to them, to the Application and to every live Activity when free memory runs low, and
++ *   TRIM_MEMORY_UI_HIDDEN when the app's last activity stops. Image loaders (Glide, Coil, Fresco, Compose), WebView
++ *   and media libraries free their caches on these calls; without them a TV with 1.2 GB keeps swapping.
++ *
++ * Levels follow MemAvailable against a threshold of 1/24 of RAM (32-80 MB; ~50 MB on a 1.2 GB TV; it was 1/12,
++ * and a TV with ~240 MB free sat below it with any big app open: image loaders (Fresco) dropped their images at
++ * every CRITICAL and the screen stayed blank):
++ * below 2x RUNNING_MODERATE, below 1.5x RUNNING_LOW, below 1x RUNNING_CRITICAL (+ onLowMemory). A level is sent when
++ * it rises, and again every 60 s while it lasts; the state resets once free memory is back above 2.5x. */
++public final class ATLMemory {
++	public static final int TRIM_MEMORY_RUNNING_MODERATE = 5;
++	public static final int TRIM_MEMORY_RUNNING_LOW = 10;
++	public static final int TRIM_MEMORY_RUNNING_CRITICAL = 15;
++	public static final int TRIM_MEMORY_UI_HIDDEN = 20;
++
++	private static final ArrayList<ComponentCallbacks> callbacks = new ArrayList<ComponentCallbacks>();
++	private static final Set<Activity> activities = Collections.newSetFromMap(new IdentityHashMap<Activity, Boolean>());
++	private static int started;
++	private static boolean running;
++	private static int lastLevel;
++	private static long lastSent;
++	private static long lastJavaTrim;
++	private static boolean hidden;
++
++	private ATLMemory() {}
++
++	/* bytes from /proc/meminfo: {MemTotal, MemAvailable}; MemAvailable falls back to MemFree + Cached */
++	private static long memBytes(String line) {
++		int i = line.indexOf(':') + 1, n = line.length();
++		while (i < n && line.charAt(i) <= ' ') i++;
++		int start = i;
++		while (i < n && line.charAt(i) >= '0' && line.charAt(i) <= '9') i++;
++		if (i == start) return -1;
++		try {
++			return Long.parseLong(line.substring(start, i)) * 1024;
++		} catch (NumberFormatException e) {
++			return -1;
++		}
++	}
++
++	static long[] read() {
++		long total = -1, avail = -1, free = -1, cached = -1;
++		try (BufferedReader r = new BufferedReader(new FileReader("/proc/meminfo"), 1024)) {
++			String line;
++			while ((line = r.readLine()) != null) {
++				if (line.startsWith("MemTotal:")) total = memBytes(line);
++				else if (line.startsWith("MemAvailable:")) avail = memBytes(line);
++				else if (line.startsWith("MemFree:")) free = memBytes(line);
++				else if (line.startsWith("Cached:")) cached = memBytes(line);
++				if (total > 0 && avail >= 0) break;
++			}
++		} catch (Exception e) {
++			return null;
++		}
++		if (total <= 0) return null;
++		if (avail < 0) avail = Math.max(0, free) + Math.max(0, cached);
++		return new long[] {total, avail};
++	}
++
++	/* the TV's RAM in bytes, 0 when /proc/meminfo could not be read */
++	public static long totalRam() {
++		long[] m = read();
++		return m != null ? m[0] : 0;
++	}
++
++	static long threshold(long total) {
++		return Math.max(32L << 20, Math.min(80L << 20, total / 24));
++	}
++
++	public static void fill(ActivityManager.MemoryInfo out) {
++		if (out == null)
++			return;
++		long[] m = read();
++		if (m == null)
++			return;
++		out.totalMem = m[0];
++		out.availMem = m[1];
++		out.threshold = threshold(m[0]);
++		out.lowMemory = m[1] <= out.threshold;
++	}
++
++	public static void register(ComponentCallbacks cb) {
++		if (cb == null)
++			return;
++		synchronized (callbacks) {
++			if (!callbacks.contains(cb))
++				callbacks.add(cb);
++		}
++	}
++
++	public static void unregister(ComponentCallbacks cb) {
++		synchronized (callbacks) {
++			callbacks.remove(cb);
++		}
++	}
++
++	private static void call(Object target, String name, int level, boolean withLevel) {
++		try {
++			Method m = withLevel ? target.getClass().getMethod(name, int.class) : target.getClass().getMethod(name);
++			if (withLevel)
++				m.invoke(target, level);
++			else
++				m.invoke(target);
++		} catch (NoSuchMethodException e) {
++		} catch (Throwable t) {
++			System.err.println("ATLMemory: " + target.getClass().getName() + "." + name + " threw " + t.getCause());
++		}
++	}
++
++	/* main thread: everything Android would call */
++	static void dispatch(int level, boolean low) {
++		ArrayList<Object> targets = new ArrayList<Object>();
++		Application app = ATLLoadedApp.getPrimaryApplication().getApplication();
++		if (app != null)
++			targets.add(app);
++		synchronized (activities) {
++			targets.addAll(activities);
++		}
++		synchronized (callbacks) {
++			for (ComponentCallbacks cb : callbacks)
++				if (!targets.contains(cb))
++					targets.add(cb);
++		}
++		System.err.println("ATLMemory: onTrimMemory(" + level + ")" + (low ? " + onLowMemory" : "") + " to " + targets.size() + " components");
++		/* the runtime's own caches first: Skia's (when the app draws with it) are worth tens of MB on a 1.2 GB TV */
++		try {
++			SkiaCanvas.atlTrim(level);
++		} catch (Throwable t) {
++			System.err.println("ATLMemory: Skia trim: " + t);
++		}
++		for (Object t : targets) {
++			call(t, "onTrimMemory", level, true);
++			if (low)
++				call(t, "onLowMemory", 0, false);
++		}
++		if (level >= TRIM_MEMORY_RUNNING_LOW)
++			trimJava(level == TRIM_MEMORY_UI_HIDDEN ? "the app's UI is hidden" : "memory low");
++	}
++
++	/* What the app just let go of (its caches, on the calls above) is collected, and the Java heap's free pages go back
++	 * to the system, as Android does for an app in the background. On a thread of its own (the GC can take a while),
++	 * at most every 30 s. */
++	static void trimJava(final String why) {
++		long now = System.currentTimeMillis();
++		synchronized (ATLMemory.class) {
++			if (now - lastJavaTrim < 30000)
++				return;
++			lastJavaTrim = now;
++		}
++		Thread t = new Thread(new Runnable() {
++			public void run() {
++				Runtime r = Runtime.getRuntime();
++				long before = r.totalMemory() - r.freeMemory();
++				long t0 = System.currentTimeMillis();
++				try {
++					System.gc();
++					System.runFinalization();
++					VMRuntime.getRuntime().trimHeap();
++				} catch (Throwable e) {
++					System.err.println("ATLMemory: Java heap trim: " + e);
++					return;
++				}
++				long after = r.totalMemory() - r.freeMemory();
++				System.err.println("ATLMemory: " + why + ": Java heap " + (before >> 20) + " -> " + (after >> 20) + " MB in use, " + (r.totalMemory() >> 20) + " MB held, trimmed in " + (System.currentTimeMillis() - t0) + " ms");
++			}
++		}, "ATLMemoryTrim");
++		t.setDaemon(true);
++		t.start();
++	}
++
++	/* ART's own view of the app: in front (GC tuned for no jank) or not (GC may take its time, the heap is trimmed) */
++	static void processState(boolean front) {
++		if (hidden == !front)
++			return;
++		hidden = !front;
++		try {
++			VMRuntime.getRuntime().updateProcessState(front ? 0 /* JANK_PERCEPTIBLE */ : 1 /* JANK_IMPERCEPTIBLE */);
++		} catch (Throwable e) {
++		}
++	}
++
++	/* called once the Application exists (Context.createApplication) */
++	public static synchronized void start(Application app) {
++		if (running || app == null || "1".equals(System.getenv("ATL_NO_TRIM_MEMORY")))
++			return;
++		running = true;
++		app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
++			public void onActivityCreated(Activity a, Bundle b) { synchronized (activities) { activities.add(a); } }
++			public void onActivityStarted(Activity a) { if (started++ == 0) processState(true); }
++			public void onActivityResumed(Activity a) {}
++			public void onActivityPaused(Activity a) {}
++			/* ATL stops the old activity before it starts the next one (Android starts the next one first), so
++			 * "no started activity" also happens for a moment on every switch between two activities. Apps take
++			 * UI_HIDDEN for "the app went to the background" (analytics sessions end, players pause), so it is
++			 * sent only when no activity has started again a second later, as Android reports it once the
++			 * app's UI is really hidden. */
++			public void onActivityStopped(Activity a) {
++				if (started > 0 && --started == 0) {
++					new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
++						public void run() {
++							if (started == 0) {
++								dispatch(TRIM_MEMORY_UI_HIDDEN, false);
++								processState(false);
++							}
++						}
++					}, 1000);
++				}
++			}
++			public void onActivitySaveInstanceState(Activity a, Bundle b) {}
++			public void onActivityDestroyed(Activity a) { synchronized (activities) { activities.remove(a); } }
++		});
++		final Handler main = new Handler(Looper.getMainLooper());
++		Thread t = new Thread(new Runnable() {
++			public void run() {
++				long[] m = read();
++				while (true) {
++					try {
++						m = ATLMemoryGuard.nextSample(m);
++					} catch (InterruptedException e) {
++						return;
++					}
++					if (m == null)
++						return;
++					long th = threshold(m[0]);
++					int level = m[1] < th ? TRIM_MEMORY_RUNNING_CRITICAL
++					          : m[1] < th * 3 / 2 ? TRIM_MEMORY_RUNNING_LOW
++					          : m[1] < th * 2 ? TRIM_MEMORY_RUNNING_MODERATE : 0;
++					long now = System.currentTimeMillis();
++					if (m[1] > th * 5 / 2)
++						lastLevel = 0;
++					if (level == 0 || (level <= lastLevel && now - lastSent < 60000))
++						continue;
++					final boolean low = level == TRIM_MEMORY_RUNNING_CRITICAL && lastLevel < TRIM_MEMORY_RUNNING_CRITICAL;
++					final int send = level;
++					lastLevel = level;
++					lastSent = now;
++					main.post(new Runnable() {
++						public void run() {
++							dispatch(send, low);
++						}
++					});
++				}
++			}
++		}, "ATLMemory");
++		t.setDaemon(true);
++		t.start();
++	}
++}
+diff --git a/src/api-impl/android/atl/ATLMemoryGuard.java b/src/api-impl/android/atl/ATLMemoryGuard.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..63be2cfdf8b6dc75f5eec130bcf6c719202ba6b5
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLMemoryGuard.java
+@@ -0,0 +1,65 @@
++package android.atl;
++
++/* The TV's last line of defence: LG TVs run with vm.panic_on_oom=1, so when the memory runs out the kernel does not
++ * end the app, it restarts the whole TV (a 1.2 GB TV has ~240 MB free with only Home open; a React Native app with
++ * image rows takes ~200 MB of it, and starting a video takes ~50 MB more within 1-2 s). The ATLMemory thread polls
++ * through here: 4 times a second while memory is short (every 3 s otherwise). The app is closed, with a line in its
++ * log (the launcher shows a toast), when
++ *   - less than the close level stays free (20 MB) for two polls in a row, or
++ *   - free memory falls by 20 MB or more within a second and at that pace would be below the close level before the
++ *     guard looks again (half a second): a burst such as a video start (up to ~70 MB within a second).
++ * The close came at 30 MB, or at the critical level (~50 MB) on any fall of 20 MB a second: video starts that the TV
++ * survives (43 MB left, falling 23 MB a second) closed the app. ATL_LOWMEM_EXIT_MB=<MB> sets the close level, 0 turns
++ * the close off. */
++final class ATLMemoryGuard {
++	private static final long HARD = 20L << 20;
++	private static final long FALL = 20L << 20;
++	private static int lowPolls;
++	private static final long[] hist = new long[5]; /* free memory at the last polls, 250 ms apart */
++	private static int histN;
++
++	static long stopLevel() {
++		String e = System.getenv("ATL_LOWMEM_EXIT_MB");
++		if (e != null) {
++			try {
++				return Long.parseLong(e.trim()) << 20;
++			} catch (NumberFormatException x) {
++			}
++		}
++		return HARD;
++	}
++
++	static long[] nextSample(long[] m) throws InterruptedException {
++		long th = m != null ? ATLMemory.threshold(m[0]) : 0;
++		boolean fast = m != null && m[1] < th * 2;
++		Thread.sleep(fast ? 250 : 3000);
++		m = ATLMemory.read();
++		if (m == null)
++			return m;
++		if (!fast)
++			histN = 0;
++		/* the highest free memory of the last second, for the fall */
++		long top = m[1];
++		for (int i = 0; i < Math.min(histN, hist.length - 1); i++)
++			top = Math.max(top, hist[(histN - 1 - i) % hist.length]);
++		hist[histN % hist.length] = m[1];
++		histN++;
++		long stop = stopLevel();
++		long fall = top - m[1];
++		/* falling fast: where it would be at the next look (2 polls = 0.5 s at the pace of the last second) */
++		boolean burst = stop > 0 && fall >= FALL && m[1] - fall / 2 < stop;
++		boolean low = stop > 0 && m[1] < stop;
++		if (!low && !burst) {
++			lowPolls = 0;
++			return m;
++		}
++		if (!burst && ++lowPolls < 2)
++			return m;
++		System.err.println("ATLMemory: closing the app: " + (m[1] >> 20) + " MB of memory left on the TV (" +
++		                   (low ? "below " + (stop >> 20) + " MB" : "fell " + (fall >> 20) + " MB within a second") +
++		                   "); webOS restarts the TV when memory runs out");
++		System.err.flush();
++		Runtime.getRuntime().halt(0);
++		return m;
++	}
++}
+diff --git a/src/api-impl/android/atl/ATLPathClassLoader.java b/src/api-impl/android/atl/ATLPathClassLoader.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..accd794eb42f0d7722f81d6adf046123daa25a87
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLPathClassLoader.java
+@@ -0,0 +1,115 @@
++package android.atl;
++
++import dalvik.system.BaseDexClassLoader;
++import dalvik.system.DexFile;
++import dalvik.system.PathClassLoader;
++import java.io.IOException;
++import java.lang.reflect.Field;
++import java.util.ArrayList;
++import java.net.URL;
++import java.util.Enumeration;
++import java.util.Vector;
++
++/**
++ * A PathClassLoader that resolves resources child-first.
++ *
++ * On Android, Class.getResource("/AndroidManifest.xml") on an app class resolves to the
++ * app's own manifest, because the boot class loader does not carry framework-res.apk on
++ * its resource path. ATL instead puts framework-res.apk on "java.class.path" (main.c),
++ * and the app's PathClassLoader delegates getResource() to its parent first, so the
++ * framework manifest wins and the app's own resources are never consulted.
++ *
++ * That breaks loaders that locate their own APK through Class.getResource (PairIP /
++ * DexGuard VMRunner: getApkPathFromResource -> Class.getResource("/AndroidManifest.xml")
++ * -> openBaseApk -> ZipFile.getEntry("assets/<obfuscated blob>") on framework-res.apk,
++ * which has no such asset -> "IOException: <blob> not found" -> ExceptionInInitializerError
++ * -> SIGSEGV at startup, ~22 apps).
++ *
++ * This class only changes resource lookup (getResource / getResources): the app's own
++ * dex path (its APK) is consulted first, falling back to the parent when the resource
++ * is not there, so framework resources remain reachable. Class loading (loadClass)
++ * stays parent-first, exactly as before.
++ */
++public class ATLPathClassLoader extends PathClassLoader {
++	public ATLPathClassLoader(String dexPath, String librarySearchPath, ClassLoader parent) {
++		super(dexPath, librarySearchPath, parent);
++	}
++
++	/* ghax classes that only fill in for an app that lacks them. ghax.jar is the first dex element, so its copy
++	 * always won over the app's own. An app's play-services-ads-identifier copy is often shrunk and renamed by R8:
++	 * Instagram calls AdvertisingIdClient.A02(), which no stub can carry, and died with NoSuchMethodError
++	 * ("System.exit called, status: 10"). The app's own client binds the Advertising ID service, which ATL answers
++	 * (AtlAdsIdService: zero ID), so the app's copy works as it does on Android. ATL_GHAX_ADSID=1 keeps ghax's. */
++	private static final String[] APP_FIRST = {"com.google.android.gms.ads.identifier.AdvertisingIdClient"};
++	private static final boolean GHAX_ADSID = "1".equals(System.getenv("ATL_GHAX_ADSID"));
++
++	private static boolean appFirst(String name) {
++		if (GHAX_ADSID)
++			return false;
++		for (String p : APP_FIRST)
++			if (name.equals(p) || name.startsWith(p + "$"))
++				return true;
++		return false;
++	}
++
++	/* the class from the app's own dex files (every element but ghax.jar), or null */
++	private Class<?> findInAppDex(String name) {
++		try {
++			Field pl = BaseDexClassLoader.class.getDeclaredField("pathList");
++			pl.setAccessible(true);
++			Object pathList = pl.get(this);
++			Field de = pathList.getClass().getDeclaredField("dexElements");
++			de.setAccessible(true);
++			for (Object element : (Object[])de.get(pathList)) {
++				DexFile dex = null;
++				for (Field f : element.getClass().getDeclaredFields()) {
++					if (f.getType() == DexFile.class) {
++						f.setAccessible(true);
++						dex = (DexFile)f.get(element);
++					}
++				}
++				if (dex == null || dex.getName().endsWith("/ghax.jar"))
++					continue;
++				Class<?> c = dex.loadClassBinaryName(name, this, new ArrayList<Throwable>());
++				if (c != null)
++					return c;
++			}
++		} catch (Throwable t) {
++			System.err.println("ATLPathClassLoader: app-first lookup of " + name + " failed: " + t);
++		}
++		return null;
++	}
++
++	@Override
++	protected Class<?> findClass(String name) throws ClassNotFoundException {
++		if (appFirst(name)) {
++			Class<?> c = findInAppDex(name);
++			if (c != null)
++				return c;
++		}
++		return super.findClass(name);
++	}
++
++	@Override
++	public URL getResource(String name) {
++		URL url = findResource(name);
++		if (url != null)
++			return url;
++		return super.getResource(name);
++	}
++
++	@Override
++	public Enumeration<URL> getResources(String name) throws IOException {
++		Vector<URL> urls = new Vector<URL>();
++		Enumeration<URL> own = findResources(name);
++		while (own.hasMoreElements())
++			urls.add(own.nextElement());
++		Enumeration<URL> parent = super.getResources(name);
++		while (parent.hasMoreElements()) {
++			URL url = parent.nextElement();
++			if (!urls.contains(url))
++				urls.add(url);
++		}
++		return urls.elements();
++	}
++}
+diff --git a/src/api-impl/android/atl/ATLTimeZone.java b/src/api-impl/android/atl/ATLTimeZone.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bbe73919d9e37c772127f24b656703864e007c9
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLTimeZone.java
+@@ -0,0 +1,69 @@
++package android.atl;
++
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.util.TimeZone;
++
++/* The default time zone. libcore takes it from /etc/timezone and uses GMT when that file is missing (it never reads
++ * persist.sys.timezone or TZ). A webOS app jail links /etc/localtime but not /etc/timezone, so every app showed and
++ * computed local times in GMT (SmartTube's clock 5:30 behind on an Indian TV). Before any app code runs, when the
++ * default is GMT/UTC, the first of these that names a known zone becomes the default: TZ, /etc/timezone, webOS's
++ * /var/luna/preferences/timezone, then the zone name in the target of /etc/localtime (.../zoneinfo/<zone>). */
++public final class ATLTimeZone {
++	private ATLTimeZone() {}
++
++	private static String read(String path) {
++		try {
++			String s = new String(Files.readAllBytes(Paths.get(path)), StandardCharsets.UTF_8).trim();
++			return s.isEmpty() ? null : s;
++		} catch (Throwable e) {
++			return null;
++		}
++	}
++
++	/* the zone name of /etc/localtime's link chain: the part after the last "zoneinfo/" */
++	private static String fromLocaltime() {
++		try {
++			Path p = Paths.get("/etc/localtime");
++			for (int i = 0; i < 8 && Files.isSymbolicLink(p); i++) {
++				Path target = Files.readSymbolicLink(p);
++				p = target.isAbsolute() ? target : p.getParent().resolve(target).normalize();
++				String s = p.toString();
++				int k = s.lastIndexOf("zoneinfo/");
++				if (k >= 0 && !s.endsWith("/localtime"))
++					return s.substring(k + "zoneinfo/".length());
++			}
++		} catch (Throwable e) {
++		}
++		return null;
++	}
++
++	public static void init() {
++		try {
++			String cur = TimeZone.getDefault().getID();
++			if (!"GMT".equals(cur) && !"UTC".equals(cur) && !"Etc/UTC".equals(cur))
++				return;
++			String tz = System.getenv("TZ");
++			if (tz != null && tz.startsWith(":"))
++				tz = tz.substring(1);
++			String[][] cand = {{tz, "TZ"}, {read("/etc/timezone"), "/etc/timezone"},
++			                   {read("/var/luna/preferences/timezone"), "/var/luna/preferences/timezone"},
++			                   {fromLocaltime(), "/etc/localtime"}};
++			for (String[] c : cand) {
++				if (c[0] == null || c[0].isEmpty())
++					continue;
++				TimeZone z = TimeZone.getTimeZone(c[0]);
++				if (!z.getID().equals(c[0]))  // unknown names give GMT
++					continue;
++				if (!z.getID().equals(cur))
++					TimeZone.setDefault(z);
++				System.err.println("ATL: time zone " + c[0] + " (from " + c[1] + ")");
++				return;
++			}
++		} catch (Throwable t) {
++			System.err.println("ATL: time zone setup failed: " + t);
++		}
++	}
++}
+diff --git a/src/api-impl/android/atl/ATLTv.java b/src/api-impl/android/atl/ATLTv.java
+index 897dc6e7cb5f1e4104ed5e93082f551f2a86be26..d7b86340ab873968de21cae8da70332462abc117 100644
+--- a/src/api-impl/android/atl/ATLTv.java
++++ b/src/api-impl/android/atl/ATLTv.java
+@@ -9,7 +9,13 @@ public final class ATLTv {
+ 	private ATLTv() {}
+ 
+ 	public static void applyConfig(Configuration c) {
+-		if (!TV || c == null)
++		if (c == null)
++			return;
++		/* nothing set orientation, so resources that exist only as layout-land/layout-port
++		 * (no default) were not found (397 DSub: NotFoundException for layout-land/-port-only 'download') */
++		if (c.orientation == Configuration.ORIENTATION_UNDEFINED)
++			c.orientation = c.screenWidthDp >= c.screenHeightDp ? Configuration.ORIENTATION_LANDSCAPE : Configuration.ORIENTATION_PORTRAIT;
++		if (!TV)
+ 			return;
+ 		int night = c.uiMode & Configuration.UI_MODE_NIGHT_MASK;
+ 		if (night == Configuration.UI_MODE_NIGHT_UNDEFINED && !"0".equals(System.getenv("ATL_TV_NIGHT")))
+diff --git a/src/api-impl/android/atl/EarlyPackageParser.java b/src/api-impl/android/atl/EarlyPackageParser.java
+index 7e461b703564b0e455589391cea5ea55ad8f19f7..e99c7a83a6bf44540ec6f1a1ac3d81deb36fd921 100644
+--- a/src/api-impl/android/atl/EarlyPackageParser.java
++++ b/src/api-impl/android/atl/EarlyPackageParser.java
+@@ -20,6 +20,65 @@ public final class EarlyPackageParser {
+ 
+ 	private EarlyPackageParser() {}
+ 
++	/**
++	 * does the APK's manifest declare an <activity>
++	 * (or <activity-alias>) whose android:name resolves to the given fully
++	 * qualified class name? Relative names resolve against the manifest
++	 * package (a leading '.' is the package, a bare name is package + '.'
++	 * + name). Lets Build.VERSION version-gate an app on a library it
++	 * embeds, without naming the app itself.
++	 */
++	public static boolean declaresActivity(File apk, String activityClass) {
++		try (ZipFile zipFile = new ZipFile(apk)) {
++			ZipEntry zipEntry = zipFile.getEntry(ANDROID_MANIFEST_FILENAME);
++			byte[] bytes;
++			try (InputStream inputStream = zipFile.getInputStream(zipEntry)) {
++				bytes = streamToByteArray(inputStream);
++			}
++			try (XmlBlock xmlBlock = new XmlBlock(bytes);
++			     XmlResourceParser parser = xmlBlock.newParser()) {
++				if (parser == null) {
++					Slog.w(TAG, "Failed to pre-parse the package!");
++					return false;
++				}
++				String pkg = null;
++				int eventType = parser.getEventType();
++				while (eventType != XmlPullParser.END_DOCUMENT) {
++					if (eventType == XmlPullParser.START_TAG) {
++						if (parser.getName().equals("manifest")) {
++							for (int i = 0; i < parser.getAttributeCount(); i++) {
++								if (parser.getAttributeName(i).equals("package")) {
++									pkg = parser.getAttributeValue(i);
++								}
++							}
++						} else if (parser.getName().equals("activity")
++						        || parser.getName().equals("activity-alias")) {
++							for (int i = 0; i < parser.getAttributeCount(); i++) {
++								if (parser.getAttributeName(i).equals("name")) {
++									String name = parser.getAttributeValue(i);
++									if (name != null) {
++										if (name.startsWith(".")) {
++											name = (pkg == null ? "" : pkg) + name;
++										} else if (name.indexOf('.') == -1) {
++											name = (pkg == null ? "" : pkg + ".") + name;
++										}
++										if (name.equals(activityClass)) {
++											return true;
++										}
++									}
++								}
++							}
++						}
++					}
++				eventType = parser.next();
++				}
++			}
++		} catch (Exception e) {
++			Slog.w(TAG, "Failed to pre-parse the package!", e);
++		}
++		return false;
++	}
++
+ 	public static int parseMinSdkInt(File apk, int def) {
+ 		try (ZipFile zipFile = new ZipFile(apk)) {
+ 			ZipEntry zipEntry = zipFile.getEntry(ANDROID_MANIFEST_FILENAME);
+@@ -51,6 +110,105 @@ public final class EarlyPackageParser {
+ 		return def;
+ 	}
+ 
++	public static String parsePackageName(File apk, String def) {
++		try (ZipFile zipFile = new ZipFile(apk)) {
++			ZipEntry zipEntry = zipFile.getEntry(ANDROID_MANIFEST_FILENAME);
++			byte[] bytes;
++			try (InputStream inputStream = zipFile.getInputStream(zipEntry)) {
++				bytes = streamToByteArray(inputStream);
++			}
++			try (XmlBlock xmlBlock = new XmlBlock(bytes);
++			     XmlResourceParser parser = xmlBlock.newParser()) {
++				if (parser == null) {
++					Slog.w(TAG, "Failed to pre-parse the package!");
++					return def;
++				}
++				int eventType = parser.getEventType();
++				while (eventType != XmlPullParser.END_DOCUMENT) {
++					if (eventType == XmlPullParser.START_TAG && parser.getName().equals("manifest")) {
++						for (int i = 0; i < parser.getAttributeCount(); i++) {
++							if (parser.getAttributeName(i).equals("package")) {
++								return parser.getAttributeValue(i);
++							}
++						}
++						return def;
++					}
++					eventType = parser.next();
++				}
++			}
++		} catch (Exception e) {
++			Slog.w(TAG, "Failed to pre-parse the package!", e);
++		}
++		return def;
++	}
++
++	/** Whether the APK's dex carries the pairip LicenseClient type
++	 * (Lcom/pairip/licensecheck/LicenseClient;). Used by Build.VERSION to floor SDK_INT to 30
++	 * for those apps. The descriptor is an entry of the dex string table, which
++	 * is sorted, so a binary search over each classes*.dex finds it (a byte-by-byte
++	 * scan of every dex ran in the interpreter at each start and took seconds on a TV). */
++	public static boolean usesPairipLicenseCheck(File apk) {
++		final byte[] marker = "Lcom/pairip/licensecheck/LicenseClient;".getBytes(java.nio.charset.StandardCharsets.UTF_8);
++		try (ZipFile zipFile = new ZipFile(apk)) {
++			java.util.Enumeration<? extends ZipEntry> entries = zipFile.entries();
++			while (entries.hasMoreElements()) {
++				ZipEntry entry = entries.nextElement();
++				if (!entry.getName().endsWith(".dex"))
++					continue;
++				byte[] bytes;
++				try (InputStream is = zipFile.getInputStream(entry)) {
++					bytes = streamToByteArray(is);
++				}
++				if (dexHasString(bytes, marker))
++					return true;
++			}
++		} catch (Exception e) {
++			Slog.w(TAG, "Failed to scan dex for pairip marker!", e);
++		}
++		return false;
++	}
++
++	/** Binary search of an ASCII string in a dex's string table (string_ids sorted by
++	 * UTF-16 code units; for an ASCII needle, comparing the MUTF-8 bytes gives the same order). */
++	private static boolean dexHasString(byte[] dex, byte[] needle) {
++		if (dex.length < 0x70 || dex[0] != 'd' || dex[1] != 'e' || dex[2] != 'x')
++			return false;
++		int count = u32(dex, 0x38), ids = u32(dex, 0x3c);
++		if (count < 0 || ids < 0 || ids + (long)count * 4 > dex.length)
++			return false;
++		int lo = 0, hi = count - 1;
++		while (lo <= hi) {
++			int mid = (lo + hi) >>> 1;
++			int c = compareDexString(dex, u32(dex, ids + mid * 4), needle);
++			if (c == 0)
++				return true;
++			if (c < 0)
++				lo = mid + 1;
++			else
++				hi = mid - 1;
++		}
++		return false;
++	}
++
++	private static int u32(byte[] b, int o) {
++		return (b[o] & 0xff) | (b[o + 1] & 0xff) << 8 | (b[o + 2] & 0xff) << 16 | (b[o + 3] & 0xff) << 24;
++	}
++
++	/** string_data_item at off (uleb128 length, MUTF-8 bytes, 0) compared with needle */
++	private static int compareDexString(byte[] dex, int off, byte[] needle) {
++		if (off < 0 || off >= dex.length)
++			return 1;
++		while (off < dex.length && (dex[off] & 0x80) != 0)
++			off++;
++		off++;
++		for (int k = 0; ; k++, off++) {
++			int a = off < dex.length ? dex[off] & 0xff : 0;
++			int b = k < needle.length ? needle[k] & 0xff : 0;
++			if (a != b || a == 0)
++				return a - b;
++		}
++	}
++
+ 	private static byte[] streamToByteArray(InputStream is) throws Exception {
+ 		ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+ 		byte[] chunk = new byte[8192];

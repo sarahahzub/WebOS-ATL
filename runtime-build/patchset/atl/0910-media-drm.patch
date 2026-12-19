@@ -1,0 +1,945 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Media DRM
+
+diff --git a/src/api-impl/android/media/AtlAes.java b/src/api-impl/android/media/AtlAes.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c43b589703c311dc3bc7eac3166ad35ca88fe434
+--- /dev/null
++++ b/src/api-impl/android/media/AtlAes.java
+@@ -0,0 +1,102 @@
++package android.media;
++
++/* tv32: AES encryption (FIPS-197), 128/192/256-bit keys, table-driven: the block cipher under ClearKey's AES-CTR
++ * (AtlClearKey). Its own, not javax.crypto: nothing here depends on which security providers the runtime registers,
++ * and the bench test (runtime-build/tests/clearkey) checks it against FIPS-197 and Python's cryptography. Only
++ * encryption: CTR decrypts with the cipher's encryption. */
++final class AtlAes {
++	private static final int[] S = new int[256];
++	private static final int[] T0 = new int[256], T1 = new int[256], T2 = new int[256], T3 = new int[256];
++
++	static {
++		/* the S-box from the field's arithmetic: p runs over the multiplicative group (times 3), q is its inverse */
++		int p = 1, q = 1;
++		do {
++			p = (p ^ (p << 1) ^ ((p & 0x80) != 0 ? 0x1b : 0)) & 0xff;
++			q ^= q << 1;
++			q ^= q << 2;
++			q ^= q << 4;
++			q &= 0xff;
++			if ((q & 0x80) != 0)
++				q ^= 0x09;
++			int x = q ^ rotl8(q, 1) ^ rotl8(q, 2) ^ rotl8(q, 3) ^ rotl8(q, 4);
++			S[p] = (x ^ 0x63) & 0xff;
++		} while (p != 1);
++		S[0] = 0x63;
++		for (int i = 0; i < 256; i++) {
++			int s = S[i], s2 = xtime(s), s3 = s2 ^ s;
++			int t = (s2 << 24) | (s << 16) | (s << 8) | s3;
++			T0[i] = t;
++			T1[i] = (t >>> 8) | (t << 24);
++			T2[i] = (t >>> 16) | (t << 16);
++			T3[i] = (t >>> 24) | (t << 8);
++		}
++	}
++
++	private static int rotl8(int x, int n) {
++		return ((x << n) | (x >>> (8 - n))) & 0xff;
++	}
++
++	private static int xtime(int a) {
++		return ((a << 1) ^ ((a & 0x80) != 0 ? 0x1b : 0)) & 0xff;
++	}
++
++	private static int subWord(int w) {
++		return (S[w >>> 24] << 24) | (S[(w >>> 16) & 0xff] << 16) | (S[(w >>> 8) & 0xff] << 8) | S[w & 0xff];
++	}
++
++	private final int[] rk;
++	private final int rounds;
++
++	AtlAes(byte[] key) {
++		int nk = key.length / 4;
++		if (key.length != 16 && key.length != 24 && key.length != 32)
++			throw new IllegalArgumentException("AES key of " + key.length + " bytes");
++		rounds = nk + 6;
++		rk = new int[4 * (rounds + 1)];
++		for (int i = 0; i < nk; i++)
++			rk[i] = ((key[4 * i] & 0xff) << 24) | ((key[4 * i + 1] & 0xff) << 16) | ((key[4 * i + 2] & 0xff) << 8) | (key[4 * i + 3] & 0xff);
++		int rcon = 1;
++		for (int i = nk; i < rk.length; i++) {
++			int t = rk[i - 1];
++			if (i % nk == 0) {
++				t = subWord((t << 8) | (t >>> 24)) ^ (rcon << 24);
++				rcon = xtime(rcon);
++			} else if (nk > 6 && i % nk == 4) {
++				t = subWord(t);
++			}
++			rk[i] = rk[i - nk] ^ t;
++		}
++	}
++
++	private static int word(byte[] b, int o) {
++		return ((b[o] & 0xff) << 24) | ((b[o + 1] & 0xff) << 16) | ((b[o + 2] & 0xff) << 8) | (b[o + 3] & 0xff);
++	}
++
++	private static void put(byte[] b, int o, int w) {
++		b[o] = (byte)(w >>> 24);
++		b[o + 1] = (byte)(w >>> 16);
++		b[o + 2] = (byte)(w >>> 8);
++		b[o + 3] = (byte)w;
++	}
++
++	/* one 16-byte block: out = AES(in); in and out may be the same array */
++	void encrypt(byte[] in, byte[] out) {
++		int s0 = word(in, 0) ^ rk[0], s1 = word(in, 4) ^ rk[1], s2 = word(in, 8) ^ rk[2], s3 = word(in, 12) ^ rk[3];
++		int k = 4;
++		for (int r = 1; r < rounds; r++, k += 4) {
++			int t0 = T0[s0 >>> 24] ^ T1[(s1 >>> 16) & 0xff] ^ T2[(s2 >>> 8) & 0xff] ^ T3[s3 & 0xff] ^ rk[k];
++			int t1 = T0[s1 >>> 24] ^ T1[(s2 >>> 16) & 0xff] ^ T2[(s3 >>> 8) & 0xff] ^ T3[s0 & 0xff] ^ rk[k + 1];
++			int t2 = T0[s2 >>> 24] ^ T1[(s3 >>> 16) & 0xff] ^ T2[(s0 >>> 8) & 0xff] ^ T3[s1 & 0xff] ^ rk[k + 2];
++			int t3 = T0[s3 >>> 24] ^ T1[(s0 >>> 16) & 0xff] ^ T2[(s1 >>> 8) & 0xff] ^ T3[s2 & 0xff] ^ rk[k + 3];
++			s0 = t0;
++			s1 = t1;
++			s2 = t2;
++			s3 = t3;
++		}
++		put(out, 0, ((S[s0 >>> 24] << 24) | (S[(s1 >>> 16) & 0xff] << 16) | (S[(s2 >>> 8) & 0xff] << 8) | S[s3 & 0xff]) ^ rk[k]);
++		put(out, 4, ((S[s1 >>> 24] << 24) | (S[(s2 >>> 16) & 0xff] << 16) | (S[(s3 >>> 8) & 0xff] << 8) | S[s0 & 0xff]) ^ rk[k + 1]);
++		put(out, 8, ((S[s2 >>> 24] << 24) | (S[(s3 >>> 16) & 0xff] << 16) | (S[(s0 >>> 8) & 0xff] << 8) | S[s1 & 0xff]) ^ rk[k + 2]);
++		put(out, 12, ((S[s3 >>> 24] << 24) | (S[(s0 >>> 16) & 0xff] << 16) | (S[(s1 >>> 8) & 0xff] << 8) | S[s2 & 0xff]) ^ rk[k + 3]);
++	}
++}
+diff --git a/src/api-impl/android/media/AtlClearKey.java b/src/api-impl/android/media/AtlClearKey.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8e314c4dcd7ee2fcd3546c2308cbf19001b238b
+--- /dev/null
++++ b/src/api-impl/android/media/AtlClearKey.java
+@@ -0,0 +1,358 @@
++package android.media;
++
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.UUID;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/* tv32: ClearKey, the one DRM system ATL can do itself. The app gets the keys in the clear (from its own server, or
++ * built in) and hands them to MediaDrm; the samples are AES-CTR ("cenc") encrypted, and MediaCodec decrypts each one
++ * in place before it goes to the decoder, so the TV's decoders (Mode A and B) see a clear stream. As Android's own
++ * ClearKey plugin: the request is {"kids":[...],"type":"temporary"} built from the init data's key ids, the response
++ * is a JSON Web Key set, the counter is the IV as one 128-bit number and runs on across a sample's subsamples, and
++ * only AES-CTR without a pattern is done (Android's ClearKey has no cbcs either). Widevine and PlayReady stay
++ * impossible: their keys never leave a CDM. Checked by runtime-build/tests/clearkey-test.sh. Uses nothing outside
++ * java.*, so that test runs it on a plain JVM. */
++final class AtlClearKey {
++	static final UUID CLEARKEY = UUID.fromString("e2719d58-a985-b3c9-781a-b030af78d30e");
++	/* the common PSSH system id: ExoPlayer below API 27 opens ClearKey under it (FrameworkMediaDrm.adjustUuid), and
++	 * Android's ClearKey plugin answers to both */
++	static final UUID COMMON_PSSH = UUID.fromString("1077efec-c0b2-4d02-ace3-3c1e52e2fb4b");
++
++	/* MediaCodec.CryptoException's codes */
++	static final int ERROR_NO_KEY = 1, ERROR_SESSION_NOT_OPENED = 5, ERROR_UNSUPPORTED_OPERATION = 6;
++
++	static final class Failure extends Exception {
++		final int code;
++
++		Failure(int code, String message) {
++			super(message);
++			this.code = code;
++		}
++	}
++
++	private static final class Session {
++		final HashMap<String, AtlAes> keys = new HashMap<>();
++		boolean warnedKid;
++	}
++
++	private static final HashMap<String, Session> sessions = new HashMap<>();
++	private static final HashSet<String> announced = new HashSet<>();
++	private static long statFrom, statSamples, statBytes, statNs;
++
++	static boolean is(UUID uuid) {
++		return CLEARKEY.equals(uuid) || COMMON_PSSH.equals(uuid);
++	}
++
++	static void open(byte[] sessionId) {
++		synchronized (sessions) {
++			sessions.put(hex(sessionId), new Session());
++		}
++	}
++
++	static void close(byte[] sessionId) {
++		synchronized (sessions) {
++			sessions.remove(hex(sessionId));
++		}
++	}
++
++	static void removeKeys(byte[] sessionId) {
++		Session s = session(sessionId);
++		if (s != null)
++			synchronized (s) {
++				s.keys.clear();
++			}
++	}
++
++	private static Session session(byte[] sessionId) {
++		synchronized (sessions) {
++			return sessionId == null ? null : sessions.get(hex(sessionId));
++		}
++	}
++
++	/* ---- the key request ---- */
++
++	/* the key ids the init data names: "cenc" (and "video/mp4", "audio/mp4") is one or more PSSH boxes, of which
++	 * version 1 boxes of ClearKey or the common system list key ids (a version 0 ClearKey box carries the "keyids"
++	 * JSON); "webm" is the key id itself; "keyids" is {"kids":["base64url", ...]} */
++	static List<byte[]> keyIds(byte[] init, String mimeType) {
++		List<byte[]> kids = new ArrayList<>();
++		if (init == null)
++			return kids;
++		if (mimeType != null && mimeType.endsWith("webm")) {
++			if (init.length == 16)
++				kids.add(init.clone());
++			return kids;
++		}
++		if ("keyids".equals(mimeType)) {
++			jsonKids(new String(init, StandardCharsets.UTF_8), kids);
++			return kids;
++		}
++		for (int p = 0; p + 32 <= init.length;) {
++			int size = be32(init, p);
++			if (size < 32 || size > init.length - p || be32(init, p + 4) != 0x70737368 /* pssh */)
++				break;
++			int version = init[p + 8] & 0xff;
++			UUID system = new UUID(be64(init, p + 12), be64(init, p + 20));
++			if (version >= 1 && is(system)) {
++				int n = be32(init, p + 28);
++				for (int i = 0; i < n && p + 32 + 16 * (i + 1) <= p + size; i++)
++					kids.add(java.util.Arrays.copyOfRange(init, p + 32 + 16 * i, p + 48 + 16 * i));
++			} else if (version == 0 && CLEARKEY.equals(system) && size >= 32) {
++				int n = be32(init, p + 28);
++				if (n > 0 && n <= size - 32)
++					jsonKids(new String(init, p + 32, n, StandardCharsets.UTF_8), kids);
++			}
++			p += size;
++		}
++		if (kids.isEmpty() && init.length == 16 && be32(init, 4) != 0x70737368)
++			kids.add(init.clone()); /* a bare key id */
++		return kids;
++	}
++
++	private static void jsonKids(String json, List<byte[]> kids) {
++		Matcher m = Pattern.compile("\"kids\"\\s*:\\s*\\[([^\\]]*)\\]").matcher(json);
++		if (!m.find())
++			return;
++		Matcher s = Pattern.compile("\"([^\"]*)\"").matcher(m.group(1));
++		while (s.find()) {
++			byte[] kid = base64(s.group(1));
++			if (kid != null && kid.length == 16)
++				kids.add(kid);
++		}
++	}
++
++	/* the request Android's ClearKey plugin makes (W3C EME's format): key ids in base64url without padding */
++	static byte[] keyRequest(byte[] init, String mimeType, int keyType) {
++		List<byte[]> kids = keyIds(init, mimeType);
++		StringBuilder json = new StringBuilder("{\"kids\":[");
++		StringBuilder ids = new StringBuilder();
++		for (int i = 0; i < kids.size(); i++) {
++			json.append(i == 0 ? "\"" : ",\"").append(base64url(kids.get(i))).append('"');
++			ids.append(i == 0 ? "" : ", ").append(hex(kids.get(i)));
++		}
++		json.append("],\"type\":\"").append(keyType == 2 /* KEY_TYPE_OFFLINE */ ? "persistent-license" : "temporary").append("\"}");
++		System.err.println("ATL: DRM: ClearKey key request (" + mimeType + ", " + (init == null ? 0 : init.length)
++				+ " bytes of init data): " + (kids.isEmpty() ? "the init data names no key id" : "key id " + ids)
++				+ "; ATL decrypts ClearKey in software");
++		return json.toString().getBytes(StandardCharsets.UTF_8);
++	}
++
++	/* ---- the key response ---- */
++
++	/* a JSON Web Key set, {"keys":[{"kty":"oct","k":"...","kid":"..."}, ...]}: base64url as the standard says, or
++	 * the standard alphabet ExoPlayer turns it into below API 27 (ClearKeyUtil.adjustResponseData), with or without
++	 * padding. Returns the key ids it stored (hex). */
++	static List<String> provide(byte[] sessionId, byte[] response) throws Failure {
++		String json = response == null ? "" : new String(response, StandardCharsets.UTF_8);
++		Session s = session(sessionId);
++		if (s == null) {
++			open(sessionId);
++			s = session(sessionId);
++		}
++		List<String> stored = new ArrayList<>();
++		Matcher obj = Pattern.compile("\\{[^{}]*\\}").matcher(json);
++		while (obj.find()) {
++			String o = obj.group();
++			String k = field(o, "k"), kid = field(o, "kid"), kty = field(o, "kty");
++			if (k == null || (kty != null && !"oct".equals(kty)))
++				continue;
++			byte[] key = base64(k);
++			byte[] id = kid != null ? base64(kid) : new byte[0];
++			if (key == null || id == null || (key.length != 16 && key.length != 24 && key.length != 32))
++				continue;
++			synchronized (s) {
++				s.keys.put(hex(id), new AtlAes(key));
++			}
++			stored.add(hex(id));
++		}
++		if (stored.isEmpty())
++			throw new Failure(ERROR_NO_KEY, "ATL: ClearKey: the license response has no usable key (" + json.length() + " characters)");
++		System.err.println("ATL: DRM: ClearKey: " + stored.size() + (stored.size() == 1 ? " key" : " keys") + " for session "
++				+ hex(sessionId) + ", key id " + String.join(", ", stored));
++		return stored;
++	}
++
++	private static String field(String obj, String name) {
++		Matcher m = Pattern.compile("\"" + name + "\"\\s*:\\s*\"([^\"]*)\"").matcher(obj);
++		return m.find() ? m.group(1) : null;
++	}
++
++	static HashMap<String, String> keyStatus(byte[] sessionId) {
++		HashMap<String, String> map = new HashMap<>();
++		Session s = session(sessionId);
++		if (s != null)
++			synchronized (s) {
++				for (String kid : s.keys.keySet())
++					map.put(kid, "USABLE");
++			}
++		return map;
++	}
++
++	/* ---- decryption ---- */
++
++	/* data[off, off + the subsamples' total) is decrypted in place: each subsample's clear bytes are skipped, its
++	 * encrypted bytes are XORed with the key stream, which runs on from one subsample to the next. mode 0 is a
++	 * clear sample. */
++	static void decrypt(byte[] sessionId, byte[] kid, byte[] iv, int mode, int encryptBlocks, int skipBlocks,
++	                    int numSubSamples, int[] clearBytes, int[] encryptedBytes, byte[] data, int off, String what) throws Failure {
++		if (mode == 0)
++			return;
++		if (mode != 1)
++			throw new Failure(ERROR_UNSUPPORTED_OPERATION, "ATL: ClearKey: " + what + " is AES-CBC (cbcs) encrypted; ClearKey is AES-CTR (cenc) only");
++		if (encryptBlocks != 0 || skipBlocks != 0)
++			throw new Failure(ERROR_UNSUPPORTED_OPERATION, "ATL: ClearKey: " + what + " uses pattern encryption (" + encryptBlocks + ":" + skipBlocks + "); ClearKey is plain AES-CTR only");
++		long t0 = System.nanoTime();
++		AtlAes aes = key(sessionId, kid);
++		byte[] ctr = new byte[16];
++		if (iv != null)
++			System.arraycopy(iv, 0, ctr, 0, Math.min(16, iv.length));
++		byte[] ks = new byte[16];
++		int used = 16, p = off, total = 0;
++		for (int i = 0; i < numSubSamples; i++) {
++			p += clearBytes == null ? 0 : clearBytes[i];
++			int n = encryptedBytes == null ? 0 : encryptedBytes[i];
++			if (n < 0 || p + n > data.length)
++				throw new Failure(ERROR_UNSUPPORTED_OPERATION, "ATL: ClearKey: " + what + ": subsample " + i + " runs past the buffer");
++			total += n;
++			int end = p + n;
++			while (p < end && used < 16)
++				data[p++] ^= ks[used++];
++			while (end - p >= 16) {
++				aes.encrypt(ctr, ks);
++				next(ctr);
++				for (int j = 0; j < 16; j++)
++					data[p + j] ^= ks[j];
++				p += 16;
++			}
++			if (p < end) {
++				aes.encrypt(ctr, ks);
++				next(ctr);
++				used = 0;
++				while (p < end)
++					data[p++] ^= ks[used++];
++			}
++		}
++		stats(what, kid, total, System.nanoTime() - t0);
++	}
++
++	/* the counter is the whole 16 bytes, big-endian, as OpenSSL's AES_ctr128_encrypt under Android's ClearKey */
++	private static void next(byte[] ctr) {
++		for (int i = 15; i >= 0; i--)
++			if (++ctr[i] != 0)
++				break;
++	}
++
++	private static AtlAes key(byte[] sessionId, byte[] kid) throws Failure {
++		Session s = session(sessionId);
++		if (s == null)
++			throw new Failure(ERROR_SESSION_NOT_OPENED, "ATL: ClearKey: no open ClearKey session " + hex(sessionId)
++					+ " (other DRM systems have no keys in ATL)");
++		synchronized (s) {
++			AtlAes aes = kid != null ? s.keys.get(hex(kid)) : null;
++			if (aes == null && s.keys.size() == 1) {
++				/* one key, and the samples name another id: the stream's default_KID and its license disagree;
++				 * the one key is what the app gave */
++				aes = s.keys.values().iterator().next();
++				if (!s.warnedKid) {
++					s.warnedKid = true;
++					System.err.println("ATL: DRM: ClearKey: the samples name key id " + (kid == null ? "none" : hex(kid))
++							+ ", the license only " + s.keys.keySet() + ": using that one");
++				}
++			}
++			if (aes == null)
++				throw new Failure(ERROR_NO_KEY, "ATL: ClearKey: no key for key id " + (kid == null ? "none" : hex(kid))
++						+ " (the license gave " + s.keys.keySet() + ")");
++			return aes;
++		}
++	}
++
++	/* the first sample of each decoder, then every 30 s: how much was decrypted and what it cost */
++	private static synchronized void stats(String what, byte[] kid, int bytes, long ns) {
++		long now = System.nanoTime();
++		if (announced.add(what)) {
++			System.err.println("ATL: DRM: ClearKey: decrypting the " + what + " input in software (AES-CTR, key id "
++					+ (kid == null ? "none" : hex(kid)) + ")");
++			if (statFrom == 0)
++				statFrom = now;
++		}
++		statSamples++;
++		statBytes += bytes;
++		statNs += ns;
++		if (now - statFrom >= 30000000000L) {
++			System.err.println(String.format(java.util.Locale.ROOT,
++					"ATL: DRM: ClearKey: %d samples, %.1f MB decrypted in the last %.0f s: %.0f ms of work (%.1f %%)",
++					statSamples, statBytes / 1048576.0, (now - statFrom) / 1e9, statNs / 1e6, 100.0 * statNs / (now - statFrom)));
++			statFrom = now;
++			statSamples = statBytes = statNs = 0;
++		}
++	}
++
++	/* ---- encodings ---- */
++
++	static String hex(byte[] b) {
++		if (b == null)
++			return "null";
++		StringBuilder sb = new StringBuilder(b.length * 2);
++		for (byte x : b)
++			sb.append(Character.forDigit((x >> 4) & 15, 16)).append(Character.forDigit(x & 15, 16));
++		return sb.toString();
++	}
++
++	static String base64url(byte[] b) {
++		final String a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
++		StringBuilder sb = new StringBuilder();
++		for (int i = 0; i < b.length; i += 3) {
++			int n = (b[i] & 0xff) << 16 | (i + 1 < b.length ? (b[i + 1] & 0xff) << 8 : 0) | (i + 2 < b.length ? b[i + 2] & 0xff : 0);
++			sb.append(a.charAt(n >> 18)).append(a.charAt((n >> 12) & 63));
++			if (i + 1 < b.length)
++				sb.append(a.charAt((n >> 6) & 63));
++			if (i + 2 < b.length)
++				sb.append(a.charAt(n & 63));
++		}
++		return sb.toString();
++	}
++
++	/* either alphabet, padding and white space ignored; null when it is not base64 */
++	static byte[] base64(String s) {
++		java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
++		int acc = 0, bits = 0;
++		for (int i = 0; i < s.length(); i++) {
++			char c = s.charAt(i);
++			int v;
++			if (c >= 'A' && c <= 'Z')
++				v = c - 'A';
++			else if (c >= 'a' && c <= 'z')
++				v = c - 'a' + 26;
++			else if (c >= '0' && c <= '9')
++				v = c - '0' + 52;
++			else if (c == '+' || c == '-')
++				v = 62;
++			else if (c == '/' || c == '_')
++				v = 63;
++			else if (c == '=' || Character.isWhitespace(c) || c == '\\')
++				continue; /* "\/" in JSON */
++			else
++				return null;
++			acc = (acc << 6) | v;
++			bits += 6;
++			if (bits >= 8) {
++				bits -= 8;
++				out.write((acc >> bits) & 0xff);
++			}
++		}
++		return out.toByteArray();
++	}
++
++	private static int be32(byte[] b, int o) {
++		return ((b[o] & 0xff) << 24) | ((b[o + 1] & 0xff) << 16) | ((b[o + 2] & 0xff) << 8) | (b[o + 3] & 0xff);
++	}
++
++	private static long be64(byte[] b, int o) {
++		return ((long)be32(b, o) << 32) | (be32(b, o + 4) & 0xffffffffL);
++	}
++}
+diff --git a/src/api-impl/android/media/MediaCrypto.java b/src/api-impl/android/media/MediaCrypto.java
+index e5515378b7dee4cdc53171a47118391183fd9eef..3fce569c9c5d0011ebb3335f5070baf5f4ac10e2 100644
+--- a/src/api-impl/android/media/MediaCrypto.java
++++ b/src/api-impl/android/media/MediaCrypto.java
+@@ -1,4 +1,45 @@
+ package android.media;
+ 
+-public class MediaCrypto {
++import java.util.UUID;
++
++/* tv32: the crypto half of a DRM session, given to MediaCodec.configure. A ClearKey session's samples are decrypted
++ * by MediaCodec.queueSecureInputBuffer (AtlClearKey); other schemes have no keys in ATL, so their samples fail there.
++ * It was an empty class: a player that made one for its decoder (ExoPlayer, for every protected stream) died with
++ * NoSuchMethodError. */
++public final class MediaCrypto {
++	private final UUID uuid;
++	private byte[] sessionId;
++
++	public MediaCrypto(UUID uuid, byte[] sessionId) throws MediaCryptoException {
++		if (uuid == null || sessionId == null)
++			throw new MediaCryptoException("ATL: MediaCrypto needs a scheme and a session");
++		this.uuid = uuid;
++		this.sessionId = sessionId.clone();
++	}
++
++	public static boolean isCryptoSchemeSupported(UUID uuid) {
++		return MediaDrm.isCryptoSchemeSupported(uuid);
++	}
++
++	/* no secure decoders in ATL: what can be decrypted is decrypted in software, and the decoders take it clear */
++	public boolean requiresSecureDecoderComponent(String mime) {
++		return false;
++	}
++
++	public synchronized void setMediaDrmSession(byte[] sessionId) throws MediaCryptoException {
++		if (sessionId == null)
++			throw new MediaCryptoException("ATL: MediaCrypto.setMediaDrmSession(null)");
++		this.sessionId = sessionId.clone();
++	}
++
++	public void release() {
++	}
++
++	UUID scheme() {
++		return uuid;
++	}
++
++	synchronized byte[] session() {
++		return sessionId;
++	}
+ }
+diff --git a/src/api-impl/android/media/MediaCryptoException.java b/src/api-impl/android/media/MediaCryptoException.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef8c6221362a5fd0e70df7635c2efea65bcd034c
+--- /dev/null
++++ b/src/api-impl/android/media/MediaCryptoException.java
+@@ -0,0 +1,7 @@
++package android.media;
++
++public final class MediaCryptoException extends Exception {
++	public MediaCryptoException(String detailMessage) {
++		super(detailMessage);
++	}
++}
+diff --git a/src/api-impl/android/media/MediaDrm.java b/src/api-impl/android/media/MediaDrm.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6e96801fa84cebb0068a72c31c69fa057f15212
+--- /dev/null
++++ b/src/api-impl/android/media/MediaDrm.java
+@@ -0,0 +1,374 @@
++package android.media;
++
++import android.os.Handler;
++import android.os.PersistableBundle;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.UUID;
++
++/* ATL has no DRM plugin (no Widevine/ClearKey/PlayReady CDM), but the
++ * 0502 stub threw UnsupportedSchemeException from the constructor, so every app that
++ * touches MediaDrm at startup dies (ITVX, 174 Orbit TV, 164 Sweet TV, Apple TV).
++ * This stub answers like a software-only (L3) Widevine device: the constructor succeeds,
++ * getPropertyString(PROPERTY_SECURITY_LEVEL) returns "L3", sessions open, and property
++ * queries return plausible values. Anything that needs a real CDM (key requests,
++ * provisioning) throws MediaDrmException instead of dying with UnsatisfiedLinkError or
++ * a null dereference, so the app survives and can play clear content / show its UI;
++ * protected playback fails cleanly. A real CDM is out of scope for this stub.
++ * tv32: except ClearKey, whose keys the app hands over in the clear: AtlClearKey keeps them and
++ * MediaCodec decrypts the samples (AES-CTR) in software. */
++public final class MediaDrm implements AutoCloseable {
++
++	public static final String PROPERTY_VENDOR = "vendor";
++	public static final String PROPERTY_VERSION = "version";
++	public static final String PROPERTY_DESCRIPTION = "description";
++	public static final String PROPERTY_ALGORITHMS = "algorithms";
++	public static final String PROPERTY_SECURITY_LEVEL = "securityLevel";
++	public static final String PROPERTY_SYSTEM_ID = "systemId";
++	public static final String PROPERTY_DEVICE_UNIQUE_ID = "deviceUniqueId";
++
++	public static final int EVENT_KEY_REQUIRED = 1;
++	public static final int EVENT_KEY_EXPIRED = 2;
++	public static final int EVENT_PROVISION_REQUIRED = 3;
++	public static final int EVENT_SESSION_RECLAIMED = 4;
++	public static final int EVENT_VENDOR_DEFINED = 5;
++
++	public static final int KEY_TYPE_STREAMING = 1;
++	public static final int KEY_TYPE_OFFLINE = 2;
++	public static final int KEY_TYPE_RELEASE = 3;
++
++	public static final int SECURITY_LEVEL_UNKNOWN = 0;
++	public static final int SECURITY_LEVEL_SW_SECURE_CRYPTO = 1;
++	public static final int SECURITY_LEVEL_SW_SECURE_DECODE = 2;
++	public static final int SECURITY_LEVEL_HW_SECURE_CRYPTO = 3;
++	public static final int SECURITY_LEVEL_HW_SECURE_DECODE = 4;
++	public static final int SECURITY_LEVEL_HW_SECURE_ALL = 5;
++
++	public static final int KEY_STATUS_USABLE = 0;
++	public static final int KEY_STATUS_EXPIRED = 1;
++	public static final int KEY_STATUS_OUTPUT_NOT_ALLOWED = 2;
++	public static final int KEY_STATUS_STATUS_PENDING = 3;
++	public static final int KEY_STATUS_INTERNAL_ERROR = 4;
++
++	public static final UUID WIDEVINE_UUID =
++			UUID.fromString("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed");
++	public static final UUID CLEARKEY_UUID =
++			UUID.fromString("e2719d58-a985-b3c9-781a-b030af78d30e");
++	public static final UUID PLAYREADY_UUID =
++			UUID.fromString("9a04f079-9840-4286-ab92-e65be0885f95");
++
++	public static final class KeyRequest {
++		public static final int REQUEST_TYPE_INITIAL = 0;
++		public static final int REQUEST_TYPE_RENEWAL = 1;
++		public static final int REQUEST_TYPE_RELEASE = 2;
++		public static final int REQUEST_TYPE_NONE = 3;
++		public static final int REQUEST_TYPE_UPDATE = 4;
++
++		private final byte[] mData;
++		private final String mDefaultUrl;
++		private final int mRequestType;
++
++		public KeyRequest(byte[] data, String defaultUrl) {
++			this(data, defaultUrl, REQUEST_TYPE_INITIAL);
++		}
++
++		KeyRequest(byte[] data, String defaultUrl, int requestType) {
++			mData = data;
++			mDefaultUrl = defaultUrl;
++			mRequestType = requestType;
++		}
++
++		/* API 23: ExoPlayer reads it from every request (FrameworkMediaDrm.getKeyRequest) */
++		public int getRequestType() {
++			return mRequestType;
++		}
++
++		public byte[] getData() {
++			return mData;
++		}
++
++		public String getDefaultUrl() {
++			return mDefaultUrl;
++		}
++	}
++
++	public static final class ProvisionRequest {
++		private final byte[] mData;
++		private final String mDefaultUrl;
++
++		public ProvisionRequest(byte[] data, String defaultUrl) {
++			mData = data;
++			mDefaultUrl = defaultUrl;
++		}
++
++		public byte[] getData() {
++			return mData;
++		}
++
++		public String getDefaultUrl() {
++			return mDefaultUrl;
++		}
++	}
++
++	public static interface KeyStatus {
++		byte[] getKeyId();
++		int getStatusCode();
++	}
++
++	public static interface OnEventListener {
++		void onEvent(MediaDrm md, byte[] sessionId, int event, int extra, byte[] data);
++	}
++
++	public static interface OnExpirationUpdateListener {
++		void onExpirationUpdate(MediaDrm md, byte[] sessionId, long expirationTimeMs);
++	}
++
++	public static interface OnKeyStatusChangeListener {
++		void onKeyStatusChange(MediaDrm md, byte[] sessionId,
++				List<KeyStatus> keyStatus, boolean hasNewUsableKey);
++	}
++
++	public static interface OnSessionLostStateListener {
++		void onSessionLostState(MediaDrm md, byte[] sessionId);
++	}
++
++	private static int sNextSessionId = 1;
++
++	/* Fixed fake device-unique id (32 bytes); the stub has no real device identity. */
++	private static final byte[] DEVICE_UNIQUE_ID = new byte[] {
++		(byte) 0x41, (byte) 0x54, (byte) 0x4c, (byte) 0x2d, (byte) 0x4d, (byte) 0x65, (byte) 0x64, (byte) 0x69,
++		(byte) 0x61, (byte) 0x44, (byte) 0x72, (byte) 0x6d, (byte) 0x2d, (byte) 0x73, (byte) 0x74, (byte) 0x75,
++		(byte) 0x62, (byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00,
++		(byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x01
++	};
++
++	private final UUID mUuid;
++	private int mOpenSessions = 0;
++
++	/* tv32: ATL_DRM_STUB=0 (an app's settings) reports no DRM at all, as Android does on a device without a CDM:
++	 * an app that picks a protected stream because MediaDrm answered, and then fails at the key request, takes
++	 * its clear stream instead. The default stays the L3 stub: apps that check for DRM at start and then play
++	 * clear content (ITVX, Apple TV) die without it. */
++	static boolean noDrm() {
++		return "0".equals(System.getenv("ATL_DRM_STUB"));
++	}
++
++	public MediaDrm(UUID uuid) throws UnsupportedSchemeException {
++		/* Stub: accept every scheme (Widevine/ClearKey/PlayReady at least) so apps
++		 * get past construction; there is no CDM behind it. */
++		if (noDrm())
++			throw new UnsupportedSchemeException("ATL: no DRM (ATL_DRM_STUB=0)");
++		mUuid = uuid;
++	}
++
++	public static boolean isCryptoSchemeSupported(UUID uuid) {
++		return !noDrm() && isKnownScheme(uuid);
++	}
++
++	public static boolean isCryptoSchemeSupported(UUID uuid, String mimeType) {
++		return !noDrm() && isKnownScheme(uuid);
++	}
++
++	public static boolean isCryptoSchemeSupported(UUID uuid, String mimeType, int securityLevel) {
++		return !noDrm() && isKnownScheme(uuid) && securityLevel <= SECURITY_LEVEL_SW_SECURE_CRYPTO;
++	}
++
++	public static List<UUID> getSupportedCryptoSchemes() {
++		List<UUID> schemes = new ArrayList<UUID>();
++		if (noDrm())
++			return schemes;
++		schemes.add(WIDEVINE_UUID);
++		schemes.add(CLEARKEY_UUID);
++		return schemes;
++	}
++
++	public static int getMaxSecurityLevel() {
++		/* Widevine L3 == software-secure crypto, no secure decode. */
++		return SECURITY_LEVEL_SW_SECURE_CRYPTO;
++	}
++
++	public String getPropertyString(String propertyName) {
++		if (PROPERTY_SECURITY_LEVEL.equals(propertyName)) {
++			return "L3";
++		} else if (PROPERTY_VENDOR.equals(propertyName)) {
++			return "Google";
++		} else if (PROPERTY_VERSION.equals(propertyName)) {
++			return "1.4";
++		} else if (PROPERTY_DESCRIPTION.equals(propertyName)) {
++			return "ATL MediaDrm stub (no CDM)";
++		} else if (PROPERTY_ALGORITHMS.equals(propertyName)) {
++			return "AESCTR";
++		} else if (PROPERTY_SYSTEM_ID.equals(propertyName)) {
++			return "00000000000000000000000000000000";
++		}
++		return "";
++	}
++
++	public byte[] getPropertyByteArray(String propertyName) {
++		if (PROPERTY_DEVICE_UNIQUE_ID.equals(propertyName)) {
++			return DEVICE_UNIQUE_ID.clone();
++		}
++		return new byte[0];
++	}
++
++	public void setPropertyString(String propertyName, String value) {
++	}
++
++	public void setPropertyByteArray(String propertyName, byte[] value) {
++	}
++
++	public byte[] openSession() throws MediaDrmException {
++		return newSessionId();
++	}
++
++	public byte[] openSession(int securityLevel) throws MediaDrmException {
++		return newSessionId();
++	}
++
++	public void closeSession(byte[] sessionId) {
++		if (mOpenSessions > 0) {
++			mOpenSessions--;
++		}
++		if (AtlClearKey.is(mUuid))
++			AtlClearKey.close(sessionId);
++	}
++
++	public KeyRequest getKeyRequest(byte[] scope, byte[] init, String mimeType,
++			int keyType, HashMap<String, String> optionalParameters)
++			throws MediaDrmException {
++		/* tv32: ClearKey is done in software (AtlClearKey); the request names the init data's key ids */
++		if (AtlClearKey.is(mUuid))
++			return new KeyRequest(AtlClearKey.keyRequest(init, mimeType, keyType), "", KeyRequest.REQUEST_TYPE_INITIAL);
++		/* tv32: which DRM a stream wants, for the problem report: Widevine and PlayReady cannot be done (their CDM
++		 * is the TV's own, for LG's apps) */
++		System.err.println("ATL: DRM: key request for " + schemeName(mUuid) + " (" + mUuid + "), " + mimeType + ", "
++				+ (init == null ? 0 : init.length) + " bytes of init data: no CDM, the stream cannot play");
++		throw new MediaDrmException("ATL: no CDM - key requests unsupported");
++	}
++
++	public byte[] provideKeyResponse(byte[] scope, byte[] response)
++			throws MediaDrmException {
++		if (AtlClearKey.is(mUuid)) {
++			try {
++				AtlClearKey.provide(scope, response);
++			} catch (AtlClearKey.Failure e) {
++				System.err.println(e.getMessage());
++				throw new MediaDrmException(e.getMessage());
++			}
++			return new byte[0]; /* streaming keys: no key set id, as Android's ClearKey */
++		}
++		throw new MediaDrmException("ATL: no CDM - key responses unsupported");
++	}
++
++	public HashMap<String, String> queryKeyStatus(byte[] sessionId) {
++		return AtlClearKey.keyStatus(sessionId);
++	}
++
++	public int getSecurityLevel(byte[] sessionId) {
++		return SECURITY_LEVEL_SW_SECURE_CRYPTO;
++	}
++
++	public void removeKeys(byte[] sessionId) {
++		if (AtlClearKey.is(mUuid))
++			AtlClearKey.removeKeys(sessionId);
++	}
++
++	public void restoreKeys(byte[] sessionId, byte[] keySetId) {
++	}
++
++	public ProvisionRequest getProvisionRequest() throws MediaDrmException {
++		throw new MediaDrmException("ATL: no CDM - provisioning unsupported");
++	}
++
++	public void provideProvisionResponse(byte[] response) throws MediaDrmException {
++		throw new MediaDrmException("ATL: no CDM - provisioning unsupported");
++	}
++
++	public PersistableBundle getMetrics() {
++		return new PersistableBundle();
++	}
++
++	public Map<String, String> getSessionInfo(byte[] sessionId) {
++		return new HashMap<String, String>();
++	}
++
++	public void setOnEventListener(OnEventListener listener) {
++	}
++
++	public void setOnEventListener(OnEventListener listener, Handler handler) {
++	}
++
++	public void setOnExpirationUpdateListener(OnExpirationUpdateListener listener) {
++	}
++
++	public void setOnExpirationUpdateListener(OnExpirationUpdateListener listener,
++			Handler handler) {
++	}
++
++	public void setOnKeyStatusChangeListener(OnKeyStatusChangeListener listener) {
++	}
++
++	public void setOnKeyStatusChangeListener(OnKeyStatusChangeListener listener,
++			Handler handler) {
++	}
++
++	public void setOnSessionLostStateListener(OnSessionLostStateListener listener) {
++	}
++
++	public void setOnSessionLostStateListener(OnSessionLostStateListener listener,
++			Handler handler) {
++	}
++
++	public boolean requiresSecureDecoder(String mime) {
++		return false;
++	}
++
++	public boolean requiresSecureDecoder(String mime, int securityLevel) {
++		return false;
++	}
++
++	public int getMaxSessionCount() {
++		return 16;
++	}
++
++	public int getOpenSessionCount() {
++		return mOpenSessions;
++	}
++
++	@Override
++	public void close() {
++	}
++
++	public void release() {
++	}
++
++	private static String schemeName(UUID uuid) {
++		return WIDEVINE_UUID.equals(uuid) ? "Widevine" : AtlClearKey.is(uuid) ? "ClearKey"
++			: PLAYREADY_UUID.equals(uuid) ? "PlayReady" : "an unknown scheme";
++	}
++
++	/* ClearKey also under the common PSSH id (ExoPlayer below API 27 asks for that one) */
++	private static boolean isKnownScheme(UUID uuid) {
++		return WIDEVINE_UUID.equals(uuid) || AtlClearKey.is(uuid)
++				|| PLAYREADY_UUID.equals(uuid);
++	}
++
++	private synchronized byte[] newSessionId() {
++		byte[] sessionId = new byte[16];
++		int id;
++		synchronized (MediaDrm.class) { /* the counter is shared: ClearKey keeps keys by session id */
++			id = sNextSessionId++;
++		}
++		sessionId[12] = (byte) ((id >> 24) & 0xff);
++		sessionId[13] = (byte) ((id >> 16) & 0xff);
++		sessionId[14] = (byte) ((id >> 8) & 0xff);
++		sessionId[15] = (byte) (id & 0xff);
++		mOpenSessions++;
++		if (AtlClearKey.is(mUuid))
++			AtlClearKey.open(sessionId);
++		return sessionId;
++	}
++}
+diff --git a/src/api-impl/android/media/MediaDrmException.java b/src/api-impl/android/media/MediaDrmException.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..63ab087abe9c063ac88ee694f308be7060fbb3ff
+--- /dev/null
++++ b/src/api-impl/android/media/MediaDrmException.java
+@@ -0,0 +1,7 @@
++package android.media;
++
++public class MediaDrmException extends Exception {
++	public MediaDrmException(String detailMessage) {
++		super(detailMessage);
++	}
++}
+diff --git a/src/api-impl/android/media/UnsupportedSchemeException.java b/src/api-impl/android/media/UnsupportedSchemeException.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ec43eaaf57f3d4fc22711b1154a18f82312b64f
+--- /dev/null
++++ b/src/api-impl/android/media/UnsupportedSchemeException.java
+@@ -0,0 +1,7 @@
++package android.media;
++
++public final class UnsupportedSchemeException extends MediaDrmException {
++	public UnsupportedSchemeException(String detailMessage) {
++		super(detailMessage);
++	}
++}

@@ -1,0 +1,1033 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: View events
+
+diff --git a/src/api-impl-jni/views/AndroidLayout.c b/src/api-impl-jni/views/AndroidLayout.c
+index 86e7ae66105a887229c2ed6e09f032699eff85b0..065fa3d92f93fec6d173aa71040bdeb85b901353 100644
+--- a/src/api-impl-jni/views/AndroidLayout.c
++++ b/src/api-impl-jni/views/AndroidLayout.c
+@@ -31,6 +31,7 @@ static void android_layout_measure(GtkLayoutManager *layout_manager, GtkWidget *
+ 	if (snapshot_in_progress)
+ 		return;
+ 
++	layout->busy++;
+ 	// If the parent widget is also an AndroidLayout, the measurement will already have happened in Java
+ 	if (!ATL_IS_ANDROID_LAYOUT(gtk_widget_get_layout_manager(gtk_widget_get_parent(gtk_widget_get_parent(widget))))) {
+ 		widthMeasureSpec = make_measure_spec(layout->width, orientation == GTK_ORIENTATION_VERTICAL ? for_size : -1);
+@@ -44,7 +45,7 @@ static void android_layout_measure(GtkLayoutManager *layout_manager, GtkWidget *
+ 		if (widthMeasureSpec != -1 && heightMeasureSpec != -1) {
+ 			(*env)->CallVoidMethod(env, layout->view, handle_cache.view.measure, widthMeasureSpec, heightMeasureSpec);
+ 			if ((*env)->ExceptionCheck(env)) {
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 				(*env)->ExceptionClear(env);
+ 			}
+ 		}
+@@ -64,6 +65,7 @@ static void android_layout_measure(GtkLayoutManager *layout_manager, GtkWidget *
+ 
+ 	*minimum_baseline = -1;
+ 	*natural_baseline = -1;
++	layout->busy--;
+ }
+ 
+ static void android_layout_allocate(GtkLayoutManager *layout_manager, GtkWidget *widget, int width, int height, int baseline)
+@@ -79,9 +81,20 @@ static void android_layout_allocate(GtkLayoutManager *layout_manager, GtkWidget
+ 		height = layout->real_height;
+ 	}
+ 
++	layout->busy++;
+ 	(*env)->CallVoidMethod(env, layout->view, handle_cache.view.layoutInternal, width, height);
+-	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++	layout->busy--;
++	if ((*env)->ExceptionCheck(env)) {
++		/* layoutInternal threw (e.g. 272 RSS Reader: ArrayIndexOutOfBoundsException
++		 * in a Compose AnimatedVisibility measure during a menu open). atl_describe_exception
++		 * logs the exception and RE-THROWS it, so without a clear here the pending
++		 * exception aborts the runtime at the next JNI call (CheckJNI: "JNI CallVoidMethod
++		 * called with pending exception" -> SIGSEGV). android_layout_measure already
++		 * clears after describe; do the same here so a failed layout pass degrades
++		 * gracefully instead of killing the app. */
++		atl_describe_exception(env, __func__);
++		(*env)->ExceptionClear(env);
++	}
+ }
+ 
+ static GtkSizeRequestMode android_layout_get_request_mode(GtkLayoutManager *layout_manager, GtkWidget *widget)
+@@ -133,11 +146,34 @@ void android_layout_set_params(AndroidLayout *layout, int width, int height)
+ 	layout->height = height;
+ }
+ 
++static gboolean deferred_queue_allocate(GtkWidget *widget, GdkFrameClock *frame_clock, gpointer user_data)
++{
++	gtk_widget_queue_allocate(widget);
++	return G_SOURCE_REMOVE;
++}
++
++/* widget_set_needs_allocation() and View.setOnTouchListener() give a laid-out widget its real size at once with
++ * gtk_widget_size_allocate(). That must not happen while GTK measures or allocates that same widget, i.e. from the
++ * view's own onMeasure()/onLayout() (a view that sets a click listener or background on itself while it is laid
++ * out, an adapter binding it): gtk_widget_allocate() has already cleared alloc_needed for the allocation in progress
++ * but not yet resize_needed, so the nested call takes the "nothing changed" path and GTK aborts the app in
++ * gtk_widget_ensure_allocate_on_children ("assertion failed: (!priv->resize_needed)", SIGABRT; SunNXT after the
++ * language screen, Animad at start). Then the parent re-allocates the widget on the next frame instead.
++ * Returns TRUE when the allocation was deferred. */
++gboolean atl_size_allocate_later(GtkWidget *widget, gboolean busy)
++{
++	if (!busy && !snapshot_in_progress)
++		return FALSE;
++	GtkWidget *parent = gtk_widget_get_parent(widget);
++	gtk_widget_add_tick_callback(parent ? parent : widget, deferred_queue_allocate, NULL, NULL);
++	return TRUE;
++}
++
+ void widget_set_needs_allocation(GtkWidget *widget)
+ {
+ 	if (ATL_IS_ANDROID_LAYOUT(gtk_widget_get_layout_manager(widget))) {
+ 		AndroidLayout *layout = ATL_ANDROID_LAYOUT(gtk_widget_get_layout_manager(widget));
+-		if (!layout->needs_allocation && (layout->real_width || layout->real_height))
++		if (!layout->needs_allocation && (layout->real_width || layout->real_height) && !atl_size_allocate_later(widget, layout->busy > 0))
+ 			gtk_widget_size_allocate(widget, &(GtkAllocation){.x = 0, .y = 0, .width = layout->real_width, .height = layout->real_height}, 0);
+ 		layout->needs_allocation = true;
+ 	}
+diff --git a/src/api-impl-jni/views/AndroidLayout.h b/src/api-impl-jni/views/AndroidLayout.h
+index 1dc70a94b54053c8f3e92876313a1d60788f2820..6ddc9dceea4ff9cf980c997b11ee548f2621aab0 100644
+--- a/src/api-impl-jni/views/AndroidLayout.h
++++ b/src/api-impl-jni/views/AndroidLayout.h
+@@ -22,11 +22,13 @@ struct _AndroidLayout {
+ 	int real_width;
+ 	int real_height;
+ 	gboolean needs_allocation;
++	int busy; /* the view's Java measure or layout runs (GTK is measuring or allocating this widget) */
+ };
+ 
+ GtkLayoutManager *android_layout_new(jobject view);
+ void android_layout_set_params(AndroidLayout *layout, int width, int height);
+ 
+ void widget_set_needs_allocation(GtkWidget *widget);
++gboolean atl_size_allocate_later(GtkWidget *widget, gboolean busy);
+ 
+ #endif // ANDROID_LAYOUT_H
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 37cf22bcb31d427523a8cf5c4c274342ecc357a8..9bc45b93e6b39d628b1f4a54a420dce05409f451 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1,3 +1,4 @@
++#include <math.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <assert.h>
+@@ -49,6 +50,7 @@ struct pointer {
+ };
+ 
+ GPtrArray *pointer_indices = NULL;
++static bool pointer_down(void);
+ 
+ gpointer canceled_event = NULL;
+ WrapperWidget *cancel_triggerer = NULL;
+@@ -154,7 +156,7 @@ static bool call_ontouch_callback(WrapperWidget *wrapper, int action, struct poi
+ static gboolean call_hover_callback(jobject this, int action, float x, float y, float raw_x, float raw_y)
+ {
+ 	JNIEnv *env = get_jni_env();
+-	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single, SOURCE_CLASS_POINTER, action, (jlong)0, x, y, x, y);
++	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single, 0x2002, action, (jlong)(g_get_monotonic_time() / 1000), x, y, raw_x, raw_y);
+ 	jboolean ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchHoverEvent, motion_event);
+ 	if ((*env)->ExceptionCheck(env))
+ 		atl_describe_exception(env, __func__);
+@@ -758,14 +760,18 @@ gboolean hacky_get_cursor_position(GtkWidget *widget, double *x, double *y)
+ 	GdkSurface *surface;
+ 	GdkDevice *device_pointer;
+ 
++	*x = *y = 0;
+ 	seat = gdk_display_get_default_seat(gtk_widget_get_display(widget));
+-
++	GtkNative *native = gtk_widget_get_native(widget);
++	if (!seat || !native) return FALSE;
+ 	device_pointer = gdk_seat_get_pointer(seat);
+-	surface = gtk_native_get_surface(gtk_widget_get_native(widget));
+-
+-	return gdk_surface_get_device_position(surface,
+-	                                       device_pointer,
+-	                                       x, y, NULL);
++	surface = gtk_native_get_surface(native);
++	if (!surface || !device_pointer || !gdk_surface_get_device_position(surface, device_pointer, x, y, NULL)
++	    || !isfinite(*x) || !isfinite(*y)) {
++		*x = *y = 0;
++		return FALSE;
++	}
++	return TRUE;
+ }
+ 
+ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdouble dy, jobject this)
+@@ -777,7 +783,6 @@ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdou
+ 
+ 	JNIEnv *env = get_jni_env();
+ 	GdkScrollUnit scroll_unit = gtk_event_controller_scroll_get_unit(controller);
+-	GdkEvent *event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(controller));
+ 	GtkWidget *widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller));
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(widget);
+ 	hacky_get_cursor_position(widget, &raw_x, &raw_y);
+@@ -790,8 +795,8 @@ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdou
+ 	}
+ 	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class,
+ 	                                         handle_cache.motion_event.constructor_scroll,
+-	                                         SOURCE_CLASS_POINTER, ACTION_SCROLL,
+-	                                         (jlong)gdk_event_get_time(event), x, y, raw_x, raw_y, dx, -dy);
++	                                         0x2002, ACTION_SCROLL,
++	                                         (jlong)(g_get_monotonic_time() / 1000), x, y, raw_x, raw_y, dx, -dy);
+ 
+ 	gboolean ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchGenericMotionEvent, motion_event);
+ 	if ((*env)->ExceptionCheck(env))
+@@ -805,7 +810,7 @@ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdou
+ 			if (!gtk_widget_compute_point(widget, GTK_WIDGET(o), &GRAPHENE_POINT_INIT(x, y), &p))
+ 				continue;
+ 			jobject ev2 = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_scroll,
+-			                                SOURCE_CLASS_POINTER, ACTION_SCROLL, (jlong)gdk_event_get_time(event), p.x, p.y, raw_x, raw_y, dx, -dy);
++			                                0x2002, ACTION_SCROLL, (jlong)(g_get_monotonic_time() / 1000), p.x, p.y, raw_x, raw_y, dx, -dy);
+ 			ret = (*env)->CallBooleanMethod(env, o->jobj, handle_cache.view.dispatchGenericMotionEvent, ev2);
+ 			if ((*env)->ExceptionCheck(env))
+ 				atl_describe_exception(env, __func__);
+@@ -815,13 +820,23 @@ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdou
+ 		}
+ 	}
+ 
++	(*env)->DeleteLocalRef(env, motion_event);
+ 	// HACK: replay last hover event to work around scrolling issues in composeUI apps
+-	if (wrapper->hover_x && wrapper->hover_y)
++	if (wrapper->hover_x && wrapper->hover_y && !pointer_down())
+ 		call_hover_callback(this, ACTION_HOVER_MOVE, wrapper->hover_x, wrapper->hover_y, wrapper->hover_x, wrapper->hover_y);
+ 
+ 	return ret;
+ }
+ 
++/* Android sends no hover events while a pointer is down. GTK does (a synthesized motion when the widgets under the
++ * pointer change, e.g. a pressed button's ripple), and a hover arriving between ACTION_DOWN and ACTION_UP comes from
++ * another source (SOURCE_CLASS_POINTER, the touch is SOURCE_TOUCHSCREEN): Compose takes that as a device change and
++ * cancels the press, so buttons in dialogs often needed several clicks. The position is kept for later. */
++static bool pointer_down(void)
++{
++	return pointer_indices && pointer_indices->len;
++}
++
+ static void hover_enter_cb(GtkEventControllerMotion *controller, double x, double y, WrapperWidget *wrapper)
+ {
+ 	double raw_x;
+@@ -833,12 +848,14 @@ static void hover_enter_cb(GtkEventControllerMotion *controller, double x, doubl
+ 	wrapper->hover_exit_pending = FALSE;
+ 	wrapper->hover_x = x;
+ 	wrapper->hover_y = y;
++	if (pointer_down())
++		return;
+ 	hover_result(wrapper, call_hover_callback(wrapper->jobj, ACTION_HOVER_ENTER, x, y, raw_x, raw_y), x, y);
+ }
+ 
+ static void hover_leave_cb(GtkEventControllerMotion *controller, WrapperWidget *wrapper)
+ {
+-	if (pointer_indices->len) // composeUI apps don't like ACTION_HOVER_EXIT events while a pointer is down
++	if (pointer_down()) // composeUI apps don't like ACTION_HOVER_EXIT events while a pointer is down
+ 		wrapper->hover_exit_pending = TRUE;
+ 	else
+ 		call_hover_callback(wrapper->jobj, ACTION_HOVER_EXIT, 0, 0, 0, 0);
+@@ -854,6 +871,8 @@ static void hover_motion_cb(GtkEventControllerMotion *controller, double x, doub
+ 		gdk_event_get_position(event, &raw_x, &raw_y);
+ 	wrapper->hover_x = x;
+ 	wrapper->hover_y = y;
++	if (pointer_down())
++		return;
+ 	hover_result(wrapper, call_hover_callback(wrapper->jobj, ACTION_HOVER_MOVE, x, y, raw_x, raw_y), x, y);
+ }
+ 
+@@ -902,6 +921,41 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetOnTouchListener(JNIEnv *e
+ 	_setOnTouchListener(env, this, widget);
+ }
+ 
++static void atl_install_scroll(WrapperWidget *wrapper)
++{
++	if (g_object_get_data(G_OBJECT(wrapper), "atl_scroll_target")) return;
++	GtkEventController *controller = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
++
++	g_signal_connect(controller, "scroll", G_CALLBACK(scroll_cb), wrapper->jobj);
++	gtk_widget_add_controller(GTK_WIDGET(wrapper), controller);
++	g_object_set_data(G_OBJECT(wrapper), "atl_pointer_target", GINT_TO_POINTER(1));
++	g_object_set_data(G_OBJECT(wrapper), "atl_scroll_target", GINT_TO_POINTER(1));
++}
++
++JNIEXPORT void JNICALL Java_android_view_View_nativeEnableScroll(JNIEnv *env, jobject view, jlong ptr)
++{
++	GtkWidget *w = gtk_widget_get_parent(GTK_WIDGET(_PTR(ptr)));
++	if (w && WRAPPER_IS_WIDGET(w)) atl_install_scroll(WRAPPER_WIDGET(w));
++}
++
++static void atl_install_hover(WrapperWidget *wrapper)
++{
++	if (!wrapper || g_object_get_data(G_OBJECT(wrapper), "atl_hover")) return;
++	g_object_set_data(G_OBJECT(wrapper), "atl_hover", GINT_TO_POINTER(1));
++	GtkEventController *controller = gtk_event_controller_motion_new();
++
++	g_signal_connect(controller, "enter", G_CALLBACK(hover_enter_cb), wrapper);
++	g_signal_connect(controller, "leave", G_CALLBACK(hover_leave_cb), wrapper);
++	g_signal_connect(controller, "motion", G_CALLBACK(hover_motion_cb), wrapper);
++	gtk_widget_add_controller(GTK_WIDGET(wrapper), controller);
++}
++
++JNIEXPORT void JNICALL Java_android_view_View_nativeEnableHover(JNIEnv *env, jobject view, jlong ptr)
++{
++	GtkWidget *w = gtk_widget_get_parent(GTK_WIDGET(_PTR(ptr)));
++	if (w && WRAPPER_IS_WIDGET(w)) atl_install_hover(WRAPPER_WIDGET(w));
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_nativeSetOnClickListener(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+@@ -1112,21 +1166,11 @@ JNIEXPORT jlong JNICALL Java_android_view_View_native_1constructor(JNIEnv *env,
+ 
+ 	if (_METHOD(class, "onGenericMotionEvent", "(Landroid/view/MotionEvent;)Z") != handle_cache.view.onGenericMotionEvent
+ 	    || _METHOD(class, "dispatchGenericMotionEvent", "(Landroid/view/MotionEvent;)Z") != handle_cache.view.dispatchGenericMotionEvent) {
+-		GtkEventController *controller = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
+-
+-		g_signal_connect(controller, "scroll", G_CALLBACK(scroll_cb), wrapper->jobj);
+-		gtk_widget_add_controller(GTK_WIDGET(wrapper), controller);
+-		g_object_set_data(G_OBJECT(wrapper), "atl_pointer_target", GINT_TO_POINTER(1));
+-		g_object_set_data(G_OBJECT(wrapper), "atl_scroll_target", GINT_TO_POINTER(1));
+-	}
+-	if (_METHOD(class, "dispatchHoverEvent", "(Landroid/view/MotionEvent;)Z") != handle_cache.view.dispatchHoverEvent) {
+-		GtkEventController *controller = gtk_event_controller_motion_new();
+-
+-		g_signal_connect(controller, "enter", G_CALLBACK(hover_enter_cb), wrapper);
+-		g_signal_connect(controller, "leave", G_CALLBACK(hover_leave_cb), wrapper);
+-		g_signal_connect(controller, "motion", G_CALLBACK(hover_motion_cb), wrapper);
+-		gtk_widget_add_controller(GTK_WIDGET(wrapper), controller);
++		atl_install_scroll(wrapper);
+ 	}
++	if (_METHOD(class, "dispatchHoverEvent", "(Landroid/view/MotionEvent;)Z") != handle_cache.view.dispatchHoverEvent
++	    || _METHOD(class, "onHoverEvent", "(Landroid/view/MotionEvent;)Z") != _METHOD(handle_cache.view.class, "onHoverEvent", "(Landroid/view/MotionEvent;)Z"))
++		atl_install_hover(wrapper);
+ 
+ 	return _INTPTR(widget);
+ }
+@@ -1162,6 +1206,21 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1destructor(JNIEnv *env, jo
+ #define MEASURE_SPEC_AT_MOST     (2 << 30)
+ #define MEASURE_SPEC_MASK        (0x3 << 30)
+ 
++/* GTK measures a widget for a size below its minimum in the other direction as for that minimum, after a warning
++ * ("Trying to measure WrapperWidget ... for width of 0, but it needs at least 1440"). A view laid out 0 wide (a
++ * SurfaceView whose parent is not placed yet, a video player's) did that on every layout pass: some 40 warnings a
++ * second written to the app's log while a video played. The size is raised to that minimum here: the same result,
++ * without the warning. */
++static int measure_for(GtkWidget *widget, GtkOrientation orientation, int for_size)
++{
++	if (for_size < 0)
++		return for_size;
++	int min = 0;
++	gtk_widget_measure(widget, orientation == GTK_ORIENTATION_HORIZONTAL ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL,
++	                   -1, &min, NULL, NULL, NULL);
++	return for_size < min ? min : for_size;
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_native_1measure(JNIEnv *env, jobject this, jlong widget_ptr, jint width_spec, jint height_spec)
+ {
+ 	int width = -1;
+@@ -1191,17 +1250,17 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1measure(JNIEnv *env, jobje
+ 	if (width == -1 && height == -1)
+ 		request_mode = gtk_widget_get_request_mode(widget);
+ 	if (width == -1 && request_mode == GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH) {
+-		gtk_widget_measure(widget, GTK_ORIENTATION_HORIZONTAL, is_picture ? -1 : height, NULL, &width, NULL, NULL);
++		gtk_widget_measure(widget, GTK_ORIENTATION_HORIZONTAL, is_picture ? -1 : measure_for(widget, GTK_ORIENTATION_HORIZONTAL, height), NULL, &width, NULL, NULL);
+ 		if (width_spec_mode == MEASURE_SPEC_AT_MOST && width > width_spec_size)
+ 			width = width_spec_size;
+ 	}
+ 	if (height == -1) {
+-		gtk_widget_measure(widget, GTK_ORIENTATION_VERTICAL, is_picture ? -1 : width, NULL, &height, NULL, NULL);
++		gtk_widget_measure(widget, GTK_ORIENTATION_VERTICAL, is_picture ? -1 : measure_for(widget, GTK_ORIENTATION_VERTICAL, width), NULL, &height, NULL, NULL);
+ 		if (height_spec_mode == MEASURE_SPEC_AT_MOST && height > height_spec_size)
+ 			height = height_spec_size;
+ 	}
+ 	if (width == -1) {
+-		gtk_widget_measure(widget, GTK_ORIENTATION_HORIZONTAL, is_picture ? -1 : height, NULL, &width, NULL, NULL);
++		gtk_widget_measure(widget, GTK_ORIENTATION_HORIZONTAL, is_picture ? -1 : measure_for(widget, GTK_ORIENTATION_HORIZONTAL, height), NULL, &width, NULL, NULL);
+ 		if (width_spec_mode == MEASURE_SPEC_AT_MOST && width > width_spec_size)
+ 			width = width_spec_size;
+ 	}
+@@ -1326,6 +1385,84 @@ JNIEXPORT jboolean JNICALL Java_android_view_View_native_1getGlobalVisibleRect(J
+ 	return true;
+ }
+ 
++/* what its ancestors show of a rect: every WrapperWidget clips what it draws, its children included, to its own size
++ * (wrapper_widget_snapshot pushes a clip of real_width x real_height when both are > 0), so the drawn part of a view
++ * is its rect intersected with the rect of each such wrapper on the way up. r is in the coordinates of `to`; the
++ * walk starts at `from` itself and stops below `to`. FALSE when nothing of r is left. */
++gboolean atl_clip_rect_by_wrappers(GtkWidget *from, GtkWidget *to, graphene_rect_t *r)
++{
++	for (GtkWidget *p = from; p && p != to; p = gtk_widget_get_parent(p)) {
++		if (!WRAPPER_IS_WIDGET(p))
++			continue;
++		WrapperWidget *pw = WRAPPER_WIDGET(p);
++		if (pw->real_width <= 0 || pw->real_height <= 0)
++			continue;
++		graphene_matrix_t m;
++		graphene_rect_t clip;
++		if (!gtk_widget_compute_transform(p, to, &m))
++			continue;
++		graphene_matrix_transform_bounds(&m, &GRAPHENE_RECT_INIT(0, 0, pw->real_width, pw->real_height), &clip);
++		if (!graphene_rect_intersection(r, &clip, r))
++			return FALSE;
++		if (r->size.width <= 0 || r->size.height <= 0)
++			return FALSE;
++	}
++	return TRUE;
++}
++
++static int visible_rect_clip = -1;
++
++/* View.getGlobalVisibleRect as on Android: the part of the view that is visible on screen, in window coordinates,
++ * clipped by its parents (FALSE when nothing of it is visible); `offset` gets the view's unclipped top-left. The
++ * native_getGlobalVisibleRect above returns the whole rect, clipped by nothing, and TRUE even for a view scrolled
++ * out of its list or hidden in a clipped parent: the D-pad focus went to such views and its frame showed over empty
++ * space or another element. ATL_VISIBLE_RECT_CLIP=0: the unclipped rect, as before. */
++JNIEXPORT jboolean JNICALL Java_android_view_View_native_1getGlobalVisibleRectClipped(JNIEnv *env, jobject this, jlong widget_ptr, jobject rect, jobject offset)
++{
++	if (visible_rect_clip < 0) {
++		const char *e = getenv("ATL_VISIBLE_RECT_CLIP");
++		visible_rect_clip = !(e && strcmp(e, "0") == 0);
++	}
++	GtkWidget *widget = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	graphene_point_t tl, br;
++	double off_x;
++	double off_y;
++	GtkWidget *window = GTK_WIDGET(gtk_widget_get_native(widget));
++	if (!window)
++		return false;
++	gtk_native_get_surface_transform(GTK_NATIVE(window), &off_x, &off_y);
++	if (!gtk_widget_compute_point(widget, window, &GRAPHENE_POINT_INIT(0, 0), &tl))
++		return false;
++	if (!gtk_widget_compute_point(widget, window, &GRAPHENE_POINT_INIT(Java_android_view_View_getWidth(env, this), Java_android_view_View_getHeight(env, this)), &br))
++		return false;
++	if (offset) {
++		_SET_INT_FIELD(offset, "x", tl.x + off_x);
++		_SET_INT_FIELD(offset, "y", tl.y + off_y);
++	}
++	graphene_rect_t r = GRAPHENE_RECT_INIT(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
++	gboolean visible = r.size.width > 0 && r.size.height > 0;
++	if (visible && visible_rect_clip) {
++		visible = atl_clip_rect_by_wrappers(gtk_widget_get_parent(widget), window, &r);
++		/* and the window itself */
++		if (visible)
++			visible = graphene_rect_intersection(&r, &GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(window), gtk_widget_get_height(window)), &r)
++			          && r.size.width > 0 && r.size.height > 0;
++	}
++	if (!visible) {
++		_SET_INT_FIELD(rect, "left", 0);
++		_SET_INT_FIELD(rect, "top", 0);
++		_SET_INT_FIELD(rect, "right", 0);
++		_SET_INT_FIELD(rect, "bottom", 0);
++		return false;
++	}
++	/* round outwards only where the rect was not clipped: integer edges of the clip stay as they are */
++	_SET_INT_FIELD(rect, "left", (int)floor(r.origin.x + off_x + 0.001));
++	_SET_INT_FIELD(rect, "top", (int)floor(r.origin.y + off_y + 0.001));
++	_SET_INT_FIELD(rect, "right", (int)ceil(r.origin.x + r.size.width + off_x - 0.001));
++	_SET_INT_FIELD(rect, "bottom", (int)ceil(r.origin.y + r.size.height + off_y - 0.001));
++	return true;
++}
++
+ static void on_long_click(GtkGestureLongPress *gesture, double x, double y, gpointer user_data)
+ {
+ 	JNIEnv *env = get_jni_env();
+@@ -1655,7 +1792,7 @@ static void frame_trace(const char *fmt, ...)
+ 	if (!init) {
+ 		const char *e = getenv("ATL_KEY_TRACE");
+ 		init = 1;
+-		if (e && strcmp(e, "0") == 0)
++		if (!e || strcmp(e, "0") == 0)
+ 			frame_trace_left = 0;
+ 	}
+ 	if (frame_trace_left <= 0)
+@@ -1695,6 +1832,11 @@ static gboolean dpad_target_in_hidden_subtree(GtkWidget *t, GtkWidget *ov)
+ 	for (GtkWidget *w = t; w && w != ov; w = gtk_widget_get_parent(w)) {
+ 		if (!gtk_widget_get_visible(w) || !gtk_widget_get_child_visible(w))
+ 			return TRUE;
++		/* faded to transparent (alpha 0): the D-pad focus may stay on such a view (leanback playback keeps it
++		 * in its hidden controls row), but it is not drawn, so neither is its frame (SmartTube: a white square over
++		 * the video after the controls hid) */
++		if (gtk_widget_get_opacity(w) < 0.01)
++			return TRUE;
+ 	}
+ 	return FALSE;
+ }
+@@ -1761,6 +1903,37 @@ static gboolean dpad_tick(GtkWidget *frame, GdkFrameClock *clock, gpointer data)
+ 			return G_SOURCE_CONTINUE;
+ 		}
+ 	}
++	/* only the part of the view its parents show (and, for an inner focus rect, the view itself): a focused item half
++	 * scrolled out of its list got a frame over the list's neighbours, a fully hidden one a frame over empty space.
++	 * ATL_VISIBLE_RECT_CLIP=0: the whole rect, as before. */
++	if (visible_rect_clip < 0) {
++		const char *e = getenv("ATL_VISIBLE_RECT_CLIP");
++		visible_rect_clip = !(e && strcmp(e, "0") == 0);
++	}
++	if (visible_rect_clip && !hidden) {
++		graphene_rect_t c = GRAPHENE_RECT_INIT(x, y, w, h);
++		if (!atl_clip_rect_by_wrappers(dpad_sub_on ? dpad_target : gtk_widget_get_parent(dpad_target), ov, &c) || c.size.width < 2 || c.size.height < 2) {
++			if (gtk_widget_get_opacity(frame) != 0)
++				gtk_widget_set_opacity(frame, 0);
++			return G_SOURCE_CONTINUE;
++		}
++		x = c.origin.x;
++		y = c.origin.y;
++		w = c.size.width;
++		h = c.size.height;
++	}
++	/* A transparent full-window view can expose the focus frame over video.
++	 * Test the final clipped selection, so inner controls keep their frame.
++	 * An embedded overlay may fill a panel without filling the window. */
++	if (x <= 0 && y <= 0 && x + w >= gtk_widget_get_width(ov) && y + h >= gtk_widget_get_height(ov)) {
++		GtkWidget *root = GTK_WIDGET(gtk_widget_get_root(ov));
++		graphene_rect_t window, selection = GRAPHENE_RECT_INIT(x, y, w, h);
++		if (root && gtk_widget_compute_bounds(root, ov, &window) && graphene_rect_contains_rect(&selection, &window)) {
++			if (gtk_widget_get_opacity(frame) != 0)
++				gtk_widget_set_opacity(frame, 0);
++			return G_SOURCE_CONTINUE;
++		}
++	}
+ 	if (gtk_widget_get_margin_start(frame) != x)
+ 		gtk_widget_set_margin_start(frame, x);
+ 	if (gtk_widget_get_margin_top(frame) != y)
+@@ -1806,7 +1979,7 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env,
+ 		return;
+ 	}
+ 	GtkWidget *ov = gtk_widget_get_ancestor(w, GTK_TYPE_OVERLAY);
+-	if (getenv("ATL_DPAD_DEBUG") == NULL || strcmp(getenv("ATL_DPAD_DEBUG"), "0")) /* diagnostics */
++	if (getenv("ATL_DPAD_DEBUG") && !strcmp(getenv("ATL_DPAD_DEBUG"), "1")) /* diagnostics */
+ 		fprintf(stderr, "DPADOUTLINE on %s mapped=%d overlay=%p (%s) root=%s\n", G_OBJECT_TYPE_NAME(w), gtk_widget_get_mapped(w), ov,
+ 		        ov ? G_OBJECT_TYPE_NAME(ov) : "-", gtk_widget_get_root(w) ? G_OBJECT_TYPE_NAME(gtk_widget_get_root(w)) : "-");
+ 	if (!ov) {
+diff --git a/src/api-impl-jni/views/android_view_ViewGroup.c b/src/api-impl-jni/views/android_view_ViewGroup.c
+index 8532e8a0eb242898f06d765595ac48ab644cc302..dc8e872456e621becdf13dd279e26e2a4414101a 100644
+--- a/src/api-impl-jni/views/android_view_ViewGroup.c
++++ b/src/api-impl-jni/views/android_view_ViewGroup.c
+@@ -55,6 +55,49 @@ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1drawChildren(JNIEnv *
+ 	gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->child, snapshot);
+ }
+ 
++/* ViewGroup.dispatchDraw with a drawing order or Z: the children in the order Java gives (each a GtkWidget child of
++ * `widget`, the group's inner widget, which sits in the group's WrapperWidget). Drawn as the inner widget would draw
++ * them (its offset in the wrapper, its overflow clip); a group whose children are not its direct GTK children (a
++ * scrolled window, a viewport) draws them as before. */
++JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1drawChildrenOrdered(JNIEnv *env, jobject this, jlong widget_ptr, jlongArray children, jlong snapshot_ptr)
++{
++	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
++	GtkWidget *wrapper = gtk_widget_get_parent(widget);
++	GdkSnapshot *snapshot = GDK_SNAPSHOT(_PTR(snapshot_ptr));
++	jsize n = (*env)->GetArrayLength(env, children);
++	jlong *c = (*env)->GetLongArrayElements(env, children, NULL);
++	gboolean direct = c != NULL && wrapper != NULL;
++	for (jsize i = 0; i < n && direct; i++)
++		direct = c[i] && gtk_widget_get_parent(GTK_WIDGET(_PTR(c[i]))) && gtk_widget_get_parent(gtk_widget_get_parent(GTK_WIDGET(_PTR(c[i])))) == widget;
++	if (direct) {
++		graphene_point_t o = GRAPHENE_POINT_INIT(0, 0);
++		if (!gtk_widget_compute_point(widget, wrapper, &GRAPHENE_POINT_INIT(0, 0), &o))
++			o = GRAPHENE_POINT_INIT(0, 0);
++		gtk_snapshot_save(snapshot);
++		gtk_snapshot_translate(snapshot, &o);
++		/* the group's own background colour (setBackgroundColor is CSS on the inner widget) goes under its
++		 * children, as when GTK snapshots the inner widget whole. Drawing the children one by one skipped it:
++		 * leanback's grids always set a drawing order (VLC's TV menu column showed the GTK window colour) */
++		G_GNUC_BEGIN_IGNORE_DEPRECATIONS
++		GtkStyleContext *style = gtk_widget_get_style_context(widget);
++		gtk_snapshot_render_background(snapshot, style, 0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
++		gtk_snapshot_render_frame(snapshot, style, 0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
++		G_GNUC_END_IGNORE_DEPRECATIONS
++		if (gtk_widget_get_overflow(widget) == GTK_OVERFLOW_HIDDEN)
++			gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget)));
++		for (jsize i = 0; i < n; i++)
++			gtk_widget_snapshot_child(widget, gtk_widget_get_parent(GTK_WIDGET(_PTR(c[i]))), snapshot);
++		if (gtk_widget_get_overflow(widget) == GTK_OVERFLOW_HIDDEN)
++			gtk_snapshot_pop(snapshot);
++		gtk_snapshot_restore(snapshot);
++	} else if (wrapper && WRAPPER_IS_WIDGET(wrapper)) {
++		WrapperWidget *w = WRAPPER_WIDGET(wrapper);
++		gtk_widget_snapshot_child(&w->parent_instance, w->child, snapshot);
++	}
++	if (c)
++		(*env)->ReleaseLongArrayElements(env, children, c, JNI_ABORT);
++}
++
+ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1drawChild(JNIEnv *env, jobject this, jlong widget_ptr, jlong child_ptr, jlong snapshot_ptr)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+@@ -171,14 +214,90 @@ bool atl_propagate_synthetic_motionevent(GtkWidget *widget, jobject motionevent,
+ 	return handled_event;
+ }
+ 
++/* a tap an app's own dispatchTouchEvent passes down (super.dispatchTouchEvent) clicks the clickable
++ * view under it. ATL's clickable views click through a GTK gesture, not onTouchEvent, so the propagation above reached
++ * no one (SmartTube player buttons). As on Android, the clickable view consumes the sequence; a tap (< 40 px) clicks. */
++static GtkWidget *vg_tap_group;  /* the ViewGroup keeping the sequence (ref) */
++static WrapperWidget *vg_tap_view;
++static double vg_tap_x, vg_tap_y;
++
++static gboolean vg_view_clickable(WrapperWidget *o)
++{
++	GtkWidget *c = o->child;
++	return (c && g_object_get_data(G_OBJECT(c), "on_click_listener")) || g_object_get_data(G_OBJECT(o), "atl_click_override");
++}
++
++/* the view Android would give the touch to: children from the top one down (last child first), the deepest first,
++ * then the view itself; the first clickable one containing the point wins. GTK's pick gives only the topmost widget
++ * (a button's icon drawn over the clickable button view, SmartTube), so the search walks the views. A view with its
++ * own touch handling ends the search (it declined the touch already). */
++static WrapperWidget *vg_find_clickable(GtkWidget *w, GtkWidget *group, double x, double y, int depth)
++{
++	if (depth > 40 || !gtk_widget_get_visible(w))
++		return NULL;
++	graphene_rect_t r;
++	if (w != group && (!gtk_widget_compute_bounds(w, group, &r) || !graphene_rect_contains_point(&r, &GRAPHENE_POINT_INIT(x, y))))
++		return NULL;
++	for (GtkWidget *c = gtk_widget_get_last_child(w); c; c = gtk_widget_get_prev_sibling(c)) {
++		WrapperWidget *f = vg_find_clickable(c, group, x, y, depth + 1);
++		if (f)
++			return f;
++	}
++	if (w != group && WRAPPER_IS_WIDGET(w) && WRAPPER_WIDGET(w)->jobj) {
++		WrapperWidget *o = WRAPPER_WIDGET(w);
++		if (vg_view_clickable(o))
++			return o;
++	}
++	return NULL;
++}
++
++static void vg_tap_end(void)
++{
++	if (vg_tap_view)
++		g_object_unref(vg_tap_view);
++	if (vg_tap_group)
++		g_object_unref(vg_tap_group);
++	vg_tap_view = NULL;
++	vg_tap_group = NULL;
++}
++
+ JNIEXPORT jboolean JNICALL Java_android_view_ViewGroup_native_1dispatchTouchEvent(JNIEnv *env, jobject this, jlong widget_ptr, jobject motion_event, jdouble x, jdouble y)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
++	int action = _GET_INT_FIELD(motion_event, "action") & 0xff;
++	if (vg_tap_group == widget && action != 0 /* DOWN */) {
++		if (action == 1 /* UP */) {
++			double dx = x - vg_tap_x, dy = y - vg_tap_y;
++			if (dx * dx + dy * dy <= 40 * 40 && vg_tap_view && vg_tap_view->jobj) {
++				jboolean r = (*env)->CallBooleanMethod(env, vg_tap_view->jobj, handle_cache.view.performClick);
++				if ((*env)->ExceptionCheck(env))
++					atl_describe_exception(env, __func__);
++				if (getenv("ATL_TOUCH_DEBUG"))
++					fprintf(stderr, "ATLTOUCH group tap -> performClick %s\n", r ? "handled" : "not handled");
++			}
++			vg_tap_end();
++		} else if (action == 3 /* CANCEL */) {
++			vg_tap_end();
++		}
++		return TRUE;
++	}
+ 	GtkWidget *picked_child = gtk_widget_pick(widget, x, y, GTK_PICK_DEFAULT);
+ 	if (!picked_child)  /* only inert (transparent) views at this point: offer it to this view group */
+ 		picked_child = widget;
+ 
+-	return atl_propagate_synthetic_motionevent(picked_child, motion_event, widget);
++	gboolean r = atl_propagate_synthetic_motionevent(picked_child, motion_event, widget);
++	if (!r && action == 0) {
++		WrapperWidget *c = vg_find_clickable(widget, widget, x, y, 0);
++		if (c) {
++			vg_tap_end();
++			vg_tap_group = g_object_ref(widget);
++			vg_tap_view = g_object_ref(c);
++			vg_tap_x = x;
++			vg_tap_y = y;
++			r = TRUE;
++		}
++	}
++	return r;
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1offsetRect(JNIEnv *env, jobject this, jlong from_widget_ptr, jlong to_widget_ptr, jobject rect)
+diff --git a/src/api-impl-jni/views/android_view_ViewTreeObserver.c b/src/api-impl-jni/views/android_view_ViewTreeObserver.c
+index fc4f4c11ea2e6a8fd38c83fb795ff496ec081e24..dedbf32524e4914888cc4411e7e59c1a44e9a7e1 100644
+--- a/src/api-impl-jni/views/android_view_ViewTreeObserver.c
++++ b/src/api-impl-jni/views/android_view_ViewTreeObserver.c
+@@ -9,7 +9,7 @@ static void on_global_layout_callback(GdkFrameClock *clock, jobject view_tree_ob
+ 	JNIEnv *env = get_jni_env();
+ 	(*env)->CallVoidMethod(env, view_tree_observer, handle_cache.view_tree_observer.dispatchOnGlobalLayout);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 		(*env)->ExceptionClear(env);
+ 	}
+ }
+@@ -19,7 +19,7 @@ static void on_pre_draw_callback(GdkFrameClock *clock, jobject view_tree_observe
+ 	JNIEnv *env = get_jni_env();
+ 	(*env)->CallBooleanMethod(env, view_tree_observer, handle_cache.view_tree_observer.dispatchOnPreDraw);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 		(*env)->ExceptionClear(env);
+ 	}
+ }
+diff --git a/src/api-impl-jni/views/android_view_WindowManagerImpl.c b/src/api-impl-jni/views/android_view_WindowManagerImpl.c
+index 6d202df27bd3b731a9d7d2caf2a8052936b3eb12..3d307925b67d81b73fe79a0b4fc89ce7a91e20a0 100644
+--- a/src/api-impl-jni/views/android_view_WindowManagerImpl.c
++++ b/src/api-impl-jni/views/android_view_WindowManagerImpl.c
+@@ -10,6 +10,18 @@
+ #define LAST_SUB_WINDOW  1999
+ 
+ extern GtkWindow *window;
++gboolean atl_popup_inline_enabled(void); /* android_widget_PopupWindow.c */
++
++/* a GtkPopover never gets configured by the TV compositor and gtk_popover_present() then blocks the main thread
++ * (see android_widget_PopupWindow.c); the added view is an overlay of the main window instead */
++static void wm_inline_place(GtkWidget *w, int x, int y, int width, int height)
++{
++	gtk_widget_set_halign(w, width == -1 ? GTK_ALIGN_FILL : GTK_ALIGN_START);
++	gtk_widget_set_valign(w, height == -1 ? GTK_ALIGN_FILL : GTK_ALIGN_START);
++	gtk_widget_set_margin_start(w, width == -1 ? 0 : MAX(x, 0));
++	gtk_widget_set_margin_top(w, height == -1 ? 0 : MAX(y, 0));
++	gtk_widget_set_size_request(w, width > 0 ? width : -1, height > 0 ? height : -1);
++}
+ 
+ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1addView(JNIEnv *env, jclass clazz, jlong widget_ptr, jint type, jint x, jint y, jint width, jint height)
+ {
+@@ -18,6 +30,17 @@ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1addView(JNIEn
+ 		// TODO: handle toplevel windows properly
+ 		printf("WARNING: non subwindow types not implemented properly in WindowManagerImpl\n");
+ 	}
++	if (atl_popup_inline_enabled()) {
++		GtkWidget *wrapper = gtk_widget_get_parent(widget);
++		GtkWidget *overlay = g_object_get_data(G_OBJECT(window), "atl-overlay");
++		if (overlay && !gtk_widget_get_parent(wrapper)) {
++			printf("::: inline x=%d, y=%d, width=%d, height=%d\n", x, y, width, height);
++			wm_inline_place(wrapper, x, y, width, height);
++			gtk_overlay_add_overlay(GTK_OVERLAY(overlay), wrapper);
++			g_object_set_data(G_OBJECT(wrapper), "atl-wm-inline", GINT_TO_POINTER(1));
++			return;
++		}
++	}
+ 	GtkPopover *popover = GTK_POPOVER(g_object_ref(gtk_popover_new()));
+ 	gtk_popover_set_child(popover, gtk_widget_get_parent(widget));
+ 	printf("::: x=%d, y=%d, width=%d, height=%d\n", x, y, width, height);
+@@ -33,13 +56,151 @@ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1addView(JNIEn
+ 
+ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1updateViewLayout(JNIEnv *env, jclass clazz, jlong widget_ptr, jint x, jint y, jint width, jint height)
+ {
++	GtkWidget *wrapper = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	if (g_object_get_data(G_OBJECT(wrapper), "atl-wm-inline")) {
++		wm_inline_place(wrapper, x, y, width, height);
++		return;
++	}
+ 	GtkPopover *popover = GTK_POPOVER(gtk_widget_get_parent(gtk_widget_get_parent(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))))));
+ 	printf("updateViewLayout::: x=%d, y=%d, width=%d, height=%d\n", x, y, width, height);
+ 	gtk_popover_set_pointing_to(popover, &(GdkRectangle){.x = x, .y = y});
+ }
+ 
++/* focusable windows added inline (WindowManager.addView without FLAG_NOT_FOCUSABLE, e.g. Compose Popup(focusable =
++ * true)), topmost first. Android gives such a window the key focus; here keys went on to the GTK focus in the window
++ * below (WuPlay: the main AndroidComposeView kept moving its own focus behind the "Update Available" popup, whose
++ * buttons were never reachable). The window gets the GTK focus, is the first key target (BACK reaches its
++ * PopupLayout, which dismisses it) and gives the focus back to the widget that had it when it goes away. */
++struct key_window {
++	GtkWidget *wrapper;
++	jobject view;     /* global ref */
++	GtkWidget *prev;  /* weak: the GTK focus before the window was added */
++};
++static GList *key_windows;
++
++jobject atl_inline_window_top(void)
++{
++	return key_windows ? ((struct key_window *)key_windows->data)->view : NULL;
++}
++
++/* View.requestFocus() of a view below the topmost key window: on Android it only moves the focus inside its own
++ * window, the key focus stays with the window on top (WuPlay's rows request the focus again while the popup is
++ * shown, which took the GTK focus back to the screen behind it). The request is kept and done when the windows on
++ * top are gone. TRUE: deferred. */
++gboolean atl_key_window_defer_focus(GtkWidget *w)
++{
++	if (!key_windows || !w)
++		return FALSE;
++	struct key_window *top = key_windows->data;
++	if (w == top->wrapper || gtk_widget_is_ancestor(w, top->wrapper))
++		return FALSE;
++	for (GList *l = key_windows; l; l = l->next) {
++		struct key_window *k = l->data;
++		if (w == k->wrapper || gtk_widget_is_ancestor(w, k->wrapper))
++			return TRUE; /* inside a key window below the top one: it gets the focus back from the top one's removal */
++	}
++	struct key_window *bottom = g_list_last(key_windows)->data;
++	if (bottom->prev)
++		g_object_remove_weak_pointer(G_OBJECT(bottom->prev), (gpointer *)&bottom->prev);
++	bottom->prev = w;
++	g_object_add_weak_pointer(G_OBJECT(w), (gpointer *)&bottom->prev);
++	fprintf(stderr, "WMKEYS: focus request of %s below a key window: kept for later\n", G_OBJECT_TYPE_NAME(w));
++	return TRUE;
++}
++
++/* the content (Compose's AndroidComposeView) can become focusable a frame after addView: move the focus in then */
++static gboolean key_window_retry(gpointer data)
++{
++	GtkWidget *wrapper = data;
++	int n = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(wrapper), "atl-wm-focus-tries"));
++	gboolean live = FALSE;
++	for (GList *l = key_windows; l; l = l->next)
++		if (((struct key_window *)l->data)->wrapper == wrapper)
++			live = l == key_windows;
++	GtkWidget *f = live && window ? gtk_root_get_focus(GTK_ROOT(window)) : NULL;
++	if (live && (!f || f == wrapper) && gtk_widget_child_focus(wrapper, GTK_DIR_TAB_FORWARD)) {
++		fprintf(stderr, "WMKEYS: focus moved into the window (%s)\n", G_OBJECT_TYPE_NAME(gtk_root_get_focus(GTK_ROOT(window))));
++		live = FALSE;
++	}
++	if (!live || (f && f != wrapper) || ++n >= 20) {
++		g_object_set_data(G_OBJECT(wrapper), "atl-wm-focus-tries", NULL);
++		g_object_unref(wrapper);
++		return G_SOURCE_REMOVE;
++	}
++	g_object_set_data(G_OBJECT(wrapper), "atl-wm-focus-tries", GINT_TO_POINTER(n));
++	return G_SOURCE_CONTINUE;
++}
++
++static void key_window_focus(GtkWidget *wrapper)
++{
++	if (gtk_widget_child_focus(wrapper, GTK_DIR_TAB_FORWARD))
++		return;
++	gtk_widget_set_focusable(wrapper, TRUE); /* nothing focusable inside yet: keep the focus off the window below */
++	if (!gtk_widget_grab_focus(wrapper) && window)
++		gtk_root_set_focus(GTK_ROOT(window), NULL);
++	g_timeout_add(100, key_window_retry, g_object_ref(wrapper));
++}
++
++JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1setKeyWindow(JNIEnv *env, jclass clazz, jlong widget_ptr, jobject view, jboolean on)
++{
++	GtkWidget *wrapper = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	if (!wrapper)
++		return;
++	if (on) {
++		if (!g_object_get_data(G_OBJECT(wrapper), "atl-wm-inline") || !window)
++			return; /* a GtkPopover (not inline) has its own focus handling */
++		for (GList *l = key_windows; l; l = l->next)
++			if (((struct key_window *)l->data)->wrapper == wrapper)
++				return;
++		struct key_window *k = g_new0(struct key_window, 1);
++		k->wrapper = wrapper;
++		k->view = _REF(view);
++		GtkWidget *f = gtk_root_get_focus(GTK_ROOT(window));
++		if (f && !gtk_widget_is_ancestor(f, wrapper)) {
++			k->prev = f;
++			g_object_add_weak_pointer(G_OBJECT(f), (gpointer *)&k->prev);
++		}
++		key_windows = g_list_prepend(key_windows, k);
++		key_window_focus(wrapper);
++		fprintf(stderr, "WMKEYS: window %s takes the keys (focus was %s, now %s)\n", G_OBJECT_TYPE_NAME(wrapper), f ? G_OBJECT_TYPE_NAME(f) : "-",
++		        gtk_root_get_focus(GTK_ROOT(window)) ? G_OBJECT_TYPE_NAME(gtk_root_get_focus(GTK_ROOT(window))) : "-");
++		return;
++	}
++	for (GList *l = key_windows; l; l = l->next) {
++		struct key_window *k = l->data;
++		if (k->wrapper != wrapper)
++			continue;
++		gboolean top = l == key_windows;
++		key_windows = g_list_delete_link(key_windows, l);
++		GtkWidget *f = window ? gtk_root_get_focus(GTK_ROOT(window)) : NULL;
++		if (top && window && (!f || f == wrapper || gtk_widget_is_ancestor(f, wrapper))) {
++			if (key_windows) /* the window below is focusable too */
++				key_window_focus(((struct key_window *)key_windows->data)->wrapper);
++			else if (k->prev && gtk_widget_get_root(k->prev) == GTK_ROOT(window) && gtk_widget_get_mapped(k->prev))
++				gtk_widget_grab_focus(k->prev);
++			else
++				gtk_root_set_focus(GTK_ROOT(window), NULL);
++		}
++		fprintf(stderr, "WMKEYS: window %s removed, focus back on %s\n", G_OBJECT_TYPE_NAME(wrapper),
++		        window && gtk_root_get_focus(GTK_ROOT(window)) ? G_OBJECT_TYPE_NAME(gtk_root_get_focus(GTK_ROOT(window))) : "-");
++		if (k->prev)
++			g_object_remove_weak_pointer(G_OBJECT(k->prev), (gpointer *)&k->prev);
++		_UNREF(k->view);
++		g_free(k);
++		return;
++	}
++}
++
+ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1removeView(JNIEnv *env, jclass clazz, jlong widget_ptr)
+ {
++	GtkWidget *wrapper = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	if (g_object_get_data(G_OBJECT(wrapper), "atl-wm-inline")) {
++		g_object_set_data(G_OBJECT(wrapper), "atl-wm-inline", NULL);
++		GtkWidget *overlay = gtk_widget_get_parent(wrapper);
++		if (GTK_IS_OVERLAY(overlay))
++			gtk_overlay_remove_overlay(GTK_OVERLAY(overlay), wrapper);
++		return;
++	}
+ 	GtkPopover *popover = GTK_POPOVER(gtk_widget_get_parent(gtk_widget_get_parent(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))))));
+ 	gtk_popover_popdown(popover);
+ 	gtk_widget_unparent(GTK_WIDGET(popover));
+diff --git a/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c b/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
+index 7478b744d8ef930d04d9ef7ea2e676f07c58862d..b453a1226f6ce2539e9e5ae78f37b2ccb1bde4da 100644
+--- a/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
++++ b/src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c
+@@ -1,3 +1,4 @@
++#include <stdio.h>
+ #include <gtk/gtk.h>
+ 
+ #include "../defines.h"
+@@ -13,24 +14,56 @@ static jmethodID deleteSurroundingText;
+ static jmethodID toString;
+ 
+ static jobject connection;
++static int commits_logged; /* per connection */
++
++/* what reaches the app, without the text itself (people type passwords): its length and whether it is plain
++ * ASCII, other characters, or invalid UTF-8 / U+FFFD (drawn as a diamond with a question mark) */
++static void log_commit(const gchar *str)
++{
++	if (commits_logged >= 20)
++		return;
++	commits_logged++;
++	gboolean valid = g_utf8_validate(str, -1, NULL);
++	gboolean ascii = TRUE, fffd = FALSE;
++	for (const unsigned char *p = (const unsigned char *)str; *p; p++)
++		if (*p >= 0x80)
++			ascii = FALSE;
++	if (valid)
++		for (const gchar *p = str; *p; p = g_utf8_next_char(p))
++			if (g_utf8_get_char(p) == 0xfffd)
++				fffd = TRUE;
++	printf("IME: commit of %ld characters (%s%s) to %p%s\n", valid ? g_utf8_strlen(str, -1) : (long)strlen(str),
++	       !valid ? "invalid UTF-8" : ascii ? "ASCII" : "not only ASCII", fffd ? ", contains U+FFFD" : "", (void *)connection,
++	       commits_logged == 20 ? " (more commits are not logged)" : "");
++}
+ 
+ static void commit_cb(GtkIMContext *context, gchar *str, gpointer user_data)
+ {
+ 	JNIEnv *env = get_jni_env();
+-	(*env)->CallBooleanMethod(env, connection, commitText, _JSTRING(str), 1);
++	log_commit(str);
++	if (!connection) {
++		printf("IME: commit with no input connection, dropped\n");
++		return;
++	}
++	/* NewStringUTF wants modified UTF-8: a 4-byte character (emoji) was not that */
++	jstring s = atl_jstring_from_utf8(env, str);
++	(*env)->CallBooleanMethod(env, connection, commitText, s, 1);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
++	(*env)->DeleteLocalRef(env, s);
+ }
+ 
+ static void retrieve_surrounding_cb(GtkIMContext *context, gpointer user_data)
+ {
+ 	JNIEnv *env = get_jni_env();
++	if (!connection)
++		return;
+ 	jobject before = (*env)->CallObjectMethod(env, connection, getTextBeforeCursor, 100, 0);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	jobject after = (*env)->CallObjectMethod(env, connection, getTextAfterCursor, 100, 0);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	jstring before_str = before ? (*env)->CallObjectMethod(env, before, toString) : NULL;
+ 	jstring after_str = after ? (*env)->CallObjectMethod(env, after, toString) : NULL;
+ 	const char *before_cstr = before_str ? (*env)->GetStringUTFChars(env, before_str, NULL) : "";
+@@ -45,12 +78,56 @@ static void retrieve_surrounding_cb(GtkIMContext *context, gpointer user_data)
+ 		(*env)->ReleaseStringUTFChars(env, after_str, after_cstr);
+ }
+ 
++/* GTK: delete n_chars from offset (relative to the cursor); Android: before and after the cursor. A range that does not
++ * touch the cursor, a negative count or an absurd one (a keyboard's "to the end" sent as -1) is clamped, not passed on */
+ static void delete_surrounding_cb(GtkIMContext *context, gint offset, gint n_chars, gpointer user_data)
+ {
+ 	JNIEnv *env = get_jni_env();
+-	(*env)->CallBooleanMethod(env, connection, deleteSurroundingText, -offset, offset + n_chars);
++	if (!connection || n_chars <= 0)
++		return;
++	gint64 start = offset, end = (gint64)offset + n_chars;
++	jint before = start < 0 ? (jint)MIN(-start, 100000) : 0;
++	jint after = end > 0 ? (jint)MIN(end, 100000) : 0;
++	if (commits_logged < 20 && (start > 0 || end < 0 || -start > 100000 || end > 100000))
++		printf("IME: delete of %d characters at %d clamped to %d before, %d after the cursor\n", n_chars, offset, before, after);
++	(*env)->CallBooleanMethod(env, connection, deleteSurroundingText, before, after);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
++}
++
++/* The TV keyboard's Enter: xdgshim sends it as KEY_KPENTER (evdev 96, GDK keycode 104), apart from the remote's OK
++ * (KEY_ENTER on some models). While an Android view holds the input connection it is handled the way an Android
++ * keyboard handles Enter (InputMethodManager.atlKeyboardEnter): a new line in a multi-line field, the editor action in
++ * any other. TRUE: handled, the key goes no further. Without a connection it stays a key (an OK, as before). */
++gboolean atl_ime_keyboard_enter(guint keycode, gboolean down)
++{
++	static jclass imm;
++	static jmethodID enter;
++	if (keycode != 96 + 8 || !connection)
++		return FALSE;
++	JNIEnv *env = get_jni_env();
++	if (!enter) {
++		jclass c = (*env)->FindClass(env, "android/view/inputmethod/InputMethodManager");
++		if (!c) {
++			(*env)->ExceptionClear(env);
++			return FALSE;
++		}
++		imm = _REF(c);
++		enter = (*env)->GetStaticMethodID(env, imm, "atlKeyboardEnter", "(Z)Z");
++		if (!enter) {
++			(*env)->ExceptionClear(env);
++			return FALSE;
++		}
++	}
++	jboolean ret = (*env)->CallStaticBooleanMethod(env, imm, enter, down);
++	if ((*env)->ExceptionCheck(env)) {
++		atl_describe_exception(env, __func__);
++		(*env)->ExceptionClear(env);
++		ret = JNI_FALSE;
++	}
++	if (ret && down)
++		printf("IME: the keyboard's Enter went to the input connection %p\n", (void *)connection);
++	return ret;
+ }
+ 
+ JNIEXPORT jlong JNICALL Java_android_view_inputmethod_InputMethodManager_nativeInit(JNIEnv *env, jclass class)
+@@ -153,6 +230,8 @@ static void set_input_type(GtkIMContext *context, jint input_type)
+ 	g_object_set(G_OBJECT(context), "input-purpose", purpose, "input-hints", hints, NULL);
+ }
+ 
++void atl_remote_reply(const char *msg);
++
+ JNIEXPORT jboolean JNICALL Java_android_view_inputmethod_InputMethodManager_nativeShowSoftInput(JNIEnv *env, jobject this, jlong context_ptr, jlong widget_ptr, jobject new_connection, jint input_type)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+@@ -165,13 +244,31 @@ JNIEXPORT jboolean JNICALL Java_android_view_inputmethod_InputMethodManager_nati
+ 		else // GtkIMContext needs a few Wayland cycles to become functional after setting the initial client widget, so schedule a retry after 10ms.
+ 			g_timeout_add(10, activate_osk, context);
+ 		connection = _REF(new_connection);
++		commits_logged = 0;
++		printf("IME: input connection %p (%s), input type 0x%x\n", (void *)connection, "showSoftInput", input_type);
+ 	}
+ 	gtk_im_context_focus_in(context);
++	atl_remote_reply("ime show\n");
+ 	return gtk_im_context_activate_osk(context, NULL);
+ }
+ 
++/* restartInput: the focused view's new InputConnection (another text field) replaces the old one; the keyboard stays */
++JNIEXPORT void JNICALL Java_android_view_inputmethod_InputMethodManager_nativeSetConnection(JNIEnv *env, jobject this, jlong context_ptr, jobject new_connection, jint input_type)
++{
++	GtkIMContext *context = GTK_IM_CONTEXT(_PTR(context_ptr));
++	gtk_im_context_reset(context);
++	if (connection)
++		_UNREF(connection);
++	connection = new_connection ? _REF(new_connection) : NULL;
++	commits_logged = 0;
++	if (new_connection)
++		set_input_type(context, input_type);
++	printf("IME: input connection %p (%s), input type 0x%x\n", (void *)connection, "restartInput", input_type);
++}
++
+ JNIEXPORT void JNICALL Java_android_view_inputmethod_InputMethodManager_nativeHideSoftInput(JNIEnv *env, jobject this, jlong context_ptr)
+ {
+ 	GtkIMContext *context = GTK_IM_CONTEXT(_PTR(context_ptr));
+ 	gtk_im_context_focus_out(context);
++	atl_remote_reply("ime hide\n");
+ }

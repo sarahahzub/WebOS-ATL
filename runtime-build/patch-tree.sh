@@ -10,6 +10,7 @@
 #   git -C DIR format-patch -1 -o runtime-build/patchset/<comp>/
 # then rename the file so it sorts after the existing ones (see CONTRIBUTING.md). Needs git and network access.
 set -eu
+export LC_ALL=C
 R=$(cd "$(dirname "$0")" && pwd)
 comp=${1:?usage: patch-tree.sh atl|art|bionic|opensles|wolfssl|vixl [DIR]}
 . "$R/build/32/versions.env"
@@ -25,8 +26,14 @@ vixl) url=$VIXL_URL; rev=$VIXL_REV ;;
 esac
 d=${2:-$PWD/$comp-tree}
 [ ! -e "$d" ] || { echo "patch-tree.sh: $d exists" >&2; exit 1; }
-git clone -q --filter=blob:none --no-checkout "$url" "$d"
-git -C "$d" checkout -q -b series "$rev"
+# A local clone makes comparison of two series possible without a network
+# connection. Always check out the same pinned commit.
+if [ -n "${PATCH_SOURCE:-}" ]; then
+    git clone -q --local --no-checkout "$PATCH_SOURCE" "$d"
+else
+    git clone -q --filter=blob:none --no-checkout "$url" "$d"
+fi
+git -C "$d" checkout -q -B series "$rev"
 OP=$R/patches/oracle32
 n=0
 for p in "$OP"/[0-9][0-9][0-9]-"$comp"-*.patch "$OP"/webosatl/"$comp"/*.patch "$OP"/after/"$comp"/*.patch \
@@ -39,3 +46,4 @@ git -C "$d" add -A
 git -C "$d" -c user.name=patch-tree -c user.email=patch-tree@localhost commit -q --allow-empty \
 	-m "series: $n patches on $comp $(echo "$rev" | cut -c1-8)"
 echo "$d: $comp at $(echo "$rev" | cut -c1-8) with $n patches applied (branch series)"
+echo "Source tree: $(git -C "$d" rev-parse HEAD^{tree})"

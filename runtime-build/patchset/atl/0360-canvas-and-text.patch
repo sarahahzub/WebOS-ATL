@@ -1,0 +1,1852 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Canvas and text
+
+diff --git a/src/api-impl-jni/graphics/AndroidPaint.h b/src/api-impl-jni/graphics/AndroidPaint.h
+index 0841da17d5864c64ae24d261fa509e8da04589e9..1076d251d7ef6b3cafaee0768665681e4047364d 100644
+--- a/src/api-impl-jni/graphics/AndroidPaint.h
++++ b/src/api-impl-jni/graphics/AndroidPaint.h
+@@ -3,6 +3,14 @@
+ #include <gsk/gsk.h>
+ #include <pango/pango.h>
+ 
++/* gradient shader carried from Paint.setShader (LinearGradient /
++ * RadialGradient). Stored inline (no heap) so native_clone's g_memdup2
++ * copies it and native_recycle needs no extra free. */
++#define ATL_MAX_GRADIENT_STOPS 16
++#define ATL_SHADER_NONE 0
++#define ATL_SHADER_LINEAR 1
++#define ATL_SHADER_RADIAL 2
++
+ struct AndroidPaint {
+ 	GdkRGBA color;
+ 	GskStroke *gsk_stroke;
+@@ -13,4 +21,9 @@ struct AndroidPaint {
+ 	bool is_fill : 1;
+ 	bool is_stroke : 1;
+ 	bool use_color_filter : 1;
++	int shader_type;
++	float shader_x0, shader_y0, shader_x1, shader_y1; /* linear endpoints */
++	float shader_cx, shader_cy, shader_radius; /* radial center + radius */
++	GskColorStop shader_stops[ATL_MAX_GRADIENT_STOPS];
++	int shader_nstops;
+ };
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index b2a2d46a07082a4d5a03faafb3200e8dd25cd11b..d182c88d15e5db58bea40d00d09257d62f978628 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -1,13 +1,94 @@
+ #include <graphene.h>
+ #include <math.h>
++#include <cairo.h>
+ #include <gtk/gtk.h>
+ #include <pango/pango.h>
+ 
+ #include "../defines.h"
++#include "../util.h"
+ #include "AndroidPaint.h"
+ 
+ #include "../generated_headers/android_atl_GskCanvas.h"
+ 
++/* gradient fills. The paint alpha (set by Paint.setAlpha, e.g. by
++ * GradientDrawable's alpha modulation) scales the stop alphas. */
++static int atl_paint_has_gradient(struct AndroidPaint *paint)
++{
++	return paint->shader_type != ATL_SHADER_NONE && paint->shader_nstops > 0;
++}
++
++static void atl_gradient_stops(struct AndroidPaint *paint, GskColorStop *stops)
++{
++	for (int i = 0; i < paint->shader_nstops; i++) {
++		stops[i] = paint->shader_stops[i];
++		stops[i].color.alpha *= paint->color.alpha;
++	}
++}
++
++static void atl_append_linear_gradient(GtkSnapshot *snapshot, const graphene_rect_t *bounds, struct AndroidPaint *paint)
++{
++	GskColorStop stops[ATL_MAX_GRADIENT_STOPS];
++	atl_gradient_stops(paint, stops);
++	gtk_snapshot_append_linear_gradient(snapshot, bounds,
++		&GRAPHENE_POINT_INIT(paint->shader_x0, paint->shader_y0),
++		&GRAPHENE_POINT_INIT(paint->shader_x1, paint->shader_y1),
++		stops, paint->shader_nstops);
++}
++
++static void atl_append_radial_gradient(GtkSnapshot *snapshot, const graphene_rect_t *bounds, struct AndroidPaint *paint)
++{
++	GskColorStop stops[ATL_MAX_GRADIENT_STOPS];
++	atl_gradient_stops(paint, stops);
++	gtk_snapshot_append_radial_gradient(snapshot, bounds,
++		&GRAPHENE_POINT_INIT(paint->shader_cx, paint->shader_cy),
++		paint->shader_radius, paint->shader_radius, 0.0f, 1.0f,
++		stops, paint->shader_nstops);
++}
++
++static void atl_append_gradient(GtkSnapshot *snapshot, const graphene_rect_t *bounds, struct AndroidPaint *paint)
++{
++	if (paint->shader_type == ATL_SHADER_LINEAR)
++		atl_append_linear_gradient(snapshot, bounds, paint);
++	else if (paint->shader_type == ATL_SHADER_RADIAL)
++		atl_append_radial_gradient(snapshot, bounds, paint);
++}
++
++#if GTK_CHECK_VERSION(4, 14, 0)
++/* Fill a path with the paint's gradient via a cairo node: GSK has no
++ * "fill path with gradient" node, but cairo patterns do. Returns false when
++ * the path has no bounds or the shader type is unsupported (caller falls
++ * back to the solid color). */
++static gboolean atl_draw_path_gradient(GtkSnapshot *snapshot, GskPath *path, struct AndroidPaint *paint)
++{
++	graphene_rect_t bounds;
++	if (!gsk_path_get_bounds(path, &bounds))
++		return FALSE;
++	cairo_t *cr = gtk_snapshot_append_cairo(snapshot, &bounds);
++	cairo_pattern_t *pat = NULL;
++	if (paint->shader_type == ATL_SHADER_LINEAR) {
++		pat = cairo_pattern_create_linear(paint->shader_x0, paint->shader_y0,
++			paint->shader_x1, paint->shader_y1);
++	} else if (paint->shader_type == ATL_SHADER_RADIAL) {
++		pat = cairo_pattern_create_radial(paint->shader_cx, paint->shader_cy, 0,
++			paint->shader_cx, paint->shader_cy, paint->shader_radius);
++	} else {
++		cairo_destroy(cr);
++		return FALSE;
++	}
++	for (int i = 0; i < paint->shader_nstops; i++) {
++		GdkRGBA c = paint->shader_stops[i].color;
++		cairo_pattern_add_color_stop_rgba(pat, paint->shader_stops[i].offset,
++			c.red, c.green, c.blue, c.alpha * paint->color.alpha);
++	}
++	cairo_set_source(cr, pat);
++	gsk_path_to_cairo(path, cr);
++	cairo_fill(cr);
++	cairo_pattern_destroy(pat);
++	cairo_destroy(cr);
++	return TRUE;
++}
++#endif
++
+ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawBitmap__JJIIIIJ(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong texture_ptr, jint x, jint y, jint width, jint height, jlong paint_ptr)
+ {
+ 	GdkSnapshot *snapshot = (GdkSnapshot *)_PTR(snapshot_ptr);
+@@ -47,12 +128,34 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawRect(JNIEnv *env,
+ 	graphene_rect_t bounds = GRAPHENE_RECT_INIT(left, top, right - left, bottom - top);
+ 	if (paint->use_color_filter)
+ 		gtk_snapshot_push_color_matrix(snapshot, &paint->color_matrix, &paint->color_offset);
+-	gtk_snapshot_append_color(snapshot, &paint->color, &bounds);
++	if (paint->is_fill) {
++		if (atl_paint_has_gradient(paint))
++			atl_append_gradient(snapshot, &bounds, paint);
++		else
++			gtk_snapshot_append_color(snapshot, &paint->color, &bounds);
++	}
++	/* Paint.Style.STROKE draws only the outline, centred on the edges as in Skia
++	 * (width 0 = 1 px hairline); this always filled, so stroke-only <shape> frames became solid boxes
++	 * that hid their own label (031 detail buttons, add-playlist buttons) */
++	if (paint->is_stroke) {
++		float w = gsk_stroke_get_line_width(paint->gsk_stroke);
++		if (w <= 0)
++			w = 1;
++		GskRoundedRect frame;
++		gsk_rounded_rect_init_from_rect(&frame, &GRAPHENE_RECT_INIT(left - w / 2, top - w / 2, right - left + w, bottom - top + w), 0);
++		const float widths[4] = {w, w, w, w};
++		const GdkRGBA colors[4] = {paint->color, paint->color, paint->color, paint->color};
++		gtk_snapshot_append_border(snapshot, &frame, widths, colors);
++	}
+ 	if (paint->use_color_filter)
+ 		gtk_snapshot_pop(snapshot);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawPath(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong path_ptr, jlong paint_ptr)
++/* Path.FillType: 0 winding, 1 even-odd. It was always winding, so an even-odd ring (a rect with a hole, Fresco's
++ * rounded-corner overlay) was filled solid and hid what it should frame. */
++#define ATL_FILL_RULE(r) ((r) == 1 ? GSK_FILL_RULE_EVEN_ODD : GSK_FILL_RULE_WINDING)
++
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawPath(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong path_ptr, jlong paint_ptr, jint fill_rule)
+ {
+ 	GtkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
+ 	GskPath *path = _PTR(path_ptr);
+@@ -63,7 +166,12 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawPath(JNIEnv *env,
+ 		gtk_snapshot_append_stroke(snapshot, path, paint->gsk_stroke, &paint->color);
+ 	}
+ 	if (paint->is_fill) {
+-		gtk_snapshot_append_fill(snapshot, path, GSK_FILL_RULE_WINDING, &paint->color);
++#if GTK_CHECK_VERSION(4, 14, 0)
++		if (atl_paint_has_gradient(paint) && atl_draw_path_gradient(snapshot, path, paint)) {
++			/* filled with the gradient above */
++		} else
++#endif
++			gtk_snapshot_append_fill(snapshot, path, ATL_FILL_RULE(fill_rule), &paint->color);
+ 	}
+ 	if (paint->use_color_filter)
+ 		gtk_snapshot_pop(snapshot);
+@@ -78,7 +186,7 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1translate(JNIEnv *env,
+ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1rotate(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jfloat angle)
+ {
+ 	GtkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
+-	gtk_snapshot_rotate(snapshot, angle);
++	gtk_snapshot_rotate(snapshot, atl_normalize_angle(angle));
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1save(JNIEnv *env, jclass this_class, jlong snapshot_ptr)
+@@ -103,7 +211,7 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawLine(JNIEnv *env,
+ 	gtk_snapshot_save(snapshot);
+ 	gtk_snapshot_translate(snapshot, &GRAPHENE_POINT_INIT(x0, y0));
+ 	float rotation = atan2(y1 - y0, x1 - x0);
+-	gtk_snapshot_rotate(snapshot, rotation * 180 / M_PI);
++	gtk_snapshot_rotate(snapshot, atl_normalize_angle(rotation * 180 / M_PI));
+ 	float length = sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+ 	float stroke_width = gsk_stroke_get_line_width(paint->gsk_stroke);
+ 	if (paint->use_color_filter)
+@@ -130,9 +238,7 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawText(JNIEnv *env,
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+ 	PangoLayout *layout = pango_layout_new(gtk_widget_get_pango_context(window));
+ 	pango_layout_set_font_description(layout, paint->font);
+-	const char *str = (*env)->GetStringUTFChars(env, text, NULL);
+-	pango_layout_set_text(layout, str, -1);
+-	(*env)->ReleaseStringUTFChars(env, text, str);
++	atl_pango_layout_set_jstring(env, layout, text);
+ 	PangoRectangle rect;
+ 	pango_layout_get_pixel_extents(layout, NULL, &rect);
+ 	y -= (float)pango_layout_get_baseline(layout) / PANGO_SCALE;
+@@ -154,6 +260,23 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawRoundRect(JNIEnv *
+ {
+ 	GdkSnapshot *snapshot = (GdkSnapshot *)_PTR(snapshot_ptr);
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
++	/* Skia clamps rounded-rect radii to fit the rect (SkRRect::setRectRadii):
++	 * GSK does not, so a pill button whose radius exceeds half its height
++	 * draws a degenerate bowtie/lens instead of a capsule (664 DuckDuckGo
++	 * CTA). Scale the radii down to AOSP behaviour. */
++	if (rx < 0.0f)
++		rx = 0.0f;
++	if (ry < 0.0f)
++		ry = 0.0f;
++	{
++		float width = right - left, height = bottom - top, scale = 1.0f;
++		if (width > 0.0f && 2.0f * rx > width && width / (2.0f * rx) < scale)
++			scale = width / (2.0f * rx);
++		if (height > 0.0f && 2.0f * ry > height && height / (2.0f * ry) < scale)
++			scale = height / (2.0f * ry);
++		rx *= scale;
++		ry *= scale;
++	}
+ 	GdkRGBA gdk_color[4];
+ 	for (int i = 0; i < 4; i++) {
+ 		gdk_color[i].red = paint->color.red;
+@@ -171,7 +294,10 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawRoundRect(JNIEnv *
+ 		gtk_snapshot_push_color_matrix(snapshot, &paint->color_matrix, &paint->color_offset);
+ 	if (paint->is_fill) {
+ 		gtk_snapshot_push_rounded_clip(snapshot, &round_rect);
+-		gtk_snapshot_append_color(snapshot, gdk_color, &round_rect.bounds);
++		if (atl_paint_has_gradient(paint))
++			atl_append_gradient(snapshot, &round_rect.bounds, paint);
++		else
++			gtk_snapshot_append_color(snapshot, gdk_color, &round_rect.bounds);
+ 		gtk_snapshot_pop(snapshot);
+ 	}
+ 	if (paint->is_stroke) {
+@@ -202,7 +328,7 @@ static GskTransform *atl_transform_matrix_2d(double xx, double yx, double xy, do
+ 		return NULL;
+ 	double k = (c * xy + s * yy) / sy;
+ 	GskTransform *t = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(dx, dy));
+-	t = gsk_transform_rotate(t, atan2(s, c) * 180.0 / G_PI);
++	t = gsk_transform_rotate(t, atl_normalize_angle(atan2(s, c) * 180.0 / G_PI));
+ 	t = gsk_transform_skew(t, atan(k) * 180.0 / G_PI, 0);
+ 	return gsk_transform_scale(t, sx, sy);
+ }
+@@ -215,6 +341,12 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1concat(JNIEnv *env, jc
+ 	graphene_matrix_t *matrix = (graphene_matrix_t *)_PTR(matrix_ptr);
+ 	double xx, yx, xy, yy, dx, dy;
+ 	if (graphene_matrix_is_2d(matrix) && graphene_matrix_to_2d(matrix, &xx, &yx, &xy, &yy, &dx, &dy)) {
++		/* concat(identity) is a no-op. The helper below returns NULL for it (NULL is the identity GskTransform),
++		 * which used to fall through to gtk_snapshot_transform_matrix(): an UNKNOWN-category transform that the
++		 * cairo renderer paints as solid pink, e.g. every react-native-svg element (saveAndSetupCanvas
++		 * concats its usually-identity matrix), so QR codes became pink squares. */
++		if (xx == 1.0 && yx == 0.0 && xy == 0.0 && yy == 1.0 && dx == 0.0 && dy == 0.0)
++			return;
+ 		// 2D category: the cairo renderer (used for Bitmaps rendered off the main thread) draws UNKNOWN-category transforms pink
+ 		GskTransform *transform = gsk_transform_matrix_2d(NULL, xx, yx, xy, yy, dx, dy);
+ 		if (transform) {
+@@ -248,11 +380,21 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawRenderNode(JNIEnv
+ 	gtk_snapshot_append_node(snapshot, node);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1clipPath(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong path_ptr)
++/* everything drawn until the matching pop is masked by the inverse of the path (Canvas.clipOutPath) */
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1clipOutPath(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong path_ptr, jint fill_rule)
++{
++	GdkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
++	GskPath *path = _PTR(path_ptr);
++	gtk_snapshot_push_mask(snapshot, GSK_MASK_MODE_INVERTED_ALPHA);
++	gtk_snapshot_append_fill(snapshot, path, ATL_FILL_RULE(fill_rule), &(GdkRGBA){1, 1, 1, 1});
++	gtk_snapshot_pop(snapshot);
++}
++
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1clipPath(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong path_ptr, jint fill_rule)
+ {
+ 	GdkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
+ 	GskPath *path = _PTR(path_ptr);
+ 	gtk_snapshot_push_mask(snapshot, GSK_MASK_MODE_ALPHA);
+-	gtk_snapshot_append_fill(snapshot, path, GSK_FILL_RULE_WINDING, &(GdkRGBA){1, 1, 1, 1});
++	gtk_snapshot_append_fill(snapshot, path, ATL_FILL_RULE(fill_rule), &(GdkRGBA){1, 1, 1, 1});
+ 	gtk_snapshot_pop(snapshot);
+ }
+diff --git a/src/api-impl-jni/graphics/android_graphics_Bitmap.c b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+index ccfbf23b10272ab265f8e9fb8b0a9a48d75a3503..2d92b39837a0410c4c30fe0ff812d02c3d4a7717 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Bitmap.c
++++ b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+@@ -1,4 +1,6 @@
+ #include <gtk/gtk.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ #include "../defines.h"
+ #include "../util.h"
+@@ -7,6 +9,316 @@
+ 
+ #include "../generated_headers/android_graphics_Bitmap.h"
+ 
++#include <EGL/egl.h>
++#include <GLES3/gl3.h>
++#include <stdio.h>
++
++/* Decoded images are kept on the GPU only. GTK's GL renderer uploads a memory texture into a GL texture of its own
++ * and keeps it cached while the memory texture lives, so every decoded picture was held twice: its pixels in the
++ * Bitmap and the GL copy (an image-heavy catalogue, ~150 posters, had ~40 MB of pictures twice over on a 1.2 GB TV,
++ * where webOS restarts the TV when memory runs out). atl_bitmap_texture_to_gpu() uploads a decoded image once into a
++ * GL texture shared with GTK's GL contexts and drops the memory copy; GTK draws that GL texture as it is, and reads
++ * (getPixels, compress, drawing into another bitmap) download it. The upload runs on the main thread (GDK's GL
++ * contexts belong to it): a decode on another thread waits for it at most 250 ms and otherwise keeps the memory
++ * texture. Images under 64 KB, a missing GL context (cairo renderer) and ATL_BITMAP_GL=0 keep memory textures. */
++static GdkGLContext *upload_context;
++static int upload_state; /* 0 unknown, 1 working, -1 off */
++static GLint upload_max_size;
++static int upload_fence = -1;
++static PFNGLFENCESYNCPROC p_glFenceSync;
++static PFNGLDELETESYNCPROC p_glDeleteSync;
++
++struct saved_egl {
++	EGLDisplay display;
++	EGLContext context;
++	EGLSurface draw, read;
++};
++
++static void upload_end(struct saved_egl *saved)
++{
++	if (gdk_gl_context_get_current())
++		gdk_gl_context_clear_current();
++	if (saved->context != EGL_NO_CONTEXT)
++		eglMakeCurrent(saved->display, saved->draw, saved->read, saved->context);
++}
++
++/* make the upload context current, keeping the caller's EGL state in `saved` (restored by upload_end) */
++static gboolean upload_begin(struct saved_egl *saved)
++{
++	saved->display = eglGetCurrentDisplay();
++	saved->context = eglGetCurrentContext();
++	saved->draw = eglGetCurrentSurface(EGL_DRAW);
++	saved->read = eglGetCurrentSurface(EGL_READ);
++	if (upload_state < 0)
++		return FALSE;
++	if (!upload_context) {
++		GdkDisplay *display = gdk_display_get_default();
++		GError *error = NULL;
++		upload_context = display ? gdk_display_create_gl_context(display, &error) : NULL;
++		if (upload_context && !gdk_gl_context_realize(upload_context, &error))
++			g_clear_object(&upload_context);
++		if (!upload_context) {
++			fprintf(stderr, "Bitmap: no GL context for image uploads (%s), images stay in memory\n", error ? error->message : "no display");
++			g_clear_error(&error);
++			upload_state = -1;
++			return FALSE;
++		}
++	}
++	gdk_gl_context_make_current(upload_context);
++	if (gdk_gl_context_get_current() != upload_context) {
++		fprintf(stderr, "Bitmap: the image upload GL context cannot be made current, images stay in memory\n");
++		upload_state = -1;
++		upload_end(saved);
++		return FALSE;
++	}
++	if (upload_fence < 0) {
++		int major = 0, minor = 0;
++		gdk_gl_context_get_version(upload_context, &major, &minor);
++		gboolean es = gdk_gl_context_get_use_es(upload_context);
++		p_glFenceSync = (PFNGLFENCESYNCPROC)eglGetProcAddress("glFenceSync");
++		p_glDeleteSync = (PFNGLDELETESYNCPROC)eglGetProcAddress("glDeleteSync");
++		upload_fence = (es ? major >= 3 : (major > 3 || (major == 3 && minor >= 2))) && p_glFenceSync && p_glDeleteSync;
++		glGetIntegerv(GL_MAX_TEXTURE_SIZE, &upload_max_size);
++		fprintf(stderr, "Bitmap: decoded images are uploaded to GL textures (%s %d.%d, max %d, %s)\n", es ? "GLES" : "GL", major, minor, upload_max_size, upload_fence ? "fence" : "finish");
++	}
++	upload_state = 1;
++	return TRUE;
++}
++
++struct gl_image {
++	GLuint id;
++	GLsync sync;
++};
++
++static gboolean gl_image_delete(gpointer data)
++{
++	struct gl_image *image = data;
++	struct saved_egl saved;
++	if (upload_begin(&saved)) {
++		glDeleteTextures(1, &image->id);
++		if (image->sync)
++			p_glDeleteSync(image->sync);
++	}
++	upload_end(&saved);
++	g_free(image);
++	return G_SOURCE_REMOVE;
++}
++
++/* the last reference can go on any thread and in the middle of a frame: delete the GL texture from an idle callback */
++static void gl_image_released(gpointer data)
++{
++	g_idle_add(gl_image_delete, data);
++}
++
++/* main thread: a GL texture with the pixels of `texture`, or NULL */
++static GdkTexture *upload_texture(GdkTexture *texture)
++{
++	int width = gdk_texture_get_width(texture);
++	int height = gdk_texture_get_height(texture);
++	struct saved_egl saved;
++	GdkTexture *result = NULL;
++	if (!upload_begin(&saved) || width > upload_max_size || height > upload_max_size) {
++		upload_end(&saved);
++		return NULL;
++	}
++	guchar *pixels = g_try_malloc((gsize)width * height * 4);
++	if (!pixels) {
++		upload_end(&saved);
++		return NULL;
++	}
++	GdkTextureDownloader *downloader = gdk_texture_downloader_new(texture);
++	gdk_texture_downloader_set_format(downloader, GDK_MEMORY_R8G8B8A8_PREMULTIPLIED);
++	gdk_texture_downloader_download_into(downloader, pixels, (gsize)width * 4);
++	gdk_texture_downloader_free(downloader);
++	while (glGetError() != GL_NO_ERROR)
++		;
++	GLuint id;
++	glGenTextures(1, &id);
++	glBindTexture(GL_TEXTURE_2D, id);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
++	GLenum error = glGetError();
++	glBindTexture(GL_TEXTURE_2D, 0);
++	g_free(pixels);
++	if (error != GL_NO_ERROR) {
++		/* out of GL memory: keep the memory texture */
++		glDeleteTextures(1, &id);
++		upload_end(&saved);
++		return NULL;
++	}
++	struct gl_image *image = g_new0(struct gl_image, 1);
++	image->id = id;
++	if (upload_fence)
++		image->sync = p_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++	if (image->sync)
++		glFlush();
++	else
++		glFinish();
++	GdkGLTextureBuilder *builder = gdk_gl_texture_builder_new();
++	gdk_gl_texture_builder_set_context(builder, upload_context);
++	gdk_gl_texture_builder_set_id(builder, id);
++	gdk_gl_texture_builder_set_width(builder, width);
++	gdk_gl_texture_builder_set_height(builder, height);
++	gdk_gl_texture_builder_set_format(builder, GDK_MEMORY_R8G8B8A8_PREMULTIPLIED);
++	if (image->sync)
++		gdk_gl_texture_builder_set_sync(builder, image->sync);
++	result = gdk_gl_texture_builder_build(builder, gl_image_released, image);
++	g_object_unref(builder);
++	upload_end(&saved);
++	return result;
++}
++
++struct upload_job {
++	gatomicrefcount ref;
++	GMutex lock;
++	GCond cond;
++	GdkTexture *texture;
++	GdkTexture *result;
++	gboolean done, abandoned;
++};
++
++static void upload_job_unref(gpointer data)
++{
++	struct upload_job *job = data;
++	if (!g_atomic_ref_count_dec(&job->ref))
++		return;
++	g_clear_object(&job->texture);
++	g_clear_object(&job->result);
++	g_mutex_clear(&job->lock);
++	g_cond_clear(&job->cond);
++	g_free(job);
++}
++
++static gboolean upload_job_run(gpointer data)
++{
++	struct upload_job *job = data;
++	g_mutex_lock(&job->lock);
++	gboolean abandoned = job->abandoned;
++	g_mutex_unlock(&job->lock);
++	GdkTexture *result = abandoned ? NULL : upload_texture(job->texture);
++	g_mutex_lock(&job->lock);
++	if (job->abandoned)
++		g_clear_object(&result);
++	job->result = result;
++	job->done = TRUE;
++	g_cond_signal(&job->cond);
++	g_mutex_unlock(&job->lock);
++	return G_SOURCE_REMOVE;
++}
++
++/* takes the reference to `texture` and returns one to the texture to use */
++/* ATL_BITMAP_LOG=1: every decoded picture, its size and where it ended up, with running totals. The case that costs
++ * memory is "kept in memory": the main thread did not run the upload within 250 ms, so the picture stays in RAM at
++ * full size and GTK uploads a copy of its own when it draws it. A page full of artwork decodes many at once, which
++ * is when the main thread is busiest. */
++static void bitmap_log(GdkTexture *texture, gboolean uploaded)
++{
++	static int on = -1;
++	static gint64 kept_bytes, gpu_bytes;
++	static int kept, sent;
++	if (on < 0)
++		on = getenv("ATL_BITMAP_LOG") != NULL;
++	if (!on)
++		return;
++	int w = gdk_texture_get_width(texture), h = gdk_texture_get_height(texture);
++	gint64 bytes = (gint64)w * h * 4;
++	if (uploaded) {
++		sent++;
++		gpu_bytes += bytes;
++	} else {
++		kept++;
++		kept_bytes += bytes;
++	}
++	fprintf(stderr, "Bitmap: %dx%d %.1f MB %s (to the GPU %d/%.0f MB, kept in memory %d/%.0f MB)\n", w, h,
++	        bytes / 1048576.0, uploaded ? "to the GPU" : "KEPT IN MEMORY (the upload did not run in 250 ms)",
++	        sent, gpu_bytes / 1048576.0, kept, kept_bytes / 1048576.0);
++}
++
++GdkTexture *atl_bitmap_texture_to_gpu(GdkTexture *texture)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		const char *env = getenv("ATL_BITMAP_GL");
++		enabled = !(env && !strcmp(env, "0"));
++	}
++	if (!enabled || upload_state < 0 || !texture || !GDK_IS_MEMORY_TEXTURE(texture))
++		return texture;
++	if ((gint64)gdk_texture_get_width(texture) * gdk_texture_get_height(texture) * 4 < 64 * 1024)
++		return texture;
++	GdkTexture *gpu = NULL;
++	if (g_main_context_is_owner(g_main_context_default())) {
++		gpu = upload_texture(texture);
++	} else {
++		struct upload_job *job = g_new0(struct upload_job, 1);
++		g_atomic_ref_count_init(&job->ref);
++		g_atomic_ref_count_inc(&job->ref);
++		g_mutex_init(&job->lock);
++		g_cond_init(&job->cond);
++		job->texture = g_object_ref(texture);
++		g_main_context_invoke_full(NULL, G_PRIORITY_DEFAULT, upload_job_run, job, upload_job_unref);
++		gint64 end = g_get_monotonic_time() + 250 * G_TIME_SPAN_MILLISECOND;
++		g_mutex_lock(&job->lock);
++		while (!job->done)
++			if (!g_cond_wait_until(&job->cond, &job->lock, end))
++				break;
++		if (job->done)
++			gpu = g_steal_pointer(&job->result);
++		else
++			job->abandoned = TRUE;
++		g_mutex_unlock(&job->lock);
++		upload_job_unref(job);
++	}
++	bitmap_log(texture, gpu != NULL);
++	if (!gpu)
++		return texture;
++	g_object_unref(texture);
++	return gpu;
++}
++
++/* Bitmap.getPixels/setPixels exchange 0xAARRGGBB ints with straight (not premultiplied) alpha, like Android. One
++ * jint per pixel in native byte order: B,G,R,A bytes on little endian. setPixels used GDK_MEMORY_R8G8B8A8, which
++ * swapped red and blue (BitChord's blurred cover drew blue as red), and getPixels returned premultiplied values
++ * (gdk_texture_download's default format), wrong for every pixel that is not opaque. */
++#if G_BYTE_ORDER == G_LITTLE_ENDIAN
++#define ATL_INT_ARGB_FORMAT GDK_MEMORY_B8G8R8A8
++#else
++#define ATL_INT_ARGB_FORMAT GDK_MEMORY_A8R8G8B8
++#endif
++
++/* the whole texture as straight 0xAARRGGBB ints, rows of `stride` ints */
++static void download_int_argb(GdkTexture *texture, guint32 *dst, gsize stride)
++{
++	GdkTextureDownloader *downloader = gdk_texture_downloader_new(texture);
++	gdk_texture_downloader_set_format(downloader, ATL_INT_ARGB_FORMAT);
++	gdk_texture_downloader_download_into(downloader, (guchar *)dst, stride * 4);
++	gdk_texture_downloader_free(downloader);
++}
++
++/* Partial reads (getPixel, getPixels of a rectangle) download the whole texture. A loop over getPixel downloaded
++ * it once per pixel: a 950x484 bitmap is 1.8 MB per call, so CTS verifiers, colour pickers and image scanners ran
++ * for many minutes. A GdkTexture never changes (a Bitmap gets a new one when it is drawn into), so the last
++ * downloaded texture is kept, with a reference (no other texture can then have its address), and dropped two
++ * seconds later or when another texture is read. */
++static GMutex pixel_cache_lock;
++static GdkTexture *pixel_cache_texture;
++static guint32 *pixel_cache;
++static guint pixel_cache_timeout;
++
++static gboolean pixel_cache_expire(gpointer data)
++{
++	g_mutex_lock(&pixel_cache_lock);
++	g_clear_pointer(&pixel_cache, g_free);
++	g_clear_object(&pixel_cache_texture);
++	pixel_cache_timeout = 0;
++	g_mutex_unlock(&pixel_cache_lock);
++	return G_SOURCE_REMOVE;
++}
++
+ JNIEXPORT jlong JNICALL Java_android_graphics_Bitmap_native_1create_1snapshot(JNIEnv *env, jclass class, jlong texture_ptr)
+ {
+ 	GtkSnapshot *snapshot = gtk_snapshot_new();
+@@ -29,8 +341,24 @@ JNIEXPORT jlong JNICALL Java_android_graphics_Bitmap_native_1create_1texture(JNI
+ 	GdkTexture *texture = NULL;
+ 	if (node) {
+ 		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, width, height);
++		/* A Bitmap's pixels are rasterized on the CPU (cairo) on every thread, as Android rasterizes a Bitmap
++		 * Canvas in software. The main thread used a GPU renderer realized on a second display connection: one
++		 * renderer and GL context per bitmap. On the TV (PowerVR) its GL context sometimes could not be made
++		 * current ("gdk_gl_context_make_current() failed"), and those bitmaps came back as garbage: BitChord's
++		 * cover backdrop turned into coloured stripes and its navigation icons into dots. With GSK_RENDERER=cairo
++		 * (this same CPU path) they draw correctly. Cairo returns a memory texture and needs no GL context.
++		 * ATL_BITMAP_GPU=1 brings back the GPU path for comparison. */
++		/* ATL_SKIA=1: views drawn into the Bitmap left pictures in the nodes that only Skia draws (WrapperWidget.c) */
++		extern GdkTexture *atl_skia_render_texture(GskRenderNode *node, int width, int height);
++		if (g_thread_self() == main_thread_id && (texture = atl_skia_render_texture(node, width, height))) {
++			gsk_render_node_unref(node);
++			return _INTPTR(texture);
++		}
+ 		GskRenderer *renderer;
+-		if (g_thread_self() == main_thread_id) {
++		static int use_gpu = -1;
++		if (use_gpu < 0)
++			use_gpu = getenv("ATL_BITMAP_GPU") && !strcmp(getenv("ATL_BITMAP_GPU"), "1");
++		if (use_gpu && g_thread_self() == main_thread_id) {
+ 			GObject *default_display = G_OBJECT(gdk_display_get_default());
+ 			while (default_display->ref_count < 100)
+ 				g_object_ref(default_display); // workaround for https://gitlab.gnome.org/GNOME/gtk/-/issues/7848
+@@ -107,13 +435,54 @@ JNIEXPORT jlong JNICALL Java_android_graphics_Bitmap_native_1ref_1texture(JNIEnv
+ JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1get_1pixels(JNIEnv *env, jclass class, jlong texture_ptr, jintArray pixels, jint offset, jint stride, jint x, jint y, jint width, jint height)
+ {
+ 	GdkTexture *texture = GDK_TEXTURE(_PTR(texture_ptr));
+-	if (x != 0 || y != 0 || width != gdk_texture_get_width(texture) || height != gdk_texture_get_height(texture)) {
+-		printf("Bitmap.readPixels: partial read not supported\n");
+-		exit(1);
++	int tex_width = gdk_texture_get_width(texture);
++	int tex_height = gdk_texture_get_height(texture);
++	if (x != 0 || y != 0 || width != tex_width || height != tex_height) {
++		/* partial read (getPixel, Palette, ...): download the whole texture and copy the rectangle (this used to exit(1)) */
++		if (x < 0 || y < 0 || width < 0 || height < 0 || x + width > tex_width || y + height > tex_height) {
++			(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/IllegalArgumentException"), "x + width and y + height must be <= bitmap size");
++			return;
++		}
++		if (width == 0 || height == 0)
++			return;
++		jsize len = (*env)->GetArrayLength(env, pixels);
++		jlong first = (jlong)offset, last = (jlong)offset + (jlong)(height - 1) * stride;
++		if (abs(stride) < width || first < 0 || last < 0 || first + width > len || last + width > len) {
++			(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/ArrayIndexOutOfBoundsException"), "pixels array too small");
++			return;
++		}
++		g_mutex_lock(&pixel_cache_lock);
++		if (pixel_cache_texture != texture) {
++			g_clear_pointer(&pixel_cache, g_free);
++			g_clear_object(&pixel_cache_texture);
++			pixel_cache = g_malloc((gsize)tex_width * tex_height * 4);
++			download_int_argb(texture, pixel_cache, tex_width);
++			pixel_cache_texture = g_object_ref(texture);
++		}
++		for (int row = 0; row < height; row++)
++			(*env)->SetIntArrayRegion(env, pixels, offset + row * stride, width, (const jint *)(pixel_cache + (gsize)(y + row) * tex_width + x));
++		if (!pixel_cache_timeout)
++			pixel_cache_timeout = g_timeout_add(2000, pixel_cache_expire, NULL);
++		g_mutex_unlock(&pixel_cache_lock);
++		return;
++	}
++	jsize len = (*env)->GetArrayLength(env, pixels);
++	if (offset < 0 || stride < width || (jlong)offset + (jlong)(height - 1) * stride + width > len) {
++		(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/ArrayIndexOutOfBoundsException"), "pixels array too small");
++		return;
+ 	}
+-	jint *array = (*env)->GetIntArrayElements(env, pixels, NULL);
+-	gdk_texture_download(texture, (guchar *)(array + offset), stride * 4);
+-	(*env)->ReleaseIntArrayElements(env, pixels, array, 0);
++	if (stride == width) {
++		jint *array = (*env)->GetIntArrayElements(env, pixels, NULL);
++		download_int_argb(texture, (guint32 *)(array + offset), stride);
++		(*env)->ReleaseIntArrayElements(env, pixels, array, 0);
++		return;
++	}
++	/* a wider stride: the downloader writes every row out to `stride`, past the end of the last row */
++	guint32 *full = g_malloc((gsize)tex_width * tex_height * 4);
++	download_int_argb(texture, full, tex_width);
++	for (int row = 0; row < height; row++)
++		(*env)->SetIntArrayRegion(env, pixels, offset + row * stride, width, (const jint *)(full + (gsize)row * tex_width));
++	g_free(full);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1copy_1to_1buffer(JNIEnv *env, jclass class, jlong texture_ptr, jobject buffer, jint memory_format, jint stride)
+@@ -144,12 +513,20 @@ JNIEXPORT jbyteArray JNICALL Java_android_graphics_Bitmap_native_1save_1to_1png(
+ JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1set_1pixels(JNIEnv *env, jclass class, jlong snapshot_ptr, jintArray pixels, jint offset, jint stride, jint x, jint y, jint width, jint height)
+ {
+ 	GtkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
+-	gpointer data = g_malloc0(height * stride * 4);
+-	jint *array = (*env)->GetIntArrayElements(env, pixels, NULL);
+-	memcpy(data, array + offset, height * stride * 4);
+-	(*env)->ReleaseIntArrayElements(env, pixels, array, 0);
+-	GBytes *bytes = g_bytes_new_take(data, height * stride * 4);
+-	GdkTexture *texture = gdk_memory_texture_new(width, height, GDK_MEMORY_R8G8B8A8, bytes, stride * 4);
++	if (width <= 0 || height <= 0)
++		return;
++	jsize len = (*env)->GetArrayLength(env, pixels);
++	if (offset < 0 || stride < width || (jlong)offset + (jlong)(height - 1) * stride + width > len) {
++		(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/ArrayIndexOutOfBoundsException"), "pixels array too small");
++		return;
++	}
++	/* row by row: the last row ends at offset + (height - 1) * stride + width, not at height * stride (the old
++	 * single memcpy read past the end of the array when stride > width) */
++	guint32 *data = g_malloc((gsize)width * height * 4);
++	for (int row = 0; row < height; row++)
++		(*env)->GetIntArrayRegion(env, pixels, offset + row * stride, width, (jint *)(data + (gsize)row * width));
++	GBytes *bytes = g_bytes_new_take(data, (gsize)width * height * 4);
++	GdkTexture *texture = gdk_memory_texture_new(width, height, ATL_INT_ARGB_FORMAT, bytes, (gsize)width * 4);
+ 	g_bytes_unref(bytes);
+ 	gtk_snapshot_append_texture(snapshot, texture, &GRAPHENE_RECT_INIT(x, y, width, height));
+ 	g_object_unref(texture);
+diff --git a/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c b/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c
+index c7ae559a0f109405f545ea86051f7692fb34750d..d9b2f776483a21b6b8fa66c778e6c8891a35a3d7 100644
+--- a/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c
++++ b/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c
+@@ -6,6 +6,8 @@
+ 
+ #include "../generated_headers/android_graphics_BitmapFactory.h"
+ 
++GdkTexture *atl_bitmap_texture_to_gpu(GdkTexture *texture); /* android_graphics_Bitmap.c */
++
+ struct _JavaInputStream {
+ 	GInputStream parent_instance;
+ 
+@@ -62,5 +64,5 @@ JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(J
+ 	g_object_unref(stream);
+ 	GdkTexture *texture = gdk_texture_new_for_pixbuf(pixbuf);
+ 	g_object_unref(pixbuf);
+-	return _INTPTR(texture);
++	return _INTPTR(atl_bitmap_texture_to_gpu(texture));
+ }
+diff --git a/src/api-impl-jni/graphics/android_graphics_Matrix.c b/src/api-impl-jni/graphics/android_graphics_Matrix.c
+index 029728d6d555fd4b73b85b87a76bb22ac7841b09..80dc6f7e73151e8fa3ed5ddde286a5febc3c52c1 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Matrix.c
++++ b/src/api-impl-jni/graphics/android_graphics_Matrix.c
+@@ -1,4 +1,6 @@
+ #include <graphene.h>
++#include <math.h>
++#include <string.h>
+ #include <stdint.h>
+ 
+ #include "../defines.h"
+@@ -58,6 +60,17 @@ JNIEXPORT jboolean JNICALL Java_android_graphics_Matrix_native_1postConcat(JNIEn
+ 	return true;
+ }
+ 
++/* Matrix.setConcat(a, b): this = a * b (UnsatisfiedLinkError native_setConcat, 368 TeamBody). Same operand
++ * order as preConcat (this = this * other -> graphene_matrix_multiply(other, this)); graphene allows res to alias. */
++JNIEXPORT jboolean JNICALL Java_android_graphics_Matrix_native_1setConcat(JNIEnv *env, jclass class, jlong matrix_ptr, jlong a_ptr, jlong b_ptr)
++{
++	graphene_matrix_t *matrix = (graphene_matrix_t *)_PTR(matrix_ptr);
++	graphene_matrix_t *a = (graphene_matrix_t *)_PTR(a_ptr);
++	graphene_matrix_t *b = (graphene_matrix_t *)_PTR(b_ptr);
++	graphene_matrix_multiply(b, a, matrix);
++	return true;
++}
++
+ JNIEXPORT jboolean JNICALL Java_android_graphics_Matrix_native_1mapRect(JNIEnv *env, jclass class, jlong matrix_ptr, jobject dest, jobject src)
+ {
+ 	graphene_matrix_t *matrix = (graphene_matrix_t *)_PTR(matrix_ptr);
+@@ -289,6 +302,118 @@ JNIEXPORT void JNICALL Java_android_graphics_Matrix_native_1setValues(JNIEnv *en
+ 	(*env)->ReleaseFloatArrayElements(env, values_ref, values, 0);
+ }
+ 
++/* Android's 3x3 values (MSCALE_X, MSKEW_X, MTRANS_X, MSKEW_Y, MSCALE_Y, MTRANS_Y, MPERSP_0..2) as the 4x4 matrix the
++ * other natives use (native_setValues' layout) */
++static void atl_matrix_set_3x3(graphene_matrix_t *matrix, const double v[9])
++{
++	float values4x4[4][4] = {
++		{v[0], v[3], 0, v[6]},
++		{v[1], v[4], 0, v[7]},
++		{0, 0, 1, 0},
++		{v[2], v[5], 0, v[8]},
++	};
++	graphene_matrix_init_from_float(matrix, *values4x4);
++}
++
++/* solve the n x n system a x = b in place (partial pivoting); 0 if singular */
++static int atl_solve(int n, double a[8][8], double b[8])
++{
++	for (int c = 0; c < n; c++) {
++		int p = c;
++		for (int r = c + 1; r < n; r++)
++			if (fabs(a[r][c]) > fabs(a[p][c]))
++				p = r;
++		if (fabs(a[p][c]) < 1e-12)
++			return 0;
++		if (p != c) {
++			for (int k = 0; k < n; k++) {
++				double t = a[c][k];
++				a[c][k] = a[p][k];
++				a[p][k] = t;
++			}
++			double t = b[c];
++			b[c] = b[p];
++			b[p] = t;
++		}
++		for (int r = 0; r < n; r++) {
++			if (r == c)
++				continue;
++			double f = a[r][c] / a[c][c];
++			for (int k = c; k < n; k++)
++				a[r][k] -= f * a[c][k];
++			b[r] -= f * b[c];
++		}
++	}
++	for (int c = 0; c < n; c++)
++		b[c] /= a[c][c];
++	return 1;
++}
++
++/* Matrix.setPolyToPoly (Skia SkMatrix::setPolyToPoly): 0 points identity, 1 a translation, 2 a rotation with uniform
++ * scale, 3 an affine map, 4 a perspective map of the 4 src points onto the 4 dst points. It had no native, so every
++ * call threw UnsatisfiedLinkError (Klangbild's Cover Flow: a blank screen, then the app aborted, issue #17). */
++JNIEXPORT jboolean JNICALL Java_android_graphics_Matrix_native_1setPolyToPoly(JNIEnv *env, jclass class, jlong matrix_ptr, jfloatArray src_ref, jint src_idx, jfloatArray dst_ref, jint dst_idx, jint count)
++{
++	graphene_matrix_t *matrix = (graphene_matrix_t *)_PTR(matrix_ptr);
++	if (count < 0 || count > 4)
++		return JNI_FALSE;
++	if (count == 0) {
++		graphene_matrix_init_identity(matrix);
++		return JNI_TRUE;
++	}
++	jfloat s[8], d[8];
++	(*env)->GetFloatArrayRegion(env, src_ref, src_idx, count * 2, s);
++	(*env)->GetFloatArrayRegion(env, dst_ref, dst_idx, count * 2, d);
++	if ((*env)->ExceptionCheck(env))
++		return JNI_FALSE;
++	double v[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
++	if (count == 1) {
++		v[2] = d[0] - s[0];
++		v[5] = d[1] - s[1];
++	} else if (count == 2) {
++		/* the complex ratio (d1 - d0) / (s1 - s0): rotation and scale, then the translation that maps s0 to d0 */
++		double sx = s[2] - s[0], sy = s[3] - s[1], dx = d[2] - d[0], dy = d[3] - d[1], q = sx * sx + sy * sy;
++		if (q < 1e-12)
++			return JNI_FALSE;
++		double a = (dx * sx + dy * sy) / q, b = (dy * sx - dx * sy) / q;
++		v[0] = a, v[1] = -b, v[3] = b, v[4] = a;
++		v[2] = d[0] - (a * s[0] - b * s[1]);
++		v[5] = d[1] - (b * s[0] + a * s[1]);
++	} else if (count == 3) {
++		double a[8][8] = {{0}}, x[8];
++		for (int i = 0; i < 3; i++) {
++			a[i][0] = s[2 * i], a[i][1] = s[2 * i + 1], a[i][2] = 1;
++			x[i] = d[2 * i];
++		}
++		double a2[8][8] = {{0}}, y[8];
++		memcpy(a2, a, sizeof(a));
++		for (int i = 0; i < 3; i++)
++			y[i] = d[2 * i + 1];
++		if (!atl_solve(3, a, x) || !atl_solve(3, a2, y))
++			return JNI_FALSE;
++		v[0] = x[0], v[1] = x[1], v[2] = x[2];
++		v[3] = y[0], v[4] = y[1], v[5] = y[2];
++	} else {
++		/* x' = (h0 x + h1 y + h2) / (h6 x + h7 y + 1), y' = (h3 x + h4 y + h5) / (h6 x + h7 y + 1) */
++		double a[8][8] = {{0}}, h[8];
++		for (int i = 0; i < 4; i++) {
++			double X = s[2 * i], Y = s[2 * i + 1], u = d[2 * i], w = d[2 * i + 1];
++			double *r0 = a[2 * i], *r1 = a[2 * i + 1];
++			r0[0] = X, r0[1] = Y, r0[2] = 1, r0[6] = -X * u, r0[7] = -Y * u;
++			r1[3] = X, r1[4] = Y, r1[5] = 1, r1[6] = -X * w, r1[7] = -Y * w;
++			h[2 * i] = u;
++			h[2 * i + 1] = w;
++		}
++		if (!atl_solve(8, a, h))
++			return JNI_FALSE;
++		for (int i = 0; i < 8; i++)
++			v[i] = h[i];
++		v[8] = 1;
++	}
++	atl_matrix_set_3x3(matrix, v);
++	return JNI_TRUE;
++}
++
+ JNIEXPORT void JNICALL Java_android_graphics_Matrix_native_1setRotate__JFFF(JNIEnv *env, jclass class, jlong matrix_ptr, jfloat degrees, jfloat px, jfloat py)
+ {
+ 	graphene_matrix_t *matrix = (graphene_matrix_t *)_PTR(matrix_ptr);
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index b7a12a351e7229c6e87a8b3fb0d0083afa08b1d2..4a5ff8fe1ee45868ee018b3e6f9202c525760fe7 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -3,6 +3,7 @@
+ #include <gtk/gtk.h>
+ 
+ #include "../defines.h"
++#include "../util.h"
+ #include "AndroidPaint.h"
+ #include "pango/pango-font.h"
+ 
+@@ -44,6 +45,66 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1color(JNIEnv *en
+ 	paint->color.alpha = ((color >> 24) & 0xFF) / 255.f;
+ }
+ 
++/* gradient shaders from Paint.setShader. Colors arrive as ARGB ints;
++ * positions may be NULL (even spacing). More than ATL_MAX_GRADIENT_STOPS
++ * colors are clamped to the first stops (GradientDrawable uses 2-3). */
++static void atl_set_shader_stops(struct AndroidPaint *paint, JNIEnv *env, jintArray colors_arr, jfloatArray positions_arr)
++{
++	jsize n = colors_arr ? (*env)->GetArrayLength(env, colors_arr) : 0;
++	if (n <= 0) {
++		paint->shader_type = ATL_SHADER_NONE;
++		paint->shader_nstops = 0;
++		return;
++	}
++	if (n > ATL_MAX_GRADIENT_STOPS)
++		n = ATL_MAX_GRADIENT_STOPS;
++	jint *colors = (*env)->GetIntArrayElements(env, colors_arr, NULL);
++	jfloat *positions = positions_arr ? (*env)->GetFloatArrayElements(env, positions_arr, NULL) : NULL;
++	jsize npos = positions_arr ? (*env)->GetArrayLength(env, positions_arr) : 0;
++	for (jsize i = 0; i < n; i++) {
++		jint c = colors[i];
++		paint->shader_stops[i].offset = (positions && i < npos) ? positions[i]
++			: (n > 1 ? (float)i / (float)(n - 1) : 0.0f);
++		paint->shader_stops[i].color.red = ((c >> 16) & 0xFF) / 255.f;
++		paint->shader_stops[i].color.green = ((c >> 8) & 0xFF) / 255.f;
++		paint->shader_stops[i].color.blue = ((c >> 0) & 0xFF) / 255.f;
++		paint->shader_stops[i].color.alpha = ((c >> 24) & 0xFF) / 255.f;
++	}
++	paint->shader_nstops = n;
++	if (colors)
++		(*env)->ReleaseIntArrayElements(env, colors_arr, colors, JNI_ABORT);
++	if (positions)
++		(*env)->ReleaseFloatArrayElements(env, positions_arr, positions, JNI_ABORT);
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1shader_1linear(JNIEnv *env, jclass clazz, jlong paint_ptr, jfloat x0, jfloat y0, jfloat x1, jfloat y1, jintArray colors, jfloatArray positions)
++{
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	paint->shader_type = ATL_SHADER_LINEAR;
++	paint->shader_x0 = x0;
++	paint->shader_y0 = y0;
++	paint->shader_x1 = x1;
++	paint->shader_y1 = y1;
++	atl_set_shader_stops(paint, env, colors, positions);
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1shader_1radial(JNIEnv *env, jclass clazz, jlong paint_ptr, jfloat cx, jfloat cy, jfloat radius, jintArray colors, jfloatArray positions)
++{
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	paint->shader_type = ATL_SHADER_RADIAL;
++	paint->shader_cx = cx;
++	paint->shader_cy = cy;
++	paint->shader_radius = radius;
++	atl_set_shader_stops(paint, env, colors, positions);
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1clear_1shader(JNIEnv *env, jclass clazz, jlong paint_ptr)
++{
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	paint->shader_type = ATL_SHADER_NONE;
++	paint->shader_nstops = 0;
++}
++
+ JNIEXPORT jint JNICALL Java_android_graphics_Paint_native_1get_1color(JNIEnv *env, jclass clazz, jlong paint_ptr)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+@@ -158,11 +219,9 @@ extern GtkWidget *window;
+ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1get_1text_1bounds(JNIEnv *env, jclass clazz, jlong paint_ptr, jstring text_ptr, jobject bounds)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+-	PangoLayout *layout = pango_layout_new(gtk_widget_get_pango_context(window));
++	PangoLayout *layout = pango_layout_new(atl_pango_context());
+ 	pango_layout_set_font_description(layout, paint->font);
+-	const char *str = (*env)->GetStringUTFChars(env, text_ptr, NULL);
+-	pango_layout_set_text(layout, str, -1);
+-	(*env)->ReleaseStringUTFChars(env, text_ptr, str);
++	atl_pango_layout_set_jstring(env, layout, text_ptr);
+ 	PangoRectangle rect;
+ 	pango_layout_get_pixel_extents(layout, NULL, &rect);
+ 	rect.y -= (float)pango_layout_get_baseline(layout) / PANGO_SCALE;
+@@ -186,7 +245,7 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1text_1align(JNIE
+ JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1get_1font_1metrics(JNIEnv *env, jclass clazz, jlong paint_ptr, jobject metrics)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+-	PangoContext *context = gtk_widget_get_pango_context(window);
++	PangoContext *context = atl_pango_context();
+ 	PangoFontMetrics *font_metrics = pango_context_get_metrics(context, paint->font, NULL);
+ 	float height = (float)pango_font_metrics_get_height(font_metrics) / PANGO_SCALE;
+ 	if (metrics) {
+@@ -205,7 +264,7 @@ JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1get_1font_1metrics(
+ JNIEXPORT jint JNICALL Java_android_graphics_Paint_native_1get_1font_1metrics_1int(JNIEnv *env, jclass clazz, jlong paint_ptr, jobject metrics)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+-	PangoContext *context = gtk_widget_get_pango_context(window);
++	PangoContext *context = atl_pango_context();
+ 	PangoFontMetrics *font_metrics = pango_context_get_metrics(context, paint->font, NULL);
+ 	int height = ceil((float)pango_font_metrics_get_height(font_metrics) / PANGO_SCALE);
+ 	if (metrics) {
+diff --git a/src/api-impl-jni/graphics/android_graphics_Path.c b/src/api-impl-jni/graphics/android_graphics_Path.c
+index d6adc1c652afb8518237d445511e101c60239c53..f1a93e1b5ca8685e9b872388075d68abc40f070b 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Path.c
++++ b/src/api-impl-jni/graphics/android_graphics_Path.c
+@@ -1,3 +1,4 @@
++#include <gtk/gtk.h>
+ #include <gsk/gsk.h>
+ 
+ #include "../defines.h"
+@@ -203,14 +204,53 @@ JNIEXPORT void JNICALL Java_android_graphics_Path_native_1add_1rect(JNIEnv *env,
+ JNIEXPORT void JNICALL Java_android_graphics_Path_native_1add_1round_1rect(JNIEnv *env, jclass this, jlong builder_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom, jfloatArray radii_jobj)
+ {
+ 	jfloat *radii = (*env)->GetFloatArrayElements(env, radii_jobj, NULL);
++	/* Skia (SkRRect::setRectRadii) scales all corner radii down by the
++	 * smallest factor that makes every edge fit: top TL.rx+TR.rx and
++	 * bottom BR.rx+BL.rx against the width, left TL.ry+BL.ry and right
++	 * TR.ry+BR.ry against the height. GSK does not clamp, so an oversized
++	 * radius makes gsk_path_builder_add_rounded_rect draw a degenerate
++	 * bowtie/lens instead of a capsule (664 DuckDuckGo CTA: a pill button
++	 * whose radius exceeds half its height rendered as a gold lens with
++	 * black wedges, while the large card with a small radius was fine).
++	 * Clamp to AOSP behaviour here. */
++	float r[8];
++	float width = right - left, height = bottom - top, scale = 1.0f, sum;
++	for (int i = 0; i < 8; i++)
++		r[i] = radii[i] > 0.0f ? radii[i] : 0.0f;
++	if (width > 0.0f && height > 0.0f) {
++		sum = r[0] + r[2];
++		if (sum > width && width / sum < scale)
++			scale = width / sum;
++		sum = r[4] + r[6];
++		if (sum > width && width / sum < scale)
++			scale = width / sum;
++		sum = r[1] + r[7];
++		if (sum > height && height / sum < scale)
++			scale = height / sum;
++		sum = r[3] + r[5];
++		if (sum > height && height / sum < scale)
++			scale = height / sum;
++		if (scale < 1.0f)
++			for (int i = 0; i < 8; i++)
++				r[i] *= scale;
++	}
+ 	GskRoundedRect round_rect = {
+ 		.bounds = GRAPHENE_RECT_INIT(left, top, right - left, bottom - top),
+-		.corner = {{radii[0], radii[1]}, {radii[2], radii[3]}, {radii[4], radii[5]}, {radii[6], radii[7]}},
++		.corner = {{r[0], r[1]}, {r[2], r[3]}, {r[4], r[5]}, {r[6], r[7]}},
+ 	};
+ 	(*env)->ReleaseFloatArrayElements(env, radii_jobj, radii, 0);
+ 	gsk_path_builder_add_rounded_rect(_PTR(builder_ptr), &round_rect);
+ }
+ 
++JNIEXPORT void JNICALL Java_android_graphics_Path_native_1add_1reverse_1path(JNIEnv *env, jclass this, jlong builder_ptr, jlong path_ptr)
++{
++#if GTK_CHECK_VERSION(4, 14, 0)
++	gsk_path_builder_add_reverse_path(_PTR(builder_ptr), _PTR(path_ptr));
++#else
++	gsk_path_builder_add_path(_PTR(builder_ptr), _PTR(path_ptr));
++#endif
++}
++
+ JNIEXPORT void JNICALL Java_android_graphics_Path_native_1get_1bounds(JNIEnv *env, jclass this, jlong path_ptr, jobject bounds)
+ {
+ 	graphene_rect_t rect;
+@@ -220,3 +260,71 @@ JNIEXPORT void JNICALL Java_android_graphics_Path_native_1get_1bounds(JNIEnv *en
+ 	_SET_FLOAT_FIELD(bounds, "right", rect.origin.x + rect.size.width);
+ 	_SET_FLOAT_FIELD(bounds, "bottom", rect.origin.y + rect.size.height);
+ }
++
++/* android.graphics.PathMeasure on GskPathMeasure (the whole path is one contour) */
++
++#include "../generated_headers/android_graphics_PathMeasure.h"
++
++JNIEXPORT jlong JNICALL Java_android_graphics_PathMeasure_native_1create(JNIEnv *env, jclass this, jlong path_ptr)
++{
++	if (!path_ptr)
++		return 0;
++	return _INTPTR(gsk_path_measure_new(_PTR(path_ptr)));
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_PathMeasure_native_1destroy(JNIEnv *env, jclass this, jlong measure_ptr)
++{
++	if (measure_ptr)
++		gsk_path_measure_unref(_PTR(measure_ptr));
++}
++
++JNIEXPORT jfloat JNICALL Java_android_graphics_PathMeasure_native_1get_1length(JNIEnv *env, jclass this, jlong measure_ptr)
++{
++	return gsk_path_measure_get_length(_PTR(measure_ptr));
++}
++
++JNIEXPORT jboolean JNICALL Java_android_graphics_PathMeasure_native_1get_1pos_1tan(JNIEnv *env, jclass this, jlong measure_ptr, jfloat distance, jfloatArray pos_obj, jfloatArray tan_obj)
++{
++	GskPathMeasure *measure = _PTR(measure_ptr);
++	GskPath *path = gsk_path_measure_get_path(measure);
++	GskPathPoint point;
++
++	if (!gsk_path_measure_get_point(measure, distance, &point))
++		return JNI_FALSE;
++	if (pos_obj) {
++		graphene_point_t pos;
++		gsk_path_point_get_position(&point, path, &pos);
++		jfloat values[2] = {pos.x, pos.y};
++		(*env)->SetFloatArrayRegion(env, pos_obj, 0, 2, values);
++	}
++	if (tan_obj) {
++		graphene_vec2_t tangent;
++		gsk_path_point_get_tangent(&point, path, GSK_PATH_TO_END, &tangent);
++		jfloat values[2] = {graphene_vec2_get_x(&tangent), graphene_vec2_get_y(&tangent)};
++		(*env)->SetFloatArrayRegion(env, tan_obj, 0, 2, values);
++	}
++	return JNI_TRUE;
++}
++
++JNIEXPORT jboolean JNICALL Java_android_graphics_PathMeasure_native_1get_1segment(JNIEnv *env, jclass this, jlong measure_ptr, jfloat start, jfloat end, jobject dst)
++{
++	GskPathMeasure *measure = _PTR(measure_ptr);
++	GskPathPoint start_point, end_point;
++
++	if (!gsk_path_measure_get_point(measure, start, &start_point) || !gsk_path_measure_get_point(measure, end, &end_point))
++		return JNI_FALSE;
++	/* Path.getBuilder() turns dst into its builder form (private, JNI does not check access) */
++	jmethodID get_builder = (*env)->GetMethodID(env, (*env)->FindClass(env, "android/graphics/Path"), "getBuilder", "()J");
++	if (!get_builder)
++		return JNI_FALSE;
++	GskPathBuilder *builder = _PTR((*env)->CallLongMethod(env, dst, get_builder));
++	if ((*env)->ExceptionCheck(env) || !builder)
++		return JNI_FALSE;
++	gsk_path_builder_add_segment(builder, gsk_path_measure_get_path(measure), &start_point, &end_point);
++	return JNI_TRUE;
++}
++
++JNIEXPORT jboolean JNICALL Java_android_graphics_PathMeasure_native_1is_1closed(JNIEnv *env, jclass this, jlong measure_ptr)
++{
++	return gsk_path_is_closed(gsk_path_measure_get_path(_PTR(measure_ptr)));
++}
+diff --git a/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.c b/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..c71c8dbc89c2a22cecfec71f001a068f3aedddea
+--- /dev/null
++++ b/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.c
+@@ -0,0 +1,194 @@
++/* SurfaceTexture as a GL consumer for software-decoded video (see SurfaceTexture.java).
++ * MediaCodec (codec thread) converts a rendered frame to RGBA into the slot; updateTexImage (the app's GL thread,
++ * its context current) uploads the newest frame into a 2D texture whose EGLImage backs the app's
++ * GL_TEXTURE_EXTERNAL_OES texture name. */
++
++#include <pthread.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdio.h>
++
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES2/gl2.h>
++#include <GLES2/gl2ext.h>
++
++#include "../defines.h"
++#include "android_graphics_SurfaceTexture.h"
++
++struct atl_surface_texture {
++	pthread_mutex_t lock;
++	uint8_t *buf;
++	int width, height, stride;
++	int64_t ts_ns;
++	int fresh, released;
++	/* GL state, only touched with the app's context current */
++	EGLContext ctx;
++	GLuint tex2d, ext;
++	int tex_w, tex_h;
++	EGLImage image;
++	unsigned long frames;
++};
++
++uint8_t *atl_surface_texture_lock(jlong ptr, int width, int height, int *stride)
++{
++	struct atl_surface_texture *s = _PTR(ptr);
++	if (!s || width <= 0 || height <= 0)
++		return NULL;
++	pthread_mutex_lock(&s->lock);
++	if (s->released) {
++		pthread_mutex_unlock(&s->lock);
++		return NULL;
++	}
++	if (!s->buf || s->width != width || s->height != height) {
++		free(s->buf);
++		s->buf = NULL;
++		if (posix_memalign((void **)&s->buf, 64, (size_t)width * height * 4)) {
++			s->buf = NULL;
++			pthread_mutex_unlock(&s->lock);
++			return NULL;
++		}
++		s->width = width;
++		s->height = height;
++		s->stride = width * 4;
++	}
++	*stride = s->stride;
++	return s->buf;
++}
++
++void atl_surface_texture_unlock(jlong ptr, int64_t ts_ns)
++{
++	struct atl_surface_texture *s = _PTR(ptr);
++	s->ts_ns = ts_ns;
++	s->fresh = 1;
++	pthread_mutex_unlock(&s->lock);
++}
++
++static void gl_reset(struct atl_surface_texture *s)
++{
++	if (s->ctx != EGL_NO_CONTEXT && s->ctx == eglGetCurrentContext()) {
++		if (s->image != EGL_NO_IMAGE)
++			eglDestroyImage(eglGetCurrentDisplay(), s->image);
++		if (s->tex2d)
++			glDeleteTextures(1, &s->tex2d);
++	}
++	s->image = EGL_NO_IMAGE;
++	s->tex2d = 0;
++	s->ext = 0;
++	s->tex_w = s->tex_h = 0;
++	s->ctx = EGL_NO_CONTEXT;
++}
++
++JNIEXPORT jlong JNICALL Java_android_graphics_SurfaceTexture_native_1init(JNIEnv *env, jclass class)
++{
++	struct atl_surface_texture *s = calloc(1, sizeof(*s));
++	pthread_mutex_init(&s->lock, NULL);
++	s->ctx = EGL_NO_CONTEXT;
++	s->image = EGL_NO_IMAGE;
++	return _INTPTR(s);
++}
++
++/* returns the frame timestamp (ns) if a new frame was latched, -1 otherwise */
++JNIEXPORT jlong JNICALL Java_android_graphics_SurfaceTexture_native_1update(JNIEnv *env, jclass class, jlong ptr, jint tex_name)
++{
++	static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target = NULL;
++	struct atl_surface_texture *s = _PTR(ptr);
++	EGLContext ctx = eglGetCurrentContext();
++	jlong ret = -1;
++
++	if (ctx == EGL_NO_CONTEXT || tex_name == 0)
++		return -1;
++	if (!image_target)
++		image_target = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
++	if (!image_target)
++		return -1;
++
++	pthread_mutex_lock(&s->lock);
++	if (!s->fresh || !s->buf)
++		goto out;
++	s->fresh = 0;
++
++	GLint prev_2d = 0, prev_ext = 0, prev_align = 4;
++	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_2d);
++	glGetIntegerv(GL_TEXTURE_BINDING_EXTERNAL_OES, &prev_ext);
++	glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_align);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++
++	if (s->ctx != ctx || s->ext != (GLuint)tex_name || s->tex_w != s->width || s->tex_h != s->height ||
++	    s->image == EGL_NO_IMAGE) {
++		gl_reset(s);
++		s->ctx = ctx;
++		s->ext = tex_name;
++		glGenTextures(1, &s->tex2d);
++		glBindTexture(GL_TEXTURE_2D, s->tex2d);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, s->width, s->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, s->buf);
++		static const EGLAttrib attrs[] = {EGL_GL_TEXTURE_LEVEL, 0, EGL_NONE};
++		s->image = eglCreateImage(eglGetCurrentDisplay(), ctx, EGL_GL_TEXTURE_2D,
++		                          (EGLClientBuffer)(uintptr_t)s->tex2d, attrs);
++		if (s->image == EGL_NO_IMAGE) {
++			fprintf(stderr, "SurfaceTexture: eglCreateImage failed (0x%x)\n", eglGetError());
++			glBindTexture(GL_TEXTURE_2D, prev_2d);
++			glDeleteTextures(1, &s->tex2d);
++			s->tex2d = 0;
++			s->ctx = EGL_NO_CONTEXT;
++			glPixelStorei(GL_UNPACK_ALIGNMENT, prev_align);
++			goto out;
++		}
++		s->tex_w = s->width;
++		s->tex_h = s->height;
++		glBindTexture(GL_TEXTURE_EXTERNAL_OES, tex_name);
++		image_target(GL_TEXTURE_EXTERNAL_OES, (GLeglImageOES)s->image);
++		glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++		glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++		glBindTexture(GL_TEXTURE_EXTERNAL_OES, prev_ext);
++		fprintf(stderr, "SurfaceTexture: %dx%d frames -> external texture %d (GL error 0x%x)\n", s->width,
++		        s->height, tex_name, glGetError());
++	} else {
++		glBindTexture(GL_TEXTURE_2D, s->tex2d);
++		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, s->width, s->height, GL_RGBA, GL_UNSIGNED_BYTE, s->buf);
++	}
++	glBindTexture(GL_TEXTURE_2D, prev_2d);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, prev_align);
++	if (++s->frames == 1 || s->frames % 300 == 0)
++		fprintf(stderr, "SurfaceTexture: %lu frames latched\n", s->frames);
++	ret = s->ts_ns;
++out:
++	pthread_mutex_unlock(&s->lock);
++	return ret;
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_SurfaceTexture_native_1attach(JNIEnv *env, jclass class, jlong ptr)
++{
++	struct atl_surface_texture *s = _PTR(ptr);
++	pthread_mutex_lock(&s->lock);
++	gl_reset(s);
++	if (s->buf)
++		s->fresh = 1; /* the new texture gets the current frame */
++	pthread_mutex_unlock(&s->lock);
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_SurfaceTexture_native_1detach(JNIEnv *env, jclass class, jlong ptr)
++{
++	struct atl_surface_texture *s = _PTR(ptr);
++	pthread_mutex_lock(&s->lock);
++	gl_reset(s);
++	pthread_mutex_unlock(&s->lock);
++}
++
++/* the struct stays allocated (a codec may still hold the SurfaceTexture); the pixels go */
++JNIEXPORT void JNICALL Java_android_graphics_SurfaceTexture_native_1release(JNIEnv *env, jclass class, jlong ptr)
++{
++	struct atl_surface_texture *s = _PTR(ptr);
++	pthread_mutex_lock(&s->lock);
++	gl_reset(s);
++	s->released = 1;
++	s->fresh = 0;
++	free(s->buf);
++	s->buf = NULL;
++	pthread_mutex_unlock(&s->lock);
++}
+diff --git a/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.h b/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..52689a8e3efbe85de60d487c9d95b15d88db589b
+--- /dev/null
++++ b/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.h
+@@ -0,0 +1,12 @@
++#ifndef ANDROID_GRAPHICS_SURFACETEXTURE_H
++#define ANDROID_GRAPHICS_SURFACETEXTURE_H
++
++#include <stdint.h>
++#include <jni.h>
++
++/* MediaCodec -> SurfaceTexture frame slot (android_graphics_SurfaceTexture.c). lock returns the RGBA buffer
++ * (stride bytes per row) with the slot locked, or NULL (not locked) if the SurfaceTexture is released. */
++uint8_t *atl_surface_texture_lock(jlong ptr, int width, int height, int *stride);
++void atl_surface_texture_unlock(jlong ptr, int64_t ts_ns);
++
++#endif
+diff --git a/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c b/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
+index ea6bf740f439cdfa948612ca64ec28427ff622f9..666d6a6c68564beaea6acc4cf3c60c1aa1d3c8c7 100644
+--- a/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
++++ b/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
+@@ -28,7 +28,7 @@ static void java_paintable_snapshot(GdkPaintable *gdk_paintable, GdkSnapshot *sn
+ 	(*env)->CallVoidMethod(env, paintable->drawable, handle_cache.drawable.setBounds, 0, 0, (int)width, (int)height);
+ 	(*env)->CallVoidMethod(env, paintable->drawable, handle_cache.drawable.draw, canvas);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	(*env)->DeleteLocalRef(env, canvas);
+ 	(*env)->DeleteLocalRef(env, canvas_class);
+ }
+@@ -113,7 +113,18 @@ JNIEXPORT void JNICALL Java_android_graphics_drawable_Drawable_native_1ref(JNIEn
+ 	g_object_ref(G_OBJECT(_PTR(paintable_ptr)));
+ }
+ 
++/* Java finalizers run on the FinalizerDaemon thread, and GTK/GDK objects must only be
++ * disposed on the main thread (GTK is not thread-safe). When the finalizer dropped the last reference, the widget
++ * or paintable was disposed on the FinalizerDaemon while the main loop was using GTK, corrupting the heap
++ * (1034 Screen Mirroring: SIGABRT "malloc(): invalid size (unsorted)" in FinalizerDaemon). Drop the reference
++ * from the main loop instead; g_idle_add is thread-safe. */
++static gboolean atl_unref_on_main_idle(gpointer object)
++{
++	g_object_unref(object);
++	return G_SOURCE_REMOVE;
++}
++
+ JNIEXPORT void JNICALL Java_android_graphics_drawable_Drawable_native_1unref(JNIEnv *env, jobject this, jlong paintable_ptr)
+ {
+-	g_object_unref(G_OBJECT(_PTR(paintable_ptr)));
++	g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, atl_unref_on_main_idle, G_OBJECT(_PTR(paintable_ptr)), NULL);
+ }
+diff --git a/src/api-impl-jni/graphics/android_view_RenderNode.c b/src/api-impl-jni/graphics/android_view_RenderNode.c
+index 915bb93bc3ad10e863dc0ffe30d1809ff893a6f1..f2960dbf3341acd83169623496c51b681da1b873 100644
+--- a/src/api-impl-jni/graphics/android_view_RenderNode.c
++++ b/src/api-impl-jni/graphics/android_view_RenderNode.c
+@@ -2,6 +2,7 @@
+ #include <gtk/gtk.h>
+ 
+ #include "../defines.h"
++#include "../util.h"
+ 
+ #include "../generated_headers/android_view_RenderNode.h"
+ 
+@@ -59,6 +60,74 @@ static GskRenderNode *patch_node(GskRenderNode *node, GskRenderNode *old_child,
+ 			gsk_render_node_unref(child);
+ 			break;
+ 		}
++		case GSK_OPACITY_NODE: {
++			GskRenderNode *child = patch_node(gsk_opacity_node_get_child(node), old_child, new_child);
++			if (child != gsk_opacity_node_get_child(node))
++				new_node = gsk_opacity_node_new(child, gsk_opacity_node_get_opacity(node));
++			else
++				new_node = gsk_render_node_ref(node);
++			gsk_render_node_unref(child);
++			break;
++		}
++		case GSK_ROUNDED_CLIP_NODE: {
++			GskRenderNode *child = patch_node(gsk_rounded_clip_node_get_child(node), old_child, new_child);
++			if (child != gsk_rounded_clip_node_get_child(node))
++				new_node = gsk_rounded_clip_node_new(child, gsk_rounded_clip_node_get_clip(node));
++			else
++				new_node = gsk_render_node_ref(node);
++			gsk_render_node_unref(child);
++			break;
++		}
++		case GSK_COLOR_MATRIX_NODE: {
++			GskRenderNode *child = patch_node(gsk_color_matrix_node_get_child(node), old_child, new_child);
++			if (child != gsk_color_matrix_node_get_child(node))
++				new_node = gsk_color_matrix_node_new(child, gsk_color_matrix_node_get_color_matrix(node),
++				                                     gsk_color_matrix_node_get_color_offset(node));
++			else
++				new_node = gsk_render_node_ref(node);
++			gsk_render_node_unref(child);
++			break;
++		}
++		case GSK_BLUR_NODE: {
++			GskRenderNode *child = patch_node(gsk_blur_node_get_child(node), old_child, new_child);
++			if (child != gsk_blur_node_get_child(node))
++				new_node = gsk_blur_node_new(child, gsk_blur_node_get_radius(node));
++			else
++				new_node = gsk_render_node_ref(node);
++			gsk_render_node_unref(child);
++			break;
++		}
++		case GSK_BLEND_NODE: {
++			GskRenderNode *bottom = patch_node(gsk_blend_node_get_bottom_child(node), old_child, new_child);
++			GskRenderNode *top = patch_node(gsk_blend_node_get_top_child(node), old_child, new_child);
++			if (bottom != gsk_blend_node_get_bottom_child(node) || top != gsk_blend_node_get_top_child(node))
++				new_node = gsk_blend_node_new(bottom, top, gsk_blend_node_get_blend_mode(node));
++			else
++				new_node = gsk_render_node_ref(node);
++			gsk_render_node_unref(bottom);
++			gsk_render_node_unref(top);
++			break;
++		}
++		case GSK_MASK_NODE: {
++			GskRenderNode *source = patch_node(gsk_mask_node_get_source(node), old_child, new_child);
++			GskRenderNode *mask = patch_node(gsk_mask_node_get_mask(node), old_child, new_child);
++			if (source != gsk_mask_node_get_source(node) || mask != gsk_mask_node_get_mask(node))
++				new_node = gsk_mask_node_new(source, mask, gsk_mask_node_get_mask_mode(node));
++			else
++				new_node = gsk_render_node_ref(node);
++			gsk_render_node_unref(source);
++			gsk_render_node_unref(mask);
++			break;
++		}
++		case GSK_DEBUG_NODE: {
++			GskRenderNode *child = patch_node(gsk_debug_node_get_child(node), old_child, new_child);
++			if (child != gsk_debug_node_get_child(node))
++				new_node = gsk_debug_node_new(child, g_strdup(gsk_debug_node_get_message(node)));
++			else
++				new_node = gsk_render_node_ref(node);
++			gsk_render_node_unref(child);
++			break;
++		}
+ 		default:
+ 			new_node = gsk_render_node_ref(node);
+ 	}
+@@ -80,7 +149,7 @@ JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeTransform(JNIEnv *env
+ 	GskRenderNode *transformed_node;
+ 	transform = gsk_transform_translate(transform, &GRAPHENE_POINT_INIT(-pivot_x, -pivot_y));
+ 	transform = gsk_transform_scale(transform, scale_x, scale_y);
+-	transform = gsk_transform_rotate(transform, rotate);
++	transform = gsk_transform_rotate(transform, atl_normalize_angle(rotate));
+ 	transform = gsk_transform_translate(transform, &GRAPHENE_POINT_INIT(translate_x + pivot_x, translate_y + pivot_y));
+ 	if (transform) {
+ 		transformed_node = gsk_transform_node_new(node, transform);
+@@ -99,6 +168,14 @@ JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeClip(JNIEnv *env, job
+ 	return _INTPTR(clipped_node);
+ }
+ 
++JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeOpacity(JNIEnv *env, jobject this, jlong node_ptr, jfloat alpha)
++{
++	GskRenderNode *node = _PTR(node_ptr);
++	GskRenderNode *opacity_node = gsk_opacity_node_new(node, alpha < 0.f ? 0.f : alpha);
++	gsk_render_node_unref(node);
++	return _INTPTR(opacity_node);
++}
++
+ JNIEXPORT void JNICALL Java_android_view_RenderNode_nativeUnref(JNIEnv *env, jobject this, jlong node_ptr)
+ {
+ 	if (node_ptr != 0)
+@@ -114,7 +191,14 @@ JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeAddStubNode(JNIEnv *e
+ 		.blue = 0.f,
+ 		.alpha = 0.f,
+ 	};
+-	GskRenderNode *stub_node = gsk_color_node_new(&rgba, &GRAPHENE_RECT_INIT(0.0f, 0.0f, 0.0f, 0.0f));
++	/* the stub must not look smaller than the child it stands for. GtkSnapshot drops a
++	 * clip (and a rounded clip) whose content lies entirely inside it, judged by the content's bounds when the
++	 * clip is popped, i.e. by the stub's bounds here, long before nativePatchNode puts the real child in. With a
++	 * 0x0 stub at the origin every canvas clip around drawRenderNode() was thrown away, so a child layer drew
++	 * unclipped: Compose basicMarquee (clipRect to the container, then the content layer) printed long titles
++	 * over the neighbouring cards. AOSP keeps the clip. Large bounds keep it here too; the stub itself is never
++	 * rendered (getGskNode() replaces it before the node is drawn). */
++	GskRenderNode *stub_node = gsk_color_node_new(&rgba, &GRAPHENE_RECT_INIT(-1000000.0f, -1000000.0f, 2000000.0f, 2000000.0f));
+ 	gtk_snapshot_append_node(snapshot, stub_node);
+ 	gsk_render_node_unref(stub_node);
+ 	return _INTPTR(stub_node);
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index 4eb5b0eb76a53fa050129c045505d53e5a4606b2..010972973d89c028c1514b3640663e83ac3b2052 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -8,24 +8,174 @@
+ 
+ extern GtkWidget *window;
+ 
++/* Android text offsets count UTF-16 units, PangoLayout indices are UTF-8 bytes. The natives below
++ * passed one as the other, so for any non-ASCII text (Arabic, Urdu, Hindi, CJK, accents, emoji) cursor/placeholder
++ * positions, line-for-offset, line start/end and the per-line draw of Compose text were wrong (Compose inline
++ * content drawn over the words, wrapped lines repeating the rest of the paragraph). */
++static int atl_utf16_len_of(const char *str, int nbytes)
++{
++	int n = 0;
++	const char *p = str, *end = str + nbytes;
++	while (p < end && *p) {
++		gunichar c = g_utf8_get_char(p);
++		n += c >= 0x10000 ? 2 : 1;
++		p = g_utf8_next_char(p);
++	}
++	return n;
++}
++
++static int atl_offset_to_index(PangoLayout *layout, int offset)
++{
++	const char *text = pango_layout_get_text(layout);
++	const char *p = text;
++	int n = 0;
++	if (offset <= 0)
++		return 0;
++	while (*p && n < offset) {
++		gunichar c = g_utf8_get_char(p);
++		n += c >= 0x10000 ? 2 : 1;
++		p = g_utf8_next_char(p);
++	}
++	return p - text;
++}
++
++static int atl_index_to_offset(PangoLayout *layout, int index)
++{
++	return atl_utf16_len_of(pango_layout_get_text(layout), index);
++}
++
+ JNIEXPORT jlong JNICALL Java_android_text_Layout_native_1constructor(JNIEnv *env, jobject object, jstring text, jlong paint, jint width)
+ {
+ 	struct AndroidPaint *android_paint = _PTR(paint);
+-	PangoLayout *layout = pango_layout_new(gtk_widget_get_pango_context(window));
++	PangoLayout *layout = pango_layout_new(atl_pango_context());
+ 	pango_layout_set_font_description(layout, android_paint->font);
+-	const char *str = (*env)->GetStringUTFChars(env, text, NULL);
+-	pango_layout_set_text(layout, str, -1);
+-	(*env)->ReleaseStringUTFChars(env, text, str);
++	atl_pango_layout_set_jstring(env, layout, text);
+ 	pango_layout_set_width(layout, width == -1 ? -1 : width * PANGO_SCALE);
+ 	return _INTPTR(layout);
+ }
+ 
++/* ReplacementSpans: {start, end, width, ascent, descent} per span, UTF-16 offsets; each range
++ * becomes an empty Pango shape of that size (nothing is drawn for it, the text around it makes room) */
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1replacements(JNIEnv *env, jclass class, jlong layout, jintArray ranges)
++{
++	PangoLayout *pango_layout = PANGO_LAYOUT(_PTR(layout));
++	jsize n = (*env)->GetArrayLength(env, ranges);
++	jint *r = (*env)->GetIntArrayElements(env, ranges, NULL);
++	PangoAttrList *old = pango_layout_get_attributes(pango_layout);
++	PangoAttrList *attrs = old ? pango_attr_list_copy(old) : pango_attr_list_new();
++	for (int i = 0; i + 4 < n; i += 5) {
++		int start = atl_offset_to_index(pango_layout, r[i]);
++		int end = atl_offset_to_index(pango_layout, r[i + 1]);
++		if (end <= start)
++			continue;
++		int ascent = r[i + 3] < 0 ? -r[i + 3] : r[i + 3];
++		int descent = r[i + 4] > 0 ? r[i + 4] : 0;
++		PangoRectangle rect = {0, -ascent * PANGO_SCALE, (r[i + 2] > 0 ? r[i + 2] : 0) * PANGO_SCALE, (ascent + descent) * PANGO_SCALE};
++		PangoAttribute *a = pango_attr_shape_new(&rect, &rect);
++		a->start_index = start;
++		a->end_index = end;
++		pango_attr_list_insert(attrs, a);
++	}
++	pango_layout_set_attributes(pango_layout, attrs);
++	pango_attr_list_unref(attrs);
++	(*env)->ReleaseIntArrayElements(env, ranges, r, JNI_ABORT);
++}
++
++/* Character spans from Layout.spanAttributes: {start, end, kind, value} per span, UTF-16 offsets. Kinds: 0 colour
++ * (ARGB), 1 absolute size (Pango units), 2 bold, 3 italic, 4 underline, 5 strikethrough. A span colour sets its
++ * own alpha too, because GTK's renderer otherwise takes the alpha of the colour the layout is drawn with. */
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1spans(JNIEnv *env, jclass class, jlong layout, jintArray spans)
++{
++	PangoLayout *pango_layout = PANGO_LAYOUT(_PTR(layout));
++	jsize n = (*env)->GetArrayLength(env, spans);
++	jint *s = (*env)->GetIntArrayElements(env, spans, NULL);
++	PangoAttrList *old = pango_layout_get_attributes(pango_layout);
++	PangoAttrList *attrs = old ? pango_attr_list_copy(old) : pango_attr_list_new();
++	for (int i = 0; i + 3 < n; i += 4) {
++		int start = atl_offset_to_index(pango_layout, s[i]);
++		int end = atl_offset_to_index(pango_layout, s[i + 1]);
++		if (end <= start)
++			continue;
++		guint32 v = (guint32)s[i + 3];
++		PangoAttribute *a[2] = {NULL, NULL};
++		switch (s[i + 2]) {
++			case 0: {
++				guint16 alpha = ((v >> 24) & 0xFF) * 257;
++				a[0] = pango_attr_foreground_new(((v >> 16) & 0xFF) * 257, ((v >> 8) & 0xFF) * 257, (v & 0xFF) * 257);
++				a[1] = pango_attr_foreground_alpha_new(alpha ? alpha : 1); /* 0 would mean "not set" */
++				break;
++			}
++			case 1:
++				if (s[i + 3] > 0)
++					a[0] = pango_attr_size_new_absolute(s[i + 3]);
++				break;
++			case 2:
++				a[0] = pango_attr_weight_new(PANGO_WEIGHT_BOLD);
++				break;
++			case 3:
++				a[0] = pango_attr_style_new(PANGO_STYLE_ITALIC);
++				break;
++			case 4:
++				a[0] = pango_attr_underline_new(PANGO_UNDERLINE_SINGLE);
++				break;
++			case 5:
++				a[0] = pango_attr_strikethrough_new(TRUE);
++				break;
++		}
++		for (int k = 0; k < 2; k++) {
++			if (!a[k])
++				continue;
++			a[k]->start_index = start;
++			a[k]->end_index = end;
++			pango_attr_list_insert(attrs, a[k]);
++		}
++	}
++	pango_layout_set_attributes(pango_layout, attrs);
++	pango_attr_list_unref(attrs);
++	(*env)->ReleaseIntArrayElements(env, spans, s, JNI_ABORT);
++}
++
++static gboolean atl_run_is_shape(PangoLayoutRun *run)
++{
++	for (GSList *l = run->item->analysis.extra_attrs; l; l = l->next)
++		if (((PangoAttribute *)l->data)->klass->type == PANGO_ATTR_SHAPE)
++			return TRUE;
++	return FALSE;
++}
++
+ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1width(JNIEnv *env, jobject object, jlong layout, jint width)
+ {
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	pango_layout_set_width(pango_layout, width * PANGO_SCALE);
+ }
+ 
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1alignment(JNIEnv *env, jobject object, jlong layout, jint alignment)
++{
++	pango_layout_set_alignment(PANGO_LAYOUT(_PTR(layout)), alignment == 1 ? PANGO_ALIGN_CENTER : alignment == 2 ? PANGO_ALIGN_RIGHT : PANGO_ALIGN_LEFT);
++}
++
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1max_1lines(JNIEnv *env, jobject object, jlong layout, jint max_lines, jboolean ellipsized)
++{
++	PangoLayout *pango_layout = PANGO_LAYOUT(_PTR(layout));
++	if (max_lines <= 0)
++		return;
++	if (ellipsized && pango_layout_get_ellipsize(pango_layout) == PANGO_ELLIPSIZE_NONE)
++		pango_layout_set_ellipsize(pango_layout, PANGO_ELLIPSIZE_END);
++	if (pango_layout_get_ellipsize(pango_layout) != PANGO_ELLIPSIZE_NONE)
++		pango_layout_set_height(pango_layout, -max_lines);
++}
++
++/* line extents in layout coordinates (x includes the alignment offset), like Android's getLineLeft/Right */
++static void line_layout_extents(PangoLayout *pango_layout, jint line, PangoRectangle *logical_rect)
++{
++	PangoLayoutIter *it = pango_layout_get_iter(pango_layout);
++	for (jint i = 0; i < line; i++)
++		if (!pango_layout_iter_next_line(it))
++			break;
++	pango_layout_iter_get_line_extents(it, NULL, logical_rect);
++	pango_layout_iter_free(it);
++}
++
+ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1width(JNIEnv *env, jobject object, jlong layout)
+ {
+ 	PangoLayout *pango_layout = _PTR(layout);
+@@ -51,7 +201,7 @@ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1start(JNIEnv
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(pango_layout, line);
+ 	int byte_index = pango_layout_line_get_start_index(pango_line);
+-	return g_utf8_strlen(pango_layout_get_text(pango_layout), byte_index);
++	return atl_index_to_offset(pango_layout, byte_index);
+ }
+ 
+ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1end(JNIEnv *env, jobject object, jlong layout, jint line)
+@@ -59,7 +209,7 @@ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1end(JNIEnv *e
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(pango_layout, line);
+ 	int byte_index = pango_layout_line_get_start_index(pango_line) + pango_layout_line_get_length(pango_line);
+-	return g_utf8_strlen(pango_layout_get_text(pango_layout), byte_index);
++	return atl_index_to_offset(pango_layout, byte_index);
+ }
+ 
+ static void get_line_metrics(PangoLayout *pango_layout, jint line, int *baseline, PangoRectangle *logical_rect)
+@@ -90,17 +240,15 @@ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1bottom(JNIEnv
+ 
+ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1left(JNIEnv *env, jobject object, jlong layout, jint line)
+ {
+-	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(PANGO_LAYOUT(_PTR(layout)), line);
+ 	PangoRectangle logical_rect;
+-	pango_layout_line_get_extents(pango_line, NULL, &logical_rect);
++	line_layout_extents(PANGO_LAYOUT(_PTR(layout)), line, &logical_rect);
+ 	return logical_rect.x / PANGO_SCALE;
+ }
+ 
+ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1right(JNIEnv *env, jobject object, jlong layout, jint line)
+ {
+-	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(PANGO_LAYOUT(_PTR(layout)), line);
+ 	PangoRectangle logical_rect;
+-	pango_layout_line_get_extents(pango_line, NULL, &logical_rect);
++	line_layout_extents(PANGO_LAYOUT(_PTR(layout)), line, &logical_rect);
+ 	return (logical_rect.x + logical_rect.width) / PANGO_SCALE;
+ }
+ 
+@@ -109,7 +257,9 @@ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1width(JNIEnv
+ 	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(PANGO_LAYOUT(_PTR(layout)), line);
+ 	PangoRectangle logical_rect;
+ 	pango_layout_line_get_extents(pango_line, NULL, &logical_rect);
+-	return logical_rect.width / PANGO_SCALE;
++	/* rounded up, as a label sizes itself: React Native gives the text view this width, and one pixel less cut a
++	 * sliver off the last character */
++	return (logical_rect.width + PANGO_SCALE - 1) / PANGO_SCALE;
+ }
+ 
+ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1baseline(JNIEnv *env, jobject object, jlong layout, jint line)
+@@ -179,12 +329,43 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw_1custom_1canvas(JNI
+ 	do {
+ 		PangoLayoutLine *pango_line = pango_layout_iter_get_line_readonly(pango_iter);
+ 
+-		jstring text_jstr = (*env)->NewStringUTF(env, text + pango_line->start_index);
++		jstring text_jstr = atl_jstring_from_utf8(env, text + pango_line->start_index);
+ 		jint end = (*env)->GetStringLength(env, text_jstr);
+-		if (pango_line->length < end)
+-			end = pango_line->length;
++		jint line_len = atl_utf16_len_of(text + pango_line->start_index, pango_line->length); /* bytes -> UTF-16 */
++		if (line_len < end)
++			end = line_len;
+ 		jfloat y = (float)pango_layout_iter_get_baseline(pango_iter) / PANGO_SCALE;
+-		(*env)->CallVoidMethod(env, canvas, handle_cache.canvas.drawText, text_jstr, (jint)0, end, (jfloat)0, y, paint);
++		/* the line position in the layout (alignment, RTL): Compose draws all text through its own Canvas
++		 * wrapper, so centred text landed at x 0 */
++		PangoRectangle line_rect;
++		pango_layout_iter_get_line_extents(pango_iter, NULL, &line_rect);
++		jfloat x = (float)line_rect.x / PANGO_SCALE;
++		gboolean shaped = FALSE;
++		for (GSList *l = pango_line->runs; l; l = l->next)
++			if (atl_run_is_shape(l->data))
++				shaped = TRUE;
++		if (!shaped) {
++			(*env)->CallVoidMethod(env, canvas, handle_cache.canvas.drawText, text_jstr, (jint)0, end, x, y, paint);
++		} else {
++			/* a line with a ReplacementSpan box is drawn run by run, without the replaced text */
++			PangoLayoutIter *run_iter = pango_layout_get_iter(pango_layout);
++			while (pango_layout_iter_get_line_readonly(run_iter) != pango_line && pango_layout_iter_next_line(run_iter))
++				;
++			do {
++				PangoLayoutRun *run = pango_layout_iter_get_run_readonly(run_iter);
++				if (!run || atl_run_is_shape(run))
++					continue;
++				PangoRectangle run_rect;
++				pango_layout_iter_get_run_extents(run_iter, NULL, &run_rect);
++				char *run_text = g_strndup(text + run->item->offset, run->item->length);
++				jstring run_jstr = atl_jstring_from_utf8(env, run_text);
++				g_free(run_text);
++				jint run_len = (*env)->GetStringLength(env, run_jstr);
++				(*env)->CallVoidMethod(env, canvas, handle_cache.canvas.drawText, run_jstr, (jint)0, run_len, (float)run_rect.x / PANGO_SCALE, y, paint);
++				(*env)->DeleteLocalRef(env, run_jstr);
++			} while (pango_layout_iter_next_run(run_iter) && pango_layout_iter_get_line_readonly(run_iter) == pango_line);
++			pango_layout_iter_free(run_iter);
++		}
+ 		(*env)->DeleteLocalRef(env, text_jstr);
+ 	} while (pango_layout_iter_next_line(pango_iter));
+ 
+@@ -195,7 +376,7 @@ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1for_1offset(J
+ {
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	int line;
+-	pango_layout_index_to_line_x(pango_layout, offset, FALSE, &line, NULL);
++	pango_layout_index_to_line_x(pango_layout, atl_offset_to_index(pango_layout, offset), FALSE, &line, NULL);
+ 	return line;
+ }
+ 
+@@ -203,7 +384,7 @@ JNIEXPORT jfloat JNICALL Java_android_text_Layout_native_1get_1primary_1horizont
+ {
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	PangoRectangle cursor_rect;
+-	pango_layout_get_cursor_pos(pango_layout, offset, &cursor_rect, NULL);
++	pango_layout_get_cursor_pos(pango_layout, atl_offset_to_index(pango_layout, offset), &cursor_rect, NULL);
+ 	return (jfloat)cursor_rect.x / PANGO_SCALE;
+ }
+ 
+@@ -211,7 +392,7 @@ JNIEXPORT jfloat JNICALL Java_android_text_Layout_native_1get_1secondary_1horizo
+ {
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	PangoRectangle cursor_rect;
+-	pango_layout_get_cursor_pos(pango_layout, offset, NULL, &cursor_rect);
++	pango_layout_get_cursor_pos(pango_layout, atl_offset_to_index(pango_layout, offset), NULL, &cursor_rect);
+ 	return (jfloat)cursor_rect.x / PANGO_SCALE;
+ }
+ 
+@@ -219,9 +400,13 @@ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1offset_1for_1horizo
+ {
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(pango_layout, line);
+-	int index;
+-	pango_layout_line_x_to_index(pango_line, x * PANGO_SCALE, &index, NULL);
+-	return index;
++	int index, trailing;
++	pango_layout_line_x_to_index(pango_line, x * PANGO_SCALE, &index, &trailing);
++	/* the offset nearest to x: a click right of a character's middle is after it */
++	const char *text = pango_layout_get_text(pango_layout);
++	while (trailing-- > 0 && text[index])
++		index = g_utf8_next_char(text + index) - text;
++	return atl_index_to_offset(pango_layout, index);
+ }
+ 
+ JNIEXPORT jfloat JNICALL Java_android_text_Layout_native_1get_1desired_1width(JNIEnv *env, jclass class, jlong layout)

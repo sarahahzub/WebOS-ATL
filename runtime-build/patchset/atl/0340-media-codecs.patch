@@ -1,0 +1,1448 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Media codecs
+
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index a9835c15106cdee5574c5be11085ab673deaa4e4..317ad3319ab0e3822d1c0084c22e33c9c29afce0 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -31,6 +31,7 @@
+ #include "../defines.h"
+ #include "../util.h"
+ #include "../generated_headers/android_media_MediaCodec.h"
++#include "../graphics/android_graphics_SurfaceTexture.h"
+ #include "../../libandroid/native_window.h"
+ #include "../widgets/android_view_SurfaceView.h"
+ #include "jni.h"
+@@ -47,6 +48,11 @@ struct ATL_codec_context {
+ 			SurfaceViewWidget *surface_view_widget;
+ 			size_t extradata_size;
+ 			uint8_t *extradata;
++			/* Unattached placeholder surfaces discard. Null surfaces deliver I420. */
++			gboolean discard, discard_eos, pixels;
++			int64_t discard_pts[32];
++			int discard_n;
++			jobject surface_texture; /* global ref: app GL SurfaceTexture consumer (no SurfaceView) */
+ 		} video;
+ 	};
+ 	struct hwdec *hw; /* ATL_HWDEC: video goes to the atlvdec helper */
+@@ -76,6 +82,8 @@ struct avd_open2 {
+ _Static_assert(sizeof(struct avd_open2) == 56, "avd_open layout");
+ 
+ 
++#include "../audio/atl_avb.h"
++
+ #define HW_WINDOW 4
+ #define HW_MAX_AUS 24
+ #define HW_MAX_BYTES (8 << 20)
+@@ -107,8 +115,10 @@ struct hwdec {
+ 	uint8_t *prefix; /* non-VCL input (config) waiting for the next picture */
+ 	size_t prefix_len;
+ 	gboolean hevc;
+-	gboolean vp9;   /* frames as they are: no Annex-B parsing, no csd */
++	gboolean vp9;   /* frames as they are (VP9, AV1, VP8): no Annex-B parsing, no csd */
++	gboolean mpeg2; /* MPEG-2 video: a picture start code (00 00 01 00) makes an AU a picture */
+ 	gboolean ahead; /* protocol-2 helper: AUs at queue time, AVD_DUE with the frame's pts at release */
++	gboolean avb;   /* tv32 Mode B: the helper takes the app's audio into this stream's pipeline (atl_avb.c) */
+ 	SurfaceViewWidget *widget;
+ 	int area[4];
+ 	gint64 last_area;
+@@ -117,10 +127,30 @@ struct hwdec {
+ 	int64_t early_sum, early_max;         /* how far ahead of now the release times were (ns) */
+ };
+ 
++/* live Java MediaCodec hardware-decode sessions, so a
++ * SurfaceView going away can close the sessions bound to it
++ * (atl_hwdec_close_for_widget, below; the NDK path has the same function in
++ * src/libandroid/media.c). The list holds no reference; entries are removed
++ * in hwdec_unref on the last reference. */
++static GMutex hwdec_live_lock;
++static GList *hwdec_live; /* struct hwdec * */
++
+ static void hwdec_unref(struct hwdec *hw)
+ {
++	/* remove from the live list only on the last reference: unref also runs
++	 * for every area/close idle callback, and a session that left the list
++	 * early could never be closed by the detach path. The refs==1 test is
++	 * under the list lock, so it is exact against a concurrent walker (a
++	 * walker takes a reference under the same lock first). All unrefs run on
++	 * the main thread today; the lock keeps it exact if that ever changes. */
++	g_mutex_lock(&hwdec_live_lock);
++	if (g_atomic_int_get(&hw->refs) == 1)
++		hwdec_live = g_list_remove(hwdec_live, hw);
++	g_mutex_unlock(&hwdec_live_lock);
+ 	if (!g_atomic_int_dec_and_test(&hw->refs))
+ 		return;
++	if (hw->avb)
++		atl_avb_video(NULL, 0);
+ 	if (hw->widget)
+ 		g_object_unref(hw->widget);
+ 	pthread_mutex_destroy(&hw->lock);
+@@ -173,19 +203,84 @@ static gboolean hw_has_vcl(const uint8_t *b, size_t n, gboolean hevc)
+ 	return !sc;
+ }
+ 
++/* an MPEG-2 access unit with a picture (picture start code 00 00 01 00); sequence/GOP headers alone are config */
++static gboolean hw_mpeg2_picture(const uint8_t *b, size_t n)
++{
++	gboolean sc = FALSE;
++	for (size_t i = 0; i + 3 < n; i++) {
++		if (b[i] || b[i + 1] || b[i + 2] != 1)
++			continue;
++		sc = TRUE;
++		if (b[i + 3] == 0x00)
++			return TRUE;
++		i += 2;
++	}
++	return !sc;
++}
++
+ /* main thread: hole punch on, and the video plane follows the SurfaceView rect */
+ static gboolean hwdec_area_idle(gpointer p)
+ {
+ 	struct hwdec *hw = p;
+ 	if (!hw->closed && !hw->dead && hw->widget) {
+ 		GtkWidget *w = GTK_WIDGET(hw->widget);
+-		if (!hw->widget->hole_punch) {
++		/* only punch the hole while the SurfaceView is actually mapped: a
++		 * stale area update after the view went away must not re-open a hole
++		 * the detach path just closed (vlc-fix-b1) */
++		if (!hw->widget->hole_punch && gtk_widget_get_mapped(w)) {
+ 			hw->widget->hole_punch = TRUE;
+ 			gtk_widget_queue_draw(w);
+ 		}
+ 		GtkNative *native = gtk_widget_get_native(w);
+ 		graphene_point_t pos;
+-		if (native && gtk_widget_get_mapped(w) && gtk_widget_compute_point(w, GTK_WIDGET(native), &GRAPHENE_POINT_INIT(0, 0), &pos)) {
++		/* a SurfaceView that is no longer shown (unmapped, a hidden or fully transparent ancestor, or moved
++		 * out of the window: NewPipe's player collapsed to its mini bar) hides the video: area 0x0, atlvdec removes
++		 * the region and the hole closes. The picture stayed in the old rect and showed through the app's UI. */
++		gboolean shown = native && gtk_widget_is_drawable(w);
++		double op = 1.0;
++		for (GtkWidget *a = w; shown && a; a = gtk_widget_get_parent(a))
++			op *= gtk_widget_get_opacity(a);
++		if (shown && op < 0.01)
++			shown = FALSE;
++		if (shown && gtk_widget_compute_point(w, GTK_WIDGET(native), &GRAPHENE_POINT_INIT(0, 0), &pos)) {
++			int ww = gtk_widget_get_width(GTK_WIDGET(native)), wh = gtk_widget_get_height(GTK_WIDGET(native));
++			if (pos.x >= ww || pos.y >= wh || pos.x + gtk_widget_get_width(w) <= 0 || pos.y + gtk_widget_get_height(w) <= 0 ||
++			    gtk_widget_get_width(w) <= 0 || gtk_widget_get_height(w) <= 0)
++				shown = FALSE;
++			/* clipped by its ancestors (views are clipped to their bounds): NewPipe's collapsed player sits
++			 * mostly above its bottom sheet, only a sliver under the mini bar is drawn. Mostly clipped away
++			 * counts as not shown, or the plane covers the app's UI next to it. */
++			graphene_rect_t vis;
++			if (shown && gtk_widget_compute_bounds(w, GTK_WIDGET(native), &vis)) {
++				double full = (double)vis.size.width * vis.size.height;
++				/* only the views' wrapper widgets clip (they push a clip of the view's size); other GTK
++				 * containers may report a 0x0 or partial size and do not clip */
++				for (GtkWidget *a = gtk_widget_get_parent(w); a && a != GTK_WIDGET(native); a = gtk_widget_get_parent(a)) {
++					graphene_rect_t ab;
++					if (strcmp(G_OBJECT_TYPE_NAME(a), "WrapperWidget") || gtk_widget_get_width(a) <= 0 || gtk_widget_get_height(a) <= 0)
++						continue;
++					if (gtk_widget_compute_bounds(a, GTK_WIDGET(native), &ab) && !graphene_rect_intersection(&vis, &ab, &vis)) {
++						vis.size.width = vis.size.height = 0;
++						break;
++					}
++				}
++				graphene_rect_t win = GRAPHENE_RECT_INIT(0, 0, ww, wh);
++				if (!graphene_rect_intersection(&vis, &win, &vis))
++					vis.size.width = vis.size.height = 0;
++				if (full > 0 && (double)vis.size.width * vis.size.height < full * 0.5) {
++					shown = FALSE;
++					if (hw->area[2] > 0 || hw->area[3] > 0)
++						fprintf(stderr, "ATL_HWDEC: SurfaceView mostly clipped (%.0fx%.0f of %.0f px visible)\n", vis.size.width, vis.size.height, full);
++				}
++			}
++		}
++		if (!shown && (hw->area[2] > 0 || hw->area[3] > 0)) {
++			memset(hw->area, 0, sizeof(hw->area));
++			int32_t a[4] = {0, 0, 0, 0};
++			fprintf(stderr, "ATL_HWDEC: video area hidden (SurfaceView not shown)\n");
++			hw_send(hw, AVD_AREA, a, sizeof(a), NULL, 0, 0);
++		}
++		if (shown && gtk_widget_compute_point(w, GTK_WIDGET(native), &GRAPHENE_POINT_INIT(0, 0), &pos)) {
+ 			int ww = gtk_widget_get_width(GTK_WIDGET(native)), wh = gtk_widget_get_height(GTK_WIDGET(native));
+ 			if (ww > 0 && wh > 0) {
+ 				int r[4] = {
+@@ -216,6 +311,62 @@ static gboolean hwdec_close_idle(gpointer p)
+ 	return G_SOURCE_REMOVE;
+ }
+ 
++/* live Java MediaCodec hardware-decode sessions, so a
++ * SurfaceView going away can close the sessions bound to it. Same contract
++ * as the NDK path's atl_ndk_hwdec_close_for_widget in src/libandroid/media.c
++ * (list holds no reference; entries are removed in hwdec_unref on the
++ * last reference; a walker takes a reference on each match under the
++ * lock). Called on the main thread from the SurfaceView widget's unrealize
++ * path. The helper gets CLOSE (its Starfish stream unloads, so the video
++ * plane is muted) and the hole closes, so a caller that never releases its
++ * codec still stops decoding. The codec context is left alone: a later
++ * native_release finds the session already closed (fd -1, CLOSE already
++ * sent) and drops the codec's reference as usual. Idempotent. Logs every
++ * call: one line per session closed (session + widget pointers), and one line
++ * when no live session is bound, so the detach path is observable even where
++ * no hardware session can exist (twin). */
++void atl_hwdec_close_for_widget(SurfaceViewWidget *widget)
++{
++	GList *targets = NULL;
++	if (!widget)
++		return;
++	g_mutex_lock(&hwdec_live_lock);
++	for (GList *l = hwdec_live; l; l = l->next) {
++		struct hwdec *hw = l->data;
++		if (hw->widget == widget) {
++			g_atomic_int_inc(&hw->refs);
++			targets = g_list_prepend(targets, hw);
++		}
++	}
++	g_mutex_unlock(&hwdec_live_lock);
++	if (!targets)
++		fprintf(stderr, "ATL_HWDEC: SurfaceView detached, no live session for widget %p\n", (void *)widget);
++	for (GList *l = targets; l; l = l->next) {
++		struct hwdec *hw = l->data;
++		hw_send(hw, AVD_CLOSE, NULL, 0, NULL, 0, 0);
++		pthread_mutex_lock(&hw->lock);
++		if (!hw->closed) {
++			hw->closed = TRUE;
++			if (hw->fd >= 0) {
++				close(hw->fd);
++				hw->fd = -1;
++			}
++			fprintf(stderr, "ATL_HWDEC: SurfaceView detached, session %p closed (hole off), widget %p\n", (void *)hw, (void *)widget);
++		}
++		pthread_mutex_unlock(&hw->lock);
++		if (hw->widget == widget) {
++			if (hw->widget->hole_punch) {
++				hw->widget->hole_punch = FALSE;
++				gtk_widget_queue_draw(GTK_WIDGET(hw->widget));
++			}
++			g_object_unref(hw->widget);
++			hw->widget = NULL;
++		}
++		hwdec_unref(hw);
++	}
++	g_list_free(targets);
++}
++
+ static void hwdec_check_area(struct hwdec *hw)
+ {
+ 	gint64 now = g_get_monotonic_time();
+@@ -301,8 +452,10 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 	if (!gate || strcmp(gate, "1"))
+ 		return FALSE;
+ 	const char *name = ctx->codec->codec->name;
+-	gboolean hevc = !strcmp(name, "hevc"), vp9 = !strcmp(name, "vp9");
+-	if (!hevc && !vp9 && strcmp(name, "h264"))
++	gboolean hevc = !strcmp(name, "hevc"), vp9 = !strcmp(name, "vp9"), mpeg2 = !strcmp(name, "mpeg2video");
++	/* tv32: AV1 (FFmpeg's dav1d names the decoder) and VP8, where the TV's decoder reports them (HELLO below) */
++	gboolean av1 = !strcmp(name, "libdav1d") || !strcmp(name, "av1"), vp8 = !strcmp(name, "vp8");
++	if (!hevc && !vp9 && !mpeg2 && !av1 && !vp8 && strcmp(name, "h264"))
+ 		return FALSE;
+ 	const char *path = getenv("ATL_HWDEC_SOCK");
+ 	if (!widget || !path || !*path) {
+@@ -319,11 +472,16 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 		return FALSE;
+ 	}
+ 	char rmsg[64];
+-	if (vp9) { /* only a protocol-2 helper whose decoder takes VP9 (an old one would load an H.264 decoder for it) */
++	if (vp9 || mpeg2 || av1 || vp8) { /* only a protocol-2 helper whose decoder takes it (an old one would load an H.264 decoder) */
++		const char *want = vp9 ? "vp9" : av1 ? "av1" : vp8 ? "vp8" : "mpeg2";
+ 		struct avd_hdr hh = {AVD_HELLO, 0, 0};
+ 		int st = hw_write_all(fd, &hh, sizeof(hh)) ? -1000 : hw_result(fd, 300, rmsg, sizeof(rmsg));
+-		if (st != 0 || !strstr(rmsg, " starfish ") || !strstr(rmsg, "vp9")) {
+-			fprintf(stderr, "ATL_HWDEC: helper has no VP9 decoder (%s), using FFmpeg\n", st == -1000 ? "no reply: old helper" : rmsg);
++		char word[16];
++		snprintf(word, sizeof(word), " %s", want);
++		const char *at = strstr(rmsg, word);
++		if (st != 0 || !strstr(rmsg, " starfish ") || !at || (at[strlen(word)] && at[strlen(word)] != ' ')) {
++			fprintf(stderr, "ATL_HWDEC: helper has no %s decoder (%s), using FFmpeg\n", want,
++			        st == -1000 ? "no reply: old helper" : rmsg);
+ 			close(fd);
+ 			return FALSE;
+ 		}
+@@ -336,14 +494,19 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 	memset(&o, 0, sizeof(o));
+ 	o.h.type = AVD_OPEN;
+ 	o.h.len = sizeof(o.o);
+-	o.o.codec = hevc ? 2 : vp9 ? 3 : 1;
++	o.o.codec = hevc ? 2 : vp9 ? 3 : av1 ? 4 : mpeg2 ? 5 : vp8 ? 6 : 1;
+ 	o.o.width = ctx->hw_width;
+ 	o.o.height = ctx->hw_height;
+ 	o.o.flags = ah && !strcmp(ah, "0") ? 0 : 1 /* AVD_OPEN_AHEAD */;
++	if (o.o.flags && atl_avb_wanted())
++		o.o.flags |= 2; /* AVD_OPEN_AUDIO: Mode B, ATL_AV_MODE=B */
+ 	o.o.fps_milli = ctx->hw_fps_milli;
+ 	hw_colour(ctx, &o.o);
+ 	/* NDL load takes ~2 s on the TV */
+-	int status = hw_write_all(fd, &o, sizeof(o)) ? -1000 : hw_result(fd, 10000, rmsg, sizeof(rmsg));
++	int status = hw_write_all(fd, &o, sizeof(o)) ? -1000 : hw_result(fd, 30000, rmsg, sizeof(rmsg));
++	/* 30 s, was 10 s. A fresh atlvdec loads libplayerAPIs, SDL and the Starfish pipeline (each OPEN after
++	 * the first); on a busy TV (load 40, 60 MB free) that took 14 s, ATL gave up and the video fell back to
++	 * software decoding (SmartTube 2026-11-27) */
+ 	if (status != 0) {
+ 		fprintf(stderr, "ATL_HWDEC: helper OPEN failed (%s), using FFmpeg\n", rmsg);
+ 		close(fd);
+@@ -351,11 +514,18 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 	}
+ 	struct hwdec *hw = calloc(1, sizeof(struct hwdec));
+ 	hw->refs = 1;
++	g_mutex_lock(&hwdec_live_lock);
++	hwdec_live = g_list_prepend(hwdec_live, hw);
++	g_mutex_unlock(&hwdec_live_lock);
+ 	pthread_mutex_init(&hw->lock, NULL);
+ 	hw->fd = fd;
+ 	hw->hevc = hevc;
+-	hw->vp9 = vp9;
++	hw->vp9 = vp9 || av1 || vp8; /* whole frames (AV1: temporal units), no csd in front */
++	hw->mpeg2 = mpeg2;
+ 	hw->ahead = strstr(rmsg, " ahead") != NULL;
++	hw->avb = hw->ahead && strstr(rmsg, " audio") != NULL;
++	if (hw->avb)
++		atl_avb_video(path, 1);
+ 	hw->debug = getenv("ATL_HWDEC_DEBUG") && !strcmp(getenv("ATL_HWDEC_DEBUG"), "1");
+ 	if (csd_len) {
+ 		hw->csd = malloc(csd_len);
+@@ -374,12 +544,22 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 
+ static int hwdec_queue(JNIEnv *env, struct hwdec *hw, jobject buffer, jlong pts)
+ {
++	if (hw->closed)
++		return 1; /* detached: no decoder left to feed, like a full queue */
+ 	if (!buffer) {
+ 		hw->eos = TRUE;
+ 		return 0;
+ 	}
+ 	if (hw->ahead ? hw->n_win >= HW_MAX_AUS + HW_WINDOW : (hw->n_aus >= HW_MAX_AUS || hw->bytes > HW_MAX_BYTES))
+ 		return 1; /* full: Java retries on the next dequeueInputBuffer */
++	if (!hw->ahead && hw->n_aus == hw->cap_aus) {
++		int capacity = hw->cap_aus ? hw->cap_aus * 2 : 32;
++		void *entries = realloc(hw->aus, capacity * sizeof(*hw->aus));
++		if (!entries)
++			return 1; /* retry without consuming the codec prefix */
++		hw->aus = entries;
++		hw->cap_aus = capacity;
++	}
+ 	jarray array_ref = NULL;
+ 	jbyte *array = NULL;
+ 	size_t len = get_nio_buffer_size(env, buffer);
+@@ -387,7 +567,11 @@ static int hwdec_queue(JNIEnv *env, struct hwdec *hw, jobject buffer, jlong pts)
+ 	if (hw->vp9)
+ 		hw->need_csd = FALSE; /* VP9 codec-private data is not part of the frames */
+ 	size_t pre = (hw->need_csd ? hw->csd_len : 0) + hw->prefix_len;
+-	uint8_t *au = malloc(pre + len + 1);
++	uint8_t *au = pre < SIZE_MAX - len ? malloc(pre + len + 1) : NULL;
++	if (!au) {
++		release_nio_buffer(env, array_ref, array);
++		return 1;
++	}
+ 	size_t off = 0;
+ 	if (hw->need_csd) {
+ 		memcpy(au, hw->csd, hw->csd_len);
+@@ -400,7 +584,7 @@ static int hwdec_queue(JNIEnv *env, struct hwdec *hw, jobject buffer, jlong pts)
+ 	if (len)
+ 		memcpy(au + off, data, len);
+ 	release_nio_buffer(env, array_ref, array);
+-	if (!hw->vp9 && !hw_has_vcl(au + pre, len, hw->hevc)) { /* config only: goes in front of the next picture */
++	if (!hw->vp9 && !(hw->mpeg2 ? hw_mpeg2_picture(au + pre, len) : hw_has_vcl(au + pre, len, hw->hevc))) { /* config only: goes in front of the next picture */
+ 		free(hw->prefix);
+ 		hw->prefix = au;
+ 		hw->prefix_len = pre + len;
+@@ -411,10 +595,6 @@ static int hwdec_queue(JNIEnv *env, struct hwdec *hw, jobject buffer, jlong pts)
+ 	hw->prefix = NULL;
+ 	hw->prefix_len = 0;
+ 	hw->need_csd = FALSE;
+-	if (hw->n_aus == hw->cap_aus) {
+-		hw->cap_aus = hw->cap_aus ? hw->cap_aus * 2 : 32;
+-		hw->aus = realloc(hw->aus, hw->cap_aus * sizeof(*hw->aus));
+-	}
+ 	if (hw->ahead) { /* the helper's pipeline schedules it by pts */
+ 		hw_send(hw, AVD_FEED, au, pre + len, NULL, 0, pts);
+ 		if (hw->fed++ < 3 || hw->fed % 600 == 0)
+@@ -438,6 +618,8 @@ static jint hwdec_dequeue(JNIEnv *env, struct hwdec *hw, jobject buffer, jobject
+ 	jarray array_ref;
+ 	jbyte *array;
+ 	int64_t token, tok_pts = 0;
++	if (hw->closed)
++		return -1; /* INFO_TRY_AGAIN_LATER: the SurfaceView went away */
+ 	hwdec_check_area(hw);
+ 	if (hw->n_win > HW_WINDOW || (hw->eos && hw->n_win > 0)) {
+ 		int m = 0;
+@@ -477,11 +659,15 @@ static void hwdec_release(JNIEnv *env, struct hwdec *hw, jobject buffer, jboolea
+ 	int64_t tok_pts;
+ 	memcpy(&tok_pts, raw + 8, sizeof(tok_pts));
+ 	release_nio_buffer(env, array_ref, array);
+-	int64_t due = render && release_ns > 0 ? release_ns : 0;
++	/* releaseOutputBuffer(index, true) means "show it now" (AOSP). It went to atlvdec as due 0, the same as
++	 * a dropped frame, so a player that renders without a release time (ExoPlayer below API 21, which is what
++	 * ATL's SDK level makes it use) never gave the Starfish pipeline a due time: Play was never issued and the
++	 * picture stayed on the first frame while the audio played (SmartTube, TV 2026-11-26). */
++	int64_t due = render ? (release_ns > 0 ? release_ns : g_get_monotonic_time() * 1000) : 0;
+ 	hw->n_rel++;
+ 	if (!render)
+ 		hw->n_drop++;
+-	if (due) {
++	if (render && release_ns > 0) {
+ 		int64_t e = due - g_get_monotonic_time() * 1000;
+ 		hw->n_timed++;
+ 		hw->early_sum += e;
+@@ -577,8 +763,29 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1set_1video_1info(JN
+ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1set_1output_1surface(JNIEnv *env, jobject this, jlong codec, jobject surface_obj)
+ {
+ 	struct ATL_codec_context *ctx = _PTR(codec);
+-	if (!ctx->hw)
+-		return; /* FFmpeg path: unchanged (no-op) */
++	if (!ctx->hw) {
++		/* FFmpeg path: only a SurfaceTexture consumer follows the new Surface (SurfaceView retarget: no-op) */
++		if (ctx->codec->codec_type != AVMEDIA_TYPE_VIDEO || ctx->video.discard || ctx->video.pixels)
++			return;
++		/* follow a SurfaceView Surface too. ExoPlayer configures the decoder on its
++		 * PlaceholderSurface (a SurfaceTexture) while the PlayerView's SurfaceView is not ready yet and then calls
++		 * setOutputSurface(display surface). The SurfaceView was ignored here, so every frame kept going to the
++		 * placeholder (or, after it was dropped, nowhere): audio and subtitles played over a black picture
++		 * (Red Bull TV live player). Same widget lookup as native_configure_video. */
++		{
++			jlong wp = surface_obj ? _GET_LONG_FIELD(surface_obj, "widget") : 0;
++			GtkWidget *child = wp ? gtk_widget_get_first_child(_PTR(wp)) : NULL;
++			ctx->video.surface_view_widget = child && SURFACE_VIEW_IS_WIDGET(child) ? SURFACE_VIEW_WIDGET(child) : NULL;
++			fprintf(stderr, "MediaCodec: setOutputSurface(%s)\n", ctx->video.surface_view_widget ? "SurfaceView" : "no SurfaceView");
++		}
++		jobject st = surface_obj ? _GET_OBJ_FIELD(surface_obj, "surfaceTexture", "Landroid/graphics/SurfaceTexture;") : NULL;
++		if (st && (_GET_LONG_FIELD(surface_obj, "widget") || !_GET_LONG_FIELD(st, "nativePtr")))
++			st = NULL;
++		if (ctx->video.surface_texture)
++			(*env)->DeleteGlobalRef(env, ctx->video.surface_texture);
++		ctx->video.surface_texture = st ? _REF(st) : NULL;
++		return;
++	}
+ 	jlong wp = surface_obj ? _GET_LONG_FIELD(surface_obj, "widget") : 0;
+ 	GtkWidget *child = wp ? gtk_widget_get_first_child(_PTR(wp)) : NULL;
+ 	struct hw_retarget *rt = calloc(1, sizeof(*rt));
+@@ -620,14 +827,13 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1audio(JN
+ 
+ 	ctx->audio.sample_rate = sample_rate;
+ 	codec_ctx->sample_rate = sample_rate;
++	/* any channel count (5.1, 7.1 Dolby/DTS): FFmpeg's default layout for it; the output is downmixed to stereo */
+ 	if (nb_channels == 1)
+ 		codec_ctx->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO;
+ 	else if (nb_channels == 2)
+ 		codec_ctx->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
+-	else {
+-		printf("MediaCodec: Unsupported number of channels %d\n", nb_channels);
+-		exit(0);
+-	}
++	else if (nb_channels > 2 && nb_channels <= 16)
++		av_channel_layout_default(&codec_ctx->ch_layout, nb_channels);
+ 
+ 	if (extradata) {
+ 		codec_ctx->extradata_size = get_nio_buffer_size(env, extradata);
+@@ -637,9 +843,6 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1audio(JN
+ 		release_nio_buffer(env, array_ref, array);
+ 	}
+ 
+-	for (int i = 0; i < codec_ctx->extradata_size; i++) {
+-		printf("params->extradata[%d] = %x\n", i, codec_ctx->extradata[i]);
+-	}
+ }
+ 
+ /*
+@@ -760,6 +963,50 @@ static GdkTexture *import_drm_frame_desc_as_texture(const AVDRMFrameDescriptor *
+ 	return texture;
+ }
+ 
++#define INFO_TRY_AGAIN_LATER -1
++#define INFO_TRY_AGAIN_LATER_DISCARD INFO_TRY_AGAIN_LATER
++
++/* Avoid decoding invisible placeholder video. A configured SurfaceTexture or
++ * a ByteBuffer consumer has a real destination even without a SurfaceView. */
++#define DISCARD_REORDER 4
++static void video_discard_push(struct ATL_codec_context *ctx, int64_t pts)
++{
++	if (ctx->video.discard_n == (int)(sizeof(ctx->video.discard_pts) / sizeof(ctx->video.discard_pts[0])))
++		ctx->video.discard_n--; /* full: forget the latest (never happens with ExoPlayer's input pacing) */
++	int i = ctx->video.discard_n++;
++	while (i > 0 && ctx->video.discard_pts[i - 1] > pts) {
++		ctx->video.discard_pts[i] = ctx->video.discard_pts[i - 1];
++		i--;
++	}
++	ctx->video.discard_pts[i] = pts;
++}
++
++static jint video_discard_dequeue(JNIEnv *env, struct ATL_codec_context *ctx, jobject buffer, jobject buffer_info)
++{
++	jarray array_ref;
++	jbyte *array;
++	if (ctx->video.discard_n == 0 || (!ctx->video.discard_eos && ctx->video.discard_n <= DISCARD_REORDER)) {
++		if (ctx->video.discard_n || !ctx->video.discard_eos)
++			return INFO_TRY_AGAIN_LATER_DISCARD;
++		_SET_INT_FIELD(buffer_info, "flags", android_media_MediaCodec_BUFFER_FLAG_END_OF_STREAM);
++		_SET_LONG_FIELD(buffer_info, "presentationTimeUs", 0);
++		ctx->video.discard_eos = FALSE;
++	} else {
++		_SET_INT_FIELD(buffer_info, "flags", 0);
++		_SET_LONG_FIELD(buffer_info, "presentationTimeUs", ctx->video.discard_pts[0]);
++		ctx->video.discard_n--;
++		memmove(ctx->video.discard_pts, ctx->video.discard_pts + 1, ctx->video.discard_n * sizeof(int64_t));
++	}
++	uint8_t *raw_buffer = get_nio_buffer(env, buffer, &array_ref, &array);
++	*((AVFrame **)raw_buffer) = NULL; /* releaseOutputBuffer: nothing to render */
++	release_nio_buffer(env, array_ref, array);
++	_SET_INT_FIELD(buffer_info, "offset", 0);
++	_SET_INT_FIELD(buffer_info, "size", sizeof(AVFrame *));
++	return 0;
++}
++
++void atl_pageout_before_video(void);
++
+ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1video(JNIEnv *env, jobject this, jlong codec, jobject csd0, jobject csd1, jobject surface_obj)
+ {
+ 	struct ATL_codec_context *ctx = _PTR(codec);
+@@ -776,19 +1023,23 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1video(JN
+ 	if (csd1)
+ 		pps_size = get_nio_buffer_size(env, csd1);
+ 
+-	size_t extradata_size = sps_size + pps_size;
++	if (sps_size < 0 || pps_size < 0 || sps_size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE - pps_size) {
++		(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/IllegalArgumentException"), "Invalid codec data");
++		return;
++	}
++	size_t extradata_size = (size_t)sps_size + pps_size;
+ 	uint8_t *extradata = av_mallocz(extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+-	if (csd0) {
+-		memcpy(extradata, get_nio_buffer(env, csd0, &array_ref, &array), extradata_size);
+-		release_nio_buffer(env, array_ref, array);
++	if (!extradata) {
++		(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/OutOfMemoryError"), "Video codec data");
++		return;
+ 	}
+-	if (csd1) {
+-		memcpy(extradata + sps_size, get_nio_buffer(env, csd1, &array_ref, &array), extradata_size);
++	if (sps_size) {
++		memcpy(extradata, get_nio_buffer(env, csd0, &array_ref, &array), sps_size);
+ 		release_nio_buffer(env, array_ref, array);
+ 	}
+-
+-	for (int i = 0; i < extradata_size; i++) {
+-		printf("extradata[%d] = %x\n", i, extradata[i]);
++	if (pps_size) {
++		memcpy(extradata + sps_size, get_nio_buffer(env, csd1, &array_ref, &array), pps_size);
++		release_nio_buffer(env, array_ref, array);
+ 	}
+ 
+ 	/* For some reason, using AVCodecContext.extradata doesn't work with livestreams.
+@@ -796,14 +1047,18 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1video(JN
+ 	ctx->video.extradata = extradata;
+ 	ctx->video.extradata_size = extradata_size;
+ 
+-	if (surface_obj && hwdec_open(ctx, extradata, extradata_size,
+-	                              SURFACE_VIEW_WIDGET(gtk_widget_get_first_child(_PTR(_GET_LONG_FIELD(surface_obj, "widget")))))) {
++	jlong target = surface_obj ? _GET_LONG_FIELD(surface_obj, "widget") : 0;
++	if (target)
++		atl_pageout_before_video(); /* ../atl_pageout.c: room for the TV's media pipeline */
++	if (target && hwdec_open(ctx, extradata, extradata_size,
++	                          SURFACE_VIEW_WIDGET(gtk_widget_get_first_child(_PTR(target))))) {
+ 		ctx->video.surface_view_widget = ctx->hw->widget;
+ 		return;
+ 	}
+ 
++	ctx->video.pixels = !surface_obj && ctx->hw_width > 0 && ctx->hw_height > 0;
+ 	int i = 0;
+-	while (1) {
++	while (!ctx->video.pixels) {
+ 		const AVCodecHWConfig *config = avcodec_get_hw_config(codec_ctx->codec, i);
+ 		if (!config) {
+ 			fprintf(stderr, "Decoder %s doesn't support pixel format VAAPI or DRM_PRIME\n",
+@@ -826,8 +1081,35 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1video(JN
+ 		i++;
+ 	}
+ 
+-	SurfaceViewWidget *surface_view_widget = SURFACE_VIEW_WIDGET(gtk_widget_get_first_child(_PTR(_GET_LONG_FIELD(surface_obj, "widget"))));
++	SurfaceViewWidget *surface_view_widget = NULL;
++	if (surface_obj) {
++		jlong wp = _GET_LONG_FIELD(surface_obj, "widget");
++		GtkWidget *child = wp ? gtk_widget_get_first_child(_PTR(wp)) : NULL;
++		surface_view_widget = child && SURFACE_VIEW_IS_WIDGET(child) ? SURFACE_VIEW_WIDGET(child) : NULL;
++	}
+ 	ctx->video.surface_view_widget = surface_view_widget;
++	/* software video decoded on one thread (FFmpeg's default thread_count 1). A 720p/1080p H.264
++	 * stream then took longer per frame than its frame interval on the TV-class CPU, so the decoder fell behind,
++	 * ExoPlayer dropped the late frames and rebuffered. Decode with FFmpeg's frame + slice threads on all cores
++	 * (thread_count 0 = auto), as AOSP's software codecs do. ATL_SWDEC_THREADS=<n> sets the count. */
++	if (!codec_ctx->hw_device_ctx) {
++		const char *nt = getenv("ATL_SWDEC_THREADS");
++		codec_ctx->thread_count = nt ? atoi(nt) : 0;
++		codec_ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
++	}
++	if (!surface_view_widget && surface_obj) {
++		jobject st = _GET_OBJ_FIELD(surface_obj, "surfaceTexture", "Landroid/graphics/SurfaceTexture;");
++		if (st && _GET_LONG_FIELD(st, "nativePtr")) {
++			ctx->video.surface_texture = _REF(st);
++			fprintf(stderr, "MediaCodec: %s renders into an app SurfaceTexture\n", codec_ctx->codec->name);
++		}
++	}
++	const char *nd = getenv("ATL_SWDEC_NOSURFACE");
++	if (!ctx->video.pixels && !surface_view_widget && !ctx->video.surface_texture && !(nd && !strcmp(nd, "decode"))) {
++		ctx->video.discard = TRUE;
++		fprintf(stderr, "MediaCodec: %s without a SurfaceView: frames are not decoded (nothing can show them)\n",
++		        codec_ctx->codec->name);
++	}
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1start(JNIEnv *env, jobject this, jlong codec)
+@@ -837,12 +1119,13 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1start(JNIEnv *env,
+ 
+ 	if (ctx->hw)
+ 		return;
++	if (codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.discard)
++		return;
+ 	if (avcodec_open2(codec_ctx, codec_ctx->codec, NULL) < 0) {
+ 		printf("Codec cannot be found");
+ 	}
+ }
+ 
+-#define INFO_TRY_AGAIN_LATER -1
+ 
+ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1queueInputBuffer(JNIEnv *env, jobject this, jlong codec, jobject buffer, jlong presentationTimeUs)
+ {
+@@ -854,18 +1137,28 @@ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1queueInputBuffer(JN
+ 	AVPacket *pkt = NULL;
+ 	if (ctx->hw)
+ 		return hwdec_queue(env, ctx->hw, buffer, presentationTimeUs);
++	if (codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.discard) {
++		if (buffer)
++			video_discard_push(ctx, presentationTimeUs);
++		else
++			ctx->video.discard_eos = TRUE;
++		return 0;
++	}
+ 	if (buffer) { // buffer can be null if we're sending EOF
+ 		pkt = av_packet_alloc();
+-		pkt->size = get_nio_buffer_size(env, buffer);
+-		pkt->data = get_nio_buffer(env, buffer, &array_ref, &array);
+-		if (codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.extradata_size) {
+-			uint8_t *data = pkt->data;
+-			pkt->data = av_malloc(pkt->size + ctx->video.extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+-			memcpy(pkt->data, ctx->video.extradata, ctx->video.extradata_size);
+-			memcpy(pkt->data + ctx->video.extradata_size, data, pkt->size);
+-			pkt->size += ctx->video.extradata_size;
+-			ctx->video.extradata_size = 0;
++		int size = get_nio_buffer_size(env, buffer);
++		size_t prefix = codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO ? ctx->video.extradata_size : 0;
++		/* av_new_packet owns the data and supplies FFmpeg's zero padding. Keep the
++		 * codec headers until the first packet has actually been accepted. */
++		if (!pkt || size < 0 || prefix > (size_t)(INT_MAX - size) || av_new_packet(pkt, size + prefix) < 0) {
++			av_packet_free(&pkt);
++			(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/OutOfMemoryError"), "Codec input packet");
++			return AVERROR(ENOMEM);
+ 		}
++		if (prefix)
++			memcpy(pkt->data, ctx->video.extradata, prefix);
++		memcpy(pkt->data + prefix, get_nio_buffer(env, buffer, &array_ref, &array), size);
++		release_nio_buffer(env, array_ref, array);
+ 		pkt->pts = presentationTimeUs;
+ 	}
+ 	ret = avcodec_send_packet(codec_ctx, pkt);
+@@ -873,7 +1166,10 @@ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1queueInputBuffer(JN
+ 		fprintf(stderr, "Error while sending packet: %d = %s\n", ret, av_err2str(ret));
+ 	}
+ 	if (buffer) {
+-		release_nio_buffer(env, array_ref, array);
++		if (ret == 0 && codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.extradata_size) {
++			ctx->video.extradata_size = 0;
++			av_freep(&ctx->video.extradata);
++		}
+ 		av_packet_free(&pkt);
+ 	}
+ 	return ret;
+@@ -885,6 +1181,8 @@ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1dequeueOutputBuffer
+ 	AVCodecContext *codec_ctx = ctx->codec;
+ 	if (ctx->hw)
+ 		return hwdec_dequeue(env, ctx->hw, buffer, buffer_info);
++	if (codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.discard)
++		return video_discard_dequeue(env, ctx, buffer, buffer_info);
+ 	AVFrame *frame = av_frame_alloc();
+ 	int ret;
+ 	jarray array_ref;
+@@ -898,6 +1196,8 @@ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1dequeueOutputBuffer
+ 			_SET_INT_FIELD(buffer_info, "size", 0);
+ 			_SET_LONG_FIELD(buffer_info, "presentationTimeUs", 0);
+ 			av_frame_free(&frame);
++			if (codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.pixels)
++				return 0;
+ 			// set the buffer to NULL, so we don't try to render it
+ 			uint8_t *raw_buffer = get_nio_buffer(env, buffer, &array_ref, &array);
+ 			*((AVFrame **)raw_buffer) = NULL;
+@@ -920,8 +1220,14 @@ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1dequeueOutputBuffer
+ 			printf("ctx->ch_layout.nb_channels = %d\n", codec_ctx->ch_layout.nb_channels);
+ 			printf("ctx->sample_fmt = %d\n", codec_ctx->sample_fmt);
+ 
++			/* at most stereo out: Android's mixer, and the app's AudioTrack (getOutputFormat), are stereo */
++			AVChannelLayout out_layout;
++			if (codec_ctx->ch_layout.nb_channels > 2)
++				out_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
++			else
++				av_channel_layout_copy(&out_layout, &codec_ctx->ch_layout);
+ 			int ret = swr_alloc_set_opts2(&ctx->audio.swr,
+-			                              &codec_ctx->ch_layout,
++			                              &out_layout,
+ 			                              AV_SAMPLE_FMT_S16,
+ 			                              ctx->audio.sample_rate,
+ 			                              &codec_ctx->ch_layout,
+@@ -934,14 +1240,47 @@ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1dequeueOutputBuffer
+ 			}
+ 			swr_init(ctx->audio.swr);
+ 		}
++		int out_channels = codec_ctx->ch_layout.nb_channels > 2 ? 2 : codec_ctx->ch_layout.nb_channels;
++		if (out_channels < 1)
++			out_channels = 1;
++		/* never more samples than the output buffer holds (a FLAC frame of 4608 samples overran 16 KB) */
++		int room = (int)(get_nio_buffer_size(env, buffer) / (2 * out_channels));
+ 		uint8_t *raw_buffer = get_nio_buffer(env, buffer, &array_ref, &array);
+-		int outSamples = swr_convert(ctx->audio.swr, &raw_buffer, frame->nb_samples, (uint8_t const **)(frame->data), frame->nb_samples);
++		int outSamples = swr_convert(ctx->audio.swr, &raw_buffer, room < frame->nb_samples ? room : frame->nb_samples,
++		                             (uint8_t const **)(frame->data), frame->nb_samples);
+ 		release_nio_buffer(env, array_ref, array);
++		if (outSamples < 0)
++			outSamples = 0;
+ 		_SET_INT_FIELD(buffer_info, "offset", 0);
+-		_SET_INT_FIELD(buffer_info, "size", outSamples * 2 * codec_ctx->ch_layout.nb_channels);
++		_SET_INT_FIELD(buffer_info, "size", outSamples * 2 * out_channels);
+ 
+ 		av_frame_free(&frame);
+ 	} else if (codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO) {
++		if (ctx->video.pixels) {
++			/* This path never exposes an AVFrame pointer to a pixel consumer. */
++			int w = ctx->hw_width, h = ctx->hw_height;
++			int stride = (w + 1) & ~1, rows = (h + 1) & ~1;
++			int64_t plane = (int64_t)stride * rows;
++			uint8_t *dst = (*env)->GetDirectBufferAddress(env, buffer);
++			if (!dst || plane <= 0 || plane > INT_MAX / 2 ||
++			    (*env)->GetDirectBufferCapacity(env, buffer) < plane + plane / 2)
++				goto pixel_error;
++			uint8_t *planes[] = { dst, dst + plane, dst + plane + plane / 4, NULL };
++			int lines[] = { stride, stride / 2, stride / 2, 0 };
++			ctx->video.sws = sws_getCachedContext(ctx->video.sws, frame->width, frame->height, frame->format,
++			                                      w, h, AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
++			if (!ctx->video.sws || sws_scale(ctx->video.sws, (const uint8_t *const *)frame->data,
++			                                frame->linesize, 0, frame->height, planes, lines) != h)
++				goto pixel_error;
++			_SET_INT_FIELD(buffer_info, "offset", 0);
++			_SET_INT_FIELD(buffer_info, "size", (int)(plane + plane / 2));
++			av_frame_free(&frame);
++			return 0;
++		pixel_error:
++			av_frame_free(&frame);
++			(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/IllegalStateException"), "Invalid video output buffer");
++			return INFO_TRY_AGAIN_LATER;
++		}
+ 		// copy frame pointer into data buffer to be read by releaseOutputBuffer function
+ 		uint8_t *raw_buffer = get_nio_buffer(env, buffer, &array_ref, &array);
+ 		*((AVFrame **)raw_buffer) = frame;
+@@ -959,6 +1298,12 @@ static gboolean render_frame(void *data)
+ 	AVFrame *frame = d->frame;
+ 	int ret;
+ 
++	if (!d->surface_view_widget) { /* see render_texture */
++		av_frame_free(&frame);
++		free(d);
++		return G_SOURCE_REMOVE;
++	}
++
+ 	AVFrame *drm_frame;
+ 	if (frame->format != AV_PIX_FMT_DRM_PRIME) {
+ 		drm_frame = av_frame_alloc();
+@@ -989,12 +1334,52 @@ static gboolean render_texture(void *data)
+ {
+ 	struct render_frame_data *d = (struct render_frame_data *)data;
+ 
++	/* configure() with a Surface that has no SurfaceView widget (Surface.widget 0: SurfaceTexture or a
++	 * placeholder Surface; "gtk_widget_get_first_child: GTK_IS_WIDGET failed") left surface_view_widget NULL, and
++	 * the first decoded frame was a SIGSEGV at fault addr 0x10 in surface_view_widget_set_texture (625-app run 051).
++	 * Drop the frame instead; decoding and audio go on. */
++	if (!d->surface_view_widget) {
++		g_object_unref(d->texture);
++		free(d);
++		return G_SOURCE_REMOVE;
++	}
+ 	surface_view_widget_set_texture(d->surface_view_widget, d->texture, FALSE);
+ 
+ 	free(d);
+ 	return G_SOURCE_REMOVE;
+ }
+ 
++/* a frame for an app SurfaceTexture: RGBA into its slot, then onFrameAvailable */
++static void surface_texture_render(JNIEnv *env, struct ATL_codec_context *ctx, AVFrame *frame, jlong release_ns)
++{
++	AVFrame *sw = frame, *tmp = NULL;
++	if (frame->hw_frames_ctx) {
++		tmp = av_frame_alloc();
++		if (av_hwframe_transfer_data(tmp, frame, 0) < 0) {
++			av_frame_free(&tmp);
++			return;
++		}
++		sw = tmp;
++	}
++	jobject st = ctx->video.surface_texture;
++	jlong ptr = _GET_LONG_FIELD(st, "nativePtr");
++	int stride;
++	uint8_t *dst = atl_surface_texture_lock(ptr, sw->width, sw->height, &stride);
++	if (dst) {
++		ctx->video.sws = sws_getCachedContext(ctx->video.sws, sw->width, sw->height, sw->format, sw->width, sw->height,
++		                                      AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
++		if (ctx->video.sws)
++			sws_scale(ctx->video.sws, (const uint8_t *const *)sw->data, sw->linesize, 0, sw->height,
++			          (uint8_t *[1]){dst}, (int[1]){stride});
++		atl_surface_texture_unlock(ptr, release_ns);
++		(*env)->CallVoidMethod(env, st, _METHOD(_CLASS(st), "frameAvailable", "()V"));
++		if ((*env)->ExceptionCheck(env))
++			(*env)->ExceptionDescribe(env);
++	}
++	if (tmp)
++		av_frame_free(&tmp);
++}
++
+ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1releaseOutputBuffer(JNIEnv *env, jobject this, jlong codec, jobject buffer, jboolean render, jlong presentationTimeNs)
+ {
+ 	struct ATL_codec_context *ctx = _PTR(codec);
+@@ -1007,6 +1392,8 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1releaseOutputBuffer
+ 		return;
+ 	}
+ 	if (ctx->codec->codec_type == AVMEDIA_TYPE_VIDEO) {
++		if (ctx->video.pixels)
++			return;
+ 		AVFrame **raw_buffer = get_nio_buffer(env, buffer, &array_ref, &array);
+ 		frame = *raw_buffer;
+ 		*raw_buffer = NULL;
+@@ -1021,6 +1408,12 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1releaseOutputBuffer
+ 			return;
+ 		}
+ 
++		if (!ctx->video.surface_view_widget && ctx->video.surface_texture) {
++			surface_texture_render(env, ctx, frame, presentationTimeNs);
++			av_frame_free(&frame);
++			return;
++		}
++
+ 		if (!frame->hw_frames_ctx) {
+ 			const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frame->format);
+ 			enum AVPixelFormat gdk_pix_fmt;
+@@ -1037,8 +1430,13 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1releaseOutputBuffer
+ 			}
+ 
+ 			// use swscale to convert YUV to RGB
++			/* flags 0 made swscale pick a default scaler and store it in the context's flags, so
++			 * sws_getCachedContext saw different flags on every call and built a new context for every frame
++			 * ("No accelerated colorspace conversion found" once per frame). That cost the ExoPlayer playback thread
++			 * so much time that audio underran and the clock crawled: software-decoded video froze or ran at a
++			 * fraction of real time. Pass an explicit scaler so the cached context is reused. */
+ 			ctx->video.sws = sws_getCachedContext(ctx->video.sws, frame->width, frame->height, frame->format,
+-			                                      frame->width, frame->height, gdk_pix_fmt, 0, NULL, NULL, NULL);
++			                                      frame->width, frame->height, gdk_pix_fmt, SWS_BILINEAR, NULL, NULL, NULL);
+ 			guchar *data_rgb = g_try_malloc0(frame->height * stride);
+ 			sws_scale(ctx->video.sws, (const uint8_t *const *)frame->data, frame->linesize, 0,
+ 			          frame->height, (uint8_t *[1]){data_rgb}, (int[1]){stride});
+@@ -1071,6 +1469,11 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1flush(JNIEnv *env,
+ 		hw_send(ctx->hw, AVD_FLUSH, NULL, 0, NULL, 0, 0);
+ 		return;
+ 	}
++	if (ctx->codec->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.discard) {
++		ctx->video.discard_n = 0;
++		ctx->video.discard_eos = FALSE;
++		return;
++	}
+ 	avcodec_flush_buffers(ctx->codec);
+ }
+ 
+@@ -1094,9 +1497,13 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1release(JNIEnv *env
+ 		fprintf(stderr, "ATL_HWDEC: released (%lu AUs fed)\n", hw->fed);
+ 		g_idle_add(hwdec_close_idle, hw);
+ 	}
++	if (ctx->codec->codec_type == AVMEDIA_TYPE_VIDEO)
++		av_free(ctx->video.extradata);
+ 	if (ctx->codec->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.sws) {
+ 		sws_freeContext(ctx->video.sws);
+ 	}
++	if (ctx->codec->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.surface_texture)
++		(*env)->DeleteGlobalRef(env, ctx->video.surface_texture);
+ 
+ 	avcodec_free_context(&ctx->codec);
+ 	free(ctx);
+diff --git a/src/api-impl-jni/media/android_media_MediaExtractor.c b/src/api-impl-jni/media/android_media_MediaExtractor.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea455c84af11c7a75660423e7de6a563c09ae863
+--- /dev/null
++++ b/src/api-impl-jni/media/android_media_MediaExtractor.c
+@@ -0,0 +1,495 @@
++/* tv32: android.media.MediaExtractor on FFmpeg's libavformat. It was a stub whose setDataSource threw, so
++ * MediaPlayer, VideoView and apps that demux with MediaExtractor had nothing to play.
++ *
++ * libavformat.so.61 is loaded at run time (the runtime's own FFmpeg 7.1.5 build, with GnuTLS for https): the
++ * build takes its headers from the same FFmpeg source (runtime-build/build/32/ffmpeg/), and there is no link library:
++ * without libavformat.so.61 setDataSource fails as before.
++ *
++ * Samples are what Android's extractors give: H.264 and HEVC in Annex-B (libavcodec's mp4toannexb filters; the
++ * parameter sets in csd-0 / csd-1 with start codes), other codecs as demuxed, audio codec data in csd-0 as FFmpeg
++ * has it (what ATL's MediaCodec gives FFmpeg back: AAC AudioSpecificConfig, OpusHead, FLAC STREAMINFO, Vorbis's
++ * three headers). Times are in us from the start of the media (the container's start time taken off, as Android's
++ * MPEG-TS extractor does). */
++#include <dlfcn.h>
++#include <errno.h>
++#include <jni.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <libavcodec/avcodec.h>
++#include <libavcodec/bsf.h>
++#include <libavutil/dict.h>
++#include <libavutil/display.h>
++#include <libavutil/mem.h>
++#include "libavformat/avformat.h"
++
++#include "../defines.h"
++#include "../util.h"
++
++static struct {
++	int ok;
++	int (*open_input)(AVFormatContext **, const char *, const AVInputFormat *, AVDictionary **);
++	int (*find_stream_info)(AVFormatContext *, AVDictionary **);
++	void (*close_input)(AVFormatContext **);
++	int (*read_frame)(AVFormatContext *, AVPacket *);
++	int (*seek_frame)(AVFormatContext *, int, int64_t, int);
++	AVFormatContext *(*alloc_context)(void);
++	AVIOContext *(*avio_alloc)(unsigned char *, int, int, void *, int (*)(void *, uint8_t *, int),
++	                           int (*)(void *, const uint8_t *, int), int64_t (*)(void *, int64_t, int));
++	void (*avio_free)(AVIOContext **);
++	int (*network_init)(void);
++} F;
++
++static void load_once(void)
++{
++	{
++		void *h = dlopen("libavformat.so.61", RTLD_NOW | RTLD_GLOBAL);
++		if (!h) {
++			fprintf(stderr, "MediaExtractor: no libavformat (%s)\n", dlerror());
++			return;
++		}
++#define S(f, n) (*(void **)&F.f = dlsym(h, n))
++		if (!S(open_input, "avformat_open_input") || !S(find_stream_info, "avformat_find_stream_info") ||
++		    !S(close_input, "avformat_close_input") || !S(read_frame, "av_read_frame") || !S(seek_frame, "av_seek_frame") ||
++		    !S(alloc_context, "avformat_alloc_context") || !S(avio_alloc, "avio_alloc_context") ||
++		    !S(avio_free, "avio_context_free") || !S(network_init, "avformat_network_init")) {
++			fprintf(stderr, "MediaExtractor: libavformat lacks a function\n");
++			return;
++		}
++#undef S
++		F.network_init();
++		F.ok = 1;
++	}
++}
++
++static void load(void)
++{
++	static pthread_once_t once = PTHREAD_ONCE_INIT;
++	pthread_once(&once, load_once);
++}
++
++struct ext {
++	AVFormatContext *fc;
++	AVIOContext *pb;
++	int fd;
++	int64_t off, len, pos; /* a file descriptor range (AssetFileDescriptor) */
++	int64_t start_us;
++	unsigned n;
++	uint8_t *sel;
++	AVBSFContext **bsf;
++	AVPacket *in, *cur;
++	int have, eof;
++};
++
++static int fd_read(void *o, uint8_t *buf, int n)
++{
++	struct ext *e = o;
++	if (e->len >= 0 && e->pos + n > e->len)
++		n = (int)(e->len - e->pos);
++	if (n <= 0)
++		return AVERROR_EOF;
++	ssize_t k = pread(e->fd, buf, (size_t)n, e->off + e->pos);
++	if (k < 0)
++		return AVERROR(errno);
++	if (k == 0)
++		return AVERROR_EOF;
++	e->pos += k;
++	return (int)k;
++}
++
++static int64_t fd_seek(void *o, int64_t to, int whence)
++{
++	struct ext *e = o;
++	int64_t size = e->len;
++	if (size < 0) {
++		off_t end = lseek(e->fd, 0, SEEK_END);
++		size = end >= 0 ? end - e->off : -1;
++	}
++	switch (whence & ~AVSEEK_FORCE) {
++		case AVSEEK_SIZE: return size;
++		case SEEK_SET: break;
++		case SEEK_CUR: to += e->pos; break;
++		case SEEK_END:
++			if (size < 0)
++				return -1;
++			to += size;
++			break;
++		default: return -1;
++	}
++	if (to < 0)
++		return -1;
++	e->pos = to;
++	return to;
++}
++
++static void ext_free(struct ext *e)
++{
++	if (!e)
++		return;
++	if (e->fc)
++		F.close_input(&e->fc);
++	if (e->pb) {
++		av_freep(&e->pb->buffer);
++		F.avio_free(&e->pb);
++	}
++	if (e->fd >= 0)
++		close(e->fd);
++	for (unsigned i = 0; e->bsf && i < e->n; i++)
++		av_bsf_free(&e->bsf[i]);
++	free(e->bsf);
++	free(e->sel);
++	av_packet_free(&e->in);
++	av_packet_free(&e->cur);
++	free(e);
++}
++
++static void throw_io(JNIEnv *env, const char *msg)
++{
++	jclass c = (*env)->FindClass(env, "java/io/IOException");
++	if (c)
++		(*env)->ThrowNew(env, c, msg);
++}
++
++/* url (a path or a URL) or fd (dup'ed here) with offset/length (-1: to the end); headers "Key: value\r\n..." */
++JNIEXPORT jlong JNICALL Java_android_media_MediaExtractor_nOpen(JNIEnv *env, jclass c, jstring jurl, jstring jheaders, jint fd, jlong off, jlong len)
++{
++	load();
++	if (!F.ok) {
++		throw_io(env, "MediaExtractor: libavformat is not available");
++		return 0;
++	}
++	struct ext *e = calloc(1, sizeof(*e));
++	e->fd = -1;
++	e->in = av_packet_alloc();
++	e->cur = av_packet_alloc();
++	AVDictionary *opt = NULL;
++	char err[160];
++	const char *url = NULL;
++	int rc;
++	e->fc = F.alloc_context();
++	if (fd >= 0) {
++		e->fd = dup(fd);
++		e->off = off > 0 ? off : 0;
++		e->len = len >= 0 ? len : -1;
++		unsigned char *buf = av_malloc(65536);
++		e->pb = F.avio_alloc(buf, 65536, 0, e, fd_read, NULL, fd_seek);
++		e->fc->pb = e->pb;
++		e->fc->flags |= AVFMT_FLAG_CUSTOM_IO;
++	} else {
++		url = jurl ? (*env)->GetStringUTFChars(env, jurl, NULL) : NULL;
++		if (jheaders) {
++			const char *h = (*env)->GetStringUTFChars(env, jheaders, NULL);
++			if (h && *h)
++				av_dict_set(&opt, "headers", h, 0);
++			(*env)->ReleaseStringUTFChars(env, jheaders, h);
++		}
++		/* network streams: reconnect as Android's NuPlayer does on a dropped connection */
++		av_dict_set(&opt, "reconnect", "1", 0);
++		av_dict_set(&opt, "reconnect_on_network_error", "1", 0);
++		av_dict_set(&opt, "rw_timeout", "15000000", 0);
++	}
++	rc = F.open_input(&e->fc, url ? url : "", NULL, &opt);
++	av_dict_free(&opt);
++	if (rc < 0) {
++		e->fc = NULL; /* freed by avformat_open_input on failure */
++		av_strerror(rc, err, sizeof(err));
++		char msg[300];
++		snprintf(msg, sizeof(msg), "MediaExtractor: cannot open %s: %s", url ? url : "the file descriptor", err);
++		if (url)
++			(*env)->ReleaseStringUTFChars(env, jurl, url);
++		ext_free(e);
++		throw_io(env, msg);
++		return 0;
++	}
++	if (url)
++		(*env)->ReleaseStringUTFChars(env, jurl, url);
++	if ((rc = F.find_stream_info(e->fc, NULL)) < 0) {
++		av_strerror(rc, err, sizeof(err));
++		fprintf(stderr, "MediaExtractor: stream info: %s\n", err);
++	}
++	e->n = e->fc->nb_streams;
++	e->sel = calloc(e->n ? e->n : 1, 1);
++	e->bsf = calloc(e->n ? e->n : 1, sizeof(*e->bsf));
++	e->start_us = e->fc->start_time != AV_NOPTS_VALUE && e->fc->start_time > 0 ? e->fc->start_time : 0;
++	fprintf(stderr, "MediaExtractor: %s, %u streams, %.1f s\n", e->fc->iformat ? e->fc->iformat->name : "?", e->n,
++	        e->fc->duration > 0 ? e->fc->duration / 1e6 : -1.0);
++	return _INTPTR(e);
++}
++
++JNIEXPORT void JNICALL Java_android_media_MediaExtractor_nClose(JNIEnv *env, jclass c, jlong h)
++{
++	ext_free(_PTR(h));
++}
++
++JNIEXPORT jint JNICALL Java_android_media_MediaExtractor_nTrackCount(JNIEnv *env, jclass c, jlong h)
++{
++	struct ext *e = _PTR(h);
++	return e ? (jint)e->n : 0;
++}
++
++static jbyteArray bytes(JNIEnv *env, const uint8_t *p, int n)
++{
++	if (!p || n <= 0)
++		return NULL;
++	jbyteArray a = (*env)->NewByteArray(env, n);
++	(*env)->SetByteArrayRegion(env, a, 0, n, (const jbyte *)p);
++	return a;
++}
++
++/* H.264 avcC / HEVC hvcC to start-code parameter sets: H.264 SPS (csd-0) and PPS (csd-1), HEVC all of them (csd-0) */
++static int annexb_csd(const AVCodecParameters *cp, uint8_t *o0, int *n0, uint8_t *o1, int *n1, int cap)
++{
++	const uint8_t *x = cp->extradata;
++	int n = cp->extradata_size, k0 = 0, k1 = 0;
++	*n0 = *n1 = 0;
++#define PUT(o, k, src, len) do { if ((k) + 4 + (len) > cap) return -1; memcpy((o) + (k), "\0\0\0\1", 4); memcpy((o) + (k) + 4, (src), (len)); (k) += 4 + (len); } while (0)
++	if (cp->codec_id == AV_CODEC_ID_H264 && n >= 7 && x[0] == 1) {
++		int p = 6, sps = x[5] & 0x1F;
++		for (int i = 0; i < sps; i++) {
++			if (p + 2 > n)
++				return -1;
++			int l = x[p] << 8 | x[p + 1];
++			if (p + 2 + l > n)
++				return -1;
++			PUT(o0, k0, x + p + 2, l);
++			p += 2 + l;
++		}
++		if (p >= n)
++			return -1;
++		int pps = x[p++];
++		for (int i = 0; i < pps; i++) {
++			if (p + 2 > n)
++				return -1;
++			int l = x[p] << 8 | x[p + 1];
++			if (p + 2 + l > n)
++				return -1;
++			PUT(o1, k1, x + p + 2, l);
++			p += 2 + l;
++		}
++	} else if (cp->codec_id == AV_CODEC_ID_HEVC && n >= 23 && x[0] == 1) {
++		int p = 22, arrays = x[p++];
++		for (int a = 0; a < arrays; a++) {
++			if (p + 3 > n)
++				return -1;
++			int cnt = x[p + 1] << 8 | x[p + 2];
++			p += 3;
++			for (int i = 0; i < cnt; i++) {
++				if (p + 2 > n)
++					return -1;
++				int l = x[p] << 8 | x[p + 1];
++				if (p + 2 + l > n)
++					return -1;
++				PUT(o0, k0, x + p + 2, l);
++				p += 2 + l;
++			}
++		}
++	} else if ((cp->codec_id == AV_CODEC_ID_H264 || cp->codec_id == AV_CODEC_ID_HEVC) && n > 4) {
++		if (n > cap) /* already Annex-B (MPEG-TS, raw streams) */
++			return -1;
++		memcpy(o0, x, n);
++		k0 = n;
++	}
++#undef PUT
++	*n0 = k0, *n1 = k1;
++	return 0;
++}
++
++/* {String codec, int[] {type 0 video 1 audio 2 subtitle 3 other, width, height, sample rate, channels, bit rate,
++ *  frame rate * 1000, rotation, profile, level}, long[] {duration us}, byte[] csd-0, byte[] csd-1, byte[] csd-2,
++ *  String language} */
++JNIEXPORT jobjectArray JNICALL Java_android_media_MediaExtractor_nTrack(JNIEnv *env, jclass c, jlong h, jint i)
++{
++	struct ext *e = _PTR(h);
++	if (!e || i < 0 || (unsigned)i >= e->n)
++		return NULL;
++	AVStream *s = e->fc->streams[i];
++	AVCodecParameters *cp = s->codecpar;
++	jobjectArray r = (*env)->NewObjectArray(env, 7, (*env)->FindClass(env, "java/lang/Object"), NULL);
++	(*env)->SetObjectArrayElement(env, r, 0, (*env)->NewStringUTF(env, avcodec_get_name(cp->codec_id)));
++	int type = cp->codec_type == AVMEDIA_TYPE_VIDEO ? 0 : cp->codec_type == AVMEDIA_TYPE_AUDIO ? 1 : cp->codec_type == AVMEDIA_TYPE_SUBTITLE ? 2 : 3;
++	if (type == 0 && (s->disposition & AV_DISPOSITION_ATTACHED_PIC))
++		type = 3; /* cover art in a music file: not a video track */
++	AVRational fr = s->avg_frame_rate.num > 0 ? s->avg_frame_rate : s->r_frame_rate;
++	int rot = 0;
++	const AVPacketSideData *sd = av_packet_side_data_get(cp->coded_side_data, cp->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
++	if (sd && sd->size >= 9 * 4) {
++		double d = av_display_rotation_get((const int32_t *)sd->data);
++		rot = ((int)(-d + 360.5)) % 360;
++	}
++	jint ints[10] = {type, cp->width, cp->height, cp->sample_rate, cp->ch_layout.nb_channels, (jint)cp->bit_rate,
++	                 fr.num > 0 && fr.den > 0 ? (jint)(1000.0 * fr.num / fr.den) : 0, rot, cp->profile, cp->level};
++	jintArray ia = (*env)->NewIntArray(env, 10);
++	(*env)->SetIntArrayRegion(env, ia, 0, 10, ints);
++	(*env)->SetObjectArrayElement(env, r, 1, ia);
++	jlong dur = s->duration != AV_NOPTS_VALUE && s->duration > 0 ? av_rescale_q(s->duration, s->time_base, AV_TIME_BASE_Q)
++	            : e->fc->duration > 0 ? e->fc->duration : -1;
++	jlongArray la = (*env)->NewLongArray(env, 1);
++	(*env)->SetLongArrayRegion(env, la, 0, 1, &dur);
++	(*env)->SetObjectArrayElement(env, r, 2, la);
++	if (cp->codec_id == AV_CODEC_ID_H264 || cp->codec_id == AV_CODEC_ID_HEVC) {
++		int cap = cp->extradata_size * 2 + 64, n0, n1;
++		uint8_t *o0 = malloc(cap), *o1 = malloc(cap);
++		if (!annexb_csd(cp, o0, &n0, o1, &n1, cap)) {
++			(*env)->SetObjectArrayElement(env, r, 3, bytes(env, o0, n0));
++			(*env)->SetObjectArrayElement(env, r, 4, bytes(env, o1, n1));
++		}
++		free(o0);
++		free(o1);
++	} else if (cp->codec_id == AV_CODEC_ID_OPUS) { /* OpusHead, codec delay and seek pre-roll in ns, as Android */
++		(*env)->SetObjectArrayElement(env, r, 3, bytes(env, cp->extradata, cp->extradata_size));
++		int64_t delay = (int64_t)cp->initial_padding * 1000000000LL / 48000, preroll = 80000000LL;
++		(*env)->SetObjectArrayElement(env, r, 4, bytes(env, (const uint8_t *)&delay, 8));
++		(*env)->SetObjectArrayElement(env, r, 5, bytes(env, (const uint8_t *)&preroll, 8));
++	} else {
++		(*env)->SetObjectArrayElement(env, r, 3, bytes(env, cp->extradata, cp->extradata_size));
++	}
++	AVDictionaryEntry *lang = av_dict_get(s->metadata, "language", NULL, 0);
++	if (lang)
++		(*env)->SetObjectArrayElement(env, r, 6, (*env)->NewStringUTF(env, lang->value));
++	return r;
++}
++
++static void drop_current(struct ext *e)
++{
++	av_packet_unref(e->cur);
++	e->have = 0;
++}
++
++JNIEXPORT void JNICALL Java_android_media_MediaExtractor_nSelect(JNIEnv *env, jclass c, jlong h, jint i, jboolean on)
++{
++	struct ext *e = _PTR(h);
++	if (!e || i < 0 || (unsigned)i >= e->n)
++		return;
++	e->sel[i] = on;
++	AVStream *s = e->fc->streams[i];
++	s->discard = on ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
++	if (on && !e->bsf[i] && s->codecpar->extradata_size > 0 && s->codecpar->extradata[0] == 1 &&
++	    (s->codecpar->codec_id == AV_CODEC_ID_H264 || s->codecpar->codec_id == AV_CODEC_ID_HEVC)) {
++		const AVBitStreamFilter *f = av_bsf_get_by_name(s->codecpar->codec_id == AV_CODEC_ID_H264 ? "h264_mp4toannexb" : "hevc_mp4toannexb");
++		if (f && av_bsf_alloc(f, &e->bsf[i]) >= 0) {
++			avcodec_parameters_copy(e->bsf[i]->par_in, s->codecpar);
++			e->bsf[i]->time_base_in = s->time_base;
++			if (av_bsf_init(e->bsf[i]) < 0)
++				av_bsf_free(&e->bsf[i]);
++		}
++	}
++	if (e->have && e->cur->stream_index == i && !on)
++		drop_current(e);
++}
++
++/* the next sample of a selected track into e->cur */
++static void fill(struct ext *e)
++{
++	while (!e->have && !e->eof) {
++		/* a filter may hold more output */
++		for (unsigned i = 0; i < e->n; i++)
++			if (e->bsf[i] && e->sel[i] && av_bsf_receive_packet(e->bsf[i], e->cur) == 0) {
++				e->cur->stream_index = (int)i;
++				e->have = 1;
++				return;
++			}
++		int rc = F.read_frame(e->fc, e->in);
++		if (rc < 0) {
++			e->eof = 1;
++			return;
++		}
++		int i = e->in->stream_index;
++		if (i < 0 || (unsigned)i >= e->n || !e->sel[i]) {
++			av_packet_unref(e->in);
++			continue;
++		}
++		if (e->bsf[i]) {
++			if (av_bsf_send_packet(e->bsf[i], e->in) < 0)
++				av_packet_unref(e->in);
++			continue;
++		}
++		av_packet_move_ref(e->cur, e->in);
++		e->have = 1;
++	}
++}
++
++JNIEXPORT jboolean JNICALL Java_android_media_MediaExtractor_nAdvance(JNIEnv *env, jclass c, jlong h)
++{
++	struct ext *e = _PTR(h);
++	if (!e)
++		return JNI_FALSE;
++	fill(e);
++	drop_current(e);
++	fill(e);
++	return e->have;
++}
++
++/* the current sample: {track, flags (1 sync), size, time us}; track -1 at the end */
++JNIEXPORT jboolean JNICALL Java_android_media_MediaExtractor_nInfo(JNIEnv *env, jclass c, jlong h, jlongArray out)
++{
++	struct ext *e = _PTR(h);
++	jlong v[4] = {-1, 0, -1, -1};
++	if (e) {
++		fill(e);
++		if (e->have) {
++			AVStream *s = e->fc->streams[e->cur->stream_index];
++			int64_t t = e->cur->pts != AV_NOPTS_VALUE ? e->cur->pts : e->cur->dts;
++			v[0] = e->cur->stream_index;
++			v[1] = (e->cur->flags & AV_PKT_FLAG_KEY) ? 1 : 0;
++			v[2] = e->cur->size;
++			v[3] = t != AV_NOPTS_VALUE ? av_rescale_q(t, s->time_base, AV_TIME_BASE_Q) - e->start_us : 0;
++			if (v[3] < 0 && t != AV_NOPTS_VALUE)
++				v[3] = 0;
++		}
++	}
++	(*env)->SetLongArrayRegion(env, out, 0, 4, v);
++	return e && e->have;
++}
++
++/* the current sample's bytes into buf (direct) or arr at off; size, or -1 at the end or without room */
++JNIEXPORT jint JNICALL Java_android_media_MediaExtractor_nRead(JNIEnv *env, jclass c, jlong h, jobject buf, jbyteArray arr, jint off, jint cap)
++{
++	struct ext *e = _PTR(h);
++	if (!e)
++		return -1;
++	fill(e);
++	if (!e->have || e->cur->size > cap)
++		return -1;
++	if (buf) {
++		uint8_t *p = (*env)->GetDirectBufferAddress(env, buf);
++		if (!p)
++			return -1;
++		memcpy(p + off, e->cur->data, e->cur->size);
++	} else {
++		(*env)->SetByteArrayRegion(env, arr, off, e->cur->size, (const jbyte *)e->cur->data);
++	}
++	return e->cur->size;
++}
++
++/* mode: 0 previous sync, 1 next sync, 2 closest sync (Android's SEEK_TO_*) */
++JNIEXPORT void JNICALL Java_android_media_MediaExtractor_nSeek(JNIEnv *env, jclass c, jlong h, jlong us, jint mode)
++{
++	struct ext *e = _PTR(h);
++	if (!e)
++		return;
++	drop_current(e);
++	av_packet_unref(e->in);
++	for (unsigned i = 0; i < e->n; i++)
++		if (e->bsf[i])
++			av_bsf_flush(e->bsf[i]);
++	int64_t t = (us > 0 ? us : 0) + e->start_us;
++	if (F.seek_frame(e->fc, -1, t, mode == 1 ? 0 : AVSEEK_FLAG_BACKWARD) < 0)
++		F.seek_frame(e->fc, -1, t, AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY);
++	e->eof = 0;
++}
++
++/* buffered ahead of the current sample (network streams): -1 when unknown */
++JNIEXPORT jlong JNICALL Java_android_media_MediaExtractor_nCached(JNIEnv *env, jclass c, jlong h)
++{
++	struct ext *e = _PTR(h);
++	return e && e->eof ? 0 : -1;
++}
++
++JNIEXPORT jboolean JNICALL Java_android_media_MediaExtractor_nEos(JNIEnv *env, jclass c, jlong h)
++{
++	struct ext *e = _PTR(h);
++	return !e || e->eof;
++}
+diff --git a/src/api-impl-jni/media/android_media_MediaPlayer.c b/src/api-impl-jni/media/android_media_MediaPlayer.c
+deleted file mode 100644
+index 90b3464065452867f6cd2b08c6b4f603d2f84d5e..0000000000000000000000000000000000000000
+--- a/src/api-impl-jni/media/android_media_MediaPlayer.c
++++ /dev/null
+@@ -1,73 +0,0 @@
+-#include <gtk/gtk.h>
+-
+-#include "../defines.h"
+-#include "../util.h"
+-#include "../generated_headers/android_media_MediaPlayer.h"
+-
+-static void on_prepared(GtkMediaStream *media_stream)
+-{
+-	// play once muted to ensure file is fully loaded
+-	gtk_media_stream_set_muted(media_stream, true);
+-	gtk_media_stream_play(media_stream);
+-}
+-
+-JNIEXPORT jlong JNICALL Java_android_media_MediaPlayer_native_1setDataSource(JNIEnv *env, jobject this, jstring path_jstr)
+-{
+-	const char *path = _CSTRING(path_jstr);
+-
+-	GtkMediaStream *media_stream = gtk_media_file_new_for_filename(path);
+-
+-	g_object_set_data(G_OBJECT(media_stream), "media_player", _REF(this));
+-	g_signal_connect(media_stream, "notify::prepared", G_CALLBACK(on_prepared), NULL);
+-	return _INTPTR(media_stream);
+-}
+-
+-static void on_ended(GtkMediaStream *media_stream, GParamSpec *pspec, jobject listener)
+-{
+-	JNIEnv *env = get_jni_env();
+-
+-	jmethodID onCompletion = _METHOD(_CLASS(listener), "onCompletion", "(Landroid/media/MediaPlayer;)V");
+-	(*env)->CallVoidMethod(env, listener, onCompletion, g_object_get_data(G_OBJECT(media_stream), "media_player"));
+-}
+-
+-JNIEXPORT void JNICALL Java_android_media_MediaPlayer_native_1setOnCompletionListener(JNIEnv *env, jclass this, jlong media_stream_ptr, jobject listener)
+-{
+-	GtkMediaStream *media_stream = _PTR(media_stream_ptr);
+-
+-	g_signal_connect(media_stream, "notify::ended", G_CALLBACK(on_ended), _REF(listener));
+-}
+-
+-JNIEXPORT void JNICALL Java_android_media_MediaPlayer_native_1prepare(JNIEnv *env, jclass this, jlong media_stream_ptr)
+-{
+-	GtkMediaStream *media_stream = _PTR(media_stream_ptr);
+-
+-	if (!gtk_media_stream_is_prepared(media_stream)) {
+-		/* HACK: GtkMediaStream doesn't support synchronous initialization */
+-		gtk_media_stream_stream_prepared(media_stream, true, true, false, 0);
+-	}
+-}
+-
+-JNIEXPORT void JNICALL Java_android_media_MediaPlayer_native_1start(JNIEnv *env, jclass this, jlong media_stream_ptr)
+-{
+-	GtkMediaStream *media_stream = _PTR(media_stream_ptr);
+-
+-	gtk_media_stream_set_muted(media_stream, false);
+-	gtk_media_stream_set_volume(media_stream, 1.0);
+-	gtk_media_stream_play(media_stream);
+-}
+-
+-JNIEXPORT jint JNICALL Java_android_media_MediaPlayer_native_1getDuration(JNIEnv *env, jclass this, jlong media_stream_ptr)
+-{
+-	GtkMediaStream *media_stream = _PTR(media_stream_ptr);
+-
+-	// convert from microseconds to milliseconds
+-	return gtk_media_stream_get_duration(media_stream) / 1000;
+-}
+-
+-JNIEXPORT jint JNICALL Java_android_media_MediaPlayer_native_1getCurrentPosition(JNIEnv *env, jclass this, jlong media_stream_ptr)
+-{
+-	GtkMediaStream *media_stream = _PTR(media_stream_ptr);
+-
+-	// convert from microseconds to milliseconds
+-	return gtk_media_stream_get_timestamp(media_stream) / 1000;
+-}

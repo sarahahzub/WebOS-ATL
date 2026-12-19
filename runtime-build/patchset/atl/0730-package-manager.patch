@@ -1,0 +1,2269 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Package manager
+
+diff --git a/src/api-impl/android/content/pm/ActivityInfo.java b/src/api-impl/android/content/pm/ActivityInfo.java
+index 6a7bfb5de9a5686706f78860940e7560dad2f3ff..fcc811218e8d4254c7c90a744aaf73ceee16322a 100644
+--- a/src/api-impl/android/content/pm/ActivityInfo.java
++++ b/src/api-impl/android/content/pm/ActivityInfo.java
+@@ -17,6 +17,7 @@
+ package android.content.pm;
+ 
+ // import android.content.res.Configuration;
++import android.graphics.drawable.Drawable;
+ import android.util.Printer;
+ 
+ /**
+@@ -584,4 +585,53 @@ public class ActivityInfo extends ComponentInfo {
+ 	public int describeContents() {
+ 		return 0;
+ 	}
++
++	/* AOSP fallback to the
++	 * application label/icon. Most apps declare android:label/icon only on
++	 * <application>, not on the launcher <activity>; AOSP's ActivityInfo
++	 * falls back to the application label/icon, but ATL inherited
++	 * PackageItemInfo's fallback to the class name (and the generic default
++	 * icon), so launchers showed e.g. 'com.kableone.tveverywh' with blank
++	 * tiles instead of the app name and icon. */
++	@Override
++	public CharSequence loadLabel(PackageManager pm) {
++		if (nonLocalizedLabel != null) {
++			return nonLocalizedLabel;
++		}
++		if (labelRes != 0) {
++			CharSequence label = pm.getText(packageName, labelRes, getApplicationInfo());
++			if (label != null) {
++				return label.toString().trim();
++			}
++		}
++		ApplicationInfo ai = getApplicationInfo();
++		if (ai != null) {
++			CharSequence label = ai.loadLabel(pm);
++			if (label != null) {
++				return label.toString().trim();
++			}
++		}
++		if (name != null) {
++			return name;
++		}
++		return packageName;
++	}
++
++	@Override
++	public Drawable loadIcon(PackageManager pm) {
++		if (icon != 0) {
++			Drawable dr = pm.getDrawable(packageName, icon, getApplicationInfo());
++			if (dr != null) {
++				return dr;
++			}
++		}
++		ApplicationInfo ai = getApplicationInfo();
++		if (ai != null && ai.icon != 0) {
++			Drawable dr = pm.getDrawable(packageName, ai.icon, ai);
++			if (dr != null) {
++				return dr;
++			}
++		}
++		return loadDefaultIcon(pm);
++	}
+ }
+diff --git a/src/api-impl/android/content/pm/ApplicationInfo.java b/src/api-impl/android/content/pm/ApplicationInfo.java
+index 5a1275a18d77132b8b8d31a8b02851f5b1a17bb0..4d27a381b21c53093fa32905a6dfe42463579e3a 100644
+--- a/src/api-impl/android/content/pm/ApplicationInfo.java
++++ b/src/api-impl/android/content/pm/ApplicationInfo.java
+@@ -57,6 +57,12 @@ public class ApplicationInfo extends PackageItemInfo {
+ 	 */
+ 	public String className;
+ 
++	/**
++	 * Class implementing the AppComponentFactory object. From the
++	 * "appComponentFactory" attribute (API 28).
++	 */
++	public String appComponentFactory;
++
+ 	/**
+ 	 * A style resource identifier (in the package's resources) of the
+ 	 * description of an application.  From the "description" attribute
+@@ -433,6 +439,29 @@ public class ApplicationInfo extends PackageItemInfo {
+ 	 */
+ 	public String dataDir;
+ 
++	/* API 24 storage dirs (NoSuchFieldError deviceProtectedDataDir); same as dataDir in ATL */
++	public String deviceProtectedDataDir;
++
++	/* API 26 volume of the app's data (NoSuchFieldError storageUuid); internal storage =
++	 * StorageManager.UUID_DEFAULT as on AOSP */
++	public java.util.UUID storageUuid = java.util.UUID.fromString("41217664-9172-527a-b3d5-edabb50a7d69");
++
++	/* API 26 app category (NoSuchFieldError category) */
++	public static final int CATEGORY_UNDEFINED = -1;
++	public static final int CATEGORY_GAME = 0;
++	public static final int CATEGORY_AUDIO = 1;
++	public static final int CATEGORY_VIDEO = 2;
++	public static final int CATEGORY_IMAGE = 3;
++	public static final int CATEGORY_SOCIAL = 4;
++	public static final int CATEGORY_NEWS = 5;
++	public static final int CATEGORY_MAPS = 6;
++	public static final int CATEGORY_PRODUCTIVITY = 7;
++	public static final int CATEGORY_ACCESSIBILITY = 8;
++	public int category = CATEGORY_UNDEFINED;
++	public int compileSdkVersion;
++	public String compileSdkVersionCodename;
++	public String credentialProtectedDataDir;
++
+ 	/**
+ 	 * Full path to the directory where native JNI libraries are stored.
+ 	 */
+@@ -493,6 +522,9 @@ public class ApplicationInfo extends PackageItemInfo {
+ 
+ 	public String[] splitSourceDirs;
+ 
++	/** names of the installed split APKs; the runtime installs only the base APK */
++	public String[] splitNames = new String[0];
++
+ 	public void dump(Printer pw, String prefix) {
+ 		super.dumpFront(pw, prefix);
+ 		if (className != null) {
+@@ -584,6 +616,7 @@ public class ApplicationInfo extends PackageItemInfo {
+ 		permission = orig.permission;
+ 		processName = orig.processName;
+ 		className = orig.className;
++		appComponentFactory = orig.appComponentFactory;
+ 		theme = orig.theme;
+ 		flags = orig.flags;
+ 		requiresSmallestWidthDp = orig.requiresSmallestWidthDp;
+@@ -596,6 +629,12 @@ public class ApplicationInfo extends PackageItemInfo {
+ 		seinfo = orig.seinfo;
+ 		sharedLibraryFiles = orig.sharedLibraryFiles;
+ 		dataDir = orig.dataDir;
++		deviceProtectedDataDir = orig.deviceProtectedDataDir;
++		storageUuid = orig.storageUuid;
++		category = orig.category;
++		compileSdkVersion = orig.compileSdkVersion;
++		minSdkVersion = orig.minSdkVersion;
++		credentialProtectedDataDir = orig.credentialProtectedDataDir;
+ 		primaryCpuAbi = orig.primaryCpuAbi;
+ 		secondaryCpuAbi = orig.secondaryCpuAbi;
+ 		uid = orig.uid;
+@@ -653,13 +692,10 @@ public class ApplicationInfo extends PackageItemInfo {
+ 	 */
+ 	@Override
+ 	protected Drawable loadDefaultIcon(PackageManager pm) {
+-		/*        if ((flags & FLAG_EXTERNAL_STORAGE) != 0
+-				&& isPackageUnavailable(pm)) {
+-			    return Resources.getSystem().getDrawable(
+-				    com.android.internal.R.drawable.sym_app_on_sd_unavailable_icon);
+-			}
+-			return pm.getDefaultActivityIcon();*/
+-		return null;
++		/* was an unconditional null (the AOSP
++		 * fallback to getDefaultActivityIcon() was commented out). AOSP
++		 * never returns null here; restore the fallback. */
++		return pm.getDefaultActivityIcon();
+ 	}
+ 
+ 	private boolean isPackageUnavailable(PackageManager pm) {
+diff --git a/src/api-impl/android/content/pm/AtlGmsRegistry.java b/src/api-impl/android/content/pm/AtlGmsRegistry.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bba7e9aba38ec196cc708f1ca369bbe3f1b788d4
+--- /dev/null
++++ b/src/api-impl/android/content/pm/AtlGmsRegistry.java
+@@ -0,0 +1,239 @@
++package android.content.pm;
++
++import android.content.res.Resources;
++import android.util.TypedValue;
++
++/**
++ * Wave-6 GMS stub, piece 7 (glue, patch 99696): the single source of truth for
++ * the fake GMS / vending package declarations.
++ *
++ * The fake {@code com.google.android.gms} package (see {@link android.atl.ATLGStub})
++ * has no manifest to parse, so its services/activities are built programmatically
++ * here and added to {@code pkg.services} / {@code pkg.activities}. Piece 6 (Chimera
++ * extension, 99694) MUST generate its {@code serviceIntentCall} routing table from
++ * this table: a Chimera route with no declared service, or a declared service with
++ * no route, is a bug.
++ *
++ * Why this class lives in {@code android.content.pm}: building a
++ * {@code PackageParser.Service} requires a {@code ParseComponentArgs} (package-private
++ * in {@code PackageParser}) whose {@code TypedArray} we synthesise below. No code
++ * outside this package can name that type.
++ *
++ * Service classes named here do NOT all exist yet: pieces 1/2/3/5 implement them
++ * (gstub). Until a class exists, a bind to its action logs
++ * {@code startService: failed to start service <class>} instead of
++ * {@code startService: no matching service found for intent} -- that log line is
++ * the proof the declaration (this piece) works and the implementation is pending.
++ * Service implementations live in gstub (fake-GMS classloader); the registry only
++ * declares them, it never implements them.
++ *
++ * Action strings verified by dex RE 2026-11-13 (gms-glue) unless marked otherwise:
++ * - appset.service.START, measurement.START, phenotype.service.START,
++ *   ads.identifier.service.START, ads.service.START, ads.service.SDK_SIGNAL,
++ *   cast.service.BIND_CAST_DEVICE_CONTROLLER_SERVICE: literal strings in the
++ *   139 / / / APK dex.
++ * - common.telemetry.service.START: literal in the 139 dex (note the {@code .common.}
++ *   segment -- the design table's {@code telemetry.service.START} spelling is also
++ *   declared, same service, because the 133 log quotes the short form).
++ * - ads.service.GASS: NOT found in the 139/dex (only the bare string "GASS"
++ *   plus the 139 log's "gass bind failures"); kept because the design routing table
++ *   lists it and an unmatched filter is inert. Piece 6 drops it if its RE disagrees.
++ * - IID action: deliberately OMITTED -- piece 3 (FCM) owns the dex RE for it (§8.2);
++ *   do not guess it here.
++ * - 99697 additions, actions verified verbatim in the glue-image app logs
++ *   (not dex): auth.api.signin.service.START, auth.blockstore.service.START
++ *, com.google.android.finsky.BIND_IN_APP_REVIEW_SERVICE (PlayCore
++ *   ReviewService, vending package). Service class names are the Atl<Name>Service
++ *   convention, to be confirmed by piece 4 (auth) / piece 2 (vending) on implementation.
++ */
++public final class AtlGmsRegistry {
++
++	private AtlGmsRegistry() {}
++
++	/** One declared service: its implementation class + every action that binds it. */
++	public static final class ServiceEntry {
++		public final String serviceClass;
++		public final String[] actions;
++
++		public ServiceEntry(String serviceClass, String... actions) {
++			this.serviceClass = serviceClass;
++			this.actions = actions;
++		}
++	}
++
++	/** Services of the fake {@code com.google.android.gms} package. */
++	public static final ServiceEntry[] GMS_SERVICES = {
++		// Piece 1: App Set ID.
++		new ServiceEntry("com.google.android.gms.appset.internal.AtlAppSetService",
++			"com.google.android.gms.appset.service.START"),
++		// Piece 1: measurement / phenotype / telemetry (generic-reply binders).
++		new ServiceEntry("com.google.android.gms.measurement.internal.AtlMeasurementService",
++			"com.google.android.gms.measurement.START"),
++		new ServiceEntry("com.google.android.gms.telemetry.internal.AtlTelemetryService",
++			"com.google.android.gms.common.telemetry.service.START",
++			"com.google.android.gms.telemetry.service.START"),
++		new ServiceEntry("com.google.android.gms.phenotype.internal.AtlPhenotypeService",
++			"com.google.android.gms.phenotype.service.START"),
++		// Piece 5: cast.
++		new ServiceEntry("com.google.android.gms.cast.framework.internal.AtlCastService",
++			"com.google.android.gms.cast.service.BIND_CAST_DEVICE_CONTROLLER_SERVICE"),
++		// Generic-reply binders (owner: piece 1's generic-binder pattern; coordinator
++		// to confirm -- the glue piece only declares them).
++		new ServiceEntry("com.google.android.gms.ads.identifier.internal.AtlAdsIdService",
++			"com.google.android.gms.ads.identifier.service.START"),
++		new ServiceEntry("com.google.android.gms.ads.internal.AtlAdsService",
++			"com.google.android.gms.ads.service.START",
++			"com.google.android.gms.ads.service.SDK_SIGNAL"),
++		new ServiceEntry("com.google.android.gms.ads.internal.AtlGassService",
++			"com.google.android.gms.ads.service.GASS"),
++		// Piece 4: auth services (99697 -- actions verified verbatim in the
++		// glue-image app logs 2026-11-13: "no matching service ...
++		// auth.api.signin.service.START", "no matching service ...
++		// auth.blockstore.service.START"; both GmsClient "unable to connect
++		// ... on com.google.android.gms"). Class names follow the
++		// Atl<Name>Service convention; piece 4 confirms (renames via this
++		// registry, the single source of truth) when it implements them.
++		new ServiceEntry("com.google.android.gms.auth.api.signin.internal.AtlSignInService",
++			"com.google.android.gms.auth.api.signin.service.START"),
++		new ServiceEntry("com.google.android.gms.auth.blockstore.internal.AtlBlockstoreService",
++			"com.google.android.gms.auth.blockstore.service.START"),
++	};
++
++	/** Services of the fake {@code com.android.vending} package (piece 2: Billing). */
++	public static final ServiceEntry[] VENDING_SERVICES = {
++		new ServiceEntry("com.android.vending.billing.AtlBillingService",
++			"com.android.vending.billing.InAppBillingService.BIND"),
++		// Play Core in-app review (99697 -- glue-image log: PlayCore
++		// ReviewService "no matching service ... BIND_IN_APP_REVIEW_SERVICE").
++		// Play Core binds this action to the vending package, so it is
++		// declared here, not in GMS_SERVICES. Implementer TBD (vending
++		// territory, piece 2); declaration only, class does not exist yet.
++		new ServiceEntry("com.google.android.finsky.inappreviewservice.AtlInAppReviewService",
++			"com.google.android.finsky.BIND_IN_APP_REVIEW_SERVICE"),
++	};
++
++	/** Piece 4: sign-in activity. Declared with NO intent filter (explicit-component
++	 * resolution only); piece 4 adds the filter/action once the cross-package
++	 * activity-start check (§8.8) confirms it. */
++	public static final String SIGN_IN_ACTIVITY_CLASS =
++		"com.google.android.gms.auth.api.signin.internal.AtlSignInActivity";
++
++	/** Add every GMS service + the sign-in activity to the fake GMS package. */
++	public static void populateGmsPackage(PackageParser.Package pkg) {
++		for (ServiceEntry e : GMS_SERVICES) {
++			pkg.services.add(buildService(pkg, e.serviceClass, e.actions));
++		}
++		pkg.activities.add(buildActivity(pkg, SIGN_IN_ACTIVITY_CLASS));
++	}
++
++	/** Add the Billing service to the fake vending package. */
++	public static void populateVendingPackage(PackageParser.Package pkg) {
++		for (ServiceEntry e : VENDING_SERVICES) {
++			pkg.services.add(buildService(pkg, e.serviceClass, e.actions));
++		}
++	}
++
++	/**
++	 * A TypedArray that answers only the attributes
++	 * {@link PackageParser.Component} reads in its constructor, from the class name
++	 * we pass in. Everything else answers the "absent" value, exactly as an XML
++	 * element with only android:name would.
++	 */
++	private static final class StubTypedArray extends android.content.res.TypedArray {
++		private final String className;
++		private final int nameRes;
++
++		StubTypedArray(Resources res, String className, int nameRes) {
++			super(res);
++			this.className = className;
++			this.nameRes = nameRes;
++		}
++
++		@Override
++		public String getNonConfigurationString(int index, int allowedChangingConfigs) {
++			return index == nameRes ? className : null;
++		}
++
++		@Override
++		public String getNonResourceString(int index) {
++			return null;
++		}
++
++		@Override
++		public int getResourceId(int index, int defValue) {
++			return defValue;
++		}
++
++		@Override
++		public boolean getBoolean(int index, boolean defValue) {
++			return defValue;
++		}
++
++		@Override
++		public TypedValue peekValue(int index) {
++			return null;
++		}
++	}
++
++	private static PackageParser.Service buildService(PackageParser.Package owner,
++			String className, String... actions) {
++		String[] outError = new String[1];
++		PackageParser.ParseComponentArgs args = new PackageParser.ParseComponentArgs(
++			owner, outError,
++			com.android.internal.R.styleable.AndroidManifestService_name,
++			com.android.internal.R.styleable.AndroidManifestService_label,
++			com.android.internal.R.styleable.AndroidManifestService_icon,
++			com.android.internal.R.styleable.AndroidManifestService_logo,
++			null /* sepProcesses */,
++			com.android.internal.R.styleable.AndroidManifestService_process,
++			com.android.internal.R.styleable.AndroidManifestService_description,
++			com.android.internal.R.styleable.AndroidManifestService_enabled);
++		args.tag = "<service>";
++		args.sa = new StubTypedArray(Resources.getSystem(), className,
++			com.android.internal.R.styleable.AndroidManifestService_name);
++		PackageParser.Service s = new PackageParser.Service(args, new ServiceInfo());
++		if (outError[0] != null) {
++			throw new IllegalStateException("AtlGmsRegistry: cannot declare service "
++				+ className + ": " + outError[0]);
++		}
++		/* AOSP defaults a filtered service to exported; the fake package's
++		 * ApplicationInfo has no processName, so set the package default. */
++		s.info.exported = true;
++		s.info.enabled = true;
++		s.info.processName = owner.packageName;
++		for (String action : actions) {
++			PackageParser.ServiceIntentInfo filter =
++				new PackageParser.ServiceIntentInfo(s);
++			filter.addAction(action);
++			s.intents.add(filter);
++		}
++		return s;
++	}
++
++	private static PackageParser.Activity buildActivity(PackageParser.Package owner,
++			String className) {
++		String[] outError = new String[1];
++		PackageParser.ParseComponentArgs args = new PackageParser.ParseComponentArgs(
++			owner, outError,
++			com.android.internal.R.styleable.AndroidManifestActivity_name,
++			com.android.internal.R.styleable.AndroidManifestActivity_label,
++			com.android.internal.R.styleable.AndroidManifestActivity_icon,
++			com.android.internal.R.styleable.AndroidManifestActivity_logo,
++			null /* sepProcesses */,
++			com.android.internal.R.styleable.AndroidManifestActivity_process,
++			com.android.internal.R.styleable.AndroidManifestActivity_description,
++			com.android.internal.R.styleable.AndroidManifestActivity_enabled);
++		args.tag = "<activity>";
++		args.sa = new StubTypedArray(Resources.getSystem(), className,
++			com.android.internal.R.styleable.AndroidManifestActivity_name);
++		PackageParser.Activity a = new PackageParser.Activity(args, new ActivityInfo());
++		if (outError[0] != null) {
++			throw new IllegalStateException("AtlGmsRegistry: cannot declare activity "
++				+ className + ": " + outError[0]);
++		}
++		a.info.exported = true;
++		a.info.enabled = true;
++		a.info.processName = owner.packageName;
++		return a;
++	}
++}
+diff --git a/src/api-impl/android/content/pm/ComponentInfo.java b/src/api-impl/android/content/pm/ComponentInfo.java
+index 45a64e95d155f9d4cd9c7659d55a54e419a2f833..98b24c5491311a1031eda93c2d1fba5de62b6e5a 100644
+--- a/src/api-impl/android/content/pm/ComponentInfo.java
++++ b/src/api-impl/android/content/pm/ComponentInfo.java
+@@ -75,30 +75,25 @@ public class ComponentInfo extends PackageItemInfo {
+ 	}
+ 
+ 	@Override
+-	public CharSequence loadLabel(PackageManager pm) { /*
+-   if (nonLocalizedLabel != null) {
+-       return nonLocalizedLabel;
+-   }
+-   ApplicationInfo ai = applicationInfo;
+-   CharSequence label;
+-   if (labelRes != 0) {
+-       label = pm.getText(packageName, labelRes, ai);
+-       if (label != null) {
+-	   return label;
+-       }
+-   }
+-   if (ai.nonLocalizedLabel != null) {
+-       return ai.nonLocalizedLabel;
+-   }
+-   if (ai.labelRes != 0) {
+-       label = pm.getText(packageName, ai.labelRes, ai);
+-       if (label != null) {
+-	   return label;
+-       }
+-   }
+-   return name;
+-*/
+-		return null;
++	public CharSequence loadLabel(PackageManager pm) {
++		/* returned null, Android never does (FeedFlow: ResolveInfo.activityInfo.loadLabel(pm)
++		 * .toString() NPE in a Koin singleton, JNI abort at startup). AOSP order, then name, then packageName. */
++		if (nonLocalizedLabel != null)
++			return nonLocalizedLabel;
++		ApplicationInfo ai = applicationInfo;
++		try {
++			CharSequence label;
++			if (labelRes != 0 && pm != null && (label = pm.getText(packageName, labelRes, ai)) != null)
++				return label;
++			if (ai != null && ai.nonLocalizedLabel != null)
++				return ai.nonLocalizedLabel;
++			if (ai != null && ai.labelRes != 0 && pm != null && (label = pm.getText(packageName, ai.labelRes, ai)) != null)
++				return label;
++		} catch (RuntimeException e) {
++		}
++		if (name != null)
++			return name;
++		return packageName != null ? packageName : "";
+ 	}
+ 
+ 	/**
+@@ -116,7 +111,13 @@ public class ComponentInfo extends PackageItemInfo {
+ 	 * @return The icon associated with this component.
+ 	 */
+ 	public final int getIconResource() {
+-		return icon; // != 0 ? icon : applicationInfo.icon;
++		/* as AOSP, the application's when the component has none */
++		return icon != 0 || applicationInfo == null ? icon : applicationInfo.icon;
++	}
++
++	/* AOSP API (TV launchers load app tiles with it; it was a StubGen stub returning 0) */
++	public final int getBannerResource() {
++		return banner != 0 || applicationInfo == null ? banner : applicationInfo.banner;
+ 	}
+ 
+ 	/**
+@@ -127,7 +128,7 @@ public class ComponentInfo extends PackageItemInfo {
+ 	 * @return The logo associated with this component.
+ 	 */
+ 	public final int getLogoResource() {
+-		return logo; // != 0 ? logo : applicationInfo.logo;
++		return logo != 0 || applicationInfo == null ? logo : applicationInfo.logo; /* AOSP */
+ 	}
+ 
+ 	protected void dumpFront(Printer pw, String prefix) {
+@@ -153,7 +154,27 @@ public class ComponentInfo extends PackageItemInfo {
+ 	 */
+ 	@Override
+ 	protected Drawable loadDefaultIcon(PackageManager pm) {
+-		return null; // applicationInfo.loadIcon(pm);
++		/* was an unconditional null, so
++		 * PackageItemInfo.loadIcon() had no fallback for activities whose
++		 * own icon could not be loaded. Fall back to the application icon,
++		 * as AOSP does; that path itself ends at
++		 * getDefaultActivityIcon(), which never returns null. */
++		ApplicationInfo ai = getApplicationInfo();
++		if (ai != null) {
++			Drawable dr = ai.loadIcon(pm);
++			if (dr != null) return dr;
++		}
++		return pm.getDefaultActivityIcon();
++	}
++
++	/**
++	 * @hide
++	 */
++	@Override
++	protected Drawable loadDefaultBanner(PackageManager pm) {
++		/* as AOSP, an activity without a banner shows its application's */
++		ApplicationInfo ai = getApplicationInfo();
++		return ai != null ? ai.loadBanner(pm) : null;
+ 	}
+ 
+ 	/**
+diff --git a/src/api-impl/android/content/pm/FeatureGroupInfo.java b/src/api-impl/android/content/pm/FeatureGroupInfo.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..819c8f2d25a7bb14c67c946b6e0e70fd10e8d2e1
+--- /dev/null
++++ b/src/api-impl/android/content/pm/FeatureGroupInfo.java
+@@ -0,0 +1,12 @@
++package android.content.pm;
++
++/* AOSP API 21 class, a set of features from a manifest <feature-group> */
++public final class FeatureGroupInfo {
++	public FeatureInfo[] features;
++
++	public FeatureGroupInfo() {}
++
++	public FeatureGroupInfo(FeatureGroupInfo other) {
++		features = other.features;
++	}
++}
+diff --git a/src/api-impl/android/content/pm/IPackageManager.java b/src/api-impl/android/content/pm/IPackageManager.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef6887ac17ba56a3faa0ad5f29ed7ff6e3fcee9c
+--- /dev/null
++++ b/src/api-impl/android/content/pm/IPackageManager.java
+@@ -0,0 +1,20 @@
++package android.content.pm;
++
++import android.os.Binder;
++import android.os.IBinder;
++import android.os.IInterface;
++
++/**
++ * Minimal stand-in for AOSP's android.content.pm.IPackageManager (AIDL).
++ * Apps reflect it up (ActivityThread.sPackageManager, IPackageManager$Stub),
++ * so the type has to exist; the interface itself is empty because ATL has no
++ * package-manager binder service, and Stub.asInterface() returns null.
++ */
++public interface IPackageManager extends IInterface {
++	/** AOSP's Stub: the Binder side of IPackageManager. */
++	public static abstract class Stub extends Binder implements IPackageManager {
++		public static IPackageManager asInterface(IBinder obj) {
++			return null;
++		}
++	}
++}
+diff --git a/src/api-impl/android/content/pm/IPackageMoveObserver.java b/src/api-impl/android/content/pm/IPackageMoveObserver.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5093d62a4d6e30b0918cd413ddfba32661e06225
+--- /dev/null
++++ b/src/api-impl/android/content/pm/IPackageMoveObserver.java
+@@ -0,0 +1,126 @@
++package android.content.pm;
++
++import android.os.Binder;
++import android.os.BadParcelableException;
++import android.os.Bundle;
++import android.os.IBinder;
++import android.os.IInterface;
++import android.os.Parcel;
++import android.os.RemoteException;
++
++/*
++ * hidden AIDL interface (android.content.pm.IPackageMoveObserver,
++ * oneway). Observer for the result of moving a package between volumes.
++ * Needed by IStorageManager.mount()/unmount()/format() style operations
++ * that take an observer. The AIDL declares no explicit transaction codes,
++ * so the methods use FIRST_CALL_TRANSACTION + 0/1 in declaration order.
++ */
++public interface IPackageMoveObserver extends IInterface {
++
++	String DESCRIPTOR = "android.content.pm.IPackageMoveObserver";
++
++	void onCreated(int moveId, Bundle extras) throws RemoteException;
++
++	void onStatusChanged(int moveId, int status, long estMillis)
++			throws RemoteException;
++
++	abstract class Stub extends Binder implements IPackageMoveObserver {
++		static final int TRANSACTION_onCreated =
++				IBinder.FIRST_CALL_TRANSACTION + 0;
++		static final int TRANSACTION_onStatusChanged =
++				IBinder.FIRST_CALL_TRANSACTION + 1;
++
++		public Stub() {
++			attachInterface(this, DESCRIPTOR);
++		}
++
++		public static IPackageMoveObserver asInterface(IBinder obj) {
++			if (obj == null)
++				return null;
++			IInterface iin = obj.queryLocalInterface(DESCRIPTOR);
++			if (iin != null && iin instanceof IPackageMoveObserver)
++				return (IPackageMoveObserver) iin;
++			return new Proxy(obj);
++		}
++
++		@Override
++		public IBinder asBinder() {
++			return this;
++		}
++
++		@Override
++		public boolean onTransact(int code, Parcel data, Parcel reply, int flags)
++				throws RemoteException {
++			switch (code) {
++				case INTERFACE_TRANSACTION: {
++					reply.writeString(DESCRIPTOR);
++					return true;
++				}
++				case TRANSACTION_onCreated: {
++					data.enforceInterface(DESCRIPTOR);
++					int moveId = data.readInt();
++					Bundle extras;
++					try {
++						extras = data.readBundle();
++					} catch (ReflectiveOperationException e) {
++						throw new BadParcelableException(e);
++					}
++					this.onCreated(moveId, extras);
++					return true;
++				}
++				case TRANSACTION_onStatusChanged: {
++					data.enforceInterface(DESCRIPTOR);
++					int moveId = data.readInt();
++					int status = data.readInt();
++					long estMillis = data.readLong();
++					this.onStatusChanged(moveId, status, estMillis);
++					return true;
++				}
++			}
++			return super.onTransact(code, data, reply, flags);
++		}
++
++		private static class Proxy implements IPackageMoveObserver {
++			private IBinder mRemote;
++
++			Proxy(IBinder remote) {
++				mRemote = remote;
++			}
++
++			@Override
++			public IBinder asBinder() {
++				return mRemote;
++			}
++
++			@Override
++			public void onCreated(int moveId, Bundle extras) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(moveId);
++					data.writeBundle(extras);
++					mRemote.transact(TRANSACTION_onCreated,
++							data, null, IBinder.FLAG_ONEWAY);
++				} finally {
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void onStatusChanged(int moveId, int status, long estMillis)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(moveId);
++					data.writeInt(status);
++					data.writeLong(estMillis);
++					mRemote.transact(TRANSACTION_onStatusChanged,
++							data, null, IBinder.FLAG_ONEWAY);
++				} finally {
++					data.recycle();
++				}
++			}
++		}
++	}
++}
+diff --git a/src/api-impl/android/content/pm/InstallSourceInfo.java b/src/api-impl/android/content/pm/InstallSourceInfo.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..000c52bbfca12c3a8bac908f4811a5102fe17f74
+--- /dev/null
++++ b/src/api-impl/android/content/pm/InstallSourceInfo.java
+@@ -0,0 +1,33 @@
++package android.content.pm;
++
++/*
++ * Where a package was installed from. ATL's apps come from its manager, not from a store, so every field is null, as
++ * for an app installed with adb. Only the fields apps actually read are carried.
++ */
++public class InstallSourceInfo {
++	private final String installingPackageName;
++
++	public InstallSourceInfo(String installingPackageName) {
++		this.installingPackageName = installingPackageName;
++	}
++
++	public String getInstallingPackageName() {
++		return installingPackageName;
++	}
++
++	public String getInitiatingPackageName() {
++		return installingPackageName;
++	}
++
++	public String getOriginatingPackageName() {
++		return null;
++	}
++
++	public android.content.pm.SigningInfo getInitiatingPackageSigningInfo() {
++		return null;
++	}
++
++	public int getPackageSource() {
++		return 0;
++	}
++}
+diff --git a/src/api-impl/android/content/pm/InstrumentationInfo.java b/src/api-impl/android/content/pm/InstrumentationInfo.java
+index 353fef825b07a62f9dcaa30ca2076a7017e8e041..95fd6b5c4ea31a90bea75ad02ff3ca531d4bc677 100644
+--- a/src/api-impl/android/content/pm/InstrumentationInfo.java
++++ b/src/api-impl/android/content/pm/InstrumentationInfo.java
+@@ -28,6 +28,23 @@ public class InstrumentationInfo extends PackageItemInfo {
+ 	 */
+ 	public String targetPackage;
+ 
++	/**
++	 * Names of the target application's processes that the instrumentation runs in (comma separated, "*" for
++	 * all), from the "targetProcesses" attribute; null when absent. androidx.test MonitoringInstrumentation reads
++	 * it to tell its primary process (NoSuchFieldError and a runtime abort without it).
++	 */
++	public String targetProcesses;
++
++	public String[] splitNames;
++	public String[] splitSourceDirs;
++	public String[] splitPublicSourceDirs;
++	public android.util.SparseArray<int[]> splitDependencies;
++	public String credentialProtectedDataDir;
++	public String deviceProtectedDataDir;
++	public String primaryCpuAbi;
++	public String secondaryCpuAbi;
++	public String secondaryNativeLibraryDir;
++
+ 	/**
+ 	 * Full path to the location of this package.
+ 	 */
+@@ -67,6 +84,16 @@ public class InstrumentationInfo extends PackageItemInfo {
+ 	public InstrumentationInfo(InstrumentationInfo orig) {
+ 		super(orig);
+ 		targetPackage = orig.targetPackage;
++		targetProcesses = orig.targetProcesses;
++		splitNames = orig.splitNames;
++		splitSourceDirs = orig.splitSourceDirs;
++		splitPublicSourceDirs = orig.splitPublicSourceDirs;
++		splitDependencies = orig.splitDependencies;
++		credentialProtectedDataDir = orig.credentialProtectedDataDir;
++		deviceProtectedDataDir = orig.deviceProtectedDataDir;
++		primaryCpuAbi = orig.primaryCpuAbi;
++		secondaryCpuAbi = orig.secondaryCpuAbi;
++		secondaryNativeLibraryDir = orig.secondaryNativeLibraryDir;
+ 		sourceDir = orig.sourceDir;
+ 		publicSourceDir = orig.publicSourceDir;
+ 		dataDir = orig.dataDir;
+diff --git a/src/api-impl/android/content/pm/PackageInfo.java b/src/api-impl/android/content/pm/PackageInfo.java
+index b4ecb3b083ac5c36e73e635c1aad3c462599f7a3..e76b1529bbb81501e18f961e4c5e8f24500209dd 100644
+--- a/src/api-impl/android/content/pm/PackageInfo.java
++++ b/src/api-impl/android/content/pm/PackageInfo.java
+@@ -37,6 +37,16 @@ public class PackageInfo implements Parcelable {
+ 	*/
+ 	public String[] splitNames;
+ 
++	/** revision codes of the installed split APKs (none: only the base APK is installed) */
++	public int[] splitRevisionCodes = new int[0];
++
++	/* public API fields that were missing; reading one is a NoSuchFieldError (210 ABC News baseRevisionCode,
++	 * read while drawing, aborted the runtime) */
++	public int baseRevisionCode;
++	public boolean isStub;
++	public boolean coreApp;
++	public boolean isApex;
++
+ 	/**
+ 	 * The version number of this package, as specified by the &lt;manifest&gt;
+ 	 * tag's {@link android.R.styleable#AndroidManifest_versionCode versionCode}
+@@ -191,6 +201,9 @@ public class PackageInfo implements Parcelable {
+ 	 */
+ 	public FeatureInfo[] reqFeatures;
+ 
++	/* API 21 feature groups (NoSuchFieldError featureGroups, Obtainium) */
++	public FeatureGroupInfo[] featureGroups;
++
+ 	/**
+ 	 * Constant corresponding to <code>auto</code> in
+ 	 * the {@link android.R.attr#installLocation} attribute.
+diff --git a/src/api-impl/android/content/pm/PackageItemInfo.java b/src/api-impl/android/content/pm/PackageItemInfo.java
+index a54f66ae2a837c7ed7c3514788feb415be8fbadf..92ec945131ea4c6a88af65722a4ca6bb23337a46 100644
+--- a/src/api-impl/android/content/pm/PackageItemInfo.java
++++ b/src/api-impl/android/content/pm/PackageItemInfo.java
+@@ -71,6 +71,11 @@ public class PackageItemInfo {
+ 	 */
+ 	public int logo;
+ 
++	/* TV banner resource (0 = none); launchers read it (NoSuchFieldError banner) */
++	public int banner;
++
++	public boolean showUserIcon;
++
+ 	/**
+ 	 * Additional meta-data associated with this component.  This field
+ 	 * will only be filled in if you set the
+@@ -94,6 +99,7 @@ public class PackageItemInfo {
+ 			nonLocalizedLabel = nonLocalizedLabel.toString().trim();
+ 		icon = orig.icon;
+ 		logo = orig.logo;
++		banner = orig.banner;
+ 		metaData = orig.metaData;
+ 	}
+ 
+@@ -172,6 +178,25 @@ public class PackageItemInfo {
+ 	 * @return Returns a Drawable containing the item's logo. If the item
+ 	 * does not have a logo, this method will return null.
+ 	 */
++	public Drawable loadBanner(PackageManager pm) {
++		/* was an unconditional null; leanback
++		 * launchers draw home tiles from the banner. Return the banner
++		 * drawable when one is defined (AOSP semantics: null when no
++		 * banner is defined). */
++		if (banner != 0) {
++			Drawable dr = pm.getDrawable(packageName, banner, getApplicationInfo());
++			if (dr != null) {
++				return dr;
++			}
++		}
++		return loadDefaultBanner(pm);
++	}
++
++	/* as AOSP; ComponentInfo falls back to the application banner */
++	protected Drawable loadDefaultBanner(PackageManager pm) {
++		return null;
++	}
++
+ 	public Drawable loadLogo(PackageManager pm) {
+ 		if (logo != 0) {
+ 			Drawable d = pm.getDrawable(packageName, logo, getApplicationInfo());
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 5570d68848ff9e70af19e69c67a9bee657dd6975..9786f456f3b4bce4525e75139eec8176382b4d50 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -33,6 +33,8 @@ import android.content.res.XmlResourceParser;
+ import android.graphics.drawable.Drawable;
+ import android.net.Uri;
+ import android.os.Environment;
++import android.os.Parcel;
++import android.os.Parcelable;
+ import android.os.UserHandle;
+ import android.util.AndroidException;
+ import android.util.DisplayMetrics;
+@@ -47,7 +49,6 @@ class IPackageDeleteObserver {}
+ class IPackageDataObserver {}
+ class IPackageStatsObserver {}
+ class VerifierDeviceIdentity {}
+-class IPackageMoveObserver {}
+ 
+ /**
+  * Class for retrieving various kinds of information related to the application
+@@ -59,6 +60,22 @@ public class PackageManager {
+ 
+ 	private final static String TAG = "PackageManager";
+ 
++	/* Hidden AOSP field (ApplicationPackageManager.mPM): the binder-side
++	 * package-manager service. ATL has no package-manager service, so this
++	 * is a no-op Stub; it exists (and is non-null) because apps reflect on
++	 * it to hook/proxy it (MyTV's PackageHook dies with
++	 * NoSuchFieldException without it). ATL's own PackageManager methods
++	 * never call through it. */
++	private final IPackageManager mPM = new IPackageManager.Stub() {
++		/* ATL's Binder does not implement IInterface.asBinder(), so the
++		 * anonymous Stub subclass must (javac: PackageManager$1 is not
++		 * abstract and does not override abstract method asBinder()). */
++		@Override
++		public android.os.IBinder asBinder() {
++			return this;
++		}
++	};
++
+ 	/**
+ 	 * This exception is thrown when a given package, application, or component
+ 	 * name cannot be found.
+@@ -1392,6 +1409,70 @@ public class PackageManager {
+ 	 * @see #GET_SIGNATURES
+ 	 * @see #GET_UNINSTALLED_PACKAGES
+ 	 */
++	/**
++	 * Flags for {@link #getPackageInfo(String, PackageInfoFlags)} (API 33+).
++	 * A thin wrapper around the long flags value. ATL previously had no
++	 * such class, so StubGen generated it (and the overload) as a null
++	 * stub: {@code of()} returned a cached instance whose {@code getValue()}
++	 * was 0, and the overload returned null. Apps reading a field of the
++	 * returned {@link PackageInfo} (e.g. {@code lastUpdateTime}) then died
++	 * with a NullPointerException. This real implementation stores the
++	 * value so the overload can delegate to the {@code (String, int)}
++	 * version.
++	 */
++	public static final class PackageInfoFlags implements Parcelable {
++		private final long mValue;
++
++		public PackageInfoFlags() {
++			this(0);
++		}
++
++		private PackageInfoFlags(long value) {
++			mValue = value;
++		}
++
++		public static PackageInfoFlags of(long value) {
++			return new PackageInfoFlags(value);
++		}
++
++		public long getValue() {
++			return mValue;
++		}
++
++		@Override
++		public int describeContents() {
++			return 0;
++		}
++
++		@Override
++		public void writeToParcel(Parcel dest, int flags) {
++			dest.writeLong(mValue);
++		}
++
++		public static final Creator<PackageInfoFlags> CREATOR = new Creator<PackageInfoFlags>() {
++			@Override
++			public PackageInfoFlags createFromParcel(Parcel source) {
++				return new PackageInfoFlags(source.readLong());
++			}
++
++			@Override
++			public PackageInfoFlags[] newArray(int size) {
++				return new PackageInfoFlags[size];
++			}
++		};
++	}
++
++	/**
++	 * Retrieve overall information about the contents of a package.
++	 * <p>This is the API 33+ overload taking a {@link PackageInfoFlags};
++	 * it delegates to {@link #getPackageInfo(String, int)} with the flags
++	 * value, so callers get a real {@link PackageInfo} (or a
++	 * {@link NameNotFoundException}) instead of the StubGen null stub.
++	 */
++	public PackageInfo getPackageInfo(String packageName, PackageInfoFlags flags) throws NameNotFoundException {
++		return getPackageInfo(packageName, flags == null ? 0 : (int) flags.getValue());
++	}
++
+ 	public PackageInfo getPackageInfo(String packageName, int flags) throws NameNotFoundException {
+ 		ATLLoadedApp primary = ATLLoadedApp.getPrimaryApplication();
+ 		if (packageName.equals(primary.pkg.packageName)) {
+@@ -1403,6 +1484,14 @@ public class PackageManager {
+ 			info.signatures = new Signature[] {new Signature(new byte[0])};
+ 			return info;
+ 		}
++		/* WebView.getCurrentWebViewPackage() already returns this stub, but nothing
++		 * registered it with PackageManager, so getPackageInfo("com.google.android.webview") threw
++		 * NameNotFoundException and apps that probe the provider (NewPipe checkWebViewAvailable)
++		 * concluded no WebView is installed. Answer with the same stub. */
++		if (packageName.equals("com.google.android.webview")
++		        || packageName.equals("com.android.webview")) {
++			return android.webkit.WebView.getCurrentWebViewPackage();
++		}
+ 		PackageParser.Package pkg = ATLLoadedAppManager.getPackageFromPackageName(packageName);
+ 		if (pkg != null) {
+ 			return PackageParser.generatePackageInfo(pkg, new int[0],
+@@ -1449,6 +1538,26 @@ public class PackageManager {
+ 	 * launch the main activity in the package, or null if the package does
+ 	 * not contain such an activity.
+ 	 */
++	/* AOSP: the MAIN + LEANBACK_LAUNCHER activity of the package, or null */
++	public Intent getLeanbackLaunchIntentForPackage(String packageName) {
++		PackageParser.Package pkg = ATLLoadedApp.getPrimaryApplication().pkg;
++		if (!pkg.packageName.equals(packageName))
++			pkg = ATLLoadedAppManager.getPackageFromPackageName(packageName);
++		if (pkg == null)
++			return null;
++		for (PackageParser.Activity activity : pkg.activities) {
++			for (PackageParser.IntentInfo intent : activity.intents) {
++				if (intent.matchAction(Intent.ACTION_MAIN)
++				    && intent.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)) {
++					return new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)
++					    .setComponent(new ComponentName(packageName, activity.className))
++					    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++				}
++			}
++		}
++		return null;
++	}
++
+ 	public Intent getLaunchIntentForPackage(String packageName) {
+ 		PackageParser.Package pkg = ATLLoadedApp.getPrimaryApplication().pkg;
+ 		if (!pkg.packageName.equals(packageName)) {
+@@ -1460,7 +1569,10 @@ public class PackageManager {
+ 		for (PackageParser.Activity activity : pkg.activities) {
+ 			for (PackageParser.IntentInfo intent : activity.intents) {
+ 				Slog.i(TAG, intent.toString());
+-				if (intent.hasCategory("android.intent.category.LAUNCHER")) {
++				/* AOSP answers the LEANBACK_LAUNCHER activity too;
++				 * TV apps often declare only it, so launchers got null for them. */
++				if (intent.hasCategory("android.intent.category.LAUNCHER")
++				    || intent.hasCategory("android.intent.category.LEANBACK_LAUNCHER")) {
+ 					return new Intent("android.intent.action.MAIN", null).setComponent(new ComponentName(packageName, activity.className));
+ 				}
+ 			}
+@@ -1540,7 +1652,7 @@ public class PackageManager {
+ 	 */
+ 	public List<PermissionInfo> queryPermissionsByGroup(String group,
+ 	                                                    int flags) throws NameNotFoundException {
+-		return null;
++		return new ArrayList<PermissionInfo>();
+ 	}
+ 
+ 	/**
+@@ -1573,7 +1685,7 @@ public class PackageManager {
+ 	 * information about all of the known permission groups.
+ 	 */
+ 	public List<PermissionGroupInfo> getAllPermissionGroups(int flags) {
+-		return null;
++		return new ArrayList<PermissionGroupInfo>();
+ 	}
+ 
+ 	/**
+@@ -1608,6 +1720,11 @@ public class PackageManager {
+ 		if (package_info.packageName.equals(packageName)) {
+ 			return package_info.applicationInfo;
+ 		}
++		/* see getPackageInfo above - the WebView provider must resolve here too. */
++		if (packageName.equals("com.google.android.webview")
++		        || packageName.equals("com.android.webview")) {
++			return android.webkit.WebView.getCurrentWebViewPackage().applicationInfo;
++		}
+ 		PackageParser.Package pkg = ATLLoadedAppManager.getPackageFromPackageName(packageName);
+ 		if (pkg != null) {
+ 			return PackageParser.generateApplicationInfo(pkg, flags, new PackageUserState());
+@@ -1638,7 +1755,15 @@ public class PackageManager {
+ 	public ActivityInfo getActivityInfo(ComponentName component,
+ 	                                    int flags) throws NameNotFoundException {
+ 
+-		PackageInfo packageInfo = getPackageInfo(component.getPackageName(), PackageManager.GET_ACTIVITIES);
++		/* forward the caller's flags (notably
++		 * GET_META_DATA) to getPackageInfo, as AOSP does. Dropping
++		 * them made generateActivityInfo() take the no-copy path and
++		 * return ActivityInfo.metaData as the empty Bundle from the
++		 * PackageItemInfo constructor, so apps reading their own
++		 * activity <meta-data> (YouTube TV's cobalt.APP_URL) got null
++		 * and crashed in onCreate (Uri.parse(null)). */
++		PackageInfo packageInfo = getPackageInfo(component.getPackageName(),
++		                                        PackageManager.GET_ACTIVITIES | (flags & PackageManager.GET_META_DATA));
+ 		for (ActivityInfo info : packageInfo.activities) {
+ 			if (info.name.equals(component.getClassName())) {
+ 				/* Breeze Weather tries to override the night mode setting, but we don't implement configuration overriding yet.
+@@ -1770,11 +1895,35 @@ public class PackageManager {
+ 	 * @see #GET_UNINSTALLED_PACKAGES
+ 	 */
+ 	public List<PackageInfo> getInstalledPackages(int flags) {
++		/* as in AOSP the PackageInfo honours the flags (GET_SIGNATURES, GET_SIGNING_CERTIFICATES, GET_ACTIVITIES,
++		 * ...). It was the GET_META_DATA-only package_info, so apps that check the signatures of the installed
++		 * packages got none (876/672 F-Droid DbAppChecker: "Got no signatures for org.fdroid.basic"). */
+ 		List<PackageInfo> ret = new ArrayList<PackageInfo>();
+-		ret.add(package_info);
++		PackageInfo info = package_info;
++		try {
++			info = getPackageInfo(package_info.packageName, flags);
++		} catch (NameNotFoundException e) {
++		}
++		ret.add(info);
++		/* AOSP returns every installed package visible to the
++		 * caller, not just itself. Before this, launchers saw only themselves. */
++		for (PackageParser.Package p : ATLLoadedAppManager.getInstalledPackages()) {
++			if (p.packageName.equals(package_info.packageName))
++				continue;
++			if (!ATLLoadedAppManager.isPackageVisibleToCaller(p.packageName))
++				continue;
++			try {
++				ret.add(getPackageInfo(p.packageName, flags));
++			} catch (NameNotFoundException e) {
++			}
++		}
+ 		return ret;
+ 	}
+ 
++	public List<PackageInfo> getInstalledPackages(PackageInfoFlags flags) {
++		return getInstalledPackages(flags == null ? 0 : (int) flags.getValue());
++	}
++
+ 	/**
+ 	 * Return a List of all installed packages that are currently
+ 	 * holding any of the given permissions.
+@@ -1807,7 +1956,7 @@ public class PackageManager {
+ 	 */
+ 	public List<PackageInfo> getPackagesHoldingPermissions(
+ 	    String[] permissions, int flags) {
+-		return null;
++		return new ArrayList<PackageInfo>();
+ 	}
+ 
+ 	/**
+@@ -1848,7 +1997,7 @@ public class PackageManager {
+ 	 * @hide
+ 	 */
+ 	public List<PackageInfo> getInstalledPackages(int flags, int userId) {
+-		return null;
++		return getInstalledPackages(flags);
+ 	}
+ 
+ 	/**
+@@ -1895,6 +2044,35 @@ public class PackageManager {
+ 			case "android.permission.READ_MEDIA_AUDIO":
+ 			case "android.permission.READ_MEDIA_IMAGES":
+ 				return PERMISSION_GRANTED;
++			/* more install-time ("normal") permissions, and READ_PHONE_STATE (TelephonyManager only has
++			 * placeholder values here): apps that block their start screen until it is granted (Wynk Music) */
++			case "android.permission.READ_PHONE_STATE":
++			case "android.permission.MODIFY_AUDIO_SETTINGS":
++			case "android.permission.BLUETOOTH":
++			case "android.permission.BLUETOOTH_ADMIN":
++			case "android.permission.ACCESS_NOTIFICATION_POLICY":
++			case "android.permission.USE_FINGERPRINT":
++			case "android.permission.USE_BIOMETRIC":
++			case "android.permission.SET_WALLPAPER":
++			case "android.permission.NFC":
++			case "android.permission.EXPAND_STATUS_BAR":
++			case "android.permission.REORDER_TASKS":
++			case "android.permission.KILL_BACKGROUND_PROCESSES":
++			case "android.permission.GET_TASKS":
++			case "android.permission.READ_SYNC_SETTINGS":
++			case "android.permission.WRITE_SYNC_SETTINGS":
++			case "android.permission.READ_SYNC_STATS":
++			case "android.permission.FOREGROUND_SERVICE_SPECIAL_USE":
++			case "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION":
++			case "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE":
++			case "android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING":
++			case "android.permission.FOREGROUND_SERVICE_SHORT_SERVICE":
++			case "android.permission.USE_FULL_SCREEN_INTENT":
++			case "android.permission.SCHEDULE_EXACT_ALARM":
++			case "android.permission.USE_EXACT_ALARM":
++			case "com.google.android.finsky.permission.BIND_GET_INSTALL_REFERRER_SERVICE":
++			case "com.google.android.gms.permission.AD_ID":
++				return PERMISSION_GRANTED;
+ 			// only tell the app that it can access location if it *actually* can
+ 			// (until we find apps that refuse to launch without being lied to anyway)
+ 			case "android.permission.ACCESS_FINE_LOCATION":
+@@ -1903,12 +2081,18 @@ public class PackageManager {
+ 					return PERMISSION_GRANTED;
+ 				else
+ 					return PERMISSION_DENIED;
++			/* RECORD_AUDIO is granted even without a microphone.
++			 * ATL has no runtime-permission UI, so a denial is permanent, and
++			 * leanback SearchBar throws IllegalStateException (then the runtime
++			 * aborts) when it is denied (482 TED search). Voice search itself
++			 * still fails at AudioRecord time; only the permission check passes.
++			 * ATL_UGLY_ENABLE_MICROPHONE remains the gate for actual mic use. */
+ 			case "android.permission.RECORD_AUDIO":
+-				if (System.getenv("ATL_UGLY_ENABLE_MICROPHONE") != null)
+-					return PERMISSION_GRANTED;
+-				else
+-					return PERMISSION_DENIED;
++				return PERMISSION_GRANTED;
+ 			default:
++				/* a permission the app defines itself (signature level, same package) */
++				if (pkgName != null && permName != null && permName.startsWith(pkgName + "."))
++					return PERMISSION_GRANTED;
+ 				System.out.println("PackageManager.checkPermission: >" + permName + "< not handled\n");
+ 				return PERMISSION_DENIED;
+ 		}
+@@ -2054,6 +2238,62 @@ public class PackageManager {
+ 		return -1;
+ 	}
+ 
++	/** Certificate input type for {@link #hasSigningCertificate}: {@code certificate}
++	 * is the SHA-256 digest of the signing certificate. */
++	public static final int CERT_INPUT_SHA256 = 0;
++	/** Certificate input type for {@link #hasSigningCertificate}: {@code certificate}
++	 * is the raw DER-encoded X.509 certificate. */
++	public static final int CERT_INPUT_RAW_X509 = 1;
++
++	/**
++	 * Checks whether the package with the given name is signed with the given
++	 * certificate. AOSP API (PackageManager, API 28+).
++	 *
++	 * <p>tv32: 99847 - was an ATLSTUB (method missing entirely).
++	 * iMPlayer calls it reflectively from its anti-tamper check
++	 * (LiveTvFragment.t0, reached from onCreateView): it passes its own
++	 * package name, the expected cert (SHA-256 digest, type 0) and 0, and
++	 * treats a false/failed result as tampering, setting m0, after which
++	 * onCreateView kills the app with System.exit(-12) whenever
++	 * System.currentTimeMillis() % 5 is less than 3. With the stub the check
++	 * can never pass, so the app exits on launch (2/2 runs on
++	 * fixer23-missing17). Compare against the package's real signing certs
++	 * from getPackageInfo(GET_SIGNATURES), which PackageParser fills from
++	 * the APK v2/v3 signing block (ApkSigBlock); the test APK itself is
++	 * tampered (apksigner: v3 digest mismatch), so if the app still exits
++	 * with this patch the exit is the app correctly detecting its own
++	 * tampered APK.
++	 */
++	public boolean hasSigningCertificate(String packageName, byte[] certificate, int type) {
++		if (packageName == null || certificate == null)
++			return false;
++		if (type != CERT_INPUT_SHA256 && type != CERT_INPUT_RAW_X509)
++			return false;
++		try {
++			PackageInfo info = getPackageInfo(packageName, GET_SIGNATURES);
++			if (info == null || info.signatures == null)
++				return false;
++			for (Signature sig : info.signatures) {
++				if (sig == null)
++					continue;
++				byte[] cert = sig.toByteArray();
++				if (cert == null || cert.length == 0)
++					continue;
++				if (type == CERT_INPUT_RAW_X509) {
++					if (java.util.Arrays.equals(cert, certificate))
++						return true;
++				} else {
++					byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(cert);
++					if (java.util.Arrays.equals(digest, certificate))
++						return true;
++				}
++			}
++		} catch (Exception e) {
++			return false;
++		}
++		return false;
++	}
++
+ 	/**
+ 	 * Like {@link #checkSignatures(String, String)}, but takes UIDs of
+ 	 * the two packages to be checked.  This can be useful, for example,
+@@ -2092,7 +2332,16 @@ public class PackageManager {
+ 	 * id, or null if there are no known packages with the given id.
+ 	 */
+ 	public String[] getPackagesForUid(int uid) {
+-		return null;
++		/* the app's own uid maps to its package, as on Android */
++		String own = atl_own_package_for_uid(uid);
++		return own != null ? new String[] {own} : null;
++	}
++
++	private static String atl_own_package_for_uid(int uid) {
++		android.atl.ATLLoadedApp app = android.atl.ATLLoadedApp.getPrimaryApplication();
++		if (app == null || app.pkg == null || app.pkg.applicationInfo == null)
++			return null;
++		return uid == app.pkg.applicationInfo.uid ? app.pkg.applicationInfo.packageName : null;
+ 	}
+ 
+ 	/**
+@@ -2107,7 +2356,10 @@ public class PackageManager {
+ 	 * user id is not currently assigned.
+ 	 */
+ 	public String getNameForUid(int uid) {
+-		return "example user";
++		/* was "example user"; Nextcloud's FileContentProvider compares getNameForUid(Binder.getCallingUid())
++		 * with its package name and answers null otherwise (Cursor.moveToFirst NPE in MainApp.onCreate) */
++		String own = atl_own_package_for_uid(uid);
++		return own != null ? own : "example user";
+ 	}
+ 
+ 	/**
+@@ -2149,7 +2401,20 @@ public class PackageManager {
+ 	 * @see #GET_UNINSTALLED_PACKAGES
+ 	 */
+ 	public List<ApplicationInfo> getInstalledApplications(int flags) {
+-		return null;
++		// AOSP never returns null here; apps iterate the result (kotlin collectionSizeOrDefault NPE)
++		List<ApplicationInfo> ret = new ArrayList<ApplicationInfo>();
++		ret.add(package_info.applicationInfo);
++		/* every installed application visible to the caller. */
++		for (PackageParser.Package p : ATLLoadedAppManager.getInstalledPackages()) {
++			if (p.packageName.equals(package_info.packageName))
++				continue;
++			if (!ATLLoadedAppManager.isPackageVisibleToCaller(p.packageName))
++				continue;
++			ApplicationInfo ai = PackageParser.generateApplicationInfo(p, flags, new PackageUserState());
++			if (ai != null)
++				ret.add(ai);
++		}
++		return ret;
+ 	}
+ 
+ 	/**
+@@ -2208,6 +2473,20 @@ public class PackageManager {
+ 		switch (name) {
+ 			case "android.hardware.touchscreen.multitouch.distinct":
+ 				return true;
++			case "cn.google":
++				/* GMS probes this to decide whether the device is a
++				 * Google device. Dex RE 2026-11-13 (classes.dex, obfuscated
++				 * MetadataValueReader LK3/d.a): hasSystemFeature("cn.google") is called
++				 * right after reading the client's com.google.android.gms.version
++				 * meta-data, as part of the availability gate; the log shows the
++				 * query returning false on the unpatched runtime. The fake GMS package
++				 * is present, so the honest answer is true. Deliberately in this switch
++				 * (not ATLTv.hasFeature) so it holds even when ATL_IS_TELEVISION is
++				 * unset. */
++				return true;
++			case "android.software.webview":
++				/* ATL ships a real WebView (WebKitGTK-backed, real=true for TV apps) */
++				return true;
+ 			case FEATURE_AUTOMOTIVE:
+ 				return System.getenv("ATL_IS_AUTOMOTIVE") != null;
+ 			case FEATURE_LEANBACK:
+@@ -2216,11 +2495,24 @@ public class PackageManager {
+ 			case FEATURE_WATCH:
+ 				return System.getenv("ATL_IS_WATCH") != null;
+ 			default:
+-				Slog.e(TAG, "!!!!!!! hasSystemFeature: case >" + name + "< is not implemented yet");
++				/* Android answers false for every feature the device does not declare. Apps probe many vendor
++				 * features (cn.google, amazon.hardware.fire_tv, org.chromium.arc.*, android.hardware.type.*), so this
++				 * is normal: log each name once, as info, so the line is not taken for an error (it was the first
++				 * "error" of Prime Video, Spotify, FLauncher, Weyd and others, which fail elsewhere) */
++				synchronized (loggedFeatures) {
++					if (loggedFeatures.add(name))
++						Slog.i(TAG, "hasSystemFeature(" + name + "): not a feature of this device, false");
++				}
+ 				return false;
+ 		}
+ 	}
+ 
++	private static final Set<String> loggedFeatures = new HashSet<>();
++
++	public boolean hasSystemFeature(String name, int version) {
++		return hasSystemFeature(name);
++	}
++
+ 	/**
+ 	 * Determine the best action to perform for a given Intent.  This is how
+ 	 * {@link Intent#resolveActivity} finds an activity if a class has not
+@@ -2258,6 +2550,47 @@ public class PackageManager {
+ 				if (Objects.equals(intent.getComponent().getClassName(), activity.className))
+ 					activity_info = activity.info;
+ 			}
++			if (activity_info == null) {
++				/* Cross-package resolution (GMS auth): an explicit component in
++				 * another package (e.g. the fake com.google.android.gms sign-in activity).
++				 * resolveActivity previously searched only the primary app, so every
++				 * GMS activity intent resolved to null and callers that dereference the
++				 * result NPE (Sign in). Consult the target package's declared
++				 * activities, but only for the known fake-GMS packages, so a resolve
++				 * can never trigger a real app load. */
++				String targetPackage = intent.getComponent().getPackageName();
++				if ("com.google.android.gms".equals(targetPackage)
++						|| "com.google.android.gsf".equals(targetPackage)
++						|| "com.android.vending".equals(targetPackage)) {
++					ATLLoadedApp targetApp = ATLLoadedAppManager.getAppFromPackageName(targetPackage);
++					if (targetApp != null) {
++						for (PackageParser.Activity activity : targetApp.pkg.activities) {
++							if (Objects.equals(intent.getComponent().getClassName(), activity.className))
++								activity_info = activity.info;
++						}
++					}
++				}
++				/* Backstop: the GMS sign-in activities. A PackageParser.Activity cannot
++				 * be constructed programmatically (its ctor needs a manifest TypedArray),
++				 * so the fake GMS package declares no activities yet; synthesize the
++				 * ActivityInfo for the two names a Google sign-in intent targets. The
++				 * activity itself still never runs: activities are created with the
++				 * primary app's loader (Activity.internalCreateActivity), which cannot
++				 * see gstub classes, so startActivityForResult takes its
++				 * ClassNotFoundException path and delivers onActivityResult(
++				 * RESULT_CANCELED) -- a clean cancellation, never a fake account. */
++				if (activity_info == null && "com.google.android.gms".equals(targetPackage)) {
++					String className = intent.getComponent().getClassName();
++					if ("com.google.android.gms.auth.api.signin.internal.SignInHubActivity".equals(className)
++							|| "com.google.android.gms.auth.api.signin.internal.AtlSignInActivity".equals(className)) {
++						activity_info = new ActivityInfo();
++						activity_info.name = className;
++						activity_info.packageName = targetPackage;
++						activity_info.enabled = true;
++						activity_info.exported = true;
++					}
++				}
++			}
+ 		} else {
+ 			for (PackageParser.Activity activity : ATLLoadedApp.getPrimaryApplication().pkg.activities) {
+ 				for (PackageParser.IntentInfo intentInfo : activity.intents) {
+@@ -2270,6 +2603,26 @@ public class PackageManager {
+ 		}
+ 
+ 		if (activity_info == null) {
++			/* ATL has no DocumentsUI app, but Activity.startActivityForResult
++			 * handles the Storage Access Framework actions itself (GTK file chooser) — so report
++			 * them as resolvable, as for http VIEW (atl.browser) in queryIntentActivities.
++			 * Otherwise apps that pre-check resolveActivity (melonDS) conclude the device has
++			 * no file picker and never fire the intent. */
++			if (intent.getAction() != null) {
++				switch (intent.getAction()) {
++				case Intent.ACTION_OPEN_DOCUMENT:
++				case Intent.ACTION_CREATE_DOCUMENT:
++				case Intent.ACTION_OPEN_DOCUMENT_TREE:
++				case Intent.ACTION_GET_CONTENT:
++					info = new ResolveInfo();
++					info.activityInfo.packageName = "com.android.documentsui";
++					info.activityInfo.name = "com.android.documentsui.DocumentsActivity";
++					info.activityInfo.exported = true;
++					info.filter.addAction(intent.getAction());
++					info.filter.addCategory(Intent.CATEGORY_DEFAULT);
++					return info;
++				}
++			}
+ 			return null;
+ 		}
+ 
+@@ -2347,12 +2700,109 @@ public class PackageManager {
+ 			ri.filter.addDataScheme("https");
+ 			return Arrays.asList(ri);
+ 		}
+-		/* FIXME - we may need to return more than one */
+-		ResolveInfo info = resolveActivity(intent, flags);
+-		if (info != null)
+-			return Arrays.asList(info);
+-		else
+-			return Collections.emptyList();
++		/* launcher
++		 * enumeration. A launcher asks for ACTION_MAIN + CATEGORY_LAUNCHER (or
++		 * LEANBACK_LAUNCHER) and expects one ResolveInfo per installed app's
++		 * launcher activity. ATL only searched the primary app, so every
++		 * launcher saw an empty grid. AOSP grants this query to apps that
++		 * declare the matching <queries> intent (MX3 does: MAIN+LAUNCHER and
++		 * MAIN+LEANBACK_LAUNCHER); ATL's PackageParser does not parse <queries>,
++		 * so launcher-intent queries enumerate all installed packages -- the
++		 * standard home-screen case -- rather than applying the (unparseable)
++		 * declaration check. Revisit when PackageParser gains <queries>. */
++		if (Intent.ACTION_MAIN.equals(intent.getAction())
++			&& (intent.hasCategory(Intent.CATEGORY_LAUNCHER)
++			|| intent.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER))) {
++			List<ResolveInfo> list = new ArrayList<ResolveInfo>();
++			try {
++				for (PackageParser.Package pkg : ATLLoadedAppManager.getInstalledPackages()) {
++					if (pkg == null || pkg.activities == null) continue;
++					for (PackageParser.Activity activity : pkg.activities) {
++						/* as AOSP, a disabled activity (android:enabled="false", e.g. a
++						 * launcher's optional input shortcuts) only with MATCH_DISABLED_COMPONENTS */
++						if (!activity.info.enabled && (flags & 0x00000200) == 0)
++							continue;
++						boolean match = false;
++						PackageParser.ActivityIntentInfo matched = null;
++						for (PackageParser.ActivityIntentInfo ii : activity.intents) {
++							if (ii.matchAction(Intent.ACTION_MAIN)
++								&& (ii.hasCategory(Intent.CATEGORY_LAUNCHER)
++								|| ii.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER))) {
++								match = true;
++								matched = ii;
++								break;
++							}
++						}
++						if (match) {
++							ResolveInfo ri = new ResolveInfo();
++							ri.activityInfo = activity.info;
++							ri.filter = matched;
++							list.add(ri);
++						}
++					}
++				}
++			} catch (RuntimeException e) {
++				Slog.w("PackageManager", "queryIntentActivities launcher: " + e);
++			}
++			return list;
++		}
++		/* AOSP returns every visible app with a matching
++		 * activity, not just the caller's own. Launchers enumerate apps this way
++		 * (queryIntentActivities MAIN + LAUNCHER/LEANBACK_LAUNCHER); returning only
++		 * self left their home screens empty. */
++		Slog.i(TAG, "fixer201 queryIntentActivities action=" + intent.getAction() + " cats=" + intent.getCategories() + " flags=" + flags);
++		List<ResolveInfo> out = new ArrayList<ResolveInfo>();
++		ResolveInfo self = resolveActivity(intent, flags);
++		if (self != null)
++			out.add(self);
++		for (PackageParser.Package p : ATLLoadedAppManager.getInstalledPackages()) {
++			if (p.packageName.equals(package_info.packageName))
++				continue;
++			if (!ATLLoadedAppManager.isPackageVisibleToCaller(p.packageName))
++				continue;
++			for (PackageParser.Activity activity : p.activities) {
++				if (!activity.info.exported)
++					continue;
++				if (!activity.info.enabled && (flags & 0x00000200) == 0)
++					continue;
++				for (PackageParser.IntentInfo filter : activity.intents) {
++					if ((flags & MATCH_DEFAULT_ONLY) != 0 && !filter.hasCategory(Intent.CATEGORY_DEFAULT))
++						continue;
++					if (intentMatchesFilter(intent, filter)) {
++						ResolveInfo ri = new ResolveInfo();
++						ri.activityInfo = activity.info;
++						ri.activityInfo.exported = true;
++						if ((flags & GET_INTENT_FILTERS) != 0)
++							ri.filter = filter;
++						out.add(ri);
++						break;
++					}
++				}
++			}
++		}
++		Slog.i(TAG, "fixer201 queryIntentActivities returning " + out.size());
++		return out;
++	}
++
++	/* Does the intent match this filter? (ATL's IntentFilter.match ignores categories
++	 * and lets an action mismatch through when the scheme is null, so match here
++	 * explicitly: action, every requested category, and the data scheme when the
++	 * intent carries data and the filter declares schemes.) */
++	private static boolean intentMatchesFilter(Intent intent, IntentFilter filter) {
++		if (intent.getAction() != null && !filter.matchAction(intent.getAction()))
++			return false;
++		java.util.Set<String> categories = intent.getCategories();
++		if (categories != null) {
++			for (String category : categories) {
++				if (!filter.hasCategory(category))
++					return false;
++			}
++		}
++		if (intent.getData() != null && intent.getData().getScheme() != null) {
++			if (filter.countDataSchemes() == 0 || !filter.hasDataScheme(intent.getData().getScheme()))
++				return false;
++		}
++		return true;
+ 	}
+ 
+ 	/**
+@@ -2410,7 +2860,7 @@ public class PackageManager {
+ 	 */
+ 	public List<ResolveInfo> queryIntentActivityOptions(
+ 	    ComponentName caller, Intent[] specifics, Intent intent, int flags) {
+-		return null;
++		return new ArrayList<ResolveInfo>();
+ 	}
+ 
+ 	/**
+@@ -2434,7 +2884,39 @@ public class PackageManager {
+ 			ri.activityInfo.exported = true;
+ 			return Arrays.asList(ri);
+ 		}
+-		return new ArrayList<ResolveInfo>();
++		/* the app's own manifest receivers, by explicit component or action (AOSP); evernote android-job
++		 * checks queryBroadcastReceivers(new Intent(ctx, PlatformAlarmReceiver.class)). */
++		List<ResolveInfo> list = new ArrayList<ResolveInfo>();
++		try {
++			PackageParser.Package pkg = null;
++			String packageName = intent.getPackage();
++			if (packageName == null && intent.getComponent() != null)
++				packageName = intent.getComponent().getPackageName();
++			if (packageName != null)
++				pkg = ATLLoadedAppManager.getPackageFromPackageName(packageName);
++			if (pkg == null)
++				pkg = ATLLoadedApp.getPrimaryApplication().pkg;
++			ComponentName component = intent.getComponent();
++			for (PackageParser.Activity r : pkg.receivers) {
++				boolean match = component != null && r.getComponentName().equals(component);
++				if (component == null && intent.getAction() != null) {
++					for (PackageParser.ActivityIntentInfo intentinfo : r.intents) {
++						if (intentinfo.matchAction(intent.getAction())) {
++							match = true;
++							break;
++						}
++					}
++				}
++				if (match) {
++					ResolveInfo ri = new ResolveInfo();
++					ri.activityInfo = r.info;
++					list.add(ri);
++				}
++			}
++		} catch (RuntimeException e) {
++			Slog.w("PackageManager", "queryBroadcastReceivers: " + e);
++		}
++		return list;
+ 	}
+ 
+ 	/**
+@@ -2456,7 +2938,7 @@ public class PackageManager {
+ 	 */
+ 	public List<ResolveInfo> queryBroadcastReceivers(Intent intent,
+ 	                                                 int flags, int userId) {
+-		return null;
++		return new ArrayList<ResolveInfo>();
+ 	}
+ 
+ 	/**
+@@ -2503,14 +2985,25 @@ public class PackageManager {
+ 		if (pkg == null) {
+ 			pkg = ATLLoadedApp.getPrimaryApplication().pkg;
+ 		}
++		/* an explicit component matches its service even without an <intent-filter> (AOSP). Evernote
++		 * android-job checks queryIntentServices(new Intent(ctx, PlatformJobService.class)): with no match it threw
++		 * "All APIs are disabled, cannot schedule any job" in Application.onCreate. One entry per service. */
++		ComponentName component = intent.getComponent();
+ 		for (Service s : pkg.services) {
+-			for (ServiceIntentInfo intentinfo : s.intents) {
+-				if (s.getComponentName().equals(intent.getComponent()) || intentinfo.matchAction(intent.getAction())) {
+-					ResolveInfo ri = new ResolveInfo();
+-					ri.serviceInfo = s.info;
+-					list.add(ri);
++			boolean match = component != null && s.getComponentName().equals(component);
++			if (component == null) {
++				for (ServiceIntentInfo intentinfo : s.intents) {
++					if (intentinfo.matchAction(intent.getAction())) {
++						match = true;
++						break;
++					}
+ 				}
+ 			}
++			if (match) {
++				ResolveInfo ri = new ResolveInfo();
++				ri.serviceInfo = s.info;
++				list.add(ri);
++			}
+ 		}
+ 		return list;
+ 	}
+@@ -2535,7 +3028,7 @@ public class PackageManager {
+ 	 */
+ 	public List<ResolveInfo> queryIntentServicesAsUser(Intent intent,
+ 	                                                   int flags, int userId) {
+-		return null;
++		return new ArrayList<ResolveInfo>();
+ 	}
+ 
+ 	/**
+@@ -2543,7 +3036,7 @@ public class PackageManager {
+ 	 */
+ 	public List<ResolveInfo> queryIntentContentProvidersAsUser(
+ 	    Intent intent, int flags, int userId) {
+-		return null;
++		return new ArrayList<ResolveInfo>();
+ 	}
+ 
+ 	/**
+@@ -2559,7 +3052,7 @@ public class PackageManager {
+ 	 * @see #GET_RESOLVED_FILTER
+ 	 */
+ 	public List<ResolveInfo> queryIntentContentProviders(Intent intent, int flags) {
+-		return null;
++		return new ArrayList<ResolveInfo>();
+ 	}
+ 
+ 	/**
+@@ -2602,7 +3095,11 @@ public class PackageManager {
+ 	 */
+ 	public List<ProviderInfo> queryContentProviders(
+ 	    String processName, int uid, int flags) {
+-		return null;
++		/* one app, one process: all providers of the app (the Tray library looks its authority up here) */
++		List<ProviderInfo> list = new java.util.ArrayList<ProviderInfo>();
++		for (PackageParser.Provider p : ATLLoadedApp.getPrimaryApplication().pkg.providers)
++			list.add(p.info);
++		return list;
+ 	}
+ 
+ 	/**
+@@ -2622,7 +3119,16 @@ public class PackageManager {
+ 	 */
+ 	public InstrumentationInfo getInstrumentationInfo(
+ 	    ComponentName className, int flags) throws NameNotFoundException {
+-		return null;
++		/* from the parsed <instrumentation> elements of the loaded APK (with meta-data for GET_META_DATA) */
++		if (className != null) {
++			PackageParser.Package pkg = ATLLoadedAppManager.getPackageFromPackageName(className.getPackageName());
++			if (pkg == null)
++				pkg = ATLLoadedApp.getPrimaryApplication().pkg;
++			for (PackageParser.Instrumentation i : pkg.instrumentation)
++				if (i.className.equals(className.getClassName()))
++					return PackageParser.generateInstrumentationInfo(i, flags);
++		}
++		throw new NameNotFoundException(String.valueOf(className));
+ 	}
+ 
+ 	/**
+@@ -2641,7 +3147,11 @@ public class PackageManager {
+ 	 */
+ 	public List<InstrumentationInfo> queryInstrumentation(
+ 	    String targetPackage, int flags) {
+-		return null;
++		ArrayList<InstrumentationInfo> list = new ArrayList<InstrumentationInfo>();
++		for (PackageParser.Instrumentation i : ATLLoadedApp.getPrimaryApplication().pkg.instrumentation)
++			if (targetPackage == null || targetPackage.equals(i.info.targetPackage))
++				list.add(PackageParser.generateInstrumentationInfo(i, flags));
++		return list;
+ 	}
+ 
+ 	/**
+@@ -2684,7 +3194,15 @@ public class PackageManager {
+ 	 * @see #getActivityIcon(Intent)
+ 	 */
+ 	public Drawable getActivityIcon(ComponentName activityName) throws NameNotFoundException {
+-		return null;
++		/* was an unconditional null; AOSP resolves
++		 * the activity and returns its icon, falling back to the default
++		 * activity icon. Never returns null. */
++		ActivityInfo info = getActivityInfo(activityName, 0);
++		if (info != null) {
++			Drawable dr = info.loadIcon(this);
++			if (dr != null) return dr;
++		}
++		return getDefaultActivityIcon();
+ 	}
+ 
+ 	/**
+@@ -2705,7 +3223,17 @@ public class PackageManager {
+ 	 * @see #getActivityIcon(ComponentName)
+ 	 */
+ 	public Drawable getActivityIcon(Intent intent) throws NameNotFoundException {
+-		return null;
++		/* was an unconditional null; see
++		 * getActivityIcon(ComponentName) above. */
++		if (intent.getComponent() != null) {
++			return getActivityIcon(intent.getComponent());
++		}
++		ResolveInfo info = resolveActivity(intent, 0);
++		if (info != null && info.activityInfo != null) {
++			Drawable dr = info.activityInfo.loadIcon(this);
++			if (dr != null) return dr;
++		}
++		return getDefaultActivityIcon();
+ 	}
+ 
+ 	/**
+@@ -2714,8 +3242,46 @@ public class PackageManager {
+ 	 *
+ 	 * @return Drawable Image of the icon.
+ 	 */
++	/* AOSP banner API (TV launchers); null when no banner is defined */
++	public Drawable getActivityBanner(ComponentName activityName) throws NameNotFoundException {
++		return getActivityInfo(activityName, 0).loadBanner(this);
++	}
++
++	public Drawable getActivityBanner(Intent intent) throws NameNotFoundException {
++		if (intent.getComponent() != null)
++			return getActivityBanner(intent.getComponent());
++		ResolveInfo info = resolveActivity(intent, 0);
++		if (info != null && info.activityInfo != null)
++			return info.activityInfo.loadBanner(this);
++		throw new NameNotFoundException(String.valueOf(intent));
++	}
++
++	public Drawable getApplicationBanner(ApplicationInfo info) {
++		return info.loadBanner(this);
++	}
++
++	public Drawable getApplicationBanner(String packageName) throws NameNotFoundException {
++		return getApplicationBanner(getApplicationInfo(packageName, 0));
++	}
++
+ 	public Drawable getDefaultActivityIcon() {
+-		return null;
++		/* a component
++		 * without its own android:icon inherits the application icon (99260:
++		 * Activity Launcher 670); the result is never null (launchers
++		 * drop a tile on a null default icon), falling back to the framework
++		 * sym_def_app_icon and finally a transparent drawable. */
++		ATLLoadedApp app = ATLLoadedApp.getPrimaryApplication();
++		if (app != null && app.pkg != null && app.pkg.applicationInfo != null
++				&& app.pkg.applicationInfo.icon != 0) {
++			Drawable icon = getApplicationIcon(app.pkg.applicationInfo);
++			if (icon != null)
++				return icon;
++		}
++		try {
++			return android.content.res.Resources.getSystem().getDrawable(0x01080093);
++		} catch (Exception e) {
++			return new android.graphics.drawable.ColorDrawable(0);
++		}
+ 	}
+ 
+ 	/**
+@@ -2911,7 +3477,9 @@ public class PackageManager {
+ 	 * @see #getResourcesForApplication(ApplicationInfo)
+ 	 */
+ 	public Resources getResourcesForActivity(ComponentName activityName) throws NameNotFoundException {
+-		return null;
++		/* was an unconditional null. */
++		ActivityInfo info = getActivityInfo(activityName, 0);
++		return getResourcesForApplication(info.applicationInfo);
+ 	}
+ 
+ 	/**
+@@ -3207,7 +3775,12 @@ public class PackageManager {
+ 	 * @param packageName The name of the package to query
+ 	 */
+ 	public String getInstallerPackageName(String packageName) {
+-		return "com.example.installer";
++		/* the apps are installed by ATL's manager, not by a store: no installer, as for an app installed with adb */
++		return null;
++	}
++
++	public InstallSourceInfo getInstallSourceInfo(String packageName) {
++		return new InstallSourceInfo(null);
+ 	}
+ 
+ 	/**
+@@ -3383,7 +3956,7 @@ public class PackageManager {
+ 	 * @see #GET_SIGNATURES
+ 	 */
+ 	public List<PackageInfo> getPreferredPackages(int flags) {
+-		return null;
++		return new ArrayList<PackageInfo>();
+ 	}
+ 
+ 	/**
+@@ -3645,6 +4218,8 @@ public class PackageManager {
+ 	}
+ 
+ 	public boolean canRequestPackageInstalls() {
+-		return false;
++		/* ATL imposes no unknown-source install gate (see
++		 * Settings.Secure.install_non_market_apps) — the runtime sideloads. */
++		return true;
+ 	}
+ }
+diff --git a/src/api-impl/android/content/pm/PackageParser.java b/src/api-impl/android/content/pm/PackageParser.java
+index 735bb4f194f35eae0f46b116b4ec7bbcbb542ca5..85a707633da83c9b154925a78f587a66444c334c 100644
+--- a/src/api-impl/android/content/pm/PackageParser.java
++++ b/src/api-impl/android/content/pm/PackageParser.java
+@@ -615,18 +615,17 @@ public class PackageParser {
+ 
+ 	public boolean collectCertificates(Package pkg, int flags) {
+ 		pkg.mSignatures = null;
++		if (mArchiveSourcePath == null) // no APK behind it (the GMS stub package): nothing to read, no NPE in the log
++			return false;
+ 		byte[][] v2 = ApkSigBlock.signerCerts(mArchiveSourcePath); // APK Signature Scheme v2/v3
+ 		if (v2 != null) {
+ 			pkg.mSignatures = new Signature[v2.length];
++			/* tv32: no X.509 parse here. Nothing reads mSigningKeys, and the parse brought up the whole security
++			 * provider stack (wolfSSL, BouncyCastle, about 300 classes verified) on the main thread at every app
++			 * start: 1.7 s on the TV. Signature keeps the bytes and parses them only when an app asks. */
+ 			pkg.mSigningKeys = new HashSet<PublicKey>();
+-			for (int i = 0; i < v2.length; i++) {
++			for (int i = 0; i < v2.length; i++)
+ 				pkg.mSignatures[i] = new Signature(v2[i]);
+-				try {
+-					pkg.mSigningKeys.add(java.security.cert.CertificateFactory.getInstance("X.509")
+-					    .generateCertificate(new java.io.ByteArrayInputStream(v2[i])).getPublicKey());
+-				} catch (Exception e) {
+-				}
+-			}
+ 			return true;
+ 		}
+ 
+@@ -1084,6 +1083,10 @@ public class PackageParser {
+ 				} else if (!parseUsesPermission(pkg, res, parser, attrs, outError)) {
+ 					return null;
+ 				}
++			} else if (tagName.equals("queries")) {
++				if (!parseQueries(pkg, res, parser, attrs, outError)) {
++					return null;
++				}
+ 			} /* else if (tagName.equals("uses-configuration")) {
+ 			     ConfigurationInfo cPref = new ConfigurationInfo();
+ 			     sa = res.obtainAttributes(attrs,
+@@ -1492,11 +1495,9 @@ public class PackageParser {
+ 			b.append(cls);
+ 			return b.toString().intern();
+ 		}
+-		if (c >= 'a' && c <= 'z') {
+-			return cls.intern();
+-		}
+-		outError[0] = "Bad class name " + cls + " in package " + pkg;
+-		return null;
++		/* Android 11+ (ParsingPackageUtils) accepts any qualified name; a package named "Dune.enhanced.tv" has
++		 * permissions "Dune.enhanced.tv.X" that the old check rejected, failing the whole manifest */
++		return cls.intern();
+ 	}
+ 
+ 	private static String buildCompoundName(String pkg,
+@@ -1818,6 +1819,10 @@ public class PackageParser {
+ 		    com.android.internal.R.styleable.AndroidManifestInstrumentation_targetPackage);
+ 		a.info.targetPackage = str != null ? str.intern() : null;
+ 
++		str = sa.getNonResourceString(
++		    com.android.internal.R.styleable.AndroidManifestInstrumentation_targetProcesses);
++		a.info.targetProcesses = str != null ? str.intern() : null;
++
+ 		a.info.handleProfiling = sa.getBoolean(
+ 		    com.android.internal.R.styleable.AndroidManifestInstrumentation_handleProfiling,
+ 		    false);
+@@ -1865,6 +1870,17 @@ public class PackageParser {
+ 			}
+ 		}
+ 
++		String appComponentFactory = sa.getNonConfigurationString(
++		    com.android.internal.R.styleable.AndroidManifestApplication_appComponentFactory, 0);
++		if (appComponentFactory != null) {
++			ai.appComponentFactory = buildClassName(pkgName, appComponentFactory, outError);
++			if (ai.appComponentFactory == null) {
++				sa.recycle();
++				mParseError = PackageManager.INSTALL_PARSE_FAILED_MANIFEST_MALFORMED;
++				return false;
++			}
++		}
++
+ 		String manageSpaceActivity = sa.getNonConfigurationString(
+ 		    com.android.internal.R.styleable.AndroidManifestApplication_manageSpaceActivity,
+ 		    Configuration.NATIVE_CONFIG_VERSION);
+@@ -1912,6 +1928,9 @@ public class PackageParser {
+ 		    com.android.internal.R.styleable.AndroidManifestApplication_icon, 0);
+ 		ai.logo = sa.getResourceId(
+ 		    com.android.internal.R.styleable.AndroidManifestApplication_logo, 0);
++		/* TV launchers draw app tiles from the banner */
++		ai.banner = sa.getResourceId(
++		    com.android.internal.R.styleable.AndroidManifestApplication_banner, 0);
+ 		ai.theme = sa.getResourceId(
+ 		    com.android.internal.R.styleable.AndroidManifestApplication_theme, 0);
+ 		ai.descriptionRes = sa.getResourceId(
+@@ -2029,6 +2048,11 @@ public class PackageParser {
+ 			}
+ 			ai.processName = buildProcessName(ai.packageName, null, pname,
+ 			                                  flags, mSeparateProcesses, outError);
++			/* no android:process -> the package name, as PackageManagerService.fixProcessName does on
++			 * Android (ATL has no PMS: it stayed null; Speedtest's isMainProcess() compared it with the running
++			 * process name, got false and never built its Dagger component -> NPE in MainActivity.onCreate) */
++			if (ai.processName == null)
++				ai.processName = ai.packageName;
+ 
+ 			ai.enabled = sa.getBoolean(
+ 			    com.android.internal.R.styleable.AndroidManifestApplication_enabled, true);
+@@ -2236,6 +2260,17 @@ public class PackageParser {
+ 		return true;
+ 	}
+ 
++	private static String dataAttr(Resources res, AttributeSet attrs, String name) {
++		int ref = attrs.getAttributeResourceValue(ANDROID_RESOURCES, name, 0);
++		if (ref != 0) {
++			try {
++				return res.getString(ref);
++			} catch (RuntimeException e) {
++			}
++		}
++		return attrs.getAttributeValue(ANDROID_RESOURCES, name);
++	}
++
+ 	private boolean parseIntent(Resources res, XmlPullParser parser, AttributeSet attrs, boolean allowGlobs,
+ 	                            boolean allowAutoVerify, IntentInfo outInfo, String[] outError)
+ 	    throws XmlPullParserException, IOException {
+@@ -2281,10 +2316,26 @@ public class PackageParser {
+ 				XmlUtils.skipCurrentTag(parser);
+ 				outInfo.addCategory(value);
+ 			} else if (nodeName.equals("data")) {
+-				String scheme = parser.getAttributeValue(
+-				    ANDROID_RESOURCES, "scheme");
++				/* scheme and host may be string resources (Planet Marathi:
++				 * android:scheme="@string/schema" android:host="@string/host_splash"); the host is kept so an
++				 * app's own deep link reaches the activity of that host */
++				String scheme = dataAttr(res, attrs, "scheme");
+ 				if (!TextUtils.isEmpty(scheme))
+ 					outInfo.addDataScheme(scheme);
++				String host = dataAttr(res, attrs, "host");
++				if (!TextUtils.isEmpty(host))
++					outInfo.addDataAuthority(host, dataAttr(res, attrs, "port"));
++				/* data paths were dropped by the addDataPath no-op stub, so a filter
++				 * that only covers /anime/.* also claimed /v1/oauth2/authorize; keep them (451 DailyAL) */
++				String path = dataAttr(res, attrs, "path");
++				if (!TextUtils.isEmpty(path))
++					outInfo.addDataPath(path, android.os.PatternMatcher.PATTERN_LITERAL);
++				String pathPrefix = dataAttr(res, attrs, "pathPrefix");
++				if (!TextUtils.isEmpty(pathPrefix))
++					outInfo.addDataPath(pathPrefix, android.os.PatternMatcher.PATTERN_PREFIX);
++				String pathPattern = dataAttr(res, attrs, "pathPattern");
++				if (!TextUtils.isEmpty(pathPattern))
++					outInfo.addDataPath(pathPattern, android.os.PatternMatcher.PATTERN_SIMPLE_GLOB);
+ 				XmlUtils.skipCurrentTag(parser);
+ 			} else if (!RIGID_PARSER) {
+ 				Slog.w(TAG, "Unknown element under <intent-filter>: "
+@@ -2337,6 +2388,9 @@ public class PackageParser {
+ 
+ 		a.info.theme = sa.getResourceId(
+ 		    com.android.internal.R.styleable.AndroidManifestActivity_theme, 0);
++		if (!receiver)
++			a.info.banner = sa.getResourceId(
++			    com.android.internal.R.styleable.AndroidManifestActivity_banner, 0);
+ 
+ 		a.info.uiOptions = sa.getInt(
+ 		    com.android.internal.R.styleable.AndroidManifestActivity_uiOptions,
+@@ -2519,6 +2573,12 @@ public class PackageParser {
+ 				    == null) {
+ 					return null;
+ 				}
++				/* the parsed <meta-data> was kept only on
++				 * the component object, never on info.metaData (providers
++				 * and services already do this assignment). Without it,
++				 * the no-copy path in generateActivityInfo() returns the
++				 * empty Bundle from the PackageItemInfo constructor. */
++				a.info.metaData = a.metaData;
+ 			} else {
+ 				if (!RIGID_PARSER) {
+ 					Slog.w(TAG, "Problem in package " + mArchiveSourcePath + ":");
+@@ -2687,6 +2747,12 @@ public class PackageParser {
+ 				    == null) {
+ 					return null;
+ 				}
++				/* the parsed <meta-data> was kept only on
++				 * the component object, never on info.metaData (providers
++				 * and services already do this assignment). Without it,
++				 * the no-copy path in generateActivityInfo() returns the
++				 * empty Bundle from the PackageItemInfo constructor. */
++				a.info.metaData = a.metaData;
+ 			} else {
+ 				if (!RIGID_PARSER) {
+ 					Slog.w(TAG, "Unknown element under <activity-alias>: " + parser.getName() + " at " + mArchiveSourcePath + " " + parser.getPositionDescription());
+@@ -3117,6 +3183,97 @@ public class PackageParser {
+ 		return s;
+ 	}
+ 
++
++	/**
++	 * Build a {@link Service} entry without a manifest, for the fake Play
++	 * packages (ATLGStub). Resources.obtainAttributes only works for compiled
++	 * XML (it casts the AttributeSet to XmlBlock.Parser), so a synthetic text
++	 * manifest cannot go through parseService; instead this feeds the Service
++	 * constructor a TypedArray that answers the manifest attributes directly.
++	 * The result is what the parser would produce for
++	 * {@code <service android:name=className><intent-filter>
++	 * <action android:name=action/>} (exported, enabled, default process).
++	 * The service is added to {@code owner.services}. Returns null (and logs)
++	 * if construction fails.
++	 */
++	public static Service newFakeService(Package owner, String className, String action) {
++		String[] outError = new String[1];
++		ParseComponentArgs args = new ParseComponentArgs(owner, outError,
++		                                           com.android.internal.R.styleable.AndroidManifestService_name,
++		                                           com.android.internal.R.styleable.AndroidManifestService_label,
++		                                           com.android.internal.R.styleable.AndroidManifestService_icon,
++		                                           com.android.internal.R.styleable.AndroidManifestService_logo,
++		                                           null /* sepProcesses */,
++		                                           com.android.internal.R.styleable.AndroidManifestService_process,
++		                                           com.android.internal.R.styleable.AndroidManifestService_description,
++		                                           com.android.internal.R.styleable.AndroidManifestService_enabled);
++		args.tag = "<service>";
++		args.sa = new FakeServiceTypedArray(Resources.getSystem(), args, className);
++		Service s = new Service(args, new ServiceInfo());
++		if (outError[0] != null) {
++			Slog.w(TAG, "newFakeService: " + outError[0]);
++			return null;
++		}
++		ServiceIntentInfo intent = new ServiceIntentInfo(s);
++		intent.addAction(action);
++		s.intents.add(intent);
++		/* parseService: exported = intents.size() > 0 when unset. */
++		s.info.exported = true;
++		owner.services.add(s);
++		return s;
++	}
++
++	/** TypedArray answering the {@code <service>} attributes for newFakeService. */
++	private static class FakeServiceTypedArray extends TypedArray {
++		private final ParseComponentArgs mArgs;
++		private final String mClassName;
++
++		FakeServiceTypedArray(Resources res, ParseComponentArgs args, String className) {
++			super(res);
++			mArgs = args;
++			mClassName = className;
++		}
++
++		@Override
++		public String getNonConfigurationString(int index, int allowedChangingConfigs) {
++			if (index == mArgs.nameRes)
++				return mClassName;
++			return null;
++		}
++
++		@Override
++		public String getNonResourceString(int index) {
++			/* Component ctor calls this for android:process when the fake
++			 * package targetSdkVersion < FROYO. The base impl reads the null
++			 * mData array (NPE) — mirror getNonConfigurationString. */
++			if (index == mArgs.nameRes)
++				return mClassName;
++			return null;
++		}
++
++		@Override
++		public int getResourceId(int index, int defValue) {
++			return 0;
++		}
++
++		@Override
++		public TypedValue peekValue(int index) {
++			return null;
++		}
++
++		@Override
++		public boolean getBoolean(int index, boolean defValue) {
++			if (index == mArgs.enabledRes)
++				return true;
++			return defValue;
++		}
++
++		@Override
++		public boolean hasValue(int index) {
++			return false;
++		}
++	}
++
+ 	private boolean parseAllMetaData(Resources res,
+ 	                                 XmlPullParser parser, AttributeSet attrs, String tag,
+ 	                                 Component outInfo, String[] outError)
+@@ -3294,6 +3451,11 @@ public class PackageParser {
+ 		public final ArrayList<String> requestedPermissions = new ArrayList<String>();
+ 		public final ArrayList<Boolean> requestedPermissionsRequired = new ArrayList<Boolean>();
+ 
++		/* Android 11 <queries> declarations, for package
++		 * visibility (ATLLoadedAppManager.isPackageVisible). */
++		public final ArrayList<String> queriesPackages = new ArrayList<String>(0);
++		public final ArrayList<IntentInfo> queriesIntents = new ArrayList<IntentInfo>(0);
++
+ 		public ArrayList<String> protectedBroadcasts;
+ 
+ 		public ArrayList<String> libraryNames = null;
+@@ -3466,6 +3628,17 @@ public class PackageParser {
+ 			className = null;
+ 		}
+ 
++		// Programmatic fake-package component (ATLGStub, Wave-6 GMS stub):
++		// no manifest to parse, so no TypedArray exists for the
++		// ParseComponentArgs constructor. The caller adds intent filters
++		// to intents itself.
++		public Component(Package _owner, String _className) {
++			owner = _owner;
++			intents = new ArrayList<II>(0);
++			className = _className;
++		}
++
++
+ 		public Component(final ParsePackageItemArgs args, final PackageItemInfo outInfo) {
+ 			owner = args.owner;
+ 			intents = new ArrayList<II>(0);
+@@ -3788,6 +3961,23 @@ public class PackageParser {
+ 			info.applicationInfo = args.owner.applicationInfo;
+ 		}
+ 
++		// Programmatic fake-package service (ATLGStub, Wave-6 GMS stub):
++		// the GMS client binds by action + setPackage, so the fake GMS
++		// package needs a Service with an intent filter, but there is no
++		// manifest to parse and ParseComponentArgs needs a TypedArray.
++		// The caller adds intent filters to intents itself.
++		public Service(Package owner, String className) {
++			super(owner, className);
++			info = new ServiceInfo();
++			info.name = className;
++			info.packageName = owner.packageName;
++			info.processName = owner.applicationInfo.processName != null
++			    ? owner.applicationInfo.processName : owner.packageName;
++			info.applicationInfo = owner.applicationInfo;
++			info.exported = true;
++		}
++
++
+ 		public void setPackageName(String packageName) {
+ 			super.setPackageName(packageName);
+ 			info.packageName = packageName;
+@@ -3974,6 +4164,40 @@ public class PackageParser {
+ 		}
+ 	}
+ 
++	/* parse <queries> (Android 11 package visibility).
++	 * <package android:name="..."> names a visible package; <intent> carries an
++	 * intent filter whose matches are visible; <provider> and anything else is
++	 * skipped (not needed for visibility). */
++	private boolean parseQueries(Package pkg, Resources res, XmlPullParser parser,
++	                             AttributeSet attrs, String[] outError)
++	    throws XmlPullParserException, IOException {
++		int outerDepth = parser.getDepth();
++		int type;
++		while ((type = parser.next()) != XmlPullParser.END_DOCUMENT
++		       && (type != XmlPullParser.END_TAG || parser.getDepth() > outerDepth)) {
++			if (type == XmlPullParser.END_TAG || type == XmlPullParser.TEXT) {
++				continue;
++			}
++			String nodeName = parser.getName();
++			if (nodeName.equals("package")) {
++				String name = parser.getAttributeValue(ANDROID_RESOURCES, "name");
++				if (name != null && !name.isEmpty()) {
++					pkg.queriesPackages.add(name.intern());
++				}
++				XmlUtils.skipCurrentTag(parser);
++			} else if (nodeName.equals("intent")) {
++				IntentInfo intent = new IntentInfo();
++				if (!parseIntent(res, parser, attrs, false, false, intent, outError)) {
++					return false;
++				}
++				pkg.queriesIntents.add(intent);
++			} else {
++				XmlUtils.skipCurrentTag(parser);
++			}
++		}
++		return true;
++	}
++
+ 	/**
+ 	 * @hide
+ 	 */
+diff --git a/src/api-impl/android/content/pm/ResolveInfo.java b/src/api-impl/android/content/pm/ResolveInfo.java
+index 7334cb0a1230d611c5363213a0ff1e713fa0d620..4a2e8f1d9f968a9d5548834469d2017bac0fb7ad 100644
+--- a/src/api-impl/android/content/pm/ResolveInfo.java
++++ b/src/api-impl/android/content/pm/ResolveInfo.java
+@@ -8,6 +8,18 @@ public class ResolveInfo {
+ 	public ServiceInfo serviceInfo = new ServiceInfo();
+ 	public IntentFilter filter = new IntentFilter();
+ 	public int priority = -500;
++	/* remaining public AOSP ResolveInfo fields; apps read
++	 * them directly (NoSuchFieldError isDefault killed Projectivy Launcher). */
++	public ProviderInfo providerInfo;
++	public int preferredOrder;
++	public int match;
++	public int specificIndex = -1;
++	public boolean isDefault;
++	public int labelRes;
++	public CharSequence nonLocalizedLabel;
++	public int icon;
++	public String resolvePackageName;
++	public boolean isInstantAppAvailable;
+ 
+ 	public Drawable loadIcon(PackageManager pm) {
+ 		Drawable icon = activityInfo.loadIcon(pm);
+diff --git a/src/api-impl/android/content/pm/ServiceInfo.java b/src/api-impl/android/content/pm/ServiceInfo.java
+index 0c553af6cdba567c94f79b2607cbaa3ae10356ae..5cd4bd316a780fd10a1adb1dd79759040da8c58b 100644
+--- a/src/api-impl/android/content/pm/ServiceInfo.java
++++ b/src/api-impl/android/content/pm/ServiceInfo.java
+@@ -61,6 +61,14 @@ public class ServiceInfo extends ComponentInfo {
+ 	 */
+ 	public int flags;
+ 
++	/**
++	 * If set, the service is direct-boot aware: it may run before the user
++	 * unlocks the device. Set from the android:directBootAware attribute.
++	 * Hidden AOSP field that apps read by reflection. False here:
++	 * ATL services never run before unlock.
++	 */
++	public boolean directBootAware;
++
+ 	public ServiceInfo() {
+ 	}
+ 
+@@ -68,12 +76,14 @@ public class ServiceInfo extends ComponentInfo {
+ 		super(orig);
+ 		permission = orig.permission;
+ 		flags = orig.flags;
++		directBootAware = orig.directBootAware;
+ 	}
+ 
+ 	public void dump(Printer pw, String prefix) {
+ 		super.dumpFront(pw, prefix);
+ 		pw.println(prefix + "permission=" + permission);
+ 		pw.println(prefix + "flags=0x" + Integer.toHexString(flags));
++		pw.println(prefix + "directBootAware=" + directBootAware);
+ 	}
+ 
+ 	public String toString() {

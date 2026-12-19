@@ -1,0 +1,1501 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Drawables
+
+diff --git a/src/api-impl/android/graphics/drawable/Animatable2.java b/src/api-impl/android/graphics/drawable/Animatable2.java
+index 94b9c8bb97ce4e9fb6bd899436eac2f5b95abcfe..d0a9809cf23c86a205127042420a3b4bb2f73525 100644
+--- a/src/api-impl/android/graphics/drawable/Animatable2.java
++++ b/src/api-impl/android/graphics/drawable/Animatable2.java
+@@ -1,6 +1,10 @@
+ package android.graphics.drawable;
+ 
+-public interface Animatable2 {
++// AOSP Animatable2 extends Animatable. ATL's
++// version did not, so AnimatedVectorDrawable (which implements only
++// Animatable2) could not be cast to Animatable and Grayjay died with
++// ClassCastException at FeedView.setLoading.
++public interface Animatable2 extends Animatable {
+ 
+ 	abstract static class AnimationCallback {}
+ }
+diff --git a/src/api-impl/android/graphics/drawable/AnimatedVectorDrawable.java b/src/api-impl/android/graphics/drawable/AnimatedVectorDrawable.java
+index 99322a7d108763cfb730dd857a6b74f1fd98eac8..880aab5e2461bd6a4549e6cf28a81ff0f0470381 100644
+--- a/src/api-impl/android/graphics/drawable/AnimatedVectorDrawable.java
++++ b/src/api-impl/android/graphics/drawable/AnimatedVectorDrawable.java
+@@ -11,4 +11,10 @@ public class AnimatedVectorDrawable extends Drawable implements Animatable2 {
+ 	public void start() {}
+ 
+ 	public void stop() {}
++
++	// Animatable.isRunning, required now that
++	// Animatable2 extends Animatable.
++	public boolean isRunning() {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/android/graphics/drawable/BitmapDrawable.java b/src/api-impl/android/graphics/drawable/BitmapDrawable.java
+index b374b9d58192d4e63ff633ad25f6ceba5839637d..0e47053bc25af8d63b1533ceebdf54dad422fa2e 100644
+--- a/src/api-impl/android/graphics/drawable/BitmapDrawable.java
++++ b/src/api-impl/android/graphics/drawable/BitmapDrawable.java
+@@ -4,6 +4,7 @@ import android.content.res.Resources;
+ import android.content.res.Resources.Theme;
+ import android.content.res.TypedArray;
+ import android.graphics.Bitmap;
++import android.graphics.BitmapFactory;
+ import android.graphics.Canvas;
+ import android.graphics.Paint;
+ import android.graphics.Rect;
+@@ -42,16 +43,60 @@ public class BitmapDrawable extends Drawable {
+ 	    throws XmlPullParserException, IOException {
+ 		final TypedArray a = obtainAttributes(r, theme, attrs, R.styleable.BitmapDrawable);
+ 		if (a.hasValue(R.styleable.BitmapDrawable_src)) {
+-			BitmapDrawable dr = null;
+-			try {
+-				// TODO: getDrawable() might pick up another <bitmap> XML,
+-				// but we should reject anything other than image files.
+-				dr = (BitmapDrawable)a.getDrawable(R.styleable.BitmapDrawable_src);
+-			} catch (java.lang.Exception e) {
+-				e.printStackTrace();
++			/* 99976 901/916 - AOSP BitmapDrawable decodes the src bitmap
++			 * directly from the raw resource (updateStateFromTypedArray opens the raw
++			 * resource and decodes it, android-15.0.0_r1) and never goes through
++			 * getDrawable(), so a nine-patch PNG src still yields a BitmapDrawable.
++			 * ATL called a.getDrawable(src) and cast to BitmapDrawable, but loadDrawable
++			 * returns a NinePatchDrawable for .9.png files (Drawable.createFromResourceStream),
++			 * so the cast threw ClassCastException, bitmap stayed null and inflate threw
++			 * "bitmap needs a valid src attribute" - crashing both Dahua apps in
++			 * Window.installWindowBackground (splash_background_pad.xml / res/pZs.xml).
++			 * Decode via BitmapFactory.decodeResource first; keep the old getDrawable path
++			 * only as a fallback for non-file srcs (e.g. a nested <bitmap> XML), with an
++			 * instanceof guard instead of the unchecked cast. */
++			final int srcResId = a.getResourceId(R.styleable.BitmapDrawable_src, 0);
++			if (srcResId != 0) {
++				try {
++					bitmap = BitmapFactory.decodeResource(r, srcResId);
++				} catch (java.lang.Exception e) {
++					e.printStackTrace();
++				}
++			}
++			if (bitmap == null) {
++				try {
++					// TODO: getDrawable() might pick up another <bitmap> XML,
++					// but we should reject anything other than image files.
++					Drawable dr = a.getDrawable(R.styleable.BitmapDrawable_src);
++					if (dr instanceof BitmapDrawable)
++						bitmap = ((BitmapDrawable) dr).bitmap;
++					else if (dr != null) {
++						/* 99460 896 - the src can resolve to a
++						 * non-bitmap drawable (an adaptive-icon, vector or shape:
++						 * ATL's resource matcher may pick the anydpi-v26 adaptive
++						 * icon over the density PNGs of a mipmap, and
++						 * BitmapFactory.decodeResource returns null for XML).
++						 * AOSP never reaches this (its matcher picks a PNG), but
++						 * the <bitmap> contract only needs a raster image: render
++						 * the drawable into a bitmap so the inflate succeeds and
++						 * the window background / layer-list does not abort the
++						 * Activity's onCreate (896 tvviewer: blank white window,
++						 * FlutterActivity never attaches its view). */
++						int w = dr.getIntrinsicWidth();
++						int h = dr.getIntrinsicHeight();
++						if (w <= 0)
++							w = 108;
++						if (h <= 0)
++							h = 108;
++						bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
++						Canvas canvas = new Canvas(bitmap);
++						dr.setBounds(0, 0, w, h);
++						dr.draw(canvas);
++					}
++				} catch (java.lang.Exception e) {
++					e.printStackTrace();
++				}
+ 			}
+-			if (dr != null)
+-				bitmap = dr.bitmap;
+ 		}
+ 		a.recycle();
+ 		if (bitmap == null)
+diff --git a/src/api-impl/android/graphics/drawable/ColorDrawable.java b/src/api-impl/android/graphics/drawable/ColorDrawable.java
+index d53901541b6a4ffe9b4ec4a599a84be63fe0589d..d870315a3b46f4b51095ba6cd2cb5e02e65715ad 100644
+--- a/src/api-impl/android/graphics/drawable/ColorDrawable.java
++++ b/src/api-impl/android/graphics/drawable/ColorDrawable.java
+@@ -1,19 +1,32 @@
+ package android.graphics.drawable;
+ 
++import android.content.res.Resources;
++import android.content.res.Resources.Theme;
++import android.content.res.TypedArray;
+ import android.graphics.Canvas;
+ import android.graphics.Paint;
++import android.util.AttributeSet;
++import java.io.IOException;
++import org.xmlpull.v1.XmlPullParser;
++import org.xmlpull.v1.XmlPullParserException;
+ 
+ public class ColorDrawable extends Drawable {
+ 
+-	private int color;
++	private int color; /* the colour in use: the base colour with its alpha scaled by setAlpha (AOSP mUseColor) */
++	private int baseColor;
+ 	private Paint paint;
+ 
+ 	public ColorDrawable() {
++		/* transparent, as on AOSP: the paint must hold the colour too. A new Paint is opaque black, and setColor(0) (an
++		 * inflated <color android:color="@android:color/transparent"/>) changed nothing, so it stayed black: CX File
++		 * Explorer's grid tiles (a selector whose default item is a transparent <color>) drew as black squares. */
+ 		this.paint = new Paint();
++		this.paint.setColor(0);
+ 	}
+ 
+ 	public ColorDrawable(int color) {
+ 		this.color = color;
++		this.baseColor = color;
+ 		this.paint = new Paint();
+ 		this.paint.setColor(color);
+ 	}
+@@ -22,13 +35,49 @@ public class ColorDrawable extends Drawable {
+ 		return color;
+ 	}
+ 
++	/* <color> had no inflate, so a <color>
++	 * element could never carry a value even once createFromXmlInner knew the
++	 * tag. getColor() resolves ?attr/ references against the theme (as
++	 * GradientDrawable's <solid> does), so ?attr and literal colours both work. */
++	public void inflate(Resources r, XmlPullParser parser, AttributeSet attrs, Theme theme)
++	    throws XmlPullParserException, IOException {
++		final TypedArray a = obtainAttributes(r, theme, attrs,
++		    com.android.internal.R.styleable.ColorDrawable);
++		setColor(a.getColor(com.android.internal.R.styleable.ColorDrawable_color, 0));
++		a.recycle();
++	}
++
+ 	@Override
+ 	public void draw(Canvas canvas) {
+ 		canvas.drawRect(getBounds(), paint);
+ 	}
+ 
+ 	public void setColor(int color) {
+-		this.color = color;
+-		paint.setColor(color);
++		if (this.baseColor != color || this.color != color) {
++			this.baseColor = color;
++			this.color = color;
++			paint.setColor(color);
++			invalidateSelf();
++		}
++	}
++
++	/* AOSP semantics. setAlpha was the Drawable no-op, so a background faded out with
++	 * getBackground().setAlpha(0) (leanback's playback controls scrim) stayed at its full colour. */
++	@Override
++	public void setAlpha(int alpha) {
++		alpha += alpha >> 7; /* make it 0..256 */
++		final int baseAlpha = baseColor >>> 24;
++		final int useAlpha = baseAlpha * alpha >> 8;
++		final int useColor = (baseColor << 8 >>> 8) | (useAlpha << 24);
++		if (color != useColor) {
++			color = useColor;
++			paint.setColor(useColor);
++			invalidateSelf();
++		}
++	}
++
++	@Override
++	public int getAlpha() {
++		return color >>> 24;
+ 	}
+ }
+diff --git a/src/api-impl/android/graphics/drawable/Drawable.java b/src/api-impl/android/graphics/drawable/Drawable.java
+index 953d64da511014b1796e2c11295c610126afb825..8f9d39d7e47ea9b37fc6ba2e7fd8f5dd6ea1436c 100644
+--- a/src/api-impl/android/graphics/drawable/Drawable.java
++++ b/src/api-impl/android/graphics/drawable/Drawable.java
+@@ -121,11 +121,15 @@ public class Drawable {
+ 		return mBounds;
+ 	}
+ 
++	/* The on-screen GskCanvas, or the one behind a Bitmap's Canvas: drawable.draw(new Canvas(bitmap)) (drawable to
++	 * bitmap helpers, Palette, image loaders, icon composition) drew nothing for paintable-backed drawables. */
+ 	public void draw(Canvas canvas) {
+-		if (canvas instanceof GskCanvas) {
++		if (canvas.atl_gsk_canvas() != null) {
+ 			if (mBounds.left != 0 || mBounds.top != 0)
+ 				canvas.translate(mBounds.left, mBounds.top);
+-			native_draw(paintable, ((GskCanvas)canvas).snapshot, mBounds.width(), mBounds.height());
++			GskCanvas gsk = canvas.atl_gsk_canvas();
++			if (gsk != null)
++				native_draw(paintable, gsk.atlSnapshot(), mBounds.width(), mBounds.height());
+ 			if (mBounds.left != 0 || mBounds.top != 0)
+ 				canvas.translate(-mBounds.left, -mBounds.top);
+ 		}
+@@ -318,6 +322,18 @@ public class Drawable {
+ 				drawable.inflate(resources, parser, attrs, theme);
+ 				return drawable;
+ 			}
++			case "color": {
++				/* <color> was missing here, so
++				 * any drawable XML rooted at <color> — and any <item><color .../>
++				 * in a layer-list, e.g. CloudStream's splash_background — inflated
++				 * to null and the item was silently dropped (proof cases F/G: zero
++				 * red pixels while the sibling icon painted normally). <shape>
++				 * worked, which is why the failure looked like a ?attr problem;
++				 * it is the tag, not the value (literal colours fail identically). */
++				ColorDrawable drawable = new ColorDrawable();
++				drawable.inflate(resources, parser, attrs, theme);
++				return drawable;
++			}
+ 			case "transition": {
+ 				/* <transition> is a LayerDrawable subclass on Android; apps cast it (054 Shudder FullScreenLoadingView) */
+ 				TransitionDrawable drawable = new TransitionDrawable();
+diff --git a/src/api-impl/android/graphics/drawable/DrawableContainer.java b/src/api-impl/android/graphics/drawable/DrawableContainer.java
+index 40d487047f28408903def6a2de64ca2527a18ae7..8d5c93de2e06425867c949ae0025872a592e885c 100644
+--- a/src/api-impl/android/graphics/drawable/DrawableContainer.java
++++ b/src/api-impl/android/graphics/drawable/DrawableContainer.java
+@@ -2,11 +2,14 @@ package android.graphics.drawable;
+ 
+ import android.content.res.Resources;
+ import android.graphics.Canvas;
++import android.graphics.Rect;
+ 
+ public class DrawableContainer extends Drawable {
+ 
+ 	private DrawableContainerState state;
+ 	private int curIndex = -1;
++	private int atlAlpha = 255; /* AOSP mAlpha, applied to the selected child */
++	private boolean atlAlphaSet;
+ 
+ 	protected native long native_constructor();
+ 	protected native void native_selectChild(long container, long child);
+@@ -18,6 +21,9 @@ public class DrawableContainer extends Drawable {
+ 	public boolean selectDrawable(int idx) {
+ 		if (idx >= 0 && idx < state.childCount && idx != curIndex && state.drawables[idx] != null) {
+ 			curIndex = idx;
++			if (atlAlphaSet)
++				state.drawables[idx].setAlpha(atlAlpha);
++			state.drawables[idx].setBounds(getBounds()); /* AOSP: the selected child takes the container's bounds */
+ 			native_selectChild(paintable, state.drawables[idx].paintable);
+ 			invalidateSelf();
+ 			return true;
+@@ -118,10 +124,34 @@ public class DrawableContainer extends Drawable {
+ 		return curIndex != -1 ? state.drawables[curIndex].getIntrinsicWidth() : -1;
+ 	}
+ 
++	/* AOSP: the container keeps its own bounds (Drawable.setBounds) and passes them to the selected child. The
++	 * setBounds override passed them to the child only, so getBounds() stayed 0x0: a LayerDrawable layer replaced
++	 * with setDrawableByLayerId takes the old layer's bounds and drew nothing (VLC's TV home screen: leanback's
++	 * BackgroundManager puts its colour over the theme's <selector> window background; the GTK window colour
++	 * showed instead) */
+ 	@Override
+-	public void setBounds(int left, int top, int right, int bottom) {
++	protected void onBoundsChange(Rect bounds) {
+ 		if (curIndex != -1)
+-			state.drawables[curIndex].setBounds(left, top, right, bottom);
++			state.drawables[curIndex].setBounds(bounds);
++	}
++
++	/* AOSP semantics. setAlpha was the Drawable no-op, so a selector background (a <selector> around a
++	 * gradient scrim) faded out with getBackground().setAlpha(0) stayed at full strength: SmartTube's player
++	 * kept its 90% black bottom gradient over the video after the controls hid. */
++	@Override
++	public void setAlpha(int alpha) {
++		if (!atlAlphaSet || atlAlpha != alpha) {
++			atlAlphaSet = true;
++			atlAlpha = alpha;
++			if (curIndex != -1)
++				state.drawables[curIndex].setAlpha(alpha);
++			invalidateSelf();
++		}
++	}
++
++	@Override
++	public int getAlpha() {
++		return atlAlpha;
+ 	}
+ 
+ 	public void setEnterFadeDuration(int duration) {}
+diff --git a/src/api-impl/android/graphics/drawable/GradientDrawable.java b/src/api-impl/android/graphics/drawable/GradientDrawable.java
+index 0edb257cc90ab5ef007b63659d76d0496fd581c4..b327adedb565dda271cb78b0dd84808bb9786056 100644
+--- a/src/api-impl/android/graphics/drawable/GradientDrawable.java
++++ b/src/api-impl/android/graphics/drawable/GradientDrawable.java
+@@ -252,6 +252,17 @@ public class GradientDrawable extends Drawable {
+ 		setStroke(width, color, 0, 0);
+ 	}
+ 
++	/* a stroke colour from a ColorStateList (Material/AppCompat outlined buttons and chips); a generated stub drew
++	 * no stroke. The colour for the drawable's current state is used. */
++	public void setStroke(int width, android.content.res.ColorStateList colorStateList) {
++		setStroke(width, colorStateList, 0, 0);
++	}
++
++	public void setStroke(int width, android.content.res.ColorStateList colorStateList, float dashWidth, float dashGap) {
++		int color = colorStateList == null ? 0 : colorStateList.getColorForState(getState(), colorStateList.getDefaultColor());
++		setStroke(width, color, dashWidth, dashGap);
++	}
++
+ 	/**
+ 	 * <p>Set the stroke width and color for the drawable. If width is zero,
+ 	 * then no stroke is drawn. This method can also be used to dash the stroke.</p>
+@@ -440,6 +451,11 @@ public class GradientDrawable extends Drawable {
+ 		invalidateSelf();
+ 	}
+ 
++	// StubGen returned an empty array; Projectivy reads [0] (AOSP returns a copy, or null when no gradient is set)
++	public int[] getColors() {
++		return mGradientState.mColors == null ? null : mGradientState.mColors.clone();
++	}
++
+ 	@Override
+ 	public void draw(Canvas canvas) {
+ 		if (!ensureValidRect()) {
+@@ -847,13 +863,22 @@ public class GradientDrawable extends Drawable {
+ 		return !mRect.isEmpty();
+ 	}
+ 
++	// AOSP GradientDrawable keeps the theme attributes it cannot resolve yet (TypedArray.extractThemeAttrs,
++	// for applyTheme) and that nulls them in the array, so the getters return their defaults instead of
++	// throwing "Failed to resolve attribute" (an attr set later by Theme.applyStyle, 036 accedo buttons)
++	private static TypedArray obtainAttributesNoThemeAttrs(Resources r, Theme theme, AttributeSet set, int[] attrs) {
++		TypedArray a = obtainAttributes(r, theme, set, attrs);
++		a.extractThemeAttrs();
++		return a;
++	}
++
+ 	public void inflate(Resources r, XmlPullParser parser,
+ 	                    AttributeSet attrs, Theme theme)
+ 	    throws XmlPullParserException, IOException {
+ 
+ 		final GradientState st = mGradientState;
+ 
+-		TypedArray a = obtainAttributes(r, theme, attrs,
++		TypedArray a = obtainAttributesNoThemeAttrs(r, theme, attrs,
+ 		                                com.android.internal.R.styleable.GradientDrawable);
+ 
+ 		// super.inflateWithAttributes(r, parser, a,
+@@ -881,8 +906,34 @@ public class GradientDrawable extends Drawable {
+ 			    com.android.internal.R.styleable.GradientDrawable_useLevel, true);
+ 		}
+ 
++		/* <shape android:tint="?attr/colorButtonNormal"> (framework btn_default_mtrl_shape behind
++		 * Widget.Material.Button / AppCompat buttons on API 21+) was ignored, so default buttons painted their white
++		 * solid untinted: white boxes with white dark-theme text (835, mpv, ). Read tint + tintMode. */
++		ColorStateList atlTint = null;
++		if (a.hasValue(com.android.internal.R.styleable.GradientDrawable_tint)) {
++			try {
++				atlTint = a.getColorStateList(com.android.internal.R.styleable.GradientDrawable_tint);
++			} catch (RuntimeException e) {
++				Log.w("GradientDrawable", "android:tint not resolved: " + e);
++			}
++		}
++		PorterDuff.Mode atlTintMode = null;
++		switch (a.getInt(com.android.internal.R.styleable.GradientDrawable_tintMode, -1)) {
++			case 3: atlTintMode = PorterDuff.Mode.SRC_OVER; break;
++			case 5: atlTintMode = PorterDuff.Mode.SRC_IN; break;
++			case 9: atlTintMode = PorterDuff.Mode.SRC_ATOP; break;
++			case 14: atlTintMode = PorterDuff.Mode.MULTIPLY; break;
++			case 15: atlTintMode = PorterDuff.Mode.SCREEN; break;
++			case 16: atlTintMode = PorterDuff.Mode.ADD; break;
++		}
++
+ 		a.recycle();
+ 
++		if (atlTintMode != null)
++			setTintMode(atlTintMode);
++		if (atlTint != null)
++			setTintList(atlTint);
++
+ 		setShape(shapeType);
+ 		setDither(dither);
+ 
+@@ -902,7 +953,7 @@ public class GradientDrawable extends Drawable {
+ 			String name = parser.getName();
+ 
+ 			if (name.equals("size")) {
+-				a = obtainAttributes(r, theme, attrs,
++				a = obtainAttributesNoThemeAttrs(r, theme, attrs,
+ 				                     com.android.internal.R.styleable.GradientDrawableSize);
+ 				int width = a.getDimensionPixelSize(
+ 				    com.android.internal.R.styleable.GradientDrawableSize_width, -1);
+@@ -911,7 +962,7 @@ public class GradientDrawable extends Drawable {
+ 				a.recycle();
+ 				setSize(width, height);
+ 			} else if (name.equals("gradient")) {
+-				a = obtainAttributes(r, theme, attrs,
++				a = obtainAttributesNoThemeAttrs(r, theme, attrs,
+ 				                     com.android.internal.R.styleable.GradientDrawableGradient);
+ 				int startColor = a.getColor(
+ 				    com.android.internal.R.styleable.GradientDrawableGradient_startColor, 0);
+@@ -939,6 +990,23 @@ public class GradientDrawable extends Drawable {
+ 				    com.android.internal.R.styleable.GradientDrawableGradient_useLevel, false);
+ 				st.mGradient = gradientType;
+ 
++				// 7807's extractThemeAttrs() nulls every ?attr entry, so the
++				// colors read above are 0 whenever the XML uses theme attributes
++				// (906 _p.xml: startColor ?7F040315, endColor ?7F040314). getColor()
++				// resolves theme attributes against the theme and never throws,
++				// so re-read just the colors from an un-nulled array. The other
++				// getters (angle/type/useLevel), which throw on ?attr, still use
++				// the nulled array, preserving 7807's protection for 036.
++				TypedArray ta = obtainAttributes(r, theme, attrs,
++				                     com.android.internal.R.styleable.GradientDrawableGradient);
++				startColor = ta.getColor(
++				    com.android.internal.R.styleable.GradientDrawableGradient_startColor, startColor);
++				centerColor = ta.getColor(
++				    com.android.internal.R.styleable.GradientDrawableGradient_centerColor, centerColor);
++				endColor = ta.getColor(
++				    com.android.internal.R.styleable.GradientDrawableGradient_endColor, endColor);
++				ta.recycle();
++
+ 				if (gradientType == LINEAR_GRADIENT) {
+ 					int angle = (int)a.getFloat(
+ 					    com.android.internal.R.styleable.GradientDrawableGradient_angle, 0);
+@@ -1007,19 +1075,32 @@ public class GradientDrawable extends Drawable {
+ 				}
+ 
+ 			} else if (name.equals("solid")) {
+-				a = obtainAttributes(r, theme, attrs,
++				a = obtainAttributesNoThemeAttrs(r, theme, attrs,
+ 				                     com.android.internal.R.styleable.GradientDrawableSolid);
+ 				int argb = a.getColor(
+ 				    com.android.internal.R.styleable.GradientDrawableSolid_color, 0);
++				// same ?attr re-read as <gradient> (see above).
++				TypedArray tsa = obtainAttributes(r, theme, attrs,
++				                     com.android.internal.R.styleable.GradientDrawableSolid);
++				argb = tsa.getColor(
++				    com.android.internal.R.styleable.GradientDrawableSolid_color, argb);
++				tsa.recycle();
+ 				a.recycle();
+ 				setColor(argb);
+ 			} else if (name.equals("stroke")) {
+-				a = obtainAttributes(r, theme, attrs,
++				a = obtainAttributesNoThemeAttrs(r, theme, attrs,
+ 				                     com.android.internal.R.styleable.GradientDrawableStroke);
+ 				int width = a.getDimensionPixelSize(
+ 				    com.android.internal.R.styleable.GradientDrawableStroke_width, 0);
+ 				int color = a.getColor(
+ 				    com.android.internal.R.styleable.GradientDrawableStroke_color, 0);
++				// same ?attr re-read as <gradient> (see above); 906's 1dp
++				// stroke (?7F0400FD) was nulled to transparent by 7807.
++				TypedArray tsa = obtainAttributes(r, theme, attrs,
++				                     com.android.internal.R.styleable.GradientDrawableStroke);
++				color = tsa.getColor(
++				    com.android.internal.R.styleable.GradientDrawableStroke_color, color);
++				tsa.recycle();
+ 				float dashWidth = a.getDimension(
+ 				    com.android.internal.R.styleable.GradientDrawableStroke_dashWidth, 0);
+ 				if (dashWidth != 0.0f) {
+@@ -1031,7 +1112,7 @@ public class GradientDrawable extends Drawable {
+ 				}
+ 				a.recycle();
+ 			} else if (name.equals("corners")) {
+-				a = obtainAttributes(r, theme, attrs,
++				a = obtainAttributesNoThemeAttrs(r, theme, attrs,
+ 				                     com.android.internal.R.styleable.DrawableCorners);
+ 				int radius = a.getDimensionPixelSize(
+ 				    com.android.internal.R.styleable.DrawableCorners_radius, 0);
+@@ -1056,7 +1137,7 @@ public class GradientDrawable extends Drawable {
+ 				}
+ 				a.recycle();
+ 			} else if (name.equals("padding")) {
+-				a = obtainAttributes(r, theme, attrs,
++				a = obtainAttributesNoThemeAttrs(r, theme, attrs,
+ 				                     com.android.internal.R.styleable.GradientDrawablePadding);
+ 				mPadding = new Rect(
+ 				    a.getDimensionPixelOffset(
+diff --git a/src/api-impl/android/graphics/drawable/Icon.java b/src/api-impl/android/graphics/drawable/Icon.java
+index ba7ff924f71250905b65e044491f37ea5194aafe..4a608fdd16a97d6109615fe57c3d3fbc299b3897 100644
+--- a/src/api-impl/android/graphics/drawable/Icon.java
++++ b/src/api-impl/android/graphics/drawable/Icon.java
+@@ -1,14 +1,186 @@
+ package android.graphics.drawable;
+ 
++import android.content.ContentResolver;
++import android.content.Context;
++import android.content.res.ColorStateList;
+ import android.graphics.Bitmap;
++import android.graphics.BitmapFactory;
++import android.graphics.PorterDuff;
++import android.net.Uri;
++import java.io.InputStream;
+ 
+-public class Icon {
++/*
++ * StubGen returned null for every factory and 0/null for the getters, so apps that build an Icon (notification
++ * actions, shortcuts, Person avatars, MediaMetadata art) got a null back and either NPE'd or silently dropped the
++ * image. This mirrors AOSP's Icon closely enough to carry the type/id/package/uri/bitmap/data and to resolve a
++ * Drawable for the common resource/bitmap/data/uri cases.
++ */
++public final class Icon {
+ 
+-	public static Icon createWithResource(String packageName, int resourceId) {
+-		return null;
++	public static final int TYPE_BITMAP = 1;
++	public static final int TYPE_RESOURCE = 2;
++	public static final int TYPE_DATA = 3;
++	public static final int TYPE_URI = 4;
++	public static final int TYPE_ADAPTIVE_BITMAP = 5;
++	public static final int TYPE_URI_ADAPTIVE_BITMAP = 6;
++
++	private final int mType;
++
++	// resId for TYPE_RESOURCE; byte[] offset for TYPE_DATA
++	private int mInt1;
++	// byte[] length for TYPE_DATA
++	private int mInt2;
++	// resource package or uri string
++	private String mString1;
++	// Bitmap, byte[] or Uri depending on type
++	private Object mObj1;
++
++	private ColorStateList mTintList;
++	private PorterDuff.Mode mTintMode = PorterDuff.Mode.SRC_IN;
++
++	private Icon(int type) {
++		mType = type;
++	}
++
++	public int getType() {
++		return mType;
++	}
++
++	public int getResId() {
++		return mInt1;
++	}
++
++	public String getResPackage() {
++		return mString1;
++	}
++
++	public Uri getUri() {
++		return (mObj1 instanceof Uri) ? (Uri) mObj1 : (mString1 != null ? Uri.parse(mString1) : null);
++	}
++
++	public Bitmap getBitmap() {
++		return (mObj1 instanceof Bitmap) ? (Bitmap) mObj1 : null;
++	}
++
++	public Icon setTintList(ColorStateList tintList) {
++		mTintList = tintList;
++		return this;
++	}
++
++	public Icon setTint(int tint) {
++		return setTintList(ColorStateList.valueOf(tint));
++	}
++
++	public Icon setTintMode(PorterDuff.Mode mode) {
++		mTintMode = mode;
++		return this;
++	}
++
++	public static Icon createWithResource(Context context, int resId) {
++		Icon icon = new Icon(TYPE_RESOURCE);
++		icon.mInt1 = resId;
++		icon.mString1 = context != null ? context.getPackageName() : null;
++		return icon;
++	}
++
++	public static Icon createWithResource(String resPackage, int resId) {
++		Icon icon = new Icon(TYPE_RESOURCE);
++		icon.mInt1 = resId;
++		icon.mString1 = resPackage;
++		return icon;
+ 	}
+ 
+ 	public static Icon createWithBitmap(Bitmap bitmap) {
++		Icon icon = new Icon(TYPE_BITMAP);
++		icon.mObj1 = bitmap;
++		return icon;
++	}
++
++	public static Icon createWithAdaptiveBitmap(Bitmap bitmap) {
++		Icon icon = new Icon(TYPE_ADAPTIVE_BITMAP);
++		icon.mObj1 = bitmap;
++		return icon;
++	}
++
++	public static Icon createWithData(byte[] data, int offset, int length) {
++		Icon icon = new Icon(TYPE_DATA);
++		icon.mObj1 = data;
++		icon.mInt1 = offset;
++		icon.mInt2 = length;
++		return icon;
++	}
++
++	public static Icon createWithContentUri(String uri) {
++		Icon icon = new Icon(TYPE_URI);
++		icon.mString1 = uri;
++		return icon;
++	}
++
++	public static Icon createWithContentUri(Uri uri) {
++		Icon icon = new Icon(TYPE_URI);
++		icon.mObj1 = uri;
++		icon.mString1 = uri != null ? uri.toString() : null;
++		return icon;
++	}
++
++	public static Icon createWithAdaptiveBitmapContentUri(String uri) {
++		Icon icon = new Icon(TYPE_URI_ADAPTIVE_BITMAP);
++		icon.mString1 = uri;
++		return icon;
++	}
++
++	public static Icon createWithAdaptiveBitmapContentUri(Uri uri) {
++		Icon icon = new Icon(TYPE_URI_ADAPTIVE_BITMAP);
++		icon.mObj1 = uri;
++		icon.mString1 = uri != null ? uri.toString() : null;
++		return icon;
++	}
++
++	public Drawable loadDrawable(Context context) {
++		switch (mType) {
++			case TYPE_BITMAP:
++			case TYPE_ADAPTIVE_BITMAP: {
++				Bitmap bm = getBitmap();
++				return bm != null ? new BitmapDrawable(resources(context), bm) : null;
++			}
++			case TYPE_RESOURCE: {
++				if (context == null)
++					return null;
++				try {
++					return context.getResources().getDrawable(mInt1, context.getTheme());
++				} catch (Exception e) {
++					return null;
++				}
++			}
++			case TYPE_DATA: {
++				byte[] data = (mObj1 instanceof byte[]) ? (byte[]) mObj1 : null;
++				if (data == null)
++					return null;
++				Bitmap bm = BitmapFactory.decodeByteArray(data, mInt1, mInt2);
++				return bm != null ? new BitmapDrawable(resources(context), bm) : null;
++			}
++			case TYPE_URI:
++			case TYPE_URI_ADAPTIVE_BITMAP: {
++				if (context == null)
++					return null;
++				Uri uri = getUri();
++				if (uri == null)
++					return null;
++				ContentResolver cr = context.getContentResolver();
++				try (InputStream is = cr.openInputStream(uri)) {
++					if (is == null)
++						return null;
++					Bitmap bm = BitmapFactory.decodeStream(is);
++					return bm != null ? new BitmapDrawable(resources(context), bm) : null;
++				} catch (Exception e) {
++					return null;
++				}
++			}
++		}
+ 		return null;
+ 	}
++
++	private static android.content.res.Resources resources(Context context) {
++		return context != null ? context.getResources() : null;
++	}
+ }
+diff --git a/src/api-impl/android/graphics/drawable/LayerDrawable.java b/src/api-impl/android/graphics/drawable/LayerDrawable.java
+index cb4d5c9d8cd4043e06af41d8dc87d5d106bf2874..8b30c36eb21a1733deec8eb63a952475ce0673d6 100644
+--- a/src/api-impl/android/graphics/drawable/LayerDrawable.java
++++ b/src/api-impl/android/graphics/drawable/LayerDrawable.java
+@@ -25,6 +25,8 @@ import android.graphics.PixelFormat;
+ //import android.graphics.PixelFormat;
+ import android.graphics.Rect;
+ import android.util.AttributeSet;
++import android.util.TypedValue;
++import android.view.Gravity;
+ import android.view.View;
+ import java.io.IOException;
+ import org.xmlpull.v1.XmlPullParser;
+@@ -152,30 +154,98 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 			    com.android.internal.R.styleable.LayerDrawableItem_drawable, 0);
+ 			int id = a.getResourceId(com.android.internal.R.styleable.LayerDrawableItem_id,
+ 			                         View.NO_ID);
++			int gravity = a.getInt(
++			    com.android.internal.R.styleable.LayerDrawableItem_gravity, 0);
++			int width = a.getDimensionPixelSize(
++			    com.android.internal.R.styleable.LayerDrawableItem_width, -1);
++			int height = a.getDimensionPixelSize(
++			    com.android.internal.R.styleable.LayerDrawableItem_height, -1);
++
++			Drawable dr = null;
++			/* the item's value may be a theme attribute (?attr/...).
++			 * getResourceId() can return the attribute id itself for such a value, so a
++			 * non-zero drawableRes is NOT proof of a drawable resource — handing the attr
++			 * id to getDrawable() as a resource id throws NotFoundException and the whole
++			 * layer-list fails to load. Resolve theme attributes against the theme first
++			 * (a colour becomes a ColorDrawable, a reference loads the referenced drawable);
++			 * only a genuine resource id goes to getDrawable(). A colour literal
++			 * (android:drawable="#ff000000") still goes through getDrawable(), as before. */
++			final TypedValue itemValue = new TypedValue();
++			if (a.getValue(com.android.internal.R.styleable.LayerDrawableItem_drawable, itemValue)
++			    && itemValue.type == TypedValue.TYPE_ATTRIBUTE) {
++				dr = drawableFromThemeAttr(r, theme, itemValue.data);
++			} else if (drawableRes != 0) {
++				dr = r.getDrawable(drawableRes, theme);
++			} else if (a.hasValue(com.android.internal.R.styleable.LayerDrawableItem_drawable)) {
++				try {
++					dr = a.getDrawable(com.android.internal.R.styleable.LayerDrawableItem_drawable);
++				} catch (RuntimeException e) {
++					android.util.Slog.w("LayerDrawable", "can't load the <item> drawable: " + e);
++				}
++			}
+ 
+ 			a.recycle();
+ 
+-			Drawable dr;
+-			if (drawableRes != 0) {
+-				dr = r.getDrawable(drawableRes, theme);
+-			} else {
++			if (dr == null && drawableRes == 0) {
++				/* No drawable attribute: a nested drawable tag (<shape>, <bitmap>, ...).
++				 * When an attribute was given but did not resolve there is no nested tag;
++				 * the item is skipped below, as before. */
+ 				while ((type = parser.next()) == XmlPullParser.TEXT) {
+ 				}
+-				if (type != XmlPullParser.START_TAG) {
+-					throw new XmlPullParserException(parser.getPositionDescription() + ": <item> tag requires a 'drawable' attribute or "
+-					                                 + "child tag defining a drawable");
++				if (type == XmlPullParser.START_TAG) {
++					dr = Drawable.createFromXmlInner(r, parser, attrs, theme);
++				} else {
++					// Android resolves a theme attribute here later (applyTheme); skip the layer instead of failing
++					// the whole drawable
++					android.util.Slog.w("LayerDrawable", parser.getPositionDescription() + ": <item> without a drawable, skipped");
++					if (type == XmlPullParser.END_TAG && parser.getDepth() < innerDepth)
++						break;
+ 				}
+-				dr = Drawable.createFromXmlInner(r, parser, attrs, theme);
+ 			}
+ 
+ 			if (dr != null)
+-				addLayer(dr, id, left, top, right, bottom);
++				addLayer(dr, id, left, top, right, bottom, gravity, width, height);
+ 		}
+ 
+ 		ensurePadding();
+ 		onStateChange(getState());
+ 	}
+ 
++	/* resolve a theme attribute (?attr/...) to a drawable. A colour
++	 * becomes a ColorDrawable, a reference loads the referenced drawable, a colour state
++	 * list becomes its default colour. Returns null when the theme does not define the
++	 * attribute (or it resolves to something that is not a drawable), so the caller can
++	 * skip the layer instead of failing the whole drawable. */
++	private static Drawable drawableFromThemeAttr(Resources r, Theme theme, int attr) {
++		if (theme == null)
++			return null;
++		final TypedValue value = new TypedValue();
++		if (!theme.resolveAttribute(attr, value, true))
++			return null;
++		if (value.type >= TypedValue.TYPE_FIRST_COLOR_INT
++		    && value.type <= TypedValue.TYPE_LAST_COLOR_INT) {
++			return new ColorDrawable(value.data);
++		}
++		if (value.type == TypedValue.TYPE_REFERENCE && value.resourceId != 0) {
++			try {
++				return r.getDrawable(value.resourceId, theme);
++			} catch (Resources.NotFoundException e) {
++				return null;
++			}
++		}
++		if (value.type == TypedValue.TYPE_STRING && value.resourceId != 0) {
++			try {
++				android.content.res.ColorStateList csl =
++				    r.getColorStateList(value.resourceId, theme);
++				if (csl != null)
++					return new ColorDrawable(csl.getDefaultColor());
++			} catch (RuntimeException e) {
++				return null;
++			}
++		}
++		return null;
++	}
++
+ 	/**
+ 	 * Add a new layer to this drawable. The new layer is identified by an id.
+ 	 *
+@@ -187,6 +257,13 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 	 * @param bottom The bottom padding of the new layer.
+ 	 */
+ 	private void addLayer(Drawable layer, int id, int left, int top, int right, int bottom) {
++		addLayer(layer, id, left, top, right, bottom, 0, -1, -1);
++	}
++
++	/* gravity/width/height from the <item> (a splash icon is a
++	 * centred 150dp layer, not a full-bleed one); 0 gravity fills the bounds, as on AOSP. */
++	private void addLayer(Drawable layer, int id, int left, int top, int right, int bottom,
++	                      int gravity, int width, int height) {
+ 		final LayerState st = mLayerState;
+ 		int N = st.mChildren != null ? st.mChildren.length : 0;
+ 		int i = st.mNum;
+@@ -209,6 +286,9 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 		childDrawable.mInsetT = top;
+ 		childDrawable.mInsetR = right;
+ 		childDrawable.mInsetB = bottom;
++		childDrawable.mGravity = gravity;
++		childDrawable.mWidth = width;
++		childDrawable.mHeight = height;
+ 		st.mNum++;
+ 
+ 		layer.setCallback(this);
+@@ -239,7 +319,45 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 	 * @param id The ID to assign to the layer.
+ 	 */
+ 	public void setId(int index, int id) {
+-		mLayerState.mChildren[index].mId = id;
++		/* 99952 - the LayerDrawable(Drawable[]) constructor skips null
++		 * layers (unresolvable drawables, e.g. ATL logging Invalid resource ID 0x5) without
++		 * compacting, leaving null ChildDrawable slots that callers address by original index
++		 * (MaterialCardView init -> NPE on the null slot). AOSP keeps null layers in place;
++		 * guard the index accessors so the NPE becomes a no-op instead of a crash. */
++		if (mLayerState.mChildren[index] != null)
++			mLayerState.mChildren[index].mId = id;
++	}
++
++	/* AOSP API 23 methods. addLayer(Drawable) was missing: React Native's CompositeBackgroundDrawable
++	 * adds its background layers with it and then calls setId(getNumberOfLayers() - 1, ...) -> AIOOBE index -1 on
++	 * every frame with a CSS background (625 app 288 Univision, SIGSEGV on each key after the JNI abort). */
++	public int addLayer(Drawable dr) {
++		addLayer(dr, -1 /* View.NO_ID */, 0, 0, 0, 0);
++		ensurePadding();
++		return mLayerState.mNum - 1;
++	}
++
++	public int findIndexByLayerId(int id) {
++		final ChildDrawable[] layers = mLayerState.mChildren;
++		for (int i = 0; i < mLayerState.mNum; i++) {
++			if (layers[i].mId == id)
++				return i;
++		}
++		return -1;
++	}
++
++	public void setDrawable(int index, Drawable drawable) {
++		if (index >= mLayerState.mNum)
++			throw new IndexOutOfBoundsException();
++		final ChildDrawable childDrawable = mLayerState.mChildren[index];
++		if (childDrawable.mDrawable != null)
++			childDrawable.mDrawable.setCallback(null);
++		if (drawable != null) {
++			drawable.setCallback(this);
++			drawable.setBounds(getBounds());
++		}
++		childDrawable.mDrawable = drawable;
++		invalidateSelf();
+ 	}
+ 
+ 	/**
+@@ -268,6 +386,8 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 			};
+ 		}
+ 
++		if (mLayerState.mChildren[index] == null)
++			return null;
+ 		return mLayerState.mChildren[index].mDrawable;
+ 	}
+ 
+@@ -279,6 +399,8 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 	 * @return The id of the layer or {@link android.view.View#NO_ID} if the layer has no id.
+ 	 */
+ 	public int getId(int index) {
++		if (mLayerState.mChildren[index] == null)
++			return -1; // android.view.View.NO_ID
+ 		return mLayerState.mChildren[index].mId;
+ 	}
+ 
+@@ -322,6 +444,8 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 	*/
+ 	public void setLayerInset(int index, int l, int t, int r, int b) {
+ 		ChildDrawable childDrawable = mLayerState.mChildren[index];
++		if (childDrawable == null)
++			return;
+ 		childDrawable.mInsetL = l;
+ 		childDrawable.mInsetT = t;
+ 		childDrawable.mInsetR = r;
+@@ -358,7 +482,15 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 		final ChildDrawable[] array = mLayerState.mChildren;
+ 		final int N = mLayerState.mNum;
+ 		for (int i = 0; i < N; i++) {
+-			array[i].mDrawable.draw(canvas);
++			/* null slots are real (fixer23
++			 * unresolvable drawables leave null ChildDrawable slots), so
++			 * guard the draw — an NPE here would kill the whole background.
++			 * (Iteration 1 added a second draw() here by mistake; this upstream
++			 * draw() is the one that draws, it was never missing.) */
++			final ChildDrawable r = array[i];
++			if (r != null && r.mDrawable != null) {
++				r.mDrawable.draw(canvas);
++			}
+ 		}
+ 	}
+ 
+@@ -428,6 +560,27 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 		}
+ 	}*/
+ 
++	/* AOSP LayerDrawable (and so RippleDrawable) passes tints to its layers */
++	@Override
++	public void setTintList(android.content.res.ColorStateList tint) {
++		final ChildDrawable[] array = mLayerState.mChildren;
++		final int N = mLayerState.mNum;
++		for (int i = 0; i < N; i++) {
++			if (array[i].mDrawable != null)
++				array[i].mDrawable.setTintList(tint);
++		}
++	}
++
++	@Override
++	public void setTintMode(android.graphics.PorterDuff.Mode tintMode) {
++		final ChildDrawable[] array = mLayerState.mChildren;
++		final int N = mLayerState.mNum;
++		for (int i = 0; i < N; i++) {
++			if (array[i].mDrawable != null)
++				array[i].mDrawable.setTintMode(tintMode);
++		}
++	}
++
+ 	/*@Override
+ 	public void setColorFilter(ColorFilter cf) {
+ 		final ChildDrawable[] array = mLayerState.mChildren;
+@@ -530,10 +683,29 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 		int padL = 0, padT = 0, padR = 0, padB = 0;
+ 		for (int i = 0; i < N; i++) {
+ 			final ChildDrawable r = array[i];
+-			r.mDrawable.setBounds(bounds.left + r.mInsetL + padL,
+-			                      bounds.top + r.mInsetT + padT,
+-			                      bounds.right - r.mInsetR - padR,
+-			                      bounds.bottom - r.mInsetB - padB);
++			if (r == null || r.mDrawable == null) {
++				continue;
++			}
++			final int left = bounds.left + r.mInsetL + padL;
++			final int top = bounds.top + r.mInsetT + padT;
++			final int right = bounds.right - r.mInsetR - padR;
++			final int bottom = bounds.bottom - r.mInsetB - padB;
++			if (r.mGravity == 0) {
++				r.mDrawable.setBounds(left, top, right, bottom);
++			} else {
++				/* a layer with a gravity is sized to its explicit
++				 * size (or its intrinsic size) and placed by that gravity, as on AOSP —
++				 * without this a centred splash icon would stretch to the full window. */
++				int width = r.mWidth >= 0 ? r.mWidth : r.mDrawable.getIntrinsicWidth();
++				int height = r.mHeight >= 0 ? r.mHeight : r.mDrawable.getIntrinsicHeight();
++				if (width < 0)
++					width = right - left;
++				if (height < 0)
++					height = bottom - top;
++				final Rect container = new Rect(left, top, right, bottom);
++				Gravity.apply(r.mGravity, width, height, container, mTmpRect);
++				r.mDrawable.setBounds(mTmpRect);
++			}
+ 			padL += mPaddingL[i];
+ 			padR += mPaddingR[i];
+ 			padT += mPaddingT[i];
+@@ -638,11 +810,39 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 		super.setLayoutDirection(layoutDirection);
+ 	}*/
+ 
+-	public void setLayerWidth(int index, int width) {}
++	/* these were no-op stubs, so a layer's gravity/size could never
++	 * be set at runtime either. Store the value and re-lay the layers out. */
++	public void setLayerWidth(int index, int width) {
++		final ChildDrawable r = layerAt(index);
++		if (r != null) {
++			r.mWidth = width;
++			onBoundsChange(getBounds());
++		}
++	}
++
++	public void setLayerHeight(int index, int height) {
++		final ChildDrawable r = layerAt(index);
++		if (r != null) {
++			r.mHeight = height;
++			onBoundsChange(getBounds());
++		}
++	}
+ 
+-	public void setLayerHeight(int index, int height) {}
++	public void setLayerGravity(int index, int gravity) {
++		final ChildDrawable r = layerAt(index);
++		if (r != null) {
++			r.mGravity = gravity;
++			onBoundsChange(getBounds());
++		}
++	}
+ 
+-	public void setLayerGravity(int index, int gravity) {}
++	/* A layer slot, or null: the Drawable[] constructor keeps null layers in place
++	 *, so index accessors must not assume the slot is filled. */
++	private ChildDrawable layerAt(int index) {
++		if (index < 0 || mLayerState.mChildren == null || index >= mLayerState.mNum)
++			return null;
++		return mLayerState.mChildren[index];
++	}
+ 
+ 	public void setPaddingMode(int paddingMode) {}
+ 
+@@ -650,6 +850,10 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 		public Drawable mDrawable;
+ 		public int mInsetL, mInsetT, mInsetR, mInsetB;
+ 		public int mId;
++		/* per-item gravity/size from <item android:gravity/width/height> */
++		public int mGravity;
++		public int mWidth = -1;
++		public int mHeight = -1;
+ 	}
+ 
+ 	static class LayerState extends ConstantState {
+@@ -690,12 +894,18 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 						r.mDrawable = or.mDrawable.getConstantState().newDrawable();
+ 					}
+ 					r.mDrawable.setCallback(owner);
++					/* AOSP's ChildDrawable copy keeps the layer's bounds: mutate() makes new layers, and the
++					 * LayerDrawable's own bounds do not change, so they were never laid out again and drew at 0x0 */
++					r.mDrawable.setBounds(or.mDrawable.getBounds());
+ 					//r.mDrawable.setLayoutDirection(or.mDrawable.getLayoutDirection());
+ 					r.mInsetL = or.mInsetL;
+ 					r.mInsetT = or.mInsetT;
+ 					r.mInsetR = or.mInsetR;
+ 					r.mInsetB = or.mInsetB;
+ 					r.mId = or.mId;
++					r.mGravity = or.mGravity;
++					r.mWidth = or.mWidth;
++					r.mHeight = or.mHeight;
+ 				}
+ 
+ 				mHaveOpacity = orig.mHaveOpacity;
+diff --git a/src/api-impl/android/graphics/drawable/NinePatchDrawable.java b/src/api-impl/android/graphics/drawable/NinePatchDrawable.java
+index 3d3f345e0cb56378e47822e2c0b348cd9b98af16..dc2bba0540331bd4575fe6b6ac938775e20b325f 100644
+--- a/src/api-impl/android/graphics/drawable/NinePatchDrawable.java
++++ b/src/api-impl/android/graphics/drawable/NinePatchDrawable.java
+@@ -2,22 +2,64 @@ package android.graphics.drawable;
+ 
+ import android.content.res.Resources;
+ import android.graphics.Bitmap;
++import android.graphics.ColorFilter;
++import android.graphics.PorterDuff;
++import android.graphics.PorterDuffColorFilter;
+ import android.graphics.Rect;
+ 
+ public class NinePatchDrawable extends Drawable {
+ 
+ 	public NinePatchDrawable(Resources res, Bitmap bitmap, byte[] data, Rect padding, String name) {
+-		if (bitmap != null && data != null)
++		if (bitmap != null && data != null) {
+ 			setPaintable(nativeCreate(data, bitmap.getTexture()));
++			atlNinePatch = true;
++		}
+ 	}
+ 
++	/* the paintable is a NinePatchPaintable only when nativeCreate made it. Without a bitmap
++	 * the base Drawable's generic paintable stays, and nativeSetTint casts it (SIGSEGV, on ps/opus-merged). */
++	private boolean atlNinePatch;
++
+ 	NinePatchDrawable(String path) {
+ 		setPaintable(nativeCreate(path));
++		atlNinePatch = true;
+ 	}
+ 
++	private int atlTint;
++	private ColorFilter atlColorFilter;
++
+ 	@Override
+ 	public void setTint(int tint) {
+-		nativeSetTint(paintable, tint);
++		atlTint = tint;
++		if (atlNinePatch)
++			nativeSetTint(paintable, tint);
++	}
++
++	/* AppCompat tints its white *_mtrl_mult 9-patches (popup/overflow menu background) with
++	 * setColorFilter(colorBackground, MULTIPLY); the base Drawable ignored it, so dark-theme popups stayed white and
++	 * their white text was invisible. On a white 9-patch MULTIPLY == SRC_IN, which is what the native tint does. */
++	@Override
++	public void setColorFilter(ColorFilter filter) {
++		atlColorFilter = filter;
++		int c = atlTint;
++		if (filter instanceof PorterDuffColorFilter) {
++			PorterDuff.Mode m = ((PorterDuffColorFilter)filter).getMode();
++			if (m == PorterDuff.Mode.SRC_IN || m == PorterDuff.Mode.SRC_ATOP || m == PorterDuff.Mode.MULTIPLY)
++				c = ((PorterDuffColorFilter)filter).getColor();
++		}
++		if (atlNinePatch)
++			nativeSetTint(paintable, c);
++	}
++
++	@Override
++	public ColorFilter getColorFilter() {
++		return atlColorFilter;
++	}
++
++	/* clearing the filter restores the plain tint */
++	@Override
++	public void clearColorFilter() {
++		setColorFilter(null);
+ 	}
+ 
+ 	private native long nativeCreate(byte[] data, long texture);
+diff --git a/src/api-impl/android/graphics/drawable/PictureDrawable.java b/src/api-impl/android/graphics/drawable/PictureDrawable.java
+index 80f2caf361efc35fbe796dc3bd8601b01fe642ae..9cedab7c6f43bf80a8d01772e6cd8c97b841fb29 100644
+--- a/src/api-impl/android/graphics/drawable/PictureDrawable.java
++++ b/src/api-impl/android/graphics/drawable/PictureDrawable.java
+@@ -1,7 +1,56 @@
+ package android.graphics.drawable;
+ 
++import android.graphics.Canvas;
++import android.graphics.ColorFilter;
++import android.graphics.PixelFormat;
+ import android.graphics.Picture;
++import android.graphics.Rect;
+ 
+ public class PictureDrawable extends Drawable {
+-	public PictureDrawable(Picture picture) {}
++	private Picture mPicture;
++
++	public PictureDrawable(Picture picture) {
++		mPicture = picture;
++	}
++
++	public Picture getPicture() {
++		return mPicture;
++	}
++
++	public void setPicture(Picture picture) {
++		mPicture = picture;
++	}
++
++	@Override
++	public void draw(Canvas canvas) {
++		if (mPicture != null) {
++			Rect bounds = getBounds();
++			canvas.save();
++			canvas.clipRect(bounds);
++			canvas.translate(bounds.left, bounds.top);
++			canvas.drawPicture(mPicture);
++			canvas.restore();
++		}
++	}
++
++	@Override
++	public int getIntrinsicWidth() {
++		return mPicture != null ? mPicture.getWidth() : -1;
++	}
++
++	@Override
++	public int getIntrinsicHeight() {
++		return mPicture != null ? mPicture.getHeight() : -1;
++	}
++
++	@Override
++	public int getOpacity() {
++		return PixelFormat.TRANSLUCENT;
++	}
++
++	@Override
++	public void setColorFilter(ColorFilter colorFilter) {}
++
++	@Override
++	public void setAlpha(int alpha) {}
+ }
+diff --git a/src/api-impl/android/graphics/drawable/RippleDrawable.java b/src/api-impl/android/graphics/drawable/RippleDrawable.java
+index 204d6097044f961b75953a84314fda5624edf867..5d2461ee820c974d8187365dec5621b49da40374 100644
+--- a/src/api-impl/android/graphics/drawable/RippleDrawable.java
++++ b/src/api-impl/android/graphics/drawable/RippleDrawable.java
+@@ -16,6 +16,9 @@ public class RippleDrawable extends LayerDrawable {
+ 
+ 	public void setRadius(int radius) {}
+ 
++	/* hidden API, called by reflection (Material Slider.setHaloRadius); the ripple radius is not drawn */
++	public void setMaxRadius(int maxRadius) {}
++
+ 	public int getRadius() {
+ 		return 0;
+ 	}
+diff --git a/src/api-impl/android/graphics/drawable/RotateDrawable.java b/src/api-impl/android/graphics/drawable/RotateDrawable.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2a25723313293c44ff18907c89ecf3394505fbe
+--- /dev/null
++++ b/src/api-impl/android/graphics/drawable/RotateDrawable.java
+@@ -0,0 +1,68 @@
++package android.graphics.drawable;
++
++/* <rotate> in XML was not inflated (createFromXmlInner returned null): 718 RS File Manager's
++ * PathIndicatorRender called setCallback on the null drawable in its constructor (MainActivity.onCreate NPE,
++ * abort). A DrawableWrapper like on Android; ATL drawables have no levels (getLevel is 0) and the level-0 angle of
++ * a spinner is fromDegrees (usually 0), so the wrapped drawable is drawn unrotated. */
++public class RotateDrawable extends DrawableWrapper {
++	private float fromDegrees;
++	private float toDegrees = 360.0f;
++
++	public RotateDrawable() {
++		super(new RotateState(null, null), null);
++	}
++
++	static final class RotateState extends DrawableWrapper.DrawableWrapperState {
++		RotateState(DrawableWrapperState orig, android.content.res.Resources res) {
++			super(orig, res);
++		}
++
++		@Override
++		public Drawable newDrawable(android.content.res.Resources res) {
++			RotateDrawable r = new RotateDrawable();
++			if (mDrawableState != null)
++				r.setDrawable(mDrawableState.newDrawable(res));
++			return r;
++		}
++	}
++
++	public float getFromDegrees() {
++		return fromDegrees;
++	}
++
++	public void setFromDegrees(float fromDegrees) {
++		this.fromDegrees = fromDegrees;
++	}
++
++	public float getToDegrees() {
++		return toDegrees;
++	}
++
++	public void setToDegrees(float toDegrees) {
++		this.toDegrees = toDegrees;
++	}
++
++	public float getPivotX() {
++		return 0.5f;
++	}
++
++	public float getPivotY() {
++		return 0.5f;
++	}
++
++	public void setPivotX(float pivotX) {}
++
++	public void setPivotY(float pivotY) {}
++
++	public boolean isPivotXRelative() {
++		return true;
++	}
++
++	public boolean isPivotYRelative() {
++		return true;
++	}
++
++	public void setPivotXRelative(boolean relative) {}
++
++	public void setPivotYRelative(boolean relative) {}
++}
+diff --git a/src/api-impl/android/graphics/drawable/ScaleDrawable.java b/src/api-impl/android/graphics/drawable/ScaleDrawable.java
+index ab92a12c8f34653bf3b030f203ab9e62d98857db..6a22b673ee0664f6b7c9f7d2458a7c2c94cdc590 100644
+--- a/src/api-impl/android/graphics/drawable/ScaleDrawable.java
++++ b/src/api-impl/android/graphics/drawable/ScaleDrawable.java
+@@ -1,12 +1,39 @@
+ package android.graphics.drawable;
+ 
+-import android.graphics.Canvas;
++/* a DrawableWrapper like on Android: apps' androidx DrawableUtils treat a ScaleDrawable as a DrawableWrapper, and ART
++ * rejects their class when ATL's ScaleDrawable is not one. ATL drawables have no levels (Drawable.getLevel is 0), so the
++ * wrapped drawable is drawn as it is (DrawableWrapper.draw) instead of being scaled by the level. */
++public class ScaleDrawable extends DrawableWrapper {
++	private final int gravity;
++	private final float scaleWidth;
++	private final float scaleHeight;
+ 
+-public class ScaleDrawable extends Drawable {
++	/* <scale> in XML (was not inflated at all: createFromXmlInner returned null, so a layer-list lost the
++	 * layer, e.g. appcompat's abc_seekbar_track_material secondaryProgress/progress, and AppCompatDrawableManager
++	 * NPEd on findDrawableByLayerId(...).mutate()). ATL has no drawable levels, so the child is drawn unscaled. */
++	ScaleDrawable() {
++		super(new ScaleState(null, null), null);
++		this.gravity = android.view.Gravity.LEFT;
++		this.scaleWidth = -1;
++		this.scaleHeight = -1;
++	}
++
++	static final class ScaleState extends DrawableWrapper.DrawableWrapperState {
++		ScaleState(DrawableWrapperState orig, android.content.res.Resources res) {
++			super(orig, res);
++		}
++
++		@Override
++		public Drawable newDrawable(android.content.res.Resources res) {
++			Drawable d = mDrawableState != null ? mDrawableState.newDrawable(res) : null;
++			return new ScaleDrawable(d, android.view.Gravity.LEFT, -1, -1);
++		}
++	}
+ 
+-	@Override
+-	public void draw(Canvas canvas) {
+-		// TODO Auto-generated method stub
+-		throw new UnsupportedOperationException("Unimplemented method 'draw'");
++	public ScaleDrawable(Drawable drawable, int gravity, float scaleWidth, float scaleHeight) {
++		super(drawable);
++		this.gravity = gravity;
++		this.scaleWidth = scaleWidth;
++		this.scaleHeight = scaleHeight;
+ 	}
+ }
+diff --git a/src/api-impl/android/graphics/drawable/TransitionDrawable.java b/src/api-impl/android/graphics/drawable/TransitionDrawable.java
+index 71252ab48263db66b9dcbdf4db84330b2d6f1861..cd7849abd602442779f2abafe247a00ad22fc54d 100644
+--- a/src/api-impl/android/graphics/drawable/TransitionDrawable.java
++++ b/src/api-impl/android/graphics/drawable/TransitionDrawable.java
+@@ -4,17 +4,48 @@ import android.graphics.Canvas;
+ 
+ public class TransitionDrawable extends LayerDrawable {
+ 
++	private boolean mCrossFade;
++	private boolean mReversed;
++
+ 	public TransitionDrawable(Drawable[] layers) {
+ 		super(layers);
+ 	}
+ 
+-	public void setCrossFadeEnabled(boolean enabled) {}
++	/* used by Drawable.createFromXmlInner for <transition>, filled by LayerDrawable.inflate() */
++	TransitionDrawable() {
++		super();
++	}
++
++	public void setCrossFadeEnabled(boolean enabled) {
++		mCrossFade = enabled;
++	}
++
++	public boolean isCrossFadeEnabled() {
++		return mCrossFade;
++	}
+ 
+-	public void startTransition(int duration) {}
++	public void startTransition(int duration) {
++		mReversed = false;
++		invalidateSelf();
++	}
++
++	public void reverseTransition(int duration) {
++		mReversed = !mReversed;
++		invalidateSelf();
++	}
++
++	public void resetTransition() {
++		mReversed = true;
++		invalidateSelf();
++	}
+ 
+ 	@Override
+ 	public void draw(Canvas canvas) {
+-		// always draw the target drawable
+-		mLayerState.mChildren[1].mDrawable.draw(canvas);
++		// no animation: draw the end state (the second layer, or the first one after reverse/reset)
++		int n = mLayerState.mNum;
++		if (n <= 0)
++			return;
++		int i = (n > 1 && !mReversed) ? 1 : 0;
++		mLayerState.mChildren[i].mDrawable.draw(canvas);
+ 	}
+ }
+diff --git a/src/api-impl/android/graphics/drawable/VectorDrawable.java b/src/api-impl/android/graphics/drawable/VectorDrawable.java
+index b184b5c05a5af00b1106629b18c5d4000b1cfaac..0090e636c27e8e7536ef6a27b5cce615d99e3817 100644
+--- a/src/api-impl/android/graphics/drawable/VectorDrawable.java
++++ b/src/api-impl/android/graphics/drawable/VectorDrawable.java
+@@ -2253,84 +2253,85 @@ public class VectorDrawable extends Drawable {
+ 			a.recycle();
+ 		}
+ 
+-		/* Setters and Getters, used by animator from AnimatedVectorDrawable. */
++		/* Setters and Getters, used by animator from AnimatedVectorDrawable. public, as
++		 * PropertyValuesHolder finds them with Class.getMethod (NoSuchMethodException setTrimPathEnd [float], 557) */
+ 		@SuppressWarnings("unused")
+-		int getStrokeColor() {
++		public int getStrokeColor() {
+ 			return mStrokeColor;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		void setStrokeColor(int strokeColor) {
++		public void setStrokeColor(int strokeColor) {
+ 			mStrokeColor = strokeColor;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		float getStrokeWidth() {
++		public float getStrokeWidth() {
+ 			return mStrokeWidth;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		void setStrokeWidth(float strokeWidth) {
++		public void setStrokeWidth(float strokeWidth) {
+ 			mStrokeWidth = strokeWidth;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		float getStrokeAlpha() {
++		public float getStrokeAlpha() {
+ 			return mStrokeAlpha;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		void setStrokeAlpha(float strokeAlpha) {
++		public void setStrokeAlpha(float strokeAlpha) {
+ 			mStrokeAlpha = strokeAlpha;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		int getFillColor() {
++		public int getFillColor() {
+ 			return mFillColor;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		void setFillColor(int fillColor) {
++		public void setFillColor(int fillColor) {
+ 			mFillColor = fillColor;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		float getFillAlpha() {
++		public float getFillAlpha() {
+ 			return mFillAlpha;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		void setFillAlpha(float fillAlpha) {
++		public void setFillAlpha(float fillAlpha) {
+ 			mFillAlpha = fillAlpha;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		float getTrimPathStart() {
++		public float getTrimPathStart() {
+ 			return mTrimPathStart;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		void setTrimPathStart(float trimPathStart) {
++		public void setTrimPathStart(float trimPathStart) {
+ 			mTrimPathStart = trimPathStart;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		float getTrimPathEnd() {
++		public float getTrimPathEnd() {
+ 			return mTrimPathEnd;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		void setTrimPathEnd(float trimPathEnd) {
++		public void setTrimPathEnd(float trimPathEnd) {
+ 			mTrimPathEnd = trimPathEnd;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		float getTrimPathOffset() {
++		public float getTrimPathOffset() {
+ 			return mTrimPathOffset;
+ 		}
+ 
+ 		@SuppressWarnings("unused")
+-		void setTrimPathOffset(float trimPathOffset) {
++		public void setTrimPathOffset(float trimPathOffset) {
+ 			mTrimPathOffset = trimPathOffset;
+ 		}
+ 	}

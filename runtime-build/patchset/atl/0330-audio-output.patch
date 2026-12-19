@@ -1,0 +1,1401 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Audio output
+
+diff --git a/src/api-impl-jni/audio/ac3.h b/src/api-impl-jni/audio/ac3.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..009e42e2563ad0d419e47ffca9d0cc2234b917b7
+--- /dev/null
++++ b/src/api-impl-jni/audio/ac3.h
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++ * AC-3 and E-AC-3 sync frames (ETSI TS 102 366): the size of the frame at p and the PCM samples it holds. Used by
++ * atlvdec (sf.c) and by ATL's Mode B track (atl_avb.c), which count the same samples for the track's position. */
++#ifndef ATL_AC3_H
++#define ATL_AC3_H
++#include <stddef.h>
++#include <stdint.h>
++
++/* frame size in 16-bit words by frmsizecod, for 48, 44.1 and 32 kHz (fscod 0, 1, 2) */
++static const uint16_t ac3_words[3][38] = {
++	{64, 64, 80, 80, 96, 96, 112, 112, 128, 128, 160, 160, 192, 192, 224, 224, 256, 256, 320, 320, 384, 384, 448, 448,
++	 512, 512, 640, 640, 768, 768, 896, 896, 1024, 1024, 1152, 1152, 1280, 1280},
++	{69, 70, 87, 88, 104, 105, 121, 122, 139, 140, 174, 175, 208, 209, 243, 244, 278, 279, 348, 349, 417, 418, 487, 488,
++	 557, 558, 696, 697, 835, 836, 975, 976, 1114, 1115, 1253, 1254, 1393, 1394},
++	{96, 96, 120, 120, 144, 144, 168, 168, 192, 192, 240, 240, 288, 288, 336, 336, 384, 384, 480, 480, 576, 576, 672, 672,
++	 768, 768, 960, 960, 1152, 1152, 1344, 1344, 1536, 1536, 1728, 1728, 1920, 1920},
++};
++
++/* 0 and *bytes / *samples for a frame at p (a dependent E-AC-3 substream: 0 samples, it belongs to the frame before);
++ * -1 if p holds no whole frame */
++static inline int ac3_frame(const uint8_t *p, size_t n, uint32_t *bytes, uint32_t *samples)
++{
++	if (n < 6 || p[0] != 0x0B || p[1] != 0x77)
++		return -1;
++	unsigned bsid = p[5] >> 3, fscod = p[4] >> 6;
++	if (bsid <= 10) {
++		unsigned code = p[4] & 0x3F;
++		if (fscod == 3 || code >= 38)
++			return -1;
++		*bytes = ac3_words[fscod][code] * 2u;
++		*samples = 1536;
++	} else if (bsid <= 16) {
++		static const unsigned blocks[4] = {1, 2, 3, 6};
++		*bytes = ((((unsigned)p[2] & 7) << 8 | p[3]) + 1) * 2u;
++		*samples = (p[2] >> 6) == 1 ? 0 : (fscod == 3 ? 6 : blocks[(p[4] >> 4) & 3]) * 256u;
++	} else {
++		return -1;
++	}
++	return *bytes <= n ? 0 : -1;
++}
++
++/* the samples in a run of whole frames, or -1 if it is not one */
++static inline int64_t ac3_samples(const uint8_t *p, size_t n)
++{
++	int64_t s = 0;
++	while (n) {
++		uint32_t b, k;
++		if (ac3_frame(p, n, &b, &k))
++			return -1;
++		s += k;
++		p += b;
++		n -= b;
++	}
++	return s;
++}
++#endif
+diff --git a/src/api-impl-jni/audio/android_media_AudioRecord.c b/src/api-impl-jni/audio/android_media_AudioRecord.c
+index febf9f326f821f630fc95c26bdcf375848b01017..8d8e22a85a7f7bc38f46a09f2e95c68767f59dee 100644
+--- a/src/api-impl-jni/audio/android_media_AudioRecord.c
++++ b/src/api-impl-jni/audio/android_media_AudioRecord.c
+@@ -18,8 +18,10 @@ JNIEXPORT jlong JNICALL Java_android_media_AudioRecord_native_1constructor(JNIEn
+ 
+ 	/* Open the PCM device in playback mode */
+ 	ret = snd_pcm_open(&pcm_handle, PCM_DEVICE, SND_PCM_STREAM_CAPTURE, 0);
+-	if (ret < 0)
++	if (ret < 0) {
+ 		printf("ERROR: Can't open \"%s\" PCM device. %s\n", PCM_DEVICE, snd_strerror(ret));
++		return 0; /* pcm_handle is unset; same as a disabled microphone */
++	}
+ 
+ 	snd_pcm_hw_params_alloca(&params);
+ 	helper_hw_params_init(pcm_handle, params, rate, channel_config, SND_PCM_FORMAT_S16_LE, &channels);
+@@ -62,9 +64,19 @@ JNIEXPORT jint JNICALL Java_android_media_AudioRecord_getMinBufferSize(JNIEnv *e
+ 	int ret;
+ 	unsigned int num_channels;
+ 
+-	ret = snd_pcm_open(&pcm_handle, PCM_DEVICE, SND_PCM_STREAM_CAPTURE, 0);
+-	if (ret < 0)
+-		printf("Error calling snd_pcm_open: %s\n", snd_strerror(ret));
++	/* without a capture device (webOS, twin: "PulseAudio: Unable to connect"), pcm_handle stayed unset and
++	 * helper_hw_params_init jumped through it: SIGSEGV with pc 0 or garbage (625-app run 392, 471). The microphone
++	 * is off unless ATL_UGLY_ENABLE_MICROPHONE is set, so do not open it then either: return ~40 ms of PCM. */
++	if (!getenv("ATL_UGLY_ENABLE_MICROPHONE") || (ret = snd_pcm_open(&pcm_handle, PCM_DEVICE, SND_PCM_STREAM_CAPTURE, 0)) < 0) {
++		int channels = __builtin_popcount(channelConfig);
++		int bytes = audioFormat == 3 /* ENCODING_PCM_8BIT */ ? 1 : audioFormat == 4 /* ENCODING_PCM_FLOAT */ ? 4 : 2;
++		int min_frames = sampleRateInHz > 0 ? sampleRateInHz / 25 : 1764;
++		if (channels < 1)
++			channels = 1;
++		if (min_frames < 256)
++			min_frames = 256;
++		return min_frames * channels * bytes;
++	}
+ 
+ 	snd_pcm_hw_params_alloca(&params);
+ 	helper_hw_params_init(pcm_handle, params, sampleRateInHz, channelConfig, SND_PCM_FORMAT_S16_LE, &num_channels); // FIXME: a switch?
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+index f03908512f133da9d17cb13a6fa4d6e6b44c69c5..d6597560aff339b930163ae781f3a0a5f0ab4029 100644
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -1,3 +1,8 @@
++#include <unistd.h>
++#include <errno.h>
++#include <string.h>
++#include <signal.h>
++#include <stdlib.h>
+ #include <gtk/gtk.h>
+ 
+ #include <alsa/asoundlib.h>
+@@ -7,6 +12,8 @@
+ #include "../defines.h"
+ #include "../util.h"
+ #include "audio.h"
++#include "ac3.h"
++#include "atl_avb.h"
+ 
+ #include "../generated_headers/android_media_AudioTrack.h"
+ 
+@@ -14,9 +21,96 @@
+  * "Connection refused"), ATL went on with an uninitialised snd_pcm_t, and SmartTube died with SIGSEGV in
+  * snd_pcm_hw_refine() from AudioTrack.getMinBufferSize() on ExoPlayer's playback thread a few seconds into a video.
+  * Fall back to ALSA's "null" PCM, which takes the samples and drops them, so playback goes on without sound. */
++/* A PCM can open and still be unusable. On some TVs the pulse PCM opens, and then PulseAudio answers
++ * pulse_prepare with "Unable to create stream: Connection terminated": snd_pcm_hw_params() fails with -EIO, the
++ * handle never leaves its bad state, and every snd_pcm_writei() returns -EBADFD for as long as the app plays. The
++ * app gets no sound, a player that waits for its audio sink to drain stalls after a few frames, and the error
++ * printed per buffer fills the log. Find it out here, while there is still another device to fall back to. */
++static int atl_pcm_usable(snd_pcm_t *pcm_handle, int *known)
++{
++	snd_pcm_hw_params_t *params;
++	unsigned int rate = 48000, channels = 2;
++	int ok;
++	/* Once per process per device: setting up a stream is what the probe costs, and a device that could be set up
++	 * once can be set up again. This also keeps a working TV to one extra stream per app run rather than one per
++	 * AudioTrack, and players build a good many of those. */
++	if (*known >= 0)
++		return *known;
++	snd_pcm_hw_params_alloca(&params);
++	/* Ask for no more than the caller will: interleaved S16_LE, which every caller here uses, and the nearest rate
++	 * and channel count to stereo at 48 kHz - a device that only does mono, or one rate, must not fail the probe
++	 * for that. Only snd_pcm_hw_params() itself decides, because that is where the failure being looked for is. */
++	ok = snd_pcm_hw_params_any(pcm_handle, params) >= 0 &&
++	     snd_pcm_hw_params_set_access(pcm_handle, params, SND_PCM_ACCESS_RW_INTERLEAVED) >= 0 &&
++	     snd_pcm_hw_params_set_format(pcm_handle, params, SND_PCM_FORMAT_S16_LE) >= 0;
++	if (ok) {
++		snd_pcm_hw_params_set_channels_near(pcm_handle, params, &channels);
++		snd_pcm_hw_params_set_rate_near(pcm_handle, params, &rate, NULL);
++		ok = snd_pcm_hw_params(pcm_handle, params) >= 0;
++	}
++	if (ok)
++		snd_pcm_hw_free(pcm_handle); /* back to the open state, for the caller's own parameters */
++	*known = ok;
++	return ok;
++}
++
+ static int atl_pcm_open(snd_pcm_t **pcm_handle)
+ {
++	/* "pulse" first when the TV's PulseAudio socket is there (PULSE_SERVER, set by the launcher). ALSA's "default"
++	 * comes from the TV's /etc/asound.conf: on webOS 10 it is PulseAudio, on webOS 11.2 it is the hardware device
++	 * (PCM type PLUG), which took the audio without playing it: no sound and an underrun at every write. ATL_PCM=<name>
++	 * opens that PCM instead. */
++	static int logged;
++	const char *force = getenv("ATL_PCM");
++	const char *ps = getenv("PULSE_SERVER");
++	if (force && *force) {
++		static int forced_known = -1;
++		if (snd_pcm_open(pcm_handle, force, SND_PCM_STREAM_PLAYBACK, 0) >= 0) {
++			if (atl_pcm_usable(*pcm_handle, &forced_known))
++				return 0;
++			printf("AudioTrack: ATL_PCM=%s opens but cannot be set up, trying the others\n", force);
++			snd_pcm_close(*pcm_handle);
++			*pcm_handle = NULL;
++		} else {
++			printf("AudioTrack: ATL_PCM=%s does not open, trying the others\n", force);
++		}
++	} else if (ps && !strncmp(ps, "unix:", 5) && !access(ps + 5, F_OK)) {
++		/* ALSA's configuration loads its conf.d files (where "pcm.pulse" is defined) only from the TV's own /etc:
++		 * on webOS 11.2 there is none ("Unknown PCM pulse") and the default was the hardware device again. The PCM is
++		 * defined here instead, on top of the loaded configuration. */
++		int r = -1;
++		snd_config_t *top = NULL, *local = NULL;
++		snd_input_t *in = NULL;
++		if (snd_config_update_ref(&top) >= 0 && snd_config_copy(&local, top) >= 0 &&
++		    snd_input_buffer_open(&in, "pcm.atl_pulse { type pulse }\n", -1) >= 0 && snd_config_load(local, in) >= 0)
++			r = snd_pcm_open_lconf(pcm_handle, "atl_pulse", SND_PCM_STREAM_PLAYBACK, 0, local);
++		if (in)
++			snd_input_close(in);
++		if (local)
++			snd_config_delete(local);
++		if (top)
++			snd_config_unref(top);
++		static int pulse_known = -1;
++		if (r >= 0 && !atl_pcm_usable(*pcm_handle, &pulse_known)) {
++			snd_pcm_close(*pcm_handle);
++			*pcm_handle = NULL;
++			r = -2; /* it opened, but PulseAudio would not start a stream on it */
++		}
++		if (!logged++)
++			printf("AudioTrack: output %s (PulseAudio at %s)\n",
++			       r >= 0 ? "pulse" : r == -2 ? "\"default\": PulseAudio opened but would not start a stream" : "\"default\": the pulse PCM did not open",
++			       ps + 5);
++		if (r >= 0)
++			return 0;
++	}
+ 	int ret = snd_pcm_open(pcm_handle, PCM_DEVICE, SND_PCM_STREAM_PLAYBACK, 0);
++	static int default_known = -1;
++	if (ret >= 0 && !atl_pcm_usable(*pcm_handle, &default_known)) {
++		printf("ERROR: \"%s\" opens but cannot be set up, using the \"null\" PCM\n", PCM_DEVICE);
++		snd_pcm_close(*pcm_handle);
++		*pcm_handle = NULL;
++		ret = -EIO;
++	}
+ 	if (ret < 0) {
+ 		printf("ERROR: Can't open \"%s\" PCM device (%s), using the \"null\" PCM\n", PCM_DEVICE, snd_strerror(ret));
+ 		ret = snd_pcm_open(pcm_handle, "null", SND_PCM_STREAM_PLAYBACK, 0);
+@@ -144,6 +238,21 @@ static snd_pcm_sframes_t null_clock_delay(snd_pcm_t *pcm_handle)
+ 	return delay;
+ }
+ 
++/* flush: the null PCM's written frames are gone, its clock starts again at 0 */
++static void null_clock_flush(snd_pcm_t *pcm_handle)
++{
++	g_mutex_lock(&null_clocks_lock);
++	struct null_clock *c = null_clock_get(pcm_handle);
++	if (c) {
++		gint64 now = g_get_monotonic_time();
++		c->frames = 0;
++		c->t0 = now;
++		if (c->paused_at)
++			c->paused_at = now;
++	}
++	g_mutex_unlock(&null_clocks_lock);
++}
++
+ static void null_clock_release(snd_pcm_t *pcm_handle)
+ {
+ 	g_mutex_lock(&null_clocks_lock);
+@@ -152,9 +261,8 @@ static void null_clock_release(snd_pcm_t *pcm_handle)
+ 	g_mutex_unlock(&null_clocks_lock);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv *env, jobject this, jint streamType, jint rate, jint channel_config, jint audioFormat, jint buffer_size, jint mode)
++static void alsa_setup(JNIEnv *env, jobject this, jint rate, jint channel_config, jint buffer_size)
+ {
+-
+ 	snd_pcm_t *pcm_handle;
+ 	snd_pcm_hw_params_t *params;
+ 
+@@ -175,12 +283,33 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv
+ 
+ 	/*--↓*/
+ 	snd_pcm_uframes_t buffer_size_as_uframes_t = buffer_size / channels / 2; // 2 means PCM16
++	/* the app's buffer (ExoPlayer: 250 ms) is all the slack there is between the writer thread and LG's
++	 * PulseAudio; Android has AudioFlinger's own buffers behind it. On a 1.2 GB TV with a video playing (580 MB CMA)
++	 * the app is mostly in swap and its threads stall for hundreds of ms: underruns, audible gaps (Skipii, BitChord).
++	 * At least ATL_AUDIO_BUFFER_MS (default 1000) of buffer; playback still starts after the app's own size, and the
++	 * position (frames written - delay) stays exact. */
++	snd_pcm_uframes_t app_frames = buffer_size_as_uframes_t;
++	{
++		const char *ms_env = getenv("ATL_AUDIO_BUFFER_MS");
++		long ms = ms_env ? strtol(ms_env, NULL, 10) : 1000;
++		snd_pcm_uframes_t floor_frames = ms > 0 ? (snd_pcm_uframes_t)((long long)rate * ms / 1000) : 0;
++		if (buffer_size_as_uframes_t < floor_frames)
++			buffer_size_as_uframes_t = floor_frames;
++	}
+ 	snd_pcm_hw_params_set_buffer_size_near(pcm_handle, params, &buffer_size_as_uframes_t);
+ 	/*--↑*/
+ 
+-	/* set the period time to 1/4 of the buffer time */
++	/* period: 1/4 of the buffer, at most ATL_AUDIO_PERIOD_MS (default 50). PulseAudio asks for audio in period-sized
++	 * pieces, so with the 1000 ms buffer a write waited for 250 ms of room to open up at a time and the writer thread
++	 * (a player's playback thread, which also releases its video frames) stalled for that long. */
+ 	ret = snd_pcm_hw_params_get_buffer_time(params, &buffer_time, NULL);
+ 	period_time = buffer_time / 4;
++	{
++		const char *pe = getenv("ATL_AUDIO_PERIOD_MS");
++		long pms = pe ? strtol(pe, NULL, 10) : 50;
++		if (pms > 0 && period_time > (unsigned int)pms * 1000)
++			period_time = (unsigned int)pms * 1000;
++	}
+ 	ret = snd_pcm_hw_params_set_period_time_near(pcm_handle, params, &period_time, NULL);
+ 
+ 	/* Write parameters */
+@@ -202,7 +331,10 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv
+ 	snd_pcm_sw_params_malloc(&sw_params);
+ 	snd_pcm_sw_params_current(pcm_handle, sw_params);
+ 
+-	snd_pcm_sw_params_set_start_threshold(pcm_handle, sw_params, (buffer_size_as_uframes_t / period_size) * period_size);
++	snd_pcm_uframes_t start_frames = app_frames < buffer_size_as_uframes_t ? app_frames : buffer_size_as_uframes_t;
++	if (period_size && start_frames >= period_size)
++		start_frames = (start_frames / period_size) * period_size;
++	snd_pcm_sw_params_set_start_threshold(pcm_handle, sw_params, start_frames ? start_frames : period_size);
+ 	snd_pcm_sw_params_set_avail_min(pcm_handle, sw_params, period_size);
+ 
+ 	snd_pcm_sw_params(pcm_handle, sw_params);
+@@ -228,6 +360,14 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv
+ 	printf("rate: %d bps\n", tmp);
+ 
+ 	snd_pcm_hw_params_get_period_time(params, &period_time, NULL);
++	{
++		snd_pcm_uframes_t got_buffer = 0, got_period = 0;
++		snd_pcm_get_params(pcm_handle, &got_buffer, &got_period);
++		printf("AudioTrack: PCM '%s' (%s), %u Hz, buffer %lu frames (%lu ms, the app asked for %lu), period %lu frames, "
++		       "starts at %lu frames\n", snd_pcm_name(pcm_handle), snd_pcm_type_name(snd_pcm_type(pcm_handle)), tmp,
++		       (unsigned long)got_buffer, tmp ? (unsigned long)(got_buffer * 1000 / tmp) : 0, (unsigned long)app_frames,
++		       (unsigned long)got_period, (unsigned long)(start_frames ? start_frames : period_size));
++	}
+ 
+ 	_SET_LONG_FIELD(this, "pcm_handle", _INTPTR(pcm_handle));
+ 	_SET_LONG_FIELD(this, "params", _INTPTR(params));
+@@ -235,28 +375,176 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv
+ 	_SET_INT_FIELD(this, "period_time", period_time);
+ }
+ 
++/* tv32 Mode B (atl_avb.c): the track's audio goes into the hardware video's pipeline, and its position comes from that
++ * pipeline's clock. A track in Mode B has no ALSA handle; when the helper goes away mid-stream the track moves to
++ * ALSA (avb_fallback) and plays on there. */
++struct avb_track {
++	struct atl_avb *a; /* NULL: pending (below) */
++	jint rate, cfg, bytes;
++	int ch, playing;
++	int16_t *held; /* a pending track's writes, volume applied */
++	int held_frames, held_cap;
++};
++
++static struct avb_track *avb_of(JNIEnv *env, jobject this)
++{
++	return _PTR(_GET_LONG_FIELD(this, "avb"));
++}
++
++JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play(JNIEnv *env, jobject this);
++
++static snd_pcm_t *avb_fallback(JNIEnv *env, jobject this, struct avb_track *t)
++{
++	fprintf(stderr, "AudioTrack: the video's pipeline went away: this track plays on through ALSA\n");
++	atl_avb_close(t->a);
++	_SET_LONG_FIELD(this, "avb", 0);
++	alsa_setup(env, this, t->rate, t->cfg, t->bytes);
++	int playing = t->playing;
++	free(t);
++	if (playing && _GET_LONG_FIELD(this, "pcm_handle"))
++		Java_android_media_AudioTrack_native_1play(env, this);
++	return _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++}
++
++static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume, gboolean nonblocking, int channels);
++
++/* A pending track: made in Mode B while no hardware video was open. ExoPlayer makes its AudioTrack before the video
++ * decoder, and fills it before play(). Its writes are held here (nothing of it has played) until it is decided where it
++ * plays: into the video's pipeline at its first write or play() once such a video is open; ALSA at play() when none
++ * is, when the helper refuses it, or when a blocking write finds the held audio full. */
++static void avb_held_free(struct avb_track *t)
++{
++	free(t->held);
++	t->held = NULL;
++	t->held_frames = t->held_cap = 0;
++}
++
++static int avb_attach(struct avb_track *t)
++{
++	struct atl_avb *a = atl_avb_open(t->rate, t->ch, t->bytes / t->ch / 2);
++	if (!a)
++		return 0;
++	if (t->held_frames && atl_avb_write(a, t->held, t->held_frames, 1.0f, 0) < 0) {
++		atl_avb_close(a);
++		return 0;
++	}
++	fprintf(stderr, "AudioTrack: made before the video, now goes into its pipeline (%d ms held)\n",
++	        (int)((long long)t->held_frames * 1000 / t->rate));
++	t->a = a;
++	avb_held_free(t);
++	if (t->playing)
++		atl_avb_play(a);
++	return 1;
++}
++
++/* the pending track to ALSA, with what it held; frees t */
++static snd_pcm_t *avb_to_alsa(JNIEnv *env, jobject this, struct avb_track *t)
++{
++	_SET_LONG_FIELD(this, "avb", 0);
++	alsa_setup(env, this, t->rate, t->cfg, t->bytes);
++	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	if (pcm_handle && t->held_frames)
++		write_frames(pcm_handle, t->held, t->held_frames, 1.0f, FALSE, t->ch);
++	avb_held_free(t);
++	free(t);
++	return pcm_handle;
++}
++
++/* a write to a Mode B track: frames taken; -1 the helper is gone (avb_fallback); -2 the track went to ALSA (t freed) */
++static int avb_write(JNIEnv *env, jobject this, struct avb_track *t, const int16_t *pcm, int frames, float volume, gboolean nb)
++{
++	if (!t->a && atl_avb_video_open())
++		avb_attach(t);
++	if (t->a)
++		return atl_avb_write(t->a, pcm, frames, volume, nb);
++	int n = MIN(frames, t->held_cap - t->held_frames);
++	if (n < frames && !nb) {
++		avb_to_alsa(env, this, t);
++		return -2;
++	}
++	int16_t *d = t->held + (size_t)t->held_frames * t->ch;
++	for (int i = 0; i < n * t->ch; i++) {
++		float v = pcm[i] * volume;
++		d[i] = v > 32767.f ? 32767 : v < -32768.f ? -32768 : (int16_t)v;
++	}
++	t->held_frames += n;
++	return n;
++}
++
++JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv *env, jobject this, jint streamType, jint rate, jint channel_config, jint audioFormat, jint buffer_size, jint mode)
++{
++	/* players ask for a track before the stream format is known
++	 * (rate -1); the jint would reach helper_hw_params_init as unsigned 4294967295, ALSA refuses
++	 * it, and the buffer-floor math below (rate * ATL_AUDIO_BUFFER_MS) overflows. Clamp to the
++	 * same safe default getMinBufferSize answers with, so the track opens and the player
++	 * re-creates it once the real rate is known. */
++	if (rate <= 0)
++		rate = 44100;
++	/* Mode B (ATL_AV_MODE=B): a streaming track while a hardware video that takes the app's audio is open. One track:
++	 * the helper refuses a second while the first plays, and that one stays on ALSA. */
++	if (mode == 1 /* MODE_STREAM */ && atl_avb_wanted()) {
++		int ch = channel_config == 12 ? 2 : 1; /* as helper_hw_params_init */
++		/* with such a video open: into its pipeline, or ALSA when the helper refuses; with none open yet: pending */
++		struct atl_avb *a = atl_avb_video_open() ? atl_avb_open(rate, ch, buffer_size / ch / 2) : NULL;
++		int pending = !a && !atl_avb_video_open();
++		struct avb_track *t = a || pending ? calloc(1, sizeof(*t)) : NULL;
++		if (t && pending) {
++			t->held_cap = MAX(buffer_size / ch / 2, rate / 5); /* the app's buffer, at least 200 ms */
++			t->held = malloc((size_t)t->held_cap * ch * sizeof(int16_t));
++			if (!t->held) {
++				free(t);
++				t = NULL;
++			}
++		}
++		if (t) {
++			t->a = a;
++			t->ch = ch;
++			t->rate = rate, t->cfg = channel_config, t->bytes = buffer_size;
++			_SET_LONG_FIELD(this, "avb", _INTPTR(t));
++			_SET_LONG_FIELD(this, "pcm_handle", 0);
++			_SET_INT_FIELD(this, "channels", ch);
++			_SET_INT_FIELD(this, "period_time", 20000);
++			return;
++		}
++	}
++	alsa_setup(env, this, rate, channel_config, buffer_size);
++}
++
+ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_getMinBufferSize(JNIEnv *env, jclass this_class, jint sampleRateInHz, jint channelConfig, jint audioFormat)
+ {
++	/* pres-3 returned ERROR_BAD_VALUE (-2) for an invalid sample
++	 * rate, and a player that has not decoded its stream yet asks with rate -1 ("not known yet")
++	 * and retries every channel config in a hot loop on -2: pres-3 logged "getMinBufferSize returned
++	 * an invalid size" 1,123,784 times and flooded app.log to 240 MB in ~8 min. Answer with a real
++	 * buffer size computed at a safe default rate instead, so the caller proceeds to create the
++	 * track (native_constructor clamps the rate the same way) and re-creates it once the stream's
++	 * real rate is known. The jint must never reach helper_hw_params_init's unsigned rate (-1 ->
++	 * 4294967295, ALSA refuses it and the period size comes back uninitialised - pres-2's
++	 * NewByteArray(-4) ART abort). A genuine ALSA failure below still returns ERROR_BAD_VALUE. */
++	int rate = sampleRateInHz <= 0 ? 44100 : sampleRateInHz;
+ 	snd_pcm_t *pcm_handle;
+ 	snd_pcm_hw_params_t *params;
+-	snd_pcm_uframes_t frames;
++	snd_pcm_uframes_t frames = 0;
+ 	int ret;
+ 	unsigned int num_channels;
+ 
+ 	ret = atl_pcm_open(&pcm_handle);
+ 	if (!pcm_handle)
+-		return (sampleRateInHz / 10) * 2 * 2; // 100 ms of 16-bit stereo
++		return (rate / 10) * 2 * 2; // 100 ms of 16-bit stereo
+ 
+ 	snd_pcm_hw_params_alloca(&params);
+-	helper_hw_params_init(pcm_handle, params, sampleRateInHz, channelConfig, SND_PCM_FORMAT_S16_LE, &num_channels); // FIXME: a switch?
++	helper_hw_params_init(pcm_handle, params, rate, channelConfig, SND_PCM_FORMAT_S16_LE, &num_channels); // FIXME: a switch?
+ 
+ 	ret = snd_pcm_hw_params(pcm_handle, params);
+ 	if (ret < 0)
+ 		printf("Error calling snd_pcm_hw_params: %s\n", snd_strerror(ret));
+ 
+ 	ret = snd_pcm_hw_params_get_period_size(params, &frames, 0);
+-	if (ret < 0)
++	if (ret < 0) {
+ 		printf("Error calling snd_pcm_hw_params_get_period_size: %s\n", snd_strerror(ret));
++		snd_pcm_close(pcm_handle);
++		return -2; // ERROR_BAD_VALUE
++	}
+ 
+ 	// TODO: snd_pcm_hw_params_free(params) causes segfault, is it not supposed to be called?
+ 	snd_pcm_close(pcm_handle);
+@@ -265,8 +553,17 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_getMinBufferSize(JNIEnv *en
+ 	if ((*env)->ExceptionCheck(env))
+ 		(*env)->ExceptionDescribe(env);
+ 
+-	printf("\n\nJava_android_media_AudioTrack_getMinBufferSize is returning: %ld\n\n\n", frames * num_channels * 2);
+-	return frames * num_channels * 2; // FIXME: 2 bytes = 16 bits (s16)
++	/* the null PCM reports a 1-frame period, so the raw answer can be
++	 * 2 bytes (mono) — a track sized from it holds ~2 frames and the player's writer thread
++	 * starves. AOSP's getMinBufferSize is a usable minimum, so floor it at 100 ms of audio
++	 * (the same scale as the PCM-open-failure fallback above). Only the degenerate case is
++	 * touched: a real device period already exceeds the floor. */
++	jint buffer = (jint)(frames * num_channels * 2);
++	jint min_buffer = (rate / 10) * (jint)num_channels * 2;
++	if (buffer < min_buffer)
++		buffer = min_buffer;
++	printf("\n\nJava_android_media_AudioTrack_getMinBufferSize is returning: %d\n\n\n", buffer);
++	return buffer; // FIXME: 2 bytes = 16 bits (s16)
+ }
+ 
+ struct jni_callback_data {
+@@ -276,6 +573,22 @@ struct jni_callback_data {
+ 	jobject listener;
+ 	jint period_time;
+ };
++/* ALSA's async handlers run on SIGIO: alsa-lib installs its handler with the first one and puts the previous action
++ * back when the last one goes (snd_pcm_close at AudioTrack.release). With the default action back, a SIGIO the
++ * device still sends kills the app (signal 29): a player that changed quality (one track released, the next made)
++ * ended at once, and the launcher then took it for a GPU failure and turned the GPU off for the app. Stray SIGIOs are
++ * ignored instead; alsa-lib restores that. */
++static void ignore_stray_sigio(void)
++{
++	struct sigaction sa;
++	if (sigaction(SIGIO, NULL, &sa) == 0 && sa.sa_handler == SIG_DFL && !(sa.sa_flags & SA_SIGINFO)) {
++		memset(&sa, 0, sizeof(sa));
++		sa.sa_handler = SIG_IGN;
++		sigemptyset(&sa.sa_mask);
++		sigaction(SIGIO, &sa, NULL);
++	}
++}
++
+ void periodic_update_callback(snd_async_handler_t *pcm_callback)
+ {
+ 	struct jni_callback_data *d = snd_async_handler_get_callback_private(pcm_callback);
+@@ -308,8 +621,23 @@ void periodic_update_callback(snd_async_handler_t *pcm_callback)
+ 	//return G_SOURCE_REMOVE;
+ }
+ 
++static void track_stats_restart(snd_pcm_t *pcm_handle);
++
+ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play(JNIEnv *env, jobject this)
+ {
++	struct avb_track *t = avb_of(env, this);
++	if (t) {
++		t->playing = 1;
++		if (t->a) {
++			atl_avb_play(t->a);
++			return;
++		}
++		if (atl_avb_video_open() && avb_attach(t)) /* plays it */
++			return;
++		avb_to_alsa(env, this, t);
++	}
++	if (!_GET_LONG_FIELD(this, "pcm_handle"))
++		return;
+ 	jint period_time = _GET_INT_FIELD(this, "period_time");
+ 
+ 	// FIXME - this callback should probably be set up elsewhere
+@@ -332,42 +660,204 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play(JNIEnv *env, j
+ 
+ 	snd_async_handler_t *pcm_callback;
+ 
+-	snd_async_add_pcm_handler(&pcm_callback, pcm_handle, periodic_update_callback, callback_data);
+-	snd_pcm_start(pcm_handle);
+-	snd_pcm_pause(pcm_handle, FALSE);
++	/* once per track: every play() after a pause added another handler (and leaked its callback data) */
++	if (!_GET_INT_FIELD(this, "async_handler_added")) {
++		ignore_stray_sigio();
++		snd_async_add_pcm_handler(&pcm_callback, pcm_handle, periodic_update_callback, callback_data);
++		_SET_INT_FIELD(this, "async_handler_added", 1);
++	} else {
++		_UNREF(callback_data->this);
++		_UNREF(callback_data->this_class);
++		if (callback_data->listener)
++			_UNREF(callback_data->listener);
++		free(callback_data);
++	}
++	/* resume a paused stream; a prepared one (new, or flushed) starts only when audio is queued, else
++	 * snd_pcm_start would underrun at once; an empty one starts by itself at the first writes (start threshold) */
++	snd_pcm_state_t st = snd_pcm_state(pcm_handle);
++	if (st == SND_PCM_STATE_PAUSED) {
++		if (snd_pcm_pause(pcm_handle, FALSE) < 0) {
++			snd_pcm_prepare(pcm_handle);
++			st = SND_PCM_STATE_PREPARED;
++		}
++	}
++	if (st == SND_PCM_STATE_SETUP || st == SND_PCM_STATE_XRUN)
++		snd_pcm_prepare(pcm_handle);
++	snd_pcm_sframes_t queued = 0;
++	if (snd_pcm_state(pcm_handle) == SND_PCM_STATE_PREPARED && snd_pcm_delay(pcm_handle, &queued) == 0 && queued > 0)
++		snd_pcm_start(pcm_handle);
+ 	null_clock_pause(pcm_handle, FALSE);
++	track_stats_restart(pcm_handle);
+ 	/*--↑*/
+ }
+ 
+-static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume)
++/*
++ * Audio diagnostics. On webOS 11.2 (issue #10) there was no sound and ALSA reported an underrun at almost every
++ * write (819 in 35 s), each one restarting the PulseAudio stream. Per track, every 5 s of playing: the frames written
++ * against the wall clock, the frames queued before the writes (smallest, largest) and the underruns; and the first
++ * 10 underruns, each with the frames queued just before the write that failed. An app that writes too slowly trails
++ * the clock with little queued; underruns with plenty queued come from the sound server's side.
++ */
++struct track_stats {
++	unsigned int rate;
++	gint64 t0; /* us, start of the window; 0 = not started */
++	gint64 frames; /* written in the window */
++	int xruns, xruns_total;
++	snd_pcm_sframes_t min_q, max_q; /* queued before a write, in the window (-1: none) */
++	gint64 since_xrun; /* frames written since the last underrun */
++	gint64 t_xrun; /* us, the last underrun (or the first write) */
++};
++static GHashTable *track_stats_map;
++static GMutex track_stats_lock;
++
++static struct track_stats *track_stats_get(snd_pcm_t *pcm_handle)
++{
++	if (!track_stats_map)
++		track_stats_map = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
++	struct track_stats *s = g_hash_table_lookup(track_stats_map, pcm_handle);
++	if (!s) {
++		snd_pcm_hw_params_t *params;
++		snd_pcm_hw_params_alloca(&params);
++		s = g_new0(struct track_stats, 1);
++		if (snd_pcm_hw_params_current(pcm_handle, params) == 0)
++			snd_pcm_hw_params_get_rate(params, &s->rate, NULL);
++		if (!s->rate)
++			s->rate = 44100;
++		s->min_q = s->max_q = -1;
++		g_hash_table_insert(track_stats_map, pcm_handle, s);
++	}
++	return s;
++}
++
++static long frames_ms(struct track_stats *s, gint64 frames)
++{
++	return (long)(frames * 1000 / s->rate);
++}
++
++/* a new window (play after a pause: the paused time is not counted as playing) */
++static void track_stats_restart(snd_pcm_t *pcm_handle)
++{
++	g_mutex_lock(&track_stats_lock);
++	if (pcm_handle) {
++		struct track_stats *s = track_stats_get(pcm_handle);
++		s->t0 = 0;
++		s->frames = 0;
++		s->xruns = 0;
++		s->min_q = s->max_q = -1;
++	}
++	g_mutex_unlock(&track_stats_lock);
++}
++
++static void track_stats_write(snd_pcm_t *pcm_handle, snd_pcm_sframes_t queued, snd_pcm_sframes_t written, gboolean xrun)
++{
++	g_mutex_lock(&track_stats_lock);
++	struct track_stats *s = track_stats_get(pcm_handle);
++	gint64 now = g_get_monotonic_time();
++	if (!s->t0)
++		s->t0 = now;
++	if (!s->t_xrun)
++		s->t_xrun = now;
++	if (queued >= 0) {
++		if (s->min_q < 0 || queued < s->min_q)
++			s->min_q = queued;
++		if (queued > s->max_q)
++			s->max_q = queued;
++	}
++	if (xrun) {
++		s->xruns++;
++		s->xruns_total++;
++		if (s->xruns_total <= 10)
++			printf("AudioTrack: underrun %d: %ld ms queued before the write; %lld frames (%ld ms of audio) written in the %lld ms since the %s\n",
++			       s->xruns_total, queued >= 0 ? frames_ms(s, queued) : -1L, (long long)s->since_xrun, frames_ms(s, s->since_xrun),
++			       (long long)((now - s->t_xrun) / 1000), s->xruns_total > 1 ? "last underrun" : "first write");
++		s->since_xrun = 0;
++		s->t_xrun = now;
++	}
++	if (written > 0) {
++		s->frames += written;
++		s->since_xrun += written;
++	}
++	if (now - s->t0 >= 5 * G_USEC_PER_SEC) {
++		printf("AudioTrack: %.1f s playing: wrote %ld ms of audio (%lld frames at %u Hz), %d underruns (%d in all), queued %ld..%ld ms before writes\n",
++		       (now - s->t0) / 1e6, frames_ms(s, s->frames), (long long)s->frames, s->rate, s->xruns, s->xruns_total,
++		       s->min_q >= 0 ? frames_ms(s, s->min_q) : -1L, s->max_q >= 0 ? frames_ms(s, s->max_q) : -1L);
++		s->t0 = now;
++		s->frames = 0;
++		s->xruns = 0;
++		s->min_q = s->max_q = -1;
++	}
++	g_mutex_unlock(&track_stats_lock);
++}
++
++static void track_stats_release(snd_pcm_t *pcm_handle)
+ {
++	g_mutex_lock(&track_stats_lock);
++	if (track_stats_map)
++		g_hash_table_remove(track_stats_map, pcm_handle);
++	g_mutex_unlock(&track_stats_lock);
++}
++
++static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume, gboolean nonblocking, int channels)
++{
++	if (!pcm_handle || channels <= 0)
++		return -3; /* AudioTrack.ERROR_INVALID_OPERATION */
++	/* WRITE_NON_BLOCKING: only what fits now, and nothing when there is no room (the app tries again later). An
++	 * underrun (-EPIPE) goes on to the write below, which recovers the PCM. The "null" PCM keeps its own clock below. */
++	if (nonblocking && pcm_handle && snd_pcm_type(pcm_handle) != SND_PCM_TYPE_NULL) {
++		snd_pcm_sframes_t room = snd_pcm_avail(pcm_handle);
++		if (room >= 0 && room < frames_to_write)
++			frames_to_write = room;
++		if (frames_to_write <= 0)
++			return 0;
++	}
+ 	if (volume != 1.f) {
+-		for (int i = 0; i < frames_to_write * 2; i++)
++		for (int i = 0; i < frames_to_write * channels; i++)
+ 			((jshort *)(buffer))[i] *= volume;
+ 	}
+ 	if (!null_clock_wait(pcm_handle, frames_to_write))
+ 		return 0;
++	snd_pcm_sframes_t queued = -1;
++	if (snd_pcm_state(pcm_handle) == SND_PCM_STATE_RUNNING && snd_pcm_delay(pcm_handle, &queued) < 0)
++		queued = -1;
++	gboolean xrun = FALSE;
+ 	snd_pcm_sframes_t frames_written = snd_pcm_writei(pcm_handle, buffer, frames_to_write);
+-	if (frames_written == -EPIPE) {
+-		printf("XRUN.\n");
+-		snd_pcm_recover(pcm_handle, frames_written, 0);
++	if (frames_written == -EPIPE) { /* counted and logged by track_stats_write (it printed "XRUN." each time) */
++		xrun = TRUE;
++		snd_pcm_recover(pcm_handle, frames_written, 1);
+ 		frames_written = snd_pcm_writei(pcm_handle, buffer, frames_to_write);
+ 		snd_pcm_start(pcm_handle);
+ 	}
+ 	if (frames_written < 0) {
+-		printf("ERROR. Can't write to PCM device. %s\n", snd_strerror(frames_written));
++		/* once the handle is in a bad state every write fails, so this used to print per buffer: 6361 lines in one
++		 * session, which rotated the 512 KB log and took the record of what the app had been doing with it. */
++		static int complained;
++		if (complained < 3)
++			printf("ERROR. Can't write to PCM device. %s%s\n", snd_strerror(frames_written),
++			       ++complained == 3 ? " (not printing this again)" : "");
+ 		frames_written = 0;
+ 	}
+ 	null_clock_add(pcm_handle, frames_written);
++	track_stats_write(pcm_handle, queued, frames_written, xrun);
+ 	return frames_written;
+ }
+ 
+ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1write___3BIIF(JNIEnv *env, jobject this, jbyteArray audio_data, jint offset_in_bytes, jint frames_to_write, jfloat volume)
+ {
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	struct avb_track *t = avb_of(env, this);
++	if (t) {
++		gboolean nb = _GET_INT_FIELD(this, "write_nonblocking") != 0;
++		jbyte *b = _GET_BYTE_ARRAY_ELEMENTS(audio_data);
++		int r = avb_write(env, this, t, (const int16_t *)(b + offset_in_bytes), frames_to_write, volume, nb);
++		_RELEASE_BYTE_ARRAY_ELEMENTS(audio_data, b);
++		if (r >= 0)
++			return r;
++		pcm_handle = r == -2 ? _PTR(_GET_LONG_FIELD(this, "pcm_handle")) : avb_fallback(env, this, t);
++	}
+ 
++	gboolean nonblocking = _GET_INT_FIELD(this, "write_nonblocking") != 0;
+ 	jbyte *buffer = _GET_BYTE_ARRAY_ELEMENTS(audio_data);
+-	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_bytes, frames_to_write, volume);
++	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_bytes, frames_to_write, volume, nonblocking, _GET_INT_FIELD(this, "channels"));
+ 	_RELEASE_BYTE_ARRAY_ELEMENTS(audio_data, buffer);
+ 
+ 	return frames_written;
+@@ -376,9 +866,20 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1write___3BIIF(JNIEn
+ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1write___3SIIF(JNIEnv *env, jobject this, jshortArray audio_data, jint offset_in_shorts, jint frames_to_write, jfloat volume)
+ {
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	struct avb_track *t = avb_of(env, this);
++	if (t) {
++		gboolean nb = _GET_INT_FIELD(this, "write_nonblocking") != 0;
++		jshort *b = (*env)->GetShortArrayElements(env, audio_data, NULL);
++		int r = avb_write(env, this, t, (const int16_t *)(b + offset_in_shorts), frames_to_write, volume, nb);
++		(*env)->ReleaseShortArrayElements(env, audio_data, b, JNI_ABORT);
++		if (r >= 0)
++			return r;
++		pcm_handle = r == -2 ? _PTR(_GET_LONG_FIELD(this, "pcm_handle")) : avb_fallback(env, this, t);
++	}
+ 
++	gboolean nonblocking = _GET_INT_FIELD(this, "write_nonblocking") != 0;
+ 	jshort *buffer = (*env)->GetShortArrayElements(env, audio_data, NULL);
+-	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_shorts, frames_to_write, volume);
++	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_shorts, frames_to_write, volume, nonblocking, _GET_INT_FIELD(this, "channels"));
+ 	(*env)->ReleaseShortArrayElements(env, audio_data, buffer, 0);
+ 
+ 	return frames_written;
+@@ -386,24 +887,127 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1write___3SIIF(JNIEn
+ 
+ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1pause(JNIEnv *env, jobject this)
+ {
++	struct avb_track *t = avb_of(env, this);
++	if (t) {
++		t->playing = 0;
++		if (t->a)
++			atl_avb_pause(t->a);
++		return;
++	}
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	if (!pcm_handle)
++		return;
+ 	snd_pcm_pause(pcm_handle, TRUE);
+ 	null_clock_pause(pcm_handle, TRUE);
+ }
+ 
++/* AudioTrack.flush() (not while playing): drop the queued frames, back to PREPARED */
++JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1flush(JNIEnv *env, jobject this)
++{
++	struct avb_track *t = avb_of(env, this);
++	if (t) {
++		if (t->a)
++			atl_avb_flush(t->a);
++		t->held_frames = 0;
++		return;
++	}
++	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	if (pcm_handle == NULL)
++		return;
++	snd_pcm_drop(pcm_handle);
++	snd_pcm_prepare(pcm_handle);
++	null_clock_flush(pcm_handle);
++}
++
+ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1release(JNIEnv *env, jobject this)
+ {
++	struct avb_track *t = avb_of(env, this);
++	if (t) {
++		_SET_LONG_FIELD(this, "avb", 0);
++		if (t->a)
++			atl_avb_close(t->a);
++		avb_held_free(t);
++		free(t);
++		return;
++	}
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	if (!pcm_handle)
++		return;
++	_SET_LONG_FIELD(this, "pcm_handle", 0);
+ 	null_clock_release(pcm_handle);
++	track_stats_release(pcm_handle);
+ 	snd_pcm_close(pcm_handle);
+ }
+ 
+ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1getPlaybackHeadPosition(JNIEnv *env, jobject this)
+ {
++	struct avb_track *t = avb_of(env, this);
++	if (t) /* frames written and not played: the Java side gives written - this (a pending track played none) */
++		return t->a ? (jint)atl_avb_delay(t->a) : t->held_frames;
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	/* 99937's AudioTrack.getTimestamp now
++	 * calls this on the Cobalt audio thread; a track whose pcm_handle is
++	 * not yet created (or already released) is NULL, and snd_pcm_delay on a
++	 * NULL handle SIGSEGVs the audio thread. Return 0 instead. */
++	if (pcm_handle == NULL)
++		return 0;
+ 	snd_pcm_sframes_t delay = null_clock_delay(pcm_handle);
+ 	if (delay < 0)
+ 		snd_pcm_delay(pcm_handle, &delay);
+ 
+ 	return delay;
+ }
++
++/* ---- AtlEncodedTrack (android/media/AtlEncodedTrack.java): AC-3 / E-AC-3 passthrough into the video's pipeline ---- */
++
++JNIEXPORT jboolean JNICALL Java_android_media_AtlEncodedTrack_nativeVideoOpen(JNIEnv *env, jclass c)
++{
++	return atl_avb_wanted() && atl_avb_video_open();
++}
++
++JNIEXPORT jlong JNICALL Java_android_media_AtlEncodedTrack_nativeOpen(JNIEnv *env, jclass c, jint rate, jint channels, jint encoding, jint buffer_frames)
++{
++	return _INTPTR(atl_avb_open_enc(rate, channels, encoding, buffer_frames));
++}
++
++JNIEXPORT jint JNICALL Java_android_media_AtlEncodedTrack_nativeWrite(JNIEnv *env, jclass c, jlong h, jbyteArray b, jint off, jint len, jboolean nonblocking)
++{
++	if (!h || len <= 0)
++		return 0;
++	jbyte *p = (*env)->GetByteArrayElements(env, b, NULL);
++	if (!p)
++		return 0;
++	int k = atl_avb_write_encoded(_PTR(h), (const uint8_t *)p + off, len, nonblocking);
++	(*env)->ReleaseByteArrayElements(env, b, p, JNI_ABORT);
++	return k;
++}
++
++JNIEXPORT jlong JNICALL Java_android_media_AtlEncodedTrack_nativePosition(JNIEnv *env, jclass c, jlong h)
++{
++	struct atl_avb *a = _PTR(h);
++	long long p = atl_avb_written(a) - atl_avb_delay(a);
++	return p > 0 ? p : 0;
++}
++
++JNIEXPORT void JNICALL Java_android_media_AtlEncodedTrack_nativeCtl(JNIEnv *env, jclass c, jlong h, jint op)
++{
++	struct atl_avb *a = _PTR(h);
++	switch (op) {
++		case 0: atl_avb_play(a); break;
++		case 1: atl_avb_pause(a); break;
++		case 2: atl_avb_flush(a); break;
++		case 3: atl_avb_close(a); break;
++	}
++}
++
++JNIEXPORT jlong JNICALL Java_android_media_AtlEncodedTrack_nativeFrame(JNIEnv *env, jclass c, jbyteArray b, jint off, jint len)
++{
++	uint8_t hdr[6];
++	uint32_t bytes, samples;
++	if (len < 6)
++		return -1;
++	(*env)->GetByteArrayRegion(env, b, off, 6, (jbyte *)hdr);
++	if (ac3_frame(hdr, (size_t)len, &bytes, &samples)) /* reads the 6 header bytes; the frame is whole if it fits in len */
++		return -1;
++	return (jlong)bytes << 16 | samples;
++}
+diff --git a/src/api-impl-jni/audio/atl_avb.c b/src/api-impl-jni/audio/atl_avb.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7df56bc9329f4418e3d2927da3d50451079ad10
+--- /dev/null
++++ b/src/api-impl-jni/audio/atl_avb.c
+@@ -0,0 +1,429 @@
++/* tv32 Mode B (atl_avb.h): an AudioTrack's PCM goes to the hardware video helper (atlvdec), which feeds it into the
++ * video's Starfish pipeline, and the track's position is read from that pipeline's clock. Picture and sound then come
++ * from one clock, as on Android, where ATL had the app's clock (its ALSA/PulseAudio position) and the pipeline's,
++ * kept together by corrections: 30-65 ms apart at 1080p60, and up to 500 ms on a busy TV.
++ *
++ * The position given to the app goes only forward and moves smoothly: the helper's clock comes from frame callbacks
++ * (FRAMEREADY, about every 200 ms) and can step by a few ms when a better one arrives; ExoPlayer takes a position that
++ * jumps for a broken audio timestamp ("Spurious audio timestamp") and resets its clock. Small steps are spread at up
++ * to 10 % of the elapsed time, steps over 100 ms are taken at once.
++ *
++ * The protocol (native/atlvdec/proto.h) is repeated here; this file is also atlvdec's bench client (avbtest.py). */
++#define _GNU_SOURCE
++#include "ac3.h"
++#include "atl_avb.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++
++struct avd_hdr {
++	uint32_t type, len;
++	int64_t pts_us;
++};
++struct avd_aopen {
++	uint32_t rate, channels, encoding, flags;
++};
++struct avd_aclock {
++	uint32_t seq, gen, state, pad;
++	int64_t pos_us, zero_ns;
++};
++enum { AVD_AOPEN = 9, AVD_AFEED = 10, AVD_APLAY = 11, AVD_APAUSE = 12, AVD_AFLUSH = 13, AVD_RESULT = 16 };
++
++#define SNAP_US 100000 /* clock steps larger than this are taken at once */
++
++static pthread_mutex_t vlock = PTHREAD_MUTEX_INITIALIZER;
++static int v_open;
++static char v_sock[100]; /* the helper's socket: <sock>.a and <sock>.clock fit a sun_path */
++
++void atl_avb_video(const char *sock, int on)
++{
++	pthread_mutex_lock(&vlock);
++	if (on && strlen(sock) >= sizeof(v_sock)) {
++		fprintf(stderr, "ATL_AVB: socket path too long: no Mode B\n");
++	} else if (on) {
++		v_open++;
++		snprintf(v_sock, sizeof(v_sock), "%s", sock);
++	} else if (v_open > 0) {
++		v_open--;
++	}
++	pthread_mutex_unlock(&vlock);
++}
++
++int atl_avb_wanted(void)
++{
++	const char *e = getenv("ATL_AV_MODE");
++	return e && (!strcmp(e, "B") || !strcmp(e, "b"));
++}
++
++struct atl_avb {
++	pthread_mutex_t lock;
++	int fd;
++	int rate, ch, buffer_frames;
++	int enc; /* 1 PCM 16-bit, 5 AC-3, 6 E-AC-3 (AudioFormat's numbers) */
++	unsigned gen;
++	const volatile struct avd_aclock *ck;
++	long long written; /* frames since the last flush */
++	int playing, broken;
++	int64_t rep_us, rep_ns; /* the position last given (us of this generation) and when */
++	int16_t *tmp;
++	size_t tmp_n;
++};
++
++static int64_t mono_ns(void)
++{
++	struct timespec t;
++	clock_gettime(CLOCK_MONOTONIC, &t);
++	return t.tv_sec * 1000000000LL + t.tv_nsec;
++}
++
++static int send_all(int fd, const void *p, size_t n)
++{
++	const char *c = p;
++	while (n) {
++		ssize_t k = send(fd, c, n, MSG_NOSIGNAL);
++		if (k < 0 && errno == EINTR)
++			continue;
++		if (k <= 0)
++			return -1;
++		c += k;
++		n -= k;
++	}
++	return 0;
++}
++
++static int send_msg(struct atl_avb *a, uint32_t type, const void *payload, uint32_t len, int64_t pts)
++{
++	struct avd_hdr h = {type, len, pts};
++	if (a->broken)
++		return -1;
++	if (send_all(a->fd, &h, sizeof(h)) || (len && send_all(a->fd, payload, len))) {
++		a->broken = 1;
++		fprintf(stderr, "ATL_AVB: the video helper is gone (%s)\n", strerror(errno));
++		return -1;
++	}
++	return 0;
++}
++
++static int result(int fd, int timeout_ms, char *msg, size_t n)
++{
++	struct {
++		struct avd_hdr h;
++		int32_t status;
++		char msg[60];
++	} r;
++	memset(&r, 0, sizeof(r));
++	size_t got = 0;
++	int64_t end = mono_ns() + timeout_ms * 1000000LL;
++	while (got < sizeof(r)) {
++		int left = (int)((end - mono_ns()) / 1000000);
++		struct pollfd p = {fd, POLLIN, 0};
++		if (left <= 0 || poll(&p, 1, left) <= 0)
++			break;
++		ssize_t k = read(fd, (char *)&r + got, sizeof(r) - got);
++		if (k <= 0)
++			break;
++		got += k;
++	}
++	r.msg[sizeof(r.msg) - 1] = 0;
++	snprintf(msg, n, "%s", got < sizeof(r) ? "no reply" : r.msg);
++	return got < sizeof(r) || r.h.type != AVD_RESULT ? -1000 : r.status;
++}
++
++int atl_avb_video_open(void)
++{
++	pthread_mutex_lock(&vlock);
++	int on = v_open;
++	pthread_mutex_unlock(&vlock);
++	return on > 0;
++}
++
++struct atl_avb *atl_avb_open(int rate, int channels, int buffer_frames)
++{
++	return atl_avb_open_enc(rate, channels, 1, buffer_frames);
++}
++
++struct atl_avb *atl_avb_open_enc(int rate, int channels, int encoding, int buffer_frames)
++{
++	char sock[100];
++	if (!atl_avb_wanted() || rate <= 0)
++		return NULL;
++	if (encoding == 1 ? channels != 1 && channels != 2 : (encoding != 5 && encoding != 6) || channels < 1 || channels > 8)
++		return NULL;
++	pthread_mutex_lock(&vlock);
++	int on = v_open;
++	snprintf(sock, sizeof(sock), "%s", v_sock);
++	pthread_mutex_unlock(&vlock);
++	if (!on)
++		return NULL; /* no hardware video that takes it: ALSA, as in Mode A */
++	struct sockaddr_un sa = {.sun_family = AF_UNIX};
++	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s.a", sock);
++	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++	if (fd < 0 || connect(fd, (struct sockaddr *)&sa, sizeof(sa))) {
++		fprintf(stderr, "ATL_AVB: %s not reachable (%s): the track stays on ALSA\n", sa.sun_path, strerror(errno));
++		if (fd >= 0)
++			close(fd);
++		return NULL;
++	}
++	struct timeval tv = {3, 0}; /* a helper that stops reading: the track is broken, not the app's thread stuck */
++	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++	struct {
++		struct avd_hdr h;
++		struct avd_aopen o;
++	} m = {{AVD_AOPEN, sizeof(struct avd_aopen), 0}, {(uint32_t)rate, (uint32_t)channels, (uint32_t)encoding, 0}};
++	char msg[64];
++	unsigned gen = 0;
++	/* the helper loads the pipeline now (with the audio): up to a few seconds on a busy TV */
++	int st = send_all(fd, &m, sizeof(m)) ? -1000 : result(fd, 10000, msg, sizeof(msg));
++	if (st != 0 || sscanf(msg, "ok gen %u", &gen) != 1) {
++		fprintf(stderr, "ATL_AVB: the video's pipeline does not take this track (%s): it stays on ALSA\n",
++		        st == -1000 ? "no reply" : msg);
++		close(fd);
++		return NULL;
++	}
++	char ckp[120];
++	snprintf(ckp, sizeof(ckp), "%s.clock", sock);
++	int cfd = open(ckp, O_RDONLY | O_CLOEXEC);
++	void *ck = cfd < 0 ? MAP_FAILED : mmap(NULL, 4096, PROT_READ, MAP_SHARED, cfd, 0);
++	if (cfd >= 0)
++		close(cfd);
++	if (ck == MAP_FAILED) {
++		fprintf(stderr, "ATL_AVB: no clock in %s (%s): the track stays on ALSA\n", ckp, strerror(errno));
++		close(fd);
++		return NULL;
++	}
++	struct atl_avb *a = calloc(1, sizeof(*a));
++	pthread_mutex_init(&a->lock, NULL);
++	a->fd = fd;
++	a->rate = rate;
++	a->ch = channels;
++	a->enc = encoding;
++	a->gen = gen;
++	a->ck = ck;
++	/* the app's buffer, at least ATL_AUDIO_BUFFER_MS (1000) as on ALSA: a TV short of memory stalls the app's threads */
++	const char *ms_env = getenv("ATL_AUDIO_BUFFER_MS");
++	long ms = ms_env ? strtol(ms_env, NULL, 10) : 1000;
++	long floor_frames = ms > 0 ? (long)((long long)rate * ms / 1000) : 0;
++	a->buffer_frames = buffer_frames > floor_frames ? buffer_frames : (int)floor_frames;
++	fprintf(stderr, "ATL_AVB: audio track (%s, %d Hz, %d channels, buffer %d ms) goes into the video's pipeline (%s)\n",
++	        encoding == 5 ? "AC-3" : encoding == 6 ? "E-AC-3" : "PCM", rate, channels, (int)((long long)a->buffer_frames * 1000 / rate), msg);
++	return a;
++}
++
++static int read_clock(const volatile struct avd_aclock *k, uint32_t *gen, uint32_t *state, int64_t *pos, int64_t *zero)
++{
++	for (int i = 0; i < 1000; i++) {
++		uint32_t s1 = __atomic_load_n(&k->seq, __ATOMIC_ACQUIRE);
++		if (s1 & 1)
++			continue;
++		*gen = k->gen;
++		*state = k->state;
++		*pos = k->pos_us;
++		*zero = k->zero_ns;
++		__atomic_thread_fence(__ATOMIC_ACQUIRE);
++		if (__atomic_load_n(&k->seq, __ATOMIC_RELAXED) == s1)
++			return 0;
++	}
++	return -1;
++}
++
++/* the position (us of this generation) to give the app now; lock held */
++static int64_t position_us(struct atl_avb *a, int64_t now)
++{
++	uint32_t gen = 0, state = 0;
++	int64_t pos = 0, zero = 0, target = 0;
++	int running = 0;
++	if (!read_clock(a->ck, &gen, &state, &pos, &zero) && gen == a->gen) { /* else: nothing of this generation played */
++		if (state == 1)
++			target = (now - zero) / 1000, running = 1;
++		else
++			target = pos;
++	}
++	if (target < 0)
++		target = 0;
++	int64_t rep = target;
++	/* before this generation's audio plays: 0, not a guess. Its first position is the clock's own, not crept up to from
++	 * 0: ExoPlayer takes its audio timestamp the moment the position first moves and runs on the system clock from it
++	 * for 10 s, so a start that lagged (the pipeline's clock starts up to ~200 ms ahead of where it was held after a
++	 * seek) kept its whole clock that far behind, and atlvdec moved the picture onto it */
++	if (running && a->playing && a->rep_ns && a->rep_us > 0 && target > 0) {
++		int64_t el = (now - a->rep_ns) / 1000, pred = a->rep_us + el, d = target - pred, lim = el / 10;
++		if (d <= SNAP_US && d >= -SNAP_US)
++			rep = pred + (d > lim ? lim : d < -lim ? -lim : d);
++	}
++	int64_t wr = a->written * 1000000 / a->rate;
++	if (rep > wr)
++		rep = wr; /* an underrun: the position waits for the audio, as on Android */
++	if (rep < a->rep_us)
++		rep = a->rep_us;
++	a->rep_us = rep;
++	a->rep_ns = now;
++	return rep;
++}
++
++static long delay_locked(struct atl_avb *a, int64_t now)
++{
++	long long played = position_us(a, now) * a->rate / 1000000;
++	long long d = a->written - played;
++	return d > 0 ? (long)d : 0;
++}
++
++long atl_avb_delay(struct atl_avb *a)
++{
++	pthread_mutex_lock(&a->lock);
++	long d = delay_locked(a, mono_ns());
++	pthread_mutex_unlock(&a->lock);
++	return d;
++}
++
++int atl_avb_write(struct atl_avb *a, const int16_t *pcm, int frames, float volume, int nonblocking)
++{
++	int total = 0;
++	pthread_mutex_lock(&a->lock);
++	while (total < frames && !a->broken) {
++		long room = a->buffer_frames - delay_locked(a, mono_ns());
++		if (room <= 0) {
++			if (nonblocking || !a->playing) /* a stopped track does not drain: what fits, as ALSA's start threshold */
++				break;
++			pthread_mutex_unlock(&a->lock);
++			usleep(5000);
++			pthread_mutex_lock(&a->lock);
++			continue;
++		}
++		int n = frames - total < room ? frames - total : (int)room;
++		const int16_t *src = pcm + (size_t)total * a->ch;
++		size_t samples = (size_t)n * a->ch;
++		if (volume != 1.f) {
++			if (a->tmp_n < samples) {
++				int16_t *t = realloc(a->tmp, samples * sizeof(int16_t));
++				if (!t)
++					break;
++				a->tmp = t;
++				a->tmp_n = samples;
++			}
++			for (size_t i = 0; i < samples; i++)
++				a->tmp[i] = (int16_t)(src[i] * volume);
++			src = a->tmp;
++		}
++		if (send_msg(a, AVD_AFEED, src, (uint32_t)(samples * sizeof(int16_t)), a->written * 1000000 / a->rate))
++			break;
++		a->written += n;
++		total += n;
++		if (nonblocking)
++			break;
++	}
++	int broken = a->broken;
++	pthread_mutex_unlock(&a->lock);
++	return total ? total : broken ? -1 : 0;
++}
++
++/* AC-3 / E-AC-3: whole sync frames from data, as many as there is room for (all of them when blocking); bytes taken,
++ * -1 when the helper is gone, -2 when data does not start with a whole frame. The position counts their samples. */
++int atl_avb_write_encoded(struct atl_avb *a, const uint8_t *data, int len, int nonblocking)
++{
++	int done = 0;
++	pthread_mutex_lock(&a->lock);
++	while (done < len && !a->broken) {
++		/* the run of whole frames that fits now */
++		int run = 0;
++		long long samples = 0;
++		long room = a->buffer_frames - delay_locked(a, mono_ns());
++		while (done + run < len) {
++			uint32_t b, k;
++			if (ac3_frame(data + done + run, (size_t)(len - done - run), &b, &k))
++				break;
++			if (k && samples + k > room && (samples || room < (long)k))
++				break;
++			run += (int)b;
++			samples += k;
++		}
++		if (!run) {
++			uint32_t b, k;
++			if (ac3_frame(data + done, (size_t)(len - done), &b, &k)) {
++				if (!done) {
++					pthread_mutex_unlock(&a->lock);
++					return -2;
++				}
++				break; /* a partial frame at the end: the caller sends it again with the rest */
++			}
++			if (nonblocking || !a->playing)
++				break;
++			pthread_mutex_unlock(&a->lock);
++			usleep(5000);
++			pthread_mutex_lock(&a->lock);
++			continue;
++		}
++		if (send_msg(a, AVD_AFEED, data + done, (uint32_t)run, a->written * 1000000 / a->rate))
++			break;
++		a->written += samples;
++		done += run;
++		if (nonblocking)
++			break;
++	}
++	int broken = a->broken;
++	pthread_mutex_unlock(&a->lock);
++	return done ? done : broken ? -1 : 0;
++}
++
++void atl_avb_play(struct atl_avb *a)
++{
++	pthread_mutex_lock(&a->lock);
++	send_msg(a, AVD_APLAY, NULL, 0, 0);
++	a->playing = 1;
++	a->rep_ns = 0;
++	pthread_mutex_unlock(&a->lock);
++}
++
++void atl_avb_pause(struct atl_avb *a)
++{
++	pthread_mutex_lock(&a->lock);
++	send_msg(a, AVD_APAUSE, NULL, 0, 0);
++	a->playing = 0;
++	pthread_mutex_unlock(&a->lock);
++}
++
++void atl_avb_flush(struct atl_avb *a)
++{
++	pthread_mutex_lock(&a->lock);
++	send_msg(a, AVD_AFLUSH, NULL, 0, 0);
++	a->gen++;
++	a->written = 0;
++	a->rep_us = a->rep_ns = 0;
++	pthread_mutex_unlock(&a->lock);
++}
++
++int atl_avb_broken(struct atl_avb *a)
++{
++	pthread_mutex_lock(&a->lock);
++	int b = a->broken;
++	pthread_mutex_unlock(&a->lock);
++	return b;
++}
++
++long long atl_avb_written(struct atl_avb *a)
++{
++	pthread_mutex_lock(&a->lock);
++	long long w = a->written;
++	pthread_mutex_unlock(&a->lock);
++	return w;
++}
++
++void atl_avb_close(struct atl_avb *a)
++{
++	if (!a)
++		return;
++	close(a->fd);
++	munmap((void *)a->ck, 4096);
++	free(a->tmp);
++	pthread_mutex_destroy(&a->lock);
++	free(a);
++}
+diff --git a/src/api-impl-jni/audio/atl_avb.h b/src/api-impl-jni/audio/atl_avb.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..43681ed6ef7660b0a62b9786b2284d2bd1a5073a
+--- /dev/null
++++ b/src/api-impl-jni/audio/atl_avb.h
+@@ -0,0 +1,29 @@
++/* tv32 Mode B: an AudioTrack whose audio goes into the hardware video's Starfish pipeline (atlvdec, proto.h).
++ * Plain C (no JNI) so atlvdec's bench test (native/atlvdec/avbtest.py) drives this same code. */
++#pragma once
++#include <stdint.h>
++
++struct atl_avb;
++
++/* MediaCodec: a hardware video stream whose helper takes the app's audio is open (on) / closed; sock = its socket */
++void atl_avb_video(const char *sock, int on);
++/* ATL_AV_MODE=B: whether MediaCodec asks the helper for Mode B */
++int atl_avb_wanted(void);
++/* whether such a video is open now */
++int atl_avb_video_open(void);
++/* a media track (16-bit PCM, mono or stereo) while such a video is open: NULL if it stays on ALSA */
++struct atl_avb *atl_avb_open(int rate, int channels, int buffer_frames);
++/* the same for AC-3 (encoding 5) or E-AC-3 (6), 1-8 channels; encoding 1 is atl_avb_open's PCM */
++struct atl_avb *atl_avb_open_enc(int rate, int channels, int encoding, int buffer_frames);
++/* AC-3 / E-AC-3 sync frames: bytes taken (whole frames; the position counts their samples), -1 helper gone, -2 no frame */
++int atl_avb_write_encoded(struct atl_avb *a, const uint8_t *data, int len, int nonblocking);
++/* frames taken (fewer, or 0, without room when nonblocking; blocking waits for room), -1 when the helper is gone */
++int atl_avb_write(struct atl_avb *a, const int16_t *pcm, int frames, float volume, int nonblocking);
++/* frames written and not played yet (as snd_pcm_delay): written - the position the pipeline's clock gives */
++long atl_avb_delay(struct atl_avb *a);
++void atl_avb_play(struct atl_avb *a);
++void atl_avb_pause(struct atl_avb *a);
++void atl_avb_flush(struct atl_avb *a); /* dropped what was queued, the position starts again at 0 */
++int atl_avb_broken(struct atl_avb *a);
++long long atl_avb_written(struct atl_avb *a); /* frames written since the last flush */
++void atl_avb_close(struct atl_avb *a);

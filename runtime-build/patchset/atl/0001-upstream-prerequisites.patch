@@ -1,0 +1,3789 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Prepare the files required by upstream backports 0101 through 0123
+
+diff --git a/src/api-impl-jni/app/android_app_Dialog.c b/src/api-impl-jni/app/android_app_Dialog.c
+index 30e80b5194af420b4a835965e625921e1cf0abe7..edf3ed0e72125de5f5d0879e6d981ad108fa3f14 100644
+--- a/src/api-impl-jni/app/android_app_Dialog.c
++++ b/src/api-impl-jni/app/android_app_Dialog.c
+@@ -33,6 +33,16 @@ jobject atl_inline_dialog_top(void)
+ 	return inline_dialogs ? g_object_get_data(G_OBJECT(inline_dialogs->data), "atl-jobj") : NULL;
+ }
+ 
++/* as on Android, keys go to the focused window: while a dialog is shown, views of the activity
++ * behind it (or of a lower dialog) do not get keys even if they hold GTK focus. TRUE if `w` is such a view. */
++gboolean atl_inline_dialog_blocks(GtkWidget *w)
++{
++	if (!inline_dialogs)
++		return FALSE;
++	GtkWidget *card = g_object_get_data(G_OBJECT(inline_dialogs->data), "atl-inline-card");
++	return card && w != card && !gtk_widget_is_ancestor(w, card);
++}
++
+ static void on_scrim_pressed(GtkGestureClick *g, int n, double x, double y, GtkWindow *dialog)
+ {
+ 	GtkWidget *scrim = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+@@ -46,7 +56,7 @@ static void on_scrim_pressed(GtkGestureClick *g, int n, double x, double y, GtkW
+ 	JNIEnv *env = get_jni_env();
+ 	(*env)->CallVoidMethod(env, jobj, _METHOD(_CLASS(jobj), "cancel", "()V"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ static void inline_show(GtkWindow *dialog)
+@@ -130,7 +140,7 @@ static gboolean on_touch_outside(GtkEventControllerLegacy *controller, GdkEvent
+ 		jmethodID dismiss = _METHOD(_CLASS(outside->jobj), "dismiss", "()V");
+ 		(*env)->CallVoidMethod(env, outside->jobj, dismiss);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 		return TRUE;
+ 	} else {
+ 		return FALSE;
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 94d1a40965b7db5ca603b17f3f381566cc7dfd37..76071296d6b87c11277fd0f42f06dd890ad29510 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1,5 +1,9 @@
++#include <stdarg.h>
++#include <stdio.h>
+ #include <assert.h>
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ #include <gtk/gtk.h>
+ #include <unistd.h>
+@@ -73,7 +77,7 @@ bool view_dispatch_motionevent(JNIEnv *env, WrapperWidget *wrapper, GtkPropagati
+ 			synthetic_propagation_failed = NULL;
+ 			ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchTouchEvent, motion_event);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 		}
+ 		if (synthetic_propagation_failed) {
+ 			// The app tried to synthetically propagate the event to a GTK widget, but that is not possible in GTK4,
+@@ -102,7 +106,7 @@ bool view_dispatch_motionevent(JNIEnv *env, WrapperWidget *wrapper, GtkPropagati
+ 	}
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	if (action == ACTION_UP || action == ACTION_CANCEL)
+ 		wrapper->intercepting_touch = false;
+@@ -113,22 +117,32 @@ bool view_dispatch_motionevent(JNIEnv *env, WrapperWidget *wrapper, GtkPropagati
+ 	return ret;
+ }
+ 
+-static bool call_ontouch_callback(WrapperWidget *wrapper, int action, struct pointer pointers[MAX_POINTERS], GPtrArray *pointer_indices, GtkPropagationPhase phase, guint32 timestamp, GdkEvent *event)
++/* the MotionEvent for a touch, built from the shared pointer state. window_coords
++ * uses the raw (window-relative) coordinates for every pointer: the Activity's decor fills the
++ * window, so those are the coordinates Activity.dispatchTouchEvent sees on Android. */
++static jobject build_motion_event(int action, GPtrArray *pointer_indices, guint32 timestamp, gboolean window_coords)
+ {
+-	bool ret;
+ 	JNIEnv *env = get_jni_env();
+-
+ 	int num_pointers = pointer_indices->len;
+ 	jintArray ids = (*env)->NewIntArray(env, num_pointers);
+ 	jfloatArray coords = (*env)->NewFloatArray(env, num_pointers * 4);
+ 	for (int i = 0; i < num_pointers; i++) {
+ 		struct pointer *pointer = (struct pointer *)g_ptr_array_index(pointer_indices, i);
+ 		(*env)->SetIntArrayRegion(env, ids, i, 1, &pointer->id);
+-		/* put in all four float values starting at coord_x */
+-		(*env)->SetFloatArrayRegion(env, coords, 4 * i, 4, &pointer->coord_x);
++		float vals[4] = { window_coords ? pointer->raw_x : pointer->coord_x,
++		                  window_coords ? pointer->raw_y : pointer->coord_y,
++		                  pointer->raw_x, pointer->raw_y };
++		(*env)->SetFloatArrayRegion(env, coords, 4 * i, 4, vals);
+ 	}
++	return (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor, SOURCE_TOUCHSCREEN, action, (jlong)timestamp, ids, coords);
++}
++
++static bool call_ontouch_callback(WrapperWidget *wrapper, int action, struct pointer pointers[MAX_POINTERS], GPtrArray *pointer_indices, GtkPropagationPhase phase, guint32 timestamp, GdkEvent *event)
++{
++	bool ret;
++	JNIEnv *env = get_jni_env();
+ 
+-	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor, SOURCE_TOUCHSCREEN, action, (jlong)timestamp, ids, coords);
++	jobject motion_event = build_motion_event(action, pointer_indices, timestamp, FALSE);
+ 
+ 	ret = view_dispatch_motionevent(env, wrapper, phase, motion_event, event, action);
+ 
+@@ -143,7 +157,7 @@ static gboolean call_hover_callback(jobject this, int action, float x, float y,
+ 	jobject motion_event = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_single, SOURCE_CLASS_POINTER, action, (jlong)0, x, y, x, y);
+ 	jboolean ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchHoverEvent, motion_event);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	(*env)->DeleteLocalRef(env, motion_event);
+ 	return ret;
+ }
+@@ -322,7 +336,7 @@ static void redir_deliver(GtkWidget *from, double fx, double fy, int action, gui
+ 		} else if (o) {
+ 			r = (*env)->CallBooleanMethod(env, o->jobj, handle_cache.view.performClick);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 		}
+ 		if (getenv("ATL_TOUCH_DEBUG"))
+ 			fprintf(stderr, "ATLTOUCH redirect UP -> %s %s\n", btn ? "GtkButton clicked" : "performClick", r ? "handled" : "not handled");
+@@ -355,6 +369,8 @@ static const char *jcls(jobject o)
+ 	return buf;
+ }
+ gboolean atl_widget_takes_pointer(GtkWidget *widget);
++gboolean atl_activity_dispatch_touch(JNIEnv *env, jobject motion_event); /* android_app_Activity.c: unhandled touch -> Activity/Dialog */
++jobject atl_activity_touch_target(JNIEnv *env); /* android_app_Activity.c: who a window touch would go to (NULL: popup owns it) */
+ static void touch_debug_tree(GtkWidget *w, GtkWidget *root, int depth)
+ {
+ 	graphene_rect_t r;
+@@ -509,6 +525,190 @@ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, Gdk
+ 	return ret;
+ }
+ 
++/* ---- touches no view consumed: the window is the last stop (Android: PhoneWindow ->
++ * Activity.dispatchTouchEvent) ---- */
++/* a touch no view consumed never reached the Activity. No view in VLC's player
++ * hierarchy has a touch controller, so GTK had nothing to deliver the tap to and it vanished
++ * without a line in app.log. A bubble-phase controller on the GtkWindow runs after every view
++ * controller — and also when GTK picks no view at all (the target is then the window itself) —
++ * so it is the one place that sees every unhandled touch. It offers the event to the current
++ * Activity (or the dialog on top of it), exactly as activity_key() does for keys no widget
++ * consumed. Iter-2: the Activity does NOT have to take the DOWN to own the sequence -- it only
++ * has to have been offered it. AOSP delivers the whole gesture to the Activity when no view
++ * consumed the DOWN, whatever the Activity returned for it (gesture handlers decide on UP:
++ * VLC's tap delegate returns false on DOWN by design). The rest of the sequence goes to the
++ * same target the DOWN went to; if a new Activity/Dialog took over mid-gesture the tail is
++ * dropped. Pointer bookkeeping mirrors on_pointer_event (same shared pointers[] array, same
++ * add/remove guards); the coordinates are window-relative, which is what the decor-relative
++ * coordinates of Activity.dispatchTouchEvent are on a fullscreen TV window. */
++/* Per-pointer window-touch state (vlc b3 iter2). activity_offered[id] is set when
++ * the window controller offered this sequence's DOWN to an Activity/Dialog -- which, by
++ * construction, means NO view consumed the DOWN: this controller is bubble-phase on the
++ * window and only runs for events no view controller took (a view that returns TRUE, or
++ * a click gesture that claims the sequence, stops propagation before it reaches here).
++ * activity_touch_hash[id] is the identity hash of the target the DOWN went to: a gesture
++ * sticks to its window (AOSP), so the rest of the sequence goes to that same target only.
++ * If a new Activity/Dialog took over mid-gesture the tail is dropped, never offered to
++ * the new target -- its touch state is fresh (touchDownMs 0, initTouch 0,0) and a stray UP
++ * would be read as a drag (VLC: doVerticalTouchAction with a garbage delta). The hash is
++ * a plain int, not a reference: nothing is pinned, nothing can dangle. (Collision odds
++ * ~2^-32 per target change, and only then if the Activity also switched mid-gesture.) */
++static gboolean activity_offered[MAX_POINTERS];
++static jint activity_touch_hash[MAX_POINTERS]; /* 0 = no sequence offered */
++
++/* Identity hash of the touch target (Object.hashCode: stable for the object's lifetime;
++ * Activity/Dialog do not override it). 0 on error -- a mismatch only drops the tail, the
++ * safe direction. */
++static jint activity_target_hash(JNIEnv *env, jobject target)
++{
++	jclass cls = (*env)->GetObjectClass(env, target);
++	jmethodID hash_mid = (*env)->GetMethodID(env, cls, "hashCode", "()I");
++	(*env)->DeleteLocalRef(env, cls);
++	jint h = (*env)->CallIntMethod(env, target, hash_mid);
++	if ((*env)->ExceptionCheck(env)) {
++		atl_describe_exception(env, __func__);
++		(*env)->ExceptionClear(env);
++		return 0;
++	}
++	return h;
++}
++
++static gboolean on_window_pointer_event(GtkEventControllerLegacy *event_controller, GdkEvent *event, gpointer user_data)
++{
++	if (!pointer_indices) /* no view ever had a touch controller: first touch in the process */
++		pointer_indices = g_ptr_array_new_full(20, NULL);
++
++	uintptr_t id = (uintptr_t)gdk_event_get_event_sequence(event);
++	if (id > MAX_POINTERS - 1) /* sequence id is a real pointer for drag and drop events */
++		return false;
++
++	/* FIXME: this will clash with touchscreen */
++	if (id == 0)
++		id = 1;
++
++	int pointer_index;
++	if (pointers[id].id) {
++		pointer_index = pointers[id].index;
++	} else {
++		/* index of a hypothetical next appended element */
++		pointer_index = pointer_indices->len;
++	}
++
++	int action;
++	GdkEventType event_type = gdk_event_get_event_type(event);
++	switch (event_type) {
++		case GDK_BUTTON_PRESS:
++		case GDK_TOUCH_BEGIN:
++			action = pointer_index > 0 ? (ACTION_POINTER_DOWN | (pointer_index << 8)) : ACTION_DOWN;
++			break;
++		case GDK_BUTTON_RELEASE:
++		case GDK_TOUCH_END:
++			action = pointer_index > 0 ? (ACTION_POINTER_UP | (pointer_index << 8)) : ACTION_UP;
++			break;
++		case GDK_MOTION_NOTIFY:
++			if (!(gdk_event_get_modifier_state(event) & GDK_BUTTON1_MASK))
++				return false;
++		case GDK_TOUCH_UPDATE:
++			action = ACTION_MOVE;
++			break;
++		default: /* not a touch or mouse event, nothing to do here */
++			return false;
++	}
++
++	guint32 timestamp = gdk_event_get_time(event);
++	double raw_x, raw_y;
++	gdk_event_get_position(event, &raw_x, &raw_y);
++
++	if (!pointers[id].id) {
++		/* if this is a new sequence, add a slot for it */
++		g_ptr_array_add(pointer_indices, &pointers[id]);
++		/* we appended a single element, so it must be at pointer_index */
++		pointers[id].index = pointer_index;
++		pointers[id].id = id;
++	}
++
++	pointers[id].coord_x = raw_x;
++	pointers[id].coord_y = raw_y;
++	pointers[id].raw_x = raw_x;
++	pointers[id].raw_y = raw_y;
++
++	int base_action = action & 0xff; /* pointer index rides in bits 8-15 for POINTER_DOWN/UP */
++	gboolean is_down = (base_action == ACTION_DOWN || base_action == ACTION_POINTER_DOWN);
++	gboolean is_up = (base_action == ACTION_UP || base_action == ACTION_POINTER_UP || base_action == ACTION_CANCEL);
++	if (!is_down && !activity_offered[id]) {
++		/* A MOVE/UP whose DOWN was never offered to an Activity: a view owns this
++		 * sequence (it took the DOWN, so GTK propagation never reached the window for
++		 * it) or the DOWN went to a popup. AOSP: the rest of the sequence stays with
++		 * that owner; the Activity never sees it. Iter-1 gated this on "the Activity
++		 * returned TRUE on DOWN", which conflates declining the DOWN with not owning
++		 * the sequence -- gesture handlers decide on UP (VLC's tap delegate returns
++		 * false on DOWN by design), so that gate dropped every UP and no tap could
++		 * ever complete. */
++		if (event_type == GDK_BUTTON_RELEASE || event_type == GDK_TOUCH_END) {
++			if (pointers[id].id)
++				remove_pointer_fast(pointer_indices, &pointers[id]);
++		}
++		return false;
++	}
++
++	JNIEnv *env = get_jni_env();
++	/* A gesture sticks to its target: offer the tail only to the Activity/Dialog the
++	 * DOWN went to. If a popup/window took over, or a new target is current, the tail
++	 * is dropped and the offer is cleared (see the state comment above). */
++	jobject target = atl_activity_touch_target(env);
++	jint target_hash = target ? activity_target_hash(env, target) : 0;
++	if (!is_down && (!target || target_hash != activity_touch_hash[id])) {
++		if (target)
++			(*env)->DeleteLocalRef(env, target);
++		activity_offered[id] = FALSE;
++		activity_touch_hash[id] = 0;
++		if (event_type == GDK_BUTTON_RELEASE || event_type == GDK_TOUCH_END) {
++			if (pointers[id].id)
++				remove_pointer_fast(pointer_indices, &pointers[id]);
++		}
++		return false;
++	}
++	jobject motion_event = build_motion_event(action, pointer_indices, timestamp, TRUE);
++	gboolean ret = atl_activity_dispatch_touch(env, motion_event);
++	(*env)->DeleteLocalRef(env, motion_event);
++	if ((*env)->ExceptionCheck(env))
++		atl_describe_exception(env, __func__);
++
++	if (is_down) {
++		/* Record the offer even when the Activity declined it (ret FALSE): declining
++		 * the DOWN is not declining the sequence. A popup/window-top target means the
++		 * DOWN was not offered at all (atl_activity_dispatch_touch would no-op). */
++		if (target) {
++			activity_offered[id] = TRUE;
++			activity_touch_hash[id] = target_hash;
++		} else {
++			activity_offered[id] = FALSE;
++			activity_touch_hash[id] = 0;
++		}
++	} else if (is_up) {
++		activity_offered[id] = FALSE;
++		activity_touch_hash[id] = 0;
++	}
++	if (getenv("ATL_TOUCH_DEBUG") || base_action != ACTION_MOVE)
++		fprintf(stderr, "ATLTOUCH activity action=%d at %.0f,%.0f -> %d\n", action, raw_x, raw_y, ret);
++
++	if (event_type == GDK_BUTTON_RELEASE || event_type == GDK_TOUCH_END) {
++		if (pointers[id].id)
++			remove_pointer_fast(pointer_indices, &pointers[id]);
++	}
++	if (target)
++		(*env)->DeleteLocalRef(env, target);
++	return ret;
++}
++
++void activity_install_touch_controller(GtkWindow *w)
++{
++	GtkEventController *controller = GTK_EVENT_CONTROLLER(gtk_event_controller_legacy_new());
++	gtk_event_controller_set_propagation_phase(controller, GTK_PHASE_BUBBLE);
++	g_signal_connect(controller, "event", G_CALLBACK(on_window_pointer_event), NULL);
++	gtk_widget_add_controller(GTK_WIDGET(w), controller);
++}
++
+ static gboolean on_event(GtkEventControllerLegacy *event_controller, GdkEvent *event, gpointer user_data)
+ {
+ 	GdkEventType event_type = gdk_event_get_event_type(event);
+@@ -536,7 +736,7 @@ static void on_click(GtkGestureClick *gesture, int n_press, double x, double y,
+ 		fprintf(stderr, "ATLTOUCH click gesture on %s -> performClick %d\n", jcls(wrapper->jobj), handled);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	if (handled) {
+ 		gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+@@ -595,7 +795,7 @@ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdou
+ 
+ 	gboolean ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchGenericMotionEvent, motion_event);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	if (!ret && wrapper->custom_dispatch_touch) {
+ 		GtkWidget *hit = atl_touch_declined(wrapper, x, y);
+ 		for (WrapperWidget *o = owner_wrapper(hit); o && o != wrapper && !ret; o = owner_wrapper(gtk_widget_get_parent(GTK_WIDGET(o)))) {
+@@ -608,7 +808,7 @@ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdou
+ 			                                SOURCE_CLASS_POINTER, ACTION_SCROLL, (jlong)gdk_event_get_time(event), p.x, p.y, raw_x, raw_y, dx, -dy);
+ 			ret = (*env)->CallBooleanMethod(env, o->jobj, handle_cache.view.dispatchGenericMotionEvent, ev2);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 			(*env)->DeleteLocalRef(env, ev2);
+ 			if (getenv("ATL_TOUCH_DEBUG"))
+ 				fprintf(stderr, "ATLTOUCH scroll %.2f redirected -> %s %d\n", dy, jcls(o->jobj), ret);
+@@ -688,7 +888,7 @@ void _setOnTouchListener(JNIEnv *env, jobject this, GtkWidget *widget)
+ 		g_object_set_data(G_OBJECT(widget), "on_intercept_touch_listener", controller);
+ 	}
+ 
+-	if (!wrapper->needs_allocation && (wrapper->real_width || wrapper->real_height))
++	if (!wrapper->needs_allocation && (wrapper->real_width || wrapper->real_height) && !atl_size_allocate_later(GTK_WIDGET(wrapper), wrapper->busy > 0))
+ 		gtk_widget_size_allocate(GTK_WIDGET(wrapper), &(GtkAllocation){.x = 0, .y = 0, .width = wrapper->real_width, .height = wrapper->real_height}, 0);
+ 
+ 	wrapper->needs_allocation = true;
+@@ -756,6 +956,9 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setLayoutParams(JNIEnv *en
+                                                                       jint leftMargin, jint topMargin, jint rightMargin, jint bottomMargin)
+ {
+ 	GtkWidget *widget = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	/* WRAPPER_WIDGET(widget)->child below is unchecked; a non-wrapper parent led to SIGSEGV at 0x1 */
++	if (!atl_is_wrapper_widget(widget, __func__))
++		return;
+ 
+ 	GtkAlign halign = GTK_ALIGN_FILL;
+ 	GtkAlign valign = GTK_ALIGN_FILL;
+@@ -936,9 +1139,22 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeInvalidate(JNIEnv *env, jcla
+ 	wrapper_widget_queue_draw(WRAPPER_WIDGET(gtk_widget_get_parent(widget)));
+ }
+ 
++/* Java finalizers run on the FinalizerDaemon thread, and GTK/GDK objects must only be
++ * disposed on the main thread (GTK is not thread-safe). When the finalizer dropped the last reference, the widget
++ * or paintable was disposed on the FinalizerDaemon while the main loop was using GTK, corrupting the heap
++ * (1034 Screen Mirroring: SIGABRT "malloc(): invalid size (unsorted)" in FinalizerDaemon). Drop the reference
++ * from the main loop instead; g_idle_add is thread-safe. */
++static gboolean atl_unref_on_main_idle(gpointer object)
++{
++	g_object_unref(object);
++	return G_SOURCE_REMOVE;
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_native_1destructor(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+-	g_object_unref(gtk_widget_get_parent(_PTR(widget_ptr)));
++	GtkWidget *wrapper = gtk_widget_get_parent(_PTR(widget_ptr));
++	if (wrapper)
++		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, atl_unref_on_main_idle, wrapper, NULL);
+ }
+ 
+ #define MEASURE_SPEC_UNSPECIFIED (0 << 30)
+@@ -951,6 +1167,13 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1measure(JNIEnv *env, jobje
+ 	int width = -1;
+ 	int height = -1;
+ 	GtkWidget *widget = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	/* an ImageView's widget is a bare GtkPicture, and GtkPicture is
++	 * HEIGHT_FOR_WIDTH, so measuring its height with for_size=width returns the
++	 * aspect-scaled height (210 for a 48px icon in a 210px-wide view). Android's
++	 * ImageView measures wrap_content to the drawable's intrinsic size (48),
++	 * not the aspect height (adjustViewBounds is off by default). Measure a
++	 * picture intrinsically (for_size=-1) so it reports its intrinsic size. */
++	gboolean is_picture = GTK_IS_PICTURE(GTK_WIDGET(_PTR(widget_ptr)));
+ 	int width_spec_size = width_spec & ~MEASURE_SPEC_MASK;
+ 	int height_spec_size = height_spec & ~MEASURE_SPEC_MASK;
+ 	int width_spec_mode = width_spec & MEASURE_SPEC_MASK;
+@@ -968,17 +1191,17 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1measure(JNIEnv *env, jobje
+ 	if (width == -1 && height == -1)
+ 		request_mode = gtk_widget_get_request_mode(widget);
+ 	if (width == -1 && request_mode == GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH) {
+-		gtk_widget_measure(widget, GTK_ORIENTATION_HORIZONTAL, height, NULL, &width, NULL, NULL);
++		gtk_widget_measure(widget, GTK_ORIENTATION_HORIZONTAL, is_picture ? -1 : height, NULL, &width, NULL, NULL);
+ 		if (width_spec_mode == MEASURE_SPEC_AT_MOST && width > width_spec_size)
+ 			width = width_spec_size;
+ 	}
+ 	if (height == -1) {
+-		gtk_widget_measure(widget, GTK_ORIENTATION_VERTICAL, width, NULL, &height, NULL, NULL);
++		gtk_widget_measure(widget, GTK_ORIENTATION_VERTICAL, is_picture ? -1 : width, NULL, &height, NULL, NULL);
+ 		if (height_spec_mode == MEASURE_SPEC_AT_MOST && height > height_spec_size)
+ 			height = height_spec_size;
+ 	}
+ 	if (width == -1) {
+-		gtk_widget_measure(widget, GTK_ORIENTATION_HORIZONTAL, height, NULL, &width, NULL, NULL);
++		gtk_widget_measure(widget, GTK_ORIENTATION_HORIZONTAL, is_picture ? -1 : height, NULL, &width, NULL, NULL);
+ 		if (width_spec_mode == MEASURE_SPEC_AT_MOST && width > width_spec_size)
+ 			width = width_spec_size;
+ 	}
+@@ -1040,7 +1263,9 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setBackgroundColor(JNIEnv
+ 
+ 	GtkCssProvider *css_provider = gtk_css_provider_new();
+ 
+-	char *css_string = g_markup_printf_escaped("* { background-image: none; background-color: #%06x%02x; }", color & 0xFFFFFF, (color >> 24) & 0xFF);
++	/* as on Android, a view's background replaces the whole widget look, so the GTK theme's frame
++	 * (button border + shadow) is not drawn around it; colours only, the border width and the layout stay the same */
++	char *css_string = g_markup_printf_escaped("* { background-image: none; background-color: #%06x%02x; border-color: transparent; box-shadow: none; }", color & 0xFFFFFF, (color >> 24) & 0xFF);
+ 	gtk_css_provider_load_from_string(css_provider, css_string);
+ 	g_free(css_string);
+ 
+@@ -1063,7 +1288,8 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setBackgroundDrawable(JNIE
+ 
+ 	GtkCssProvider *css_provider = gtk_css_provider_new();
+ 
+-	char *css_string = g_markup_printf_escaped("* { background-image: none; background-color: #00000000; }");
++	/* the app's background drawable is the whole look of the view (Android); no GTK theme frame around it */
++	char *css_string = g_markup_printf_escaped("* { background-image: none; background-color: #00000000; border-color: transparent; box-shadow: none; }");
+ 	gtk_css_provider_load_from_string(css_provider, css_string);
+ 	g_free(css_string);
+ 
+@@ -1109,7 +1335,7 @@ static void on_long_click(GtkGestureLongPress *gesture, double x, double y, gpoi
+ 	bool ret = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.performLongClick, x, y);
+ 
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	if (ret)
+ 		gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+@@ -1164,23 +1390,38 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1drawContent(JNIEnv *env, j
+ 	gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->child, snapshot);
+ }
+ 
++/* the toplevel of a view. A view that is not in a window yet (setSystemUiVisibility from onCreate,
++ * before the decor view is attached) has no GtkNative; use the main activity window then. */
++static GtkWindow *view_toplevel(GtkWidget *widget)
++{
++	extern GtkWindow *window; /* main activity window (main.c), declared GtkWindow * below too */
++	GtkNative *native = gtk_widget_get_native(widget);
++	if (native && GTK_IS_WINDOW(native))
++		return GTK_WINDOW(native);
++	return (window && GTK_IS_WINDOW(window)) ? GTK_WINDOW(window) : NULL;
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_nativeSetFullscreen(JNIEnv *env, jobject this, jlong widget_ptr, jboolean fullscreen)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+-	GtkWindow *window = GTK_WINDOW(gtk_widget_get_native(widget));
++	GtkWindow *window = view_toplevel(widget);
++	if (!window)
++		return;
+ 	if (fullscreen) {
+-		if (gtk_window_is_maximized(window)) {
++		/* on webOS the toplevel is configured fullscreen (xdgshim), never maximized */
++		if (gtk_window_is_maximized(window) || gtk_window_is_fullscreen(window)) {
+ 			gtk_window_fullscreen(window);
+ 			// Android apps expect the fullscreen to happen immediately, so we need to mock the fullscreened window size
+ 			if (ATL_IS_ANDROID_LAYOUT(gtk_widget_get_layout_manager(widget))) {
+ 				AndroidLayout *layout = ATL_ANDROID_LAYOUT(gtk_widget_get_layout_manager(widget));
+ 				GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+-				GdkDisplay *display = gdk_surface_get_display(surface);
+-				GdkMonitor *monitor = gdk_display_get_monitor_at_surface(display, surface);
+-				GdkRectangle geometry;
+-				gdk_monitor_get_geometry(monitor, &geometry);
++				GdkDisplay *display = surface ? gdk_surface_get_display(surface) : NULL;
++				GdkMonitor *monitor = display ? gdk_display_get_monitor_at_surface(display, surface) : NULL;
++				GdkRectangle geometry = {0};
++				if (monitor)
++					gdk_monitor_get_geometry(monitor, &geometry);
+ 				// check if fullscreen is slightly larger than the window, if so, we can safely mock the new size
+-				if (layout->real_width <= geometry.width && layout->real_width > geometry.width - 200 && layout->real_height <= geometry.height && layout->real_height > geometry.height - 200) {
++				if (monitor && layout->real_width <= geometry.width && layout->real_width > geometry.width - 200 && layout->real_height <= geometry.height && layout->real_height > geometry.height - 200) {
+ 					layout->real_width = geometry.width;
+ 					layout->real_height = geometry.height;
+ 					_SET_INT_FIELD(this, "right", geometry.width);
+@@ -1247,14 +1488,30 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1removeClasses(JNIEnv *env,
+ 	}
+ }
+ 
++gboolean atl_key_window_defer_focus(GtkWidget *w); /* android_view_WindowManagerImpl.c */
++
+ JNIEXPORT void JNICALL Java_android_view_View_nativeRequestFocus(JNIEnv *env, jobject this, jlong widget_ptr, jint direction)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+ 	GtkWidget *wrapper = gtk_widget_get_parent(widget);
++	if (atl_key_window_defer_focus(gtk_widget_get_focusable(widget) ? widget : wrapper))
++		return;
+ 	if (gtk_widget_get_focusable(widget))
+ 		gtk_widget_grab_focus(widget);
+ 	else
++	{
++		/* a container view (e.g. a Dialog decor) is not itself
++		 * focusable, and neither is its window wrapper when the window's key focus
++		 * already landed on a focusable child (key_window_focus's child_focus found
++		 * one, so the wrapper was never made focusable) — the grab below was then a
++		 * silent no-op and the native focus never moved off the previous view, so a
++		 * Compose view that already holds it could never activate its inner focus.
++		 * Make the wrapper focusable so requestFocus() on a container actually moves
++		 * the GTK focus. The wrapper is only a target for explicit grabs;
++		 * gtk_widget_child_focus still descends to the first focusable child. */
++		gtk_widget_set_focusable(wrapper, TRUE);
+ 		gtk_widget_grab_focus(wrapper);
++	}
+ }
+ 
+ JNIEXPORT jboolean JNICALL Java_android_view_View_nativeIsFocused(JNIEnv *env, jobject this, jlong widget_ptr)
+@@ -1299,6 +1556,13 @@ JNIEXPORT void JNICALL Java_android_view_View_getWindowVisibleDisplayFrame(JNIEn
+ 	int width;
+ 	int height;
+ 	gtk_window_get_default_size(window, &width, &height);
++	/* the default size is the 960x540 the window was created with; a fullscreen (TV) window is larger.
++	 * Dialogs size themselves from this frame, so consent dialogs (OneTrust: MATCH_PARENT) got a 960x540 box on a
++	 * 1920x1080 screen with their buttons cut off. Use the real size once the window has one. */
++	if (gtk_widget_get_width(GTK_WIDGET(window)) > 0 && gtk_widget_get_height(GTK_WIDGET(window)) > 0) {
++		width = gtk_widget_get_width(GTK_WIDGET(window));
++		height = gtk_widget_get_height(GTK_WIDGET(window));
++	}
+ 	_SET_INT_FIELD(rect, "left", 0);
+ 	_SET_INT_FIELD(rect, "top", 0);
+ 	_SET_INT_FIELD(rect, "right", width);
+@@ -1359,6 +1623,11 @@ __attribute__((constructor)) static void atltree_init(void)
+  * moved over the focused view's widget on every frame (a tick callback follows scrolling), so it works for any view
+  * however it is nested (ListView rows included); never a pointer target. */
+ static GtkWidget *dpad_frame, *dpad_target;
++/* a part of the target (Compose's inner focus): view coordinates and the view size they refer to; sub_w 0: whole target */
++static int dpad_sub_on, dpad_sub_l, dpad_sub_t, dpad_sub_r, dpad_sub_b, dpad_sub_w, dpad_sub_h;
++/* the focused view's rect in window coordinates from Java (getGlobalVisibleRect); used when GTK cannot
++ * compute the widget's bounds in the overlay (the frame stayed hidden for every focus move in 11 no-input apps) */
++static int dpad_glob_on, dpad_glob_l, dpad_glob_t, dpad_glob_r, dpad_glob_b;
+ 
+ static void dpad_target_gone(gpointer data, GObject *where_the_object_was)
+ {
+@@ -1367,17 +1636,121 @@ static void dpad_target_gone(gpointer data, GObject *where_the_object_was)
+ 		gtk_widget_set_opacity(dpad_frame, 0);
+ }
+ 
++/* KeyTrace-frame lines (stderr, at most 80; ATL_KEY_TRACE=0: off): what the D-pad frame does, once per change */
++static int frame_trace_left = 80;
++static void frame_trace(const char *fmt, ...) G_GNUC_PRINTF(1, 2);
++static void frame_trace(const char *fmt, ...)
++{
++	static int init;
++	if (!init) {
++		const char *e = getenv("ATL_KEY_TRACE");
++		init = 1;
++		if (e && strcmp(e, "0") == 0)
++			frame_trace_left = 0;
++	}
++	if (frame_trace_left <= 0)
++		return;
++	frame_trace_left--;
++	va_list ap;
++	va_start(ap, fmt);
++	fprintf(stderr, "KeyTrace-frame: ");
++	vfprintf(stderr, fmt, ap);
++	fprintf(stderr, "\n");
++	va_end(ap);
++}
++
++/* the target's bounds in the overlay. A WrapperWidget can report a 0x0 size while its child (the view's own widget)
++ * has the real one (KeyTrace-frame of build w3-f15-r3: ImageView, LinearLayout and MaterialButton targets in 465
++ * LetterBox, 470 RUTMath and 218 Nextcloud News all "tiny" 0x0, so the frame never showed): use the child then. */
++static gboolean dpad_bounds(GtkWidget *t, GtkWidget *ov, graphene_rect_t *b)
++{
++	if (!gtk_widget_compute_bounds(t, ov, b))
++		return FALSE;
++	if ((b->size.width < 2 || b->size.height < 2) && WRAPPER_IS_WIDGET(t)) {
++		GtkWidget *c = WRAPPER_WIDGET(t)->child;
++		graphene_rect_t cb;
++		if (c && gtk_widget_get_mapped(c) && gtk_widget_compute_bounds(c, ov, &cb) && cb.size.width >= 2 && cb.size.height >= 2)
++			*b = cb;
++	}
++	return TRUE;
++}
++
++/* is the target inside a subtree that is not on screen? ATL keeps every started activity's decor
++ * view as a page of one GtkStack, and a stack hides the pages it does not show (child-visible FALSE). The focused view
++ * of a stopped activity stays dpad_target, and the Java global-rect fallback below drew its frame anyway: a white
++ * rectangle at the preview player's old place over the next activity's fullscreen video (037). A view in a hidden
++ * subtree is not drawn, so its frame must not be either. */
++static gboolean dpad_target_in_hidden_subtree(GtkWidget *t, GtkWidget *ov)
++{
++	for (GtkWidget *w = t; w && w != ov; w = gtk_widget_get_parent(w)) {
++		if (!gtk_widget_get_visible(w) || !gtk_widget_get_child_visible(w))
++			return TRUE;
++	}
++	return FALSE;
++}
++
+ static gboolean dpad_tick(GtkWidget *frame, GdkFrameClock *clock, gpointer data)
+ {
+ 	GtkWidget *ov = gtk_widget_get_parent(frame);
+ 	graphene_rect_t b;
+-	if (!dpad_target || !ov || !gtk_widget_get_mapped(dpad_target) || !gtk_widget_compute_bounds(dpad_target, ov, &b)
+-	    || b.size.width < 2 || b.size.height < 2) {
++	static GtkWidget *traced_target;
++	static int traced_state = -1;
++	{
++		gboolean have = dpad_target && ov && gtk_widget_get_mapped(dpad_target);
++		gboolean bounds = have && dpad_bounds(dpad_target, ov, &b);
++		int state = !dpad_target ? 0 : !ov ? 1 : !gtk_widget_get_mapped(dpad_target) ? 2 : !bounds ? 3 : (b.size.width < 2 || b.size.height < 2) ? 4 : 5;
++		if (dpad_target != traced_target || state != traced_state) {
++			traced_target = dpad_target;
++			traced_state = state;
++			frame_trace("tick target=%s state=%d (0 none 1 no overlay 2 unmapped 3 no bounds 4 tiny 5 shown) bounds=%.0f,%.0f %.0fx%.0f sub=%d "
++			            "frame mapped=%d child-visible=%d opacity=%.2f overlay=%dx%d window=%p",
++			            dpad_target ? G_OBJECT_TYPE_NAME(dpad_target) : "-", state, bounds ? b.origin.x : 0, bounds ? b.origin.y : 0,
++			            bounds ? b.size.width : 0, bounds ? b.size.height : 0, dpad_sub_on, gtk_widget_get_mapped(frame),
++			            gtk_widget_get_child_visible(frame), gtk_widget_get_opacity(frame), ov ? gtk_widget_get_width(ov) : -1,
++			            ov ? gtk_widget_get_height(ov) : -1, ov ? (void *)gtk_widget_get_native(ov) : NULL);
++		}
++	}
++	gboolean hidden = dpad_target && ov && dpad_target_in_hidden_subtree(dpad_target, ov);
++	gboolean have_b = !hidden && dpad_target && ov && gtk_widget_get_mapped(dpad_target) && dpad_bounds(dpad_target, ov, &b)
++	                  && b.size.width >= 2 && b.size.height >= 2;
++	if (!have_b && !hidden && dpad_target && ov && dpad_glob_on && dpad_glob_r - dpad_glob_l >= 2 && dpad_glob_b - dpad_glob_t >= 2) {
++		graphene_point_t o;
++		if (!gtk_widget_compute_point(ov, GTK_WIDGET(gtk_widget_get_root(ov)), &GRAPHENE_POINT_INIT(0, 0), &o))
++			o = GRAPHENE_POINT_INIT(0, 0);
++		b = GRAPHENE_RECT_INIT(dpad_glob_l - o.x, dpad_glob_t - o.y, dpad_glob_r - dpad_glob_l, dpad_glob_b - dpad_glob_t);
++		have_b = TRUE;
++	}
++	if (!have_b) {
++		static GtkWidget *last_hidden;
++		if (dpad_target && last_hidden != dpad_target) {
++			last_hidden = dpad_target;
++			graphene_rect_t bb = GRAPHENE_RECT_INIT(0, 0, 0, 0);
++			gboolean ok = ov && gtk_widget_compute_bounds(dpad_target, ov, &bb);
++			fprintf(stderr, "DPADOUTLINE hidden: target %s mapped=%d ov=%p bounds_ok=%d %.0fx%.0f alloc=%dx%d glob=%d\n", G_OBJECT_TYPE_NAME(dpad_target),
++			        gtk_widget_get_mapped(dpad_target), ov, ok, bb.size.width, bb.size.height, gtk_widget_get_width(dpad_target), gtk_widget_get_height(dpad_target), dpad_glob_on);
++		}
+ 		if (gtk_widget_get_opacity(frame) != 0)
+ 			gtk_widget_set_opacity(frame, 0);
+ 		return G_SOURCE_CONTINUE;
+ 	}
+ 	int x = b.origin.x, y = b.origin.y, w = b.size.width, h = b.size.height, cw, ch;
++	if (dpad_sub_on) {
++		if (dpad_sub_w <= 0 || dpad_sub_h <= 0 || dpad_sub_r <= dpad_sub_l || dpad_sub_b <= dpad_sub_t) {
++			if (gtk_widget_get_opacity(frame) != 0)
++				gtk_widget_set_opacity(frame, 0);
++			return G_SOURCE_CONTINUE;
++		}
++		double sx = b.size.width / dpad_sub_w, sy = b.size.height / dpad_sub_h;
++		x = b.origin.x + dpad_sub_l * sx;
++		y = b.origin.y + dpad_sub_t * sy;
++		w = (dpad_sub_r - dpad_sub_l) * sx;
++		h = (dpad_sub_b - dpad_sub_t) * sy;
++		if (w < 2 || h < 2) {
++			if (gtk_widget_get_opacity(frame) != 0)
++				gtk_widget_set_opacity(frame, 0);
++			return G_SOURCE_CONTINUE;
++		}
++	}
+ 	if (gtk_widget_get_margin_start(frame) != x)
+ 		gtk_widget_set_margin_start(frame, x);
+ 	if (gtk_widget_get_margin_top(frame) != y)
+@@ -1385,8 +1758,10 @@ static gboolean dpad_tick(GtkWidget *frame, GdkFrameClock *clock, gpointer data)
+ 	gtk_widget_get_size_request(frame, &cw, &ch);
+ 	if (cw != w || ch != h)
+ 		gtk_widget_set_size_request(frame, w, h);
+-	if (gtk_widget_get_opacity(frame) != 1)
++	if (gtk_widget_get_opacity(frame) != 1) {
+ 		gtk_widget_set_opacity(frame, 1);
++		fprintf(stderr, "DPADOUTLINE shown at %d,%d %dx%d in %s mapped=%d visible=%d\n", x, y, w, h, G_OBJECT_TYPE_NAME(ov), gtk_widget_get_mapped(frame), gtk_widget_get_visible(frame));
++	}
+ 	return G_SOURCE_CONTINUE;
+ }
+ 
+@@ -1396,7 +1771,11 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env,
+ 	if (!css_done) {
+ 		css_done = TRUE;
+ 		GtkCssProvider *provider = gtk_css_provider_new();
+-		gtk_css_provider_load_from_string(provider, ".atl-dpad-frame { border: 5px solid rgba(255, 255, 255, 0.92); border-radius: 6px; background: none; box-shadow: 0 0 6px 2px rgba(0, 0, 0, 0.6); }");
++		/* white border with a dark outline on both sides, so the frame shows on light UIs too (a white-only frame was
++		 * invisible on white apps: 207 Readify, 465 LetterBox in build w3-f15-r1) */
++		gtk_css_provider_load_from_string(provider, ".atl-dpad-frame { border: 5px solid rgba(255, 255, 255, 0.95); border-radius: 6px; background: none;"
++		                                            " outline: 3px solid rgba(0, 0, 0, 0.85); outline-offset: 0;"
++		                                            " box-shadow: inset 0 0 0 2px rgba(0, 0, 0, 0.85), 0 0 6px 2px rgba(0, 0, 0, 0.6); }");
+ 		gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 10);
+ 	}
+ 	if (!widget_ptr)
+@@ -1407,6 +1786,8 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env,
+ 		w = parent;
+ 	if (!on) {
+ 		if (dpad_target == w || dpad_target == GTK_WIDGET(_PTR(widget_ptr))) {
++			dpad_sub_on = 0;
++			dpad_glob_on = 0;
+ 			g_object_weak_unref(G_OBJECT(dpad_target), dpad_target_gone, NULL);
+ 			dpad_target = NULL;
+ 			if (dpad_frame)
+@@ -1415,8 +1796,14 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env,
+ 		return;
+ 	}
+ 	GtkWidget *ov = gtk_widget_get_ancestor(w, GTK_TYPE_OVERLAY);
+-	if (!ov)
++	if (getenv("ATL_DPAD_DEBUG") == NULL || strcmp(getenv("ATL_DPAD_DEBUG"), "0")) /* diagnostics */
++		fprintf(stderr, "DPADOUTLINE on %s mapped=%d overlay=%p (%s) root=%s\n", G_OBJECT_TYPE_NAME(w), gtk_widget_get_mapped(w), ov,
++		        ov ? G_OBJECT_TYPE_NAME(ov) : "-", gtk_widget_get_root(w) ? G_OBJECT_TYPE_NAME(gtk_widget_get_root(w)) : "-");
++	if (!ov) {
++		frame_trace("outline on %s: no GtkOverlay ancestor (root %s)", G_OBJECT_TYPE_NAME(w),
++		            gtk_widget_get_root(w) ? G_OBJECT_TYPE_NAME(gtk_widget_get_root(w)) : "none");
+ 		return;
++	}
+ 	if (!dpad_frame) {
+ 		dpad_frame = g_object_ref_sink(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0));
+ 		gtk_widget_add_css_class(dpad_frame, "atl-dpad-frame");
+@@ -1436,6 +1823,43 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env,
+ 	}
+ 	if (dpad_target)
+ 		g_object_weak_unref(G_OBJECT(dpad_target), dpad_target_gone, NULL);
++	dpad_sub_on = 0;
++	dpad_glob_on = 0;
+ 	dpad_target = w;
+ 	g_object_weak_ref(G_OBJECT(w), dpad_target_gone, NULL);
++	frame_trace("outline on %s (frame in %s %p, window %p, frame clock %p)", G_OBJECT_TYPE_NAME(w), G_OBJECT_TYPE_NAME(ov), (void *)ov,
++	            (void *)gtk_widget_get_native(ov), (void *)gtk_widget_get_frame_clock(dpad_frame));
++}
++
++JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutlineGlobal(JNIEnv *env, jobject this, jlong widget_ptr, jint l, jint t, jint r, jint b)
++{
++	if (!widget_ptr || !dpad_target)
++		return;
++	dpad_glob_l = l;
++	dpad_glob_t = t;
++	dpad_glob_r = r;
++	dpad_glob_b = b;
++	dpad_glob_on = 1;
++}
++
++/* the frame around a part of the view (android.atl.DpadFocus: Compose's focused item from getFocusedRect) */
++JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutlineRect(JNIEnv *env, jobject this, jlong widget_ptr, jint l, jint t, jint r, jint b, jint vw, jint vh)
++{
++	if (!widget_ptr)
++		return;
++	GtkWidget *w = GTK_WIDGET(_PTR(widget_ptr));
++	GtkWidget *parent = gtk_widget_get_parent(w);
++	if (parent && WRAPPER_IS_WIDGET(parent) && WRAPPER_WIDGET(parent)->child == w)
++		w = parent;
++	if (dpad_target != w)
++		Java_android_view_View_nativeSetDpadOutline(env, this, widget_ptr, TRUE);
++	if (dpad_target != w)
++		return;
++	dpad_sub_l = l;
++	dpad_sub_t = t;
++	dpad_sub_r = r;
++	dpad_sub_b = b;
++	dpad_sub_w = vw;
++	dpad_sub_h = vh;
++	dpad_sub_on = 1;
+ }
+diff --git a/src/api-impl/android/content/ContentResolver.java b/src/api-impl/android/content/ContentResolver.java
+index 806131100e9efb64e7fa4ee70c1fd38aa31d3ee0..962ac341a3849274d980909da0a59b02c5713404 100644
+--- a/src/api-impl/android/content/ContentResolver.java
++++ b/src/api-impl/android/content/ContentResolver.java
+@@ -19,8 +19,14 @@ import java.util.List;
+ public class ContentResolver {
+ 	public static final String SCHEME_CONTENT = "content";
+ 
++	public static final String SCHEME_ANDROID_RESOURCE = "android.resource";
++
+ 	public static final String SYNC_EXTRAS_IGNORE_SETTINGS = "ignore_settings";
+ 
++	public static final String QUERY_ARG_SQL_SELECTION = "android:query-arg-sql-selection";
++	public static final String QUERY_ARG_SQL_SELECTION_ARGS = "android:query-arg-sql-selection-args";
++	public static final String QUERY_ARG_SQL_SORT_ORDER = "android:query-arg-sql-sort-order";
++
+ 	public final void registerContentObserver(Uri uri, boolean notifyForDescendants, ContentObserver observer) {
+ 	}
+ 	public final void unregisterContentObserver(ContentObserver observer) {
+@@ -36,12 +42,14 @@ public class ContentResolver {
+ 	public ParcelFileDescriptor openFileDescriptor(Uri uri, String mode) throws FileNotFoundException {
+ 		if ("file".equals(uri.getScheme())) {
+ 			return ParcelFileDescriptor.open(new File(uri.getPath()), ParcelFileDescriptor.parseMode(mode));
++		} else if (SCHEME_ANDROID_RESOURCE.equals(uri.getScheme())) {
++			return openAssetFileDescriptor(uri, mode).getParcelFileDescriptor();
+ 		} else {
+ 			ContentProvider provider = ContentProvider.atl_get_content_provider(uri.getAuthority());
+ 			if (provider != null)
+ 				return provider.openFile(uri, mode);
+ 			else
+-				return null;
++				throw new FileNotFoundException("No content provider: " + uri);
+ 		}
+ 	}
+ 
+@@ -52,12 +60,48 @@ public class ContentResolver {
+ 	public AssetFileDescriptor openAssetFileDescriptor(Uri uri, String mode) throws FileNotFoundException {
+ 		if ("file".equals(uri.getScheme())) {
+ 			return new AssetFileDescriptor(ParcelFileDescriptor.open(new File(uri.getPath()), ParcelFileDescriptor.parseMode(mode)), 0, AssetFileDescriptor.UNKNOWN_LENGTH);
++		} else if (SCHEME_ANDROID_RESOURCE.equals(uri.getScheme())) {
++			return getResourcesForAuthority(uri.getAuthority()).openRawResourceFd(getResourceId(uri));
+ 		} else {
+ 			ContentProvider provider = ContentProvider.atl_get_content_provider(uri.getAuthority());
+ 			if (provider != null)
+ 				return provider.openAssetFile(uri, mode);
+ 			else
+-				return null;
++				throw new FileNotFoundException("No content provider: " + uri);
++		}
++	}
++
++	/* Resolve an android.resource:// URI to a resource id, like AOSP's
++	 * ContentResolver.getResourceId(): a single path segment is a numeric id,
++	 * two segments are <type>/<name>. */
++	private int getResourceId(Uri uri) throws FileNotFoundException {
++		java.util.List<String> path = uri.getPathSegments();
++		if (path.size() == 1) {
++			try {
++				return Integer.parseInt(path.get(0));
++			} catch (NumberFormatException e) {
++				throw new FileNotFoundException("Invalid resource ID " + uri);
++			}
++		} else if (path.size() == 2) {
++			int id = getResourcesForAuthority(uri.getAuthority()).getIdentifier(path.get(1), path.get(0), uri.getAuthority());
++			if (id == 0)
++				throw new FileNotFoundException("Resource not found: " + uri);
++			return id;
++		} else {
++			throw new FileNotFoundException("Invalid resource URI " + uri);
++		}
++	}
++
++	private android.content.res.Resources getResourcesForAuthority(String authority) throws FileNotFoundException {
++		android.app.Application app = android.app.ActivityThread.currentApplication();
++		if (app == null)
++			throw new FileNotFoundException("No application for authority " + authority);
++		if (authority.equals(app.getPackageName()))
++			return app.getResources();
++		try {
++			return app.getPackageManager().getResourcesForApplication(authority);
++		} catch (android.content.pm.PackageManager.NameNotFoundException e) {
++			throw new FileNotFoundException("Unknown package " + authority);
+ 		}
+ 	}
+ 
+@@ -85,7 +129,10 @@ public class ContentResolver {
+ 	}
+ 
+ 	public Cursor query(Uri uri, String[] projection, Bundle queryArgs, CancellationSignal cancellationSignal) {
+-		if ("file".equals(uri.getScheme())) {
++		ContentProvider provider = ContentProvider.atl_get_content_provider(uri.getAuthority());
++		if (provider != null) {
++			return provider.query(uri, projection, queryArgs, cancellationSignal);
++		} else if ("file".equals(uri.getScheme())) {
+ 			MatrixCursor cursor = new MatrixCursor(projection);
+ 			Object[] row = new Object[projection.length];
+ 			native_query_file_info(uri.getPath(), projection, row);
+@@ -149,6 +196,33 @@ public class ContentResolver {
+ 			return 0;
+ 	}
+ 
++	public final Bundle call(Uri uri, String method, String arg, Bundle extras) {
++		return call(uri.getAuthority(), method, arg, extras);
++	}
++
++	public final Bundle call(String authority, String method, String arg, Bundle extras) {
++		ContentProvider provider = ContentProvider.atl_get_content_provider(authority);
++		return provider != null ? provider.call(authority, method, arg, extras) : null;
++	}
++
++	public final int bulkInsert(Uri uri, ContentValues[] values) {
++		ContentProvider provider = ContentProvider.atl_get_content_provider(uri.getAuthority());
++		return provider != null ? provider.bulkInsert(uri, values) : 0;
++	}
++
++	public ContentProviderResult[] applyBatch(String authority, java.util.ArrayList<ContentProviderOperation> operations) throws android.os.RemoteException, OperationApplicationException {
++		ContentProvider provider = ContentProvider.atl_get_content_provider(authority);
++		if (provider == null)
++			throw new IllegalArgumentException("Unknown authority " + authority);
++		return provider.applyBatch(authority, operations);
++	}
++
++	public void takePersistableUriPermission(Uri uri, int modeFlags) {
++	}
++
++	public void releasePersistableUriPermission(Uri uri, int modeFlags) {
++	}
++
+ 	public List getPersistedUriPermissions() {
+ 		return Collections.emptyList();
+ 	}
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 5cc4000ab6fd0267d2631c060893557ba50e102b..8a08e76f8ae36d8cd431a65b86b74321b61ec57e 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -85,8 +85,13 @@ public abstract class Context {
+ 	public static final String DISPLAY_SERVICE = "display";
+ 	public static final String INPUT_METHOD_SERVICE = "input";
+ 	public static final String LOCATION_SERVICE = "location";
++	public static final String LOCALE_SERVICE = "locale";
++	public static final String MEDIA_METRICS_SERVICE = "media_metrics";
+ 	public static final String MEDIA_ROUTER_SERVICE = "media_router";
++	public static final String MEDIA_SESSION_SERVICE = "media_session";
++	public static final String NSD_SERVICE = "servicediscovery";
+ 	public static final String POWER_SERVICE = "power";
++	public static final String PRINT_SERVICE = "print";
+ 	public static final String VIBRATOR_SERVICE = "vibrator";
+ 	public static final String WINDOW_SERVICE = "window";
+ 
+@@ -106,10 +111,26 @@ public abstract class Context {
+ 	File obb_dir = null;
+ 	File cache_dir = null;
+ 	File nobackup_dir = null;
++	File external_files_dir = null;
+ 
+ 	private static Map<IntentFilter, BroadcastReceiver> receiverMap = new ConcurrentHashMap<>();
+ 
+ 	static {
++		/* Android's RuntimeInit sets the http.agent property before any app code runs; apps read it in
++		 * field initializers (625 app 066 SBS On Demand: SBSTVApplication.<init> checkNotNull(System.getProperty
++		 * ("http.agent")) -> NullPointerException, no Application). Same format as RuntimeInit.getDefaultUserAgent. */
++		if (System.getProperty("http.agent") == null) {
++			String agent = "Dalvik/2.1.0 (Linux; U; Android 7.0; LG webOS TV Build/NRD90M)";
++			try {
++				String release = android.os.Build.VERSION.RELEASE;
++				agent = "Dalvik/" + System.getProperty("java.vm.version", "2.1.0") + " (Linux; U; Android " +
++				        (release != null && !release.isEmpty() ? release : "1.0") + "; " +
++				        (android.os.Build.MODEL != null ? android.os.Build.MODEL : "") + " Build/" +
++				        (android.os.Build.ID != null ? android.os.Build.ID : "") + ")";
++			} catch (Throwable t) {
++			}
++			System.setProperty("http.agent", agent);
++		}
+ 		sys_config = new Configuration();
+ 		native_updateConfig(sys_config);
+ 		android.atl.ATLTv.applyConfig(sys_config);
+@@ -117,14 +138,12 @@ public abstract class Context {
+ 
+ 		ApplicationInfo application_info = primary_application.pkg.applicationInfo;
+ 		application_info.dataDir = Environment.getExternalStorageDirectory().getAbsolutePath();
++		application_info.deviceProtectedDataDir = application_info.dataDir;
++		application_info.credentialProtectedDataDir = application_info.dataDir;
+ 		application_info.nativeLibraryDir = (new File(Environment.getExternalStorageDirectory(), "lib")).getAbsolutePath();
+ 		package_manager = new PackageManager();
+ 
+-		Provider provider = new Provider("AndroidKeyStore", 1.0, "Android KeyStore provider") {};
+-		provider.put("KeyStore.AndroidKeyStore", "android.security.keystore.AndroidKeyStore");
+-		provider.put("KeyGenerator.AES", "android.security.keystore.KeyGenerator$AES");
+-		provider.put("KeyGenerator.HmacSHA512", "android.security.keystore.KeyGenerator$HmacSHA512");
+-		Security.addProvider(provider);
++		android.security.keystore.AndroidKeyStoreProvider.install();
+ 
+ 		for (PackageParser.Activity receiver : primary_application.pkg.receivers) {
+ 			if (receiver.intents == null)
+@@ -149,11 +168,14 @@ public abstract class Context {
+ 		Application application = ATLLoadedApp.getPrimaryApplication().getApplication();
+ 		application.native_window = native_window;
+ 		this_application = application;
++		android.atl.ATLMemory.start(application);
+ 		return application;
+ 	}
+ 
+ 	public Context() {
+-		Slog.v(TAG, "new Context! this one is: " + this);
++		/* not "+ this": a subclass's toString() runs before its constructor (mParticle
++		 * ApplicationContextWrapper.toString() delegates to a field that is still null -> NPE in Application.<init>) */
++		Slog.v(TAG, "new Context! this one is: " + getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(this)));
+ 	}
+ 
+ 	public int checkPermission(String permission, int pid, int uid) {
+@@ -165,7 +187,9 @@ public abstract class Context {
+ 	public abstract ApplicationInfo getApplicationInfo();
+ 
+ 	public Context getApplicationContext() {
+-		return ATLLoadedApp.getPrimaryApplication().getApplication();
++		ATLLoadedApp app = ATLLoadedApp.getPrimaryApplication();
++		Application application = app.getApplication();
++		return app.application_attaching ? null : application;
+ 	}
+ 
+ 	public ContentResolver getContentResolver() {
+@@ -177,6 +201,59 @@ public abstract class Context {
+ 	public abstract Object getSystemService(Class<?> serviceClass) throws InstantiationException, IllegalAccessException, InvocationTargetException;
+ 
+ 	public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter) {
++		if (filter != null && filter.hasAction(Intent.ACTION_BATTERY_CHANGED)) {
++			// sticky broadcast: a TV has no battery and runs on mains power (AOSP BatteryService without a battery)
++			if (receiver != null)
++				receiverMap.put(filter, receiver);
++			return new Intent(Intent.ACTION_BATTERY_CHANGED)
++			    .putExtra("present", false)
++			    .putExtra("level", 100)
++			    .putExtra("scale", 100)
++			    .putExtra("status", 5 /* BatteryManager.BATTERY_STATUS_FULL */)
++			    .putExtra("health", 2 /* BatteryManager.BATTERY_HEALTH_GOOD */)
++			    .putExtra("plugged", 1 /* BatteryManager.BATTERY_PLUGGED_AC */)
++			    .putExtra("voltage", 0)
++			    .putExtra("temperature", 0)
++			    .putExtra("technology", "");
++		}
++		if (filter != null && filter.hasAction("android.net.conn.CONNECTIVITY_CHANGE")) {
++			/* CONNECTIVITY_ACTION is a sticky broadcast on Android: registering for it returns the
++			   current state and delivers it to the receiver right away. Apps that keep their online flag from this
++			   receiver stayed "offline" for good (438 Bandcamp 'You appear to be offline'). */
++			boolean online = true;
++			android.net.NetworkInfo info = null;
++			try {
++				info = new android.net.ConnectivityManager().getActiveNetworkInfo();
++				online = info != null && info.isConnected();
++			} catch (RuntimeException e) {
++			}
++			if (info == null)
++				info = new android.net.NetworkInfo(online);
++			final Intent sticky = new Intent("android.net.conn.CONNECTIVITY_CHANGE")
++			    .putExtra("networkType", 1 /* ConnectivityManager.TYPE_WIFI */)
++			    .putExtra("inetCondition", online ? 100 : 0)
++			    /* AOSP's CONNECTIVITY_CHANGE
++			     * broadcast always carries EXTRA_NETWORK_INFO ("networkInfo").
++			     * Without it, AT&T's NetworkCheckerGatewayImpl receiver stores
++			     * null and its handler NPEs on getState() (it6). NetworkInfo is
++			     * Parcelable (see android.net.NetworkInfo), so it round-trips
++			     * through the extras Bundle. */
++			    .putExtra("networkInfo", info);
++			if (!online)
++				sticky.putExtra("noConnectivity", true);
++			if (receiver == null)
++				return sticky;
++			receiverMap.put(filter, receiver);
++			final BroadcastReceiver r = receiver;
++			new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
++				@Override
++				public void run() {
++					if (receiverMap.containsValue(r))
++						r.onReceive(Context.this, sticky);
++				}
++			});
++			return sticky;
++		}
+ 		if (receiver == null)
+ 			return null;
+ 		receiverMap.put(filter, receiver);
+@@ -187,6 +264,25 @@ public abstract class Context {
+ 		return Looper.getMainLooper();
+ 	}
+ 
++	// StubGen returned null; ContextCompat.getMainExecutor() returns it as is on API 28+
++	private static java.util.concurrent.Executor mainExecutor;
++	public java.util.concurrent.Executor getMainExecutor() {
++		if (mainExecutor == null) {
++			final android.os.Handler h = new android.os.Handler(Looper.getMainLooper());
++			mainExecutor = new java.util.concurrent.Executor() {
++				public void execute(Runnable r) {
++					if (r == null) throw new NullPointerException();
++					if (!h.post(r)) throw new java.util.concurrent.RejectedExecutionException(h + " is shutting down");
++				}
++			};
++		}
++		return mainExecutor;
++	}
++
++	public android.view.Display getDisplay() {
++		return new android.view.Display();
++	}
++
+ 	public String getPackageName() {
+ 		return getApplicationInfo().packageName;
+ 	}
+@@ -253,8 +349,39 @@ public abstract class Context {
+ 		return files_dir;
+ 	}
+ 
++	/* On Android this is /storage/emulated/0/Android/data/<package>/files. Some apps check that the path contains
++	 * "/<package>" (DuckStation's NativeLibrary.initialize returns false otherwise).
++	 * KOReader - this used to be a symlink to ../../../files (getFilesDir()),
++	 * so the external and internal files dirs were the SAME directory. KOReader's pruneCacheDir() clears
++	 * getExternalFilesDir() right after extracting its 7z bootstrap into getFilesDir() and deleted the 7
++	 * top-level files it had just extracted (llapp_main.lua etc.), crashing on launch - only top-level files
++	 * were lost because the delete is shallow (non-recursive). On real Android the two dirs are separate,
++	 * so make this a real directory: the /<package> path is kept (DuckStation's check still passes), but
++	 * clearing the external dir can no longer destroy the internal files. An old symlink left by a previous
++	 * install is removed first; files/ itself is never touched. */
+ 	public File getExternalFilesDir(String type) {
+-		return getFilesDir();
++		File files = getFilesDir();
++		if (external_files_dir == null) {
++			File dir = new File(getDataDirFile(), "Android/data/" + getPackageName() + "/files");
++			try {
++				// Old installs left a symlink to ../../../files here: remove it so the external
++				// dir becomes a real, separate directory. readlink() throws if the path is not
++				// a symlink (or does not exist), which is exactly the "nothing to remove" case.
++				try {
++					if (android.system.Os.readlink(dir.getPath()) != null)
++						dir.delete();
++				} catch (Exception ignored) {
++				}
++				if (!dir.exists()) {
++					dir.getParentFile().mkdirs();
++					dir.mkdir();
++				}
++			} catch (Exception e) {
++				Slog.w(TAG, "getExternalFilesDir: cannot create " + dir + ": " + e);
++			}
++			external_files_dir = dir.isDirectory() ? dir : files;
++		}
++		return external_files_dir;
+ 	}
+ 
+ 	public File[] getExternalFilesDirs(String type) {
+@@ -291,7 +418,11 @@ public abstract class Context {
+ 
+ 	public File getCacheDir() {
+ 		if (cache_dir == null) {
+-			cache_dir = new File("/tmp/atl_cache/" + getPackageName());
++			/* AOSP keeps the cache dir next to databases/ and files/ (one filesystem). In /tmp it was on another
++			 * filesystem, so File.renameTo() from the cache dir failed with EXDEV: Room createFromAsset copies to
++			 * cacheDir/room-copy-helper*.tmp and renames it to the database path ("Unable to copy database file",
++			 * 460 Sky Map); OkHttp/Glide-style "write tmp then rename" caches failed the same way. */
++			cache_dir = new File(getDataDirFile(), "cache");
+ 		}
+ 		if (!cache_dir.exists()) {
+ 			if (!cache_dir.mkdirs()) {
+@@ -343,7 +474,9 @@ public abstract class Context {
+ 	}
+ 
+ 	public File getDir(String name, int mode) {
+-		File dir = new File(getFilesDir(), name);
++		/* AOSP builds "app_" + name, so a null name is a directory "app_null", not a
++		 * NullPointerException from new File(dir, null) (431 Google Photos in Application.onCreate) */
++		File dir = new File(getFilesDir(), String.valueOf(name));
+ 		if (!dir.exists()) {
+ 			if (!dir.mkdirs()) {
+ 				if (dir.exists()) {
+@@ -383,6 +516,11 @@ public abstract class Context {
+ 
+ 	public abstract ComponentName startService(Intent intent);
+ 
++	// webosATL fix64 g2: no foreground/background distinction in ATL; StubGen returned null without starting it (PhairPlay)
++	public ComponentName startForegroundService(Intent service) {
++		return startService(service);
++	}
++
+ 	// TODO: do these both work? make them look more alike
+ 	public FileInputStream openFileInput(String name) throws FileNotFoundException {
+ 		Slog.v(TAG, "openFileInput called for: '" + name + "'");
+@@ -404,9 +542,14 @@ public abstract class Context {
+ 		return checkCallingOrSelfPermission(permission);
+ 	}
+ 
+-	public void registerComponentCallbacks(ComponentCallbacks callbacks) {}
++	/* kept: onTrimMemory/onLowMemory are delivered to them under memory pressure (android.atl.ATLMemory) */
++	public void registerComponentCallbacks(ComponentCallbacks callbacks) {
++		android.atl.ATLMemory.register(callbacks);
++	}
+ 
+-	public void unregisterComponentCallbacks(ComponentCallbacks callbacks) {}
++	public void unregisterComponentCallbacks(ComponentCallbacks callbacks) {
++		android.atl.ATLMemory.unregister(callbacks);
++	}
+ 
+ 	public abstract boolean bindService(final Intent intent, final ServiceConnection serviceConnection, int flags);
+ 
+@@ -437,6 +580,17 @@ public abstract class Context {
+ 
+ 	public abstract void startActivity(Intent intent);
+ 
++	/* were ATLSTUBs (625 app 745 Simon Tatham's Puzzles: TaskStackBuilder.startActivities, then the launcher
++	 * activity finished and the app exited). ATL has no task back stack: start the top (last) intent. */
++	public void startActivities(Intent[] intents, Bundle options) {
++		if (intents != null && intents.length > 0)
++			startActivity(intents[intents.length - 1], options);
++	}
++
++	public void startActivities(Intent[] intents) {
++		startActivities(intents, null);
++	}
++
+ 	public void startActivity(Intent intent, Bundle options) {
+ 		startActivity(intent);
+ 	}
+@@ -485,13 +639,32 @@ public abstract class Context {
+ 		return databaseFile;
+ 	}
+ 
+-	public void sendBroadcast(Intent intent) {
++	public void sendBroadcast(final Intent intent) {
+ 		if ("org.unifiedpush.android.distributor.REGISTER".equals(intent.getAction())) {
+ 			nativeRegisterUnifiedPush(intent.getStringExtra("token"), intent.getStringExtra("application"));
+ 		}
+-		for (IntentFilter filter : receiverMap.keySet()) {
+-			if (filter.matchAction(intent.getAction())) {
+-				receiverMap.get(filter).onReceive(this, intent);
++		// an explicit broadcast (component set) only goes to that manifest receiver, as in AOSP
++		if (intent.getComponent() == null) {
++			/* as on Android, a registered receiver gets the broadcast asynchronously on the main
++			 * thread, not inside sendBroadcast on the sender's thread (625 app 288 Univision: OneTrust broadcasts from
++			 * a network thread, the receiver calls LiveData.setValue -> "Cannot invoke setValue on a background
++			 * thread", System.exit(10)). A receiver unregistered before delivery gets nothing. */
++			final Context context = this;
++			android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
++			for (IntentFilter filter : receiverMap.keySet()) {
++				if (filter.matchAction(intent.getAction())) {
++					final IntentFilter f = filter;
++					final BroadcastReceiver receiver = receiverMap.get(filter);
++					if (receiver == null)
++						continue;
++					main.post(new Runnable() {
++						@Override
++						public void run() {
++							if (receiverMap.get(f) == receiver)
++								receiver.onReceive(context, intent);
++						}
++					});
++				}
+ 			}
+ 		}
+ 		ATLLoadedApp.getPrimaryApplication().receiveBroadcast(this, intent);
+@@ -535,7 +708,12 @@ public abstract class Context {
+ 		if ((mode & MODE_NO_LOCALIZED_COLLATORS) != 0) {
+ 			flags |= SQLiteDatabase.NO_LOCALIZED_COLLATORS;
+ 		}
+-		SQLiteDatabase db = SQLiteDatabase.openDatabase(filename, factory, flags, errorHandler);
++		/* a bare database name is relative to the app's databases/ dir (AOSP
++		 * ContextImpl), not to the process working directory. Without the resolve, the DB is
++		 * created in the ATL process CWD (computers4.db landed in /media/developer/webosatl/
++		 * instead of the app's databases/ dir, and two apps sharing a DB name would share one file). */
++		String path = getDatabasePath(filename).getPath();
++		SQLiteDatabase db = SQLiteDatabase.openDatabase(path, factory, flags, errorHandler);
+ 		return db;
+ 	}
+ 
+@@ -556,8 +734,22 @@ public abstract class Context {
+ 		return registerReceiver(receiver, filter);
+ 	}
+ 
++	public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, int flags) {
++		return registerReceiver(receiver, filter);
++	}
++
++	public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, String broadcastPermission, Handler scheduler, int flags) {
++		return registerReceiver(receiver, filter);
++	}
++
++	/* deleteFile was an ATLSTUB and fileList always empty (286 logs the stub at start) */
+ 	public String[] fileList() {
+-		return new String[0];
++		String[] list = getFilesDir().list();
++		return list != null ? list : new String[0];
++	}
++
++	public boolean deleteFile(String name) {
++		return getFileStreamPath(name).delete();
+ 	}
+ 
+ 	public void revokeUriPermission(Uri uri, int mode) {
+diff --git a/src/api-impl/android/content/res/Resources.java b/src/api-impl/android/content/res/Resources.java
+index 8d649e6afda31fbf0f6d210ec6b7200f28db954c..d60d2c86be84d036c92c84b16dc84afc1ffcc84a 100644
+--- a/src/api-impl/android/content/res/Resources.java
++++ b/src/api-impl/android/content/res/Resources.java
+@@ -128,6 +128,33 @@ public class Resources {
+ 	private final int[] mCachedXmlBlockIds = {0, 0, 0, 0};
+ 	private final XmlBlock[] mCachedXmlBlocks = new XmlBlock[4];
+ 
++	/* Hidden AOSP field that apps (e.g. appcompat ResourcesFlusher) read by reflection
++	 *. ATL has no ResourcesImpl implementation, so it stays null; readers
++	 * null-check it. */
++	private ResourcesImpl mResourcesImpl;
++	/**
++	 * @hide
++	 * AOSP Resources.getImpl() returns the
++	 * ResourcesImpl. ATL had the mResourcesImpl field but no accessor, so
++	 * apps reflecting getImpl() died with NoSuchMethodException. Lazily
++	 * creates a (still empty) ResourcesImpl so callers get a non-null value.
++	 */
++	public ResourcesImpl getImpl() {
++		if (mResourcesImpl == null) mResourcesImpl = new ResourcesImpl();
++		return mResourcesImpl;
++	}
++
++	/**
++	 * @hide
++	 * companion to getImpl().
++	 * Tuya's DynamicResourceContextThemeWrapper reflectively calls
++	 * setImpl(ResourcesImpl) after getImpl() returns non-null; without it
++	 * the app dies with NoSuchMethodException: setImpl and ART aborts.
++	 */
++	public void setImpl(ResourcesImpl impl) {
++		mResourcesImpl = impl;
++	}
++
+ 	/*package*/ final AssetManager mAssets;
+ 	private final Configuration mConfiguration = new Configuration();
+ 	/*package*/ final DisplayMetrics mMetrics = new DisplayMetrics();
+@@ -216,7 +243,12 @@ public class Resources {
+ 			mCompatibilityInfo = compatInfo;
+ 		}
+ 		mToken = new WeakReference<IBinder>(token);
+-		updateConfiguration(config, metrics);
++		/* 99954 924 - do NOT dispatch updateConfiguration virtually here: a
++		 * subclass (Symfonium r34 delegating Resources) overrides it to forward to its own
++		 * delegate field, which is only assigned after super() returns, so the virtual call
++		 * NPEs during construction. AOSP 28+ constructors do not call virtual updateConfiguration.
++		 * Call the private impl directly (statically bound, no override can intercept). */
++		updateConfigurationImpl(config, metrics, null);
+ 		//        assets.ensureStringBlocks();
+ 	}
+ 
+@@ -719,7 +751,18 @@ public class Resources {
+ 			} else {
+ 				mTmpValue = null;
+ 			}
+-			getValue(id, value, true);
++			try {
++				getValue(id, value, true);
++			} catch (NotFoundException e) {
++				/* ATL's framework-res lacks some android.R.drawable entries (sym_def_app_icon 0x01080093);
++				 * on Android they always exist: give a transparent drawable instead of failing the app */
++				if ((id >>> 24) == 0x01) {
++					mTmpValue = value;
++					android.util.Log.w("Resources", "missing framework drawable 0x" + Integer.toHexString(id) + ", using a transparent one");
++					return new android.graphics.drawable.ColorDrawable(0);
++				}
++				throw e;
++			}
+ 		}
+ 		Drawable res = null;
+ 		try {
+@@ -790,6 +833,26 @@ public class Resources {
+ 		return res;
+ 	}
+ 
++	/**
++	 * Return a drawable object associated with a particular resource ID for
++	 * the given screen density in DPI, using the given theme.
++	 *
++	 * @param id The desired resource identifier, as generated by the aapt tool.
++	 * @param density The desired screen density indicated by the resource.
++	 * @param theme The theme to use, may be null.
++	 * @return Drawable An object that can be used to draw this resource.
++	 * @throws NotFoundException Throws NotFoundException if the given ID does not exist.
++	 */
++	public Drawable getDrawableForDensity(int id, int density, Theme theme) throws NotFoundException {
++		/* this overload was an ATLSTUB
++		 * returning null, so launchers loading tile icons at xxxhdpi (640)
++		 * through it always got null and dropped the tile. The 2-arg
++		 * overload already resolves the density-specific drawable; the theme
++		 * only styles attributes, which launcher icons do not carry, so
++		 * delegate to it. */
++		return getDrawableForDensity(id, density);
++	}
++
+ 	/**
+ 	 * Return a movie object associated with the particular resource ID.
+ 	 * @param id The desired resource identifier, as generated by the aapt
+@@ -1648,6 +1711,13 @@ public class Resources {
+ 	 */
+ 	public void updateConfiguration(Configuration config,
+ 	                                DisplayMetrics metrics, CompatibilityInfo compat) {
++		updateConfigurationImpl(config, metrics, compat);
++	}
++
++	/* Private, non-virtual implementation of the 3-arg updateConfiguration: the constructor
++	 * must call this directly (see 99954 note above). */
++	private void updateConfigurationImpl(Configuration config,
++	                                     DisplayMetrics metrics, CompatibilityInfo compat) {
+ 		synchronized (mAccessLock) {
+ 			if (DEBUG_CONFIG) {
+ 				Slog.i(TAG, "**** Updating config of " + this + ": old config is " + mConfiguration + " old compat is " + mCompatibilityInfo);
+@@ -1746,6 +1816,7 @@ public class Resources {
+ 		}
+ 	}
+ 
++
+ 	private void clearDrawableCacheLocked(
+ 	    LongSparseArray<WeakReference<ConstantState>> cache,
+ 	    int configChanges) {
+diff --git a/src/api-impl/android/graphics/Bitmap.java b/src/api-impl/android/graphics/Bitmap.java
+index 110b5526c7812fcfb5fe02730e053d80de24a772..e557634fee3dd9a4afed46f920ab5feaecf15f3e 100644
+--- a/src/api-impl/android/graphics/Bitmap.java
++++ b/src/api-impl/android/graphics/Bitmap.java
+@@ -1,5 +1,6 @@
+ package android.graphics;
+ 
++import android.os.Parcel;
+ import android.os.Parcelable;
+ import android.util.DisplayMetrics;
+ import java.io.IOException;
+@@ -20,7 +21,8 @@ public final class Bitmap implements Parcelable {
+ 		ARGB_4444(2, -1, /*ANDROID_BITMAP_FORMAT_RGBA_4444*/ 7),
+ 		ALPHA_8(1, /*GDK_MEMORY_A8*/ 24, /*ANDROID_BITMAP_FORMAT_A_8*/ 8),
+ 		RGBA_F16(8, /*GDK_MEMORY_R16G16B16A16_FLOAT*/ 14, /*ANDROID_BITMAP_FORMAT_RGBA_F16*/ 9),
+-		HARDWARE(4, /*GDK_MEMORY_R8G8B8A8*/ 5, /*ANDROID_BITMAP_FORMAT_RGBA_8888*/ 1);
++		HARDWARE(4, /*GDK_MEMORY_R8G8B8A8*/ 5, /*ANDROID_BITMAP_FORMAT_RGBA_8888*/ 1),
++		RGBA_1010102(4, -1, /*ANDROID_BITMAP_FORMAT_RGBA_1010102*/ 10);
+ 
+ 		private int bytes_per_pixel;
+ 		private int gdk_memory_format;
+@@ -87,10 +89,12 @@ public final class Bitmap implements Parcelable {
+ 	}
+ 
+ 	private Bitmap(int width, int height, Config config) {
+-		this.config = config;
++		// AOSP treats a null Config as ARGB_8888;
++		// apps (e.g. decoded bitmaps, copy(null)) pass null and ATL NPEd in getTexture.
++		this.config = config != null ? config : Config.ARGB_8888;
+ 		this.width = width;
+ 		this.height = height;
+-		int stride = width * config.bytes_per_pixel;
++		int stride = width * this.config.bytes_per_pixel;
+ 		this.stride = (stride + 3) & ~3; // 4-byte alignment
+ 		accountNative();
+ 	}
+@@ -124,7 +128,41 @@ public final class Bitmap implements Parcelable {
+ 	}
+ 
+ 	public static Bitmap createBitmap(int[] colors, int width, int height, Config config) {
+-		return createBitmap(width, height, config);
++		return createBitmap(colors, 0, width, width, height, config);
++	}
++
++	// the 6-arg colors overload was missing, so
++	// StubGen stubbed it and callers (QR/poster bitmaps) got a broken Bitmap
++	// whose null Config then NPEd in getTexture(). Fill the pixels via
++	// native_set_pixels on the bitmap snapshot; getTexture() re-renders the
++	// snapshot into a texture on next use.
++	public static Bitmap createBitmap(int[] colors, int offset, int stride, int width, int height, Config config) {
++		if (config == null)
++			config = Config.ARGB_8888;
++		if (colors == null)
++			throw new NullPointerException("colors == null");
++		if (width <= 0 || height <= 0)
++			throw new IllegalArgumentException("width and height must be > 0");
++		if (Math.abs(stride) < width)
++			throw new IllegalArgumentException("abs(stride) must be >= width");
++		int lastScanline = offset + (height - 1) * stride;
++		if (offset < 0 || (offset + width > colors.length) || lastScanline < 0
++				|| (lastScanline + width > colors.length)) {
++			throw new ArrayIndexOutOfBoundsException();
++		}
++		Bitmap bitmap = new Bitmap(width, height, config);
++		if (stride < 0) {
++			// native_set_pixels only walks rows forward; repack into a temp
++			// buffer with a positive stride first
++			int[] tmp = new int[width * height];
++			for (int y = 0; y < height; y++)
++				System.arraycopy(colors, offset + y * stride, tmp, y * width, width);
++			colors = tmp;
++			offset = 0;
++			stride = width;
++		}
++		native_set_pixels(bitmap.getSnapshot(), colors, offset, stride, 0, 0, width, height);
++		return bitmap;
+ 	}
+ 
+ 	public static Bitmap createBitmap(Bitmap src) {
+@@ -151,7 +189,8 @@ public final class Bitmap implements Parcelable {
+ 
+ 	public synchronized long getTexture() {
+ 		if (texture == 0) {
+-			texture = native_create_texture(snapshot, width, height, stride, config.gdk_memory_format);
++			Config c = config != null ? config : Config.ARGB_8888;
++			texture = native_create_texture(snapshot, width, height, stride, c.gdk_memory_format);
+ 			snapshot = 0;
+ 		}
+ 		return texture;
+@@ -236,6 +275,36 @@ public final class Bitmap implements Parcelable {
+ 		return hasAlpha;
+ 	}
+ 
++	@Override
++	public void writeToParcel(Parcel dest, int flags) {
++		/* ZDF - Bitmap is a Parcelable but had no CREATOR, so
++		 * Parcel.readParcelable on a MediaMetadata Bundle containing artwork failed.
++		 * Pixel data is not serialized; the receiver gets a blank bitmap of the same size. */
++		dest.writeInt(getWidth());
++		dest.writeInt(getHeight());
++	}
++
++	@Override
++	public int describeContents() {
++		return 0;
++	}
++
++	public static final Parcelable.Creator<Bitmap> CREATOR = new Parcelable.Creator<Bitmap>() {
++		@Override
++		public Bitmap createFromParcel(Parcel source) {
++			int w = source.readInt();
++			int h = source.readInt();
++			if (w <= 0 || h <= 0)
++				return createBitmap(1, 1, Config.ARGB_8888);
++			return createBitmap(w, h, Config.ARGB_8888);
++		}
++
++		@Override
++		public Bitmap[] newArray(int size) {
++			return new Bitmap[size];
++		}
++	};
++
+ 	public Bitmap copy(Bitmap.Config config, boolean isMutable) {
+ 		Bitmap bitmap = new Bitmap(width, height, config);
+ 		bitmap.texture = native_ref_texture(getTexture());
+@@ -253,11 +322,12 @@ public final class Bitmap implements Parcelable {
+ 	}
+ 
+ 	public void copyPixelsToBuffer(Buffer buffer) {
+-		if (config.gdk_memory_format == -1) {
+-			System.out.println("copyPixelsToBuffer: format " + config.name() + " not implemented");
++		Config c = config != null ? config : Config.ARGB_8888;
++		if (c.gdk_memory_format == -1) {
++			System.out.println("copyPixelsToBuffer: format " + c.name() + " not implemented");
+ 			System.exit(1);
+ 		}
+-		native_copy_to_buffer(getTexture(), buffer, config.gdk_memory_format, getRowBytes());
++		native_copy_to_buffer(getTexture(), buffer, c.gdk_memory_format, getRowBytes());
+ 		buffer.position(buffer.position() + getAllocationByteCount());
+ 	}
+ 
+diff --git a/src/api-impl/android/graphics/drawable/Drawable.java b/src/api-impl/android/graphics/drawable/Drawable.java
+index 392415c508fc83903511d2fa56122cfa9868393c..44043bb575ebc2b841364f1ffdebb92498fb5d86 100644
+--- a/src/api-impl/android/graphics/drawable/Drawable.java
++++ b/src/api-impl/android/graphics/drawable/Drawable.java
+@@ -13,6 +13,7 @@ import android.graphics.BlendModeColorFilter;
+ import android.graphics.Canvas;
+ import android.graphics.Color;
+ import android.graphics.ColorFilter;
++import android.graphics.PixelFormat;
+ import android.graphics.PorterDuff;
+ import android.graphics.PorterDuffColorFilter;
+ import android.graphics.Rect;
+@@ -30,6 +31,11 @@ import org.xmlpull.v1.XmlPullParser;
+ import org.xmlpull.v1.XmlPullParserException;
+ 
+ public class Drawable {
++	// AOSP default; StubGen returned null and AppCompat DrawableUtils.getOpticalBounds read insets.left (mpv)
++	public android.graphics.Insets getOpticalInsets() {
++		return android.graphics.Insets.NONE;
++	}
++
+ 	public static interface Callback {
+ 		public void invalidateDrawable(Drawable drawable);
+ 		public void scheduleDrawable(Drawable drawable, Runnable runnable, long time);
+@@ -186,6 +192,38 @@ public class Drawable {
+ 	public final int getLevel() { return 0; }
+ 	public final boolean setLevel(int level) { return false; }
+ 
++	/* StubGen returned 0 (UNKNOWN); AOSP's base reports TRANSLUCENT so compositing never wrongly skips a layer. */
++	public int getOpacity() {
++		return PixelFormat.TRANSLUCENT;
++	}
++
++	/* StubGen returned 0 (fully transparent); AOSP's base alpha is opaque. */
++	public int getAlpha() {
++		return 0xFF;
++	}
++
++	/* Copyright (C) 2006 The Android Open Source Project; StubGen returned 0 for this pure helper. */
++	public static int resolveOpacity(int op1, int op2) {
++		if (op1 == op2) {
++			return op1;
++		}
++		if (op1 == PixelFormat.UNKNOWN || op2 == PixelFormat.UNKNOWN) {
++			return PixelFormat.UNKNOWN;
++		}
++		if (op1 == PixelFormat.TRANSLUCENT || op2 == PixelFormat.TRANSLUCENT) {
++			return PixelFormat.TRANSLUCENT;
++		}
++		if (op1 == PixelFormat.TRANSPARENT || op2 == PixelFormat.TRANSPARENT) {
++			return PixelFormat.TRANSPARENT;
++		}
++		return PixelFormat.OPAQUE;
++	}
++
++	/* StubGen returned null; AOSP's base returns the current bounds. */
++	public Rect getDirtyBounds() {
++		return getBounds();
++	}
++
+ 	public void setColorFilter(int color, PorterDuff.Mode mode) {
+ 		setColorFilter(new PorterDuffColorFilter(color, mode));
+ 	}
+@@ -281,7 +319,10 @@ public class Drawable {
+ 				return drawable;
+ 			}
+ 			case "transition": {
+-				return new Drawable();
++				/* <transition> is a LayerDrawable subclass on Android; apps cast it (054 Shudder FullScreenLoadingView) */
++				TransitionDrawable drawable = new TransitionDrawable();
++				drawable.inflate(resources, parser, attrs, theme);
++				return drawable;
+ 			}
+ 			case "ripple": {
+ 				RippleDrawable drawable = new RippleDrawable();
+@@ -293,6 +334,12 @@ public class Drawable {
+ 				drawable.inflate(resources, parser, attrs, theme);
+ 				return drawable;
+ 			}
++			case "level-list": { /* LevelListDrawable had inflate() but no tag here: getDrawable() was null
++			                      * (625 app 085 Pure Flix volume button getDrawable().setLevel() NPE) */
++				LevelListDrawable drawable = new LevelListDrawable();
++				drawable.inflate(resources, parser, attrs, theme);
++				return drawable;
++			}
+ 			case "layer-list": {
+ 				LayerDrawable drawable = new LayerDrawable();
+ 				drawable.inflate(resources, parser, attrs, theme);
+@@ -317,6 +364,21 @@ public class Drawable {
+ 			case "animated-vector": {
+ 				return new AnimatedVectorDrawable();
+ 			}
++			case "scale": {
++				ScaleDrawable drawable = new ScaleDrawable();
++				drawable.inflate(resources, parser, attrs, theme);
++				return drawable;
++			}
++			case "clip": {
++				ClipDrawable drawable = new ClipDrawable();
++				drawable.inflate(resources, parser, attrs, theme);
++				return drawable;
++			}
++			case "rotate": { // 718 RS File Manager NPE on the null drawable
++				RotateDrawable drawable = new RotateDrawable();
++				drawable.inflate(resources, parser, attrs, theme);
++				return drawable;
++			}
+ 		}
+ 
+ 		return null;
+diff --git a/src/api-impl/android/graphics/drawable/DrawableContainer.java b/src/api-impl/android/graphics/drawable/DrawableContainer.java
+index b994069ffddfeea1af1c58cdf8f88fbc4a7d9246..a1f9933a92a5007c3503b339d52b73bd9b16d6b4 100644
+--- a/src/api-impl/android/graphics/drawable/DrawableContainer.java
++++ b/src/api-impl/android/graphics/drawable/DrawableContainer.java
+@@ -90,6 +90,14 @@ public class DrawableContainer extends Drawable {
+ 		}
+ 	}
+ 
++	/* as AOSP, the selected child (null if none); the Drawable default returned the container
++	 * itself, so StateListDrawable.getCurrent() was never the selected GradientDrawable (346 IndependentWrestling:
++	 * loadingbutton parseGradientDrawable threw "Error reading background... Use a shape or a color in xml!") */
++	@Override
++	public Drawable getCurrent() {
++		return curIndex != -1 ? state.drawables[curIndex] : null;
++	}
++
+ 	@Override
+ 	public void draw(Canvas canvas) {
+ 		if (curIndex != -1)
+diff --git a/src/api-impl/android/media/MediaCodec.java b/src/api-impl/android/media/MediaCodec.java
+index 84197cff6af29bf38ba9a94f54323801c44d415a..56a49da533c6d6c9bae6f66cb43b208b1df6824f 100644
+--- a/src/api-impl/android/media/MediaCodec.java
++++ b/src/api-impl/android/media/MediaCodec.java
+@@ -186,6 +186,14 @@ public class MediaCodec {
+ 			tryProcessInputBuffer();
+ 			return;
+ 		}
++		/* AOSP takes the input data from [offset, offset + size) of the buffer, whatever
++		 * its position/limit; the native side reads [position, limit). ExoPlayer 1.x writes the sample and
++		 * queues (index, 0, data.position()) without flip(), so the decoder got the bytes after the sample
++		 * (h264 "No start code is found", aac "channel element duplicate", playback stuck on a spinner). */
++		java.nio.ByteBuffer in = inputBuffers[index];
++		in.clear();
++		in.position(offset);
++		in.limit(offset + size);
+ 		inputBufferTimestamps[index] = presentationTimeUs;
+ 		queuedInputBuffers.add(index);
+ 		tryProcessInputBuffer();
+diff --git a/src/api-impl/android/media/session/MediaSession.java b/src/api-impl/android/media/session/MediaSession.java
+index 18455236ab72f166a9e3a61b4c499693c83d755c..50037ce4138660b6874f2efa6c43289915502115 100644
+--- a/src/api-impl/android/media/session/MediaSession.java
++++ b/src/api-impl/android/media/session/MediaSession.java
+@@ -93,6 +93,12 @@ public class MediaSession {
+ 	public void setRatingType(int ratingType) {}
+ 
+ 	public void setQueueTitle(CharSequence title) {}
++
++	/* hidden API 24 method that support-v4 MediaSessionCompatApi24 calls by reflection when a controller
++	 * registers a callback (170 La7Play: NoSuchMethodException getCallingPackage); no other process calls in here */
++	public String getCallingPackage() {
++		return null;
++	}
+ 	protected native void nativeSetState(int state, long actions, long position, long updateTime, String title, String subTitle, String artUrl);
+ 	protected native void nativeSetCallback(Callback callback);
+ }
+diff --git a/src/api-impl/android/os/Debug.java b/src/api-impl/android/os/Debug.java
+index c287378cf4c33bc7d9920839695905133c597af4..e56ea2e49be4d36a12bccf5064f0438ac75cd75f 100644
+--- a/src/api-impl/android/os/Debug.java
++++ b/src/api-impl/android/os/Debug.java
+@@ -5,6 +5,26 @@ import java.io.IOException;
+ 
+ public final class Debug {
+ 	public static class MemoryInfo {
++		// AOSP MemoryInfo exposes these as public
++		// int fields; apps read them directly (e.g. nativePss) and die with
++		// NoSuchFieldError when they are absent. ATL reports no real values yet.
++		public int nativePss;
++		public int nativePrivateDirty;
++		public int nativeSharedDirty;
++		public int otherPss;
++		public int otherPrivateDirty;
++		public int otherSharedDirty;
++		public int dalvikPss;
++		public int dalvikPrivateDirty;
++		public int dalvikSharedDirty;
++		public int totalPss;
++		public int totalPrivateDirty;
++		public int totalSharedDirty;
++		public int nativeSwappedOutPss;
++		public int dalvikSwappedOutPss;
++		public int otherSwappedOutPss;
++		public int totalSwappedOutPss;
++
+ 		public int getTotalPss() {
+ 			return 0;
+ 		}
+@@ -32,6 +52,13 @@ public final class Debug {
+ 	public static void waitForDebugger() {
+ 	}
+ 
++	public static void dumpReferenceTables() {
++		// ATL keeps no JNI indirect reference tables to dump. comScore's
++		// AndroidJniHelper.setContextNative() calls this hidden static; without
++		// it the app aborts in java_vm_ext.cc with "JNI DETECTED ERROR ...
++		// NoSuchMethodError: no static method Debug.dumpReferenceTables()V".
++	}
++
+ 	public static class InstructionCount {
+ 		public InstructionCount() {
+ 		}
+diff --git a/src/api-impl/android/view/LayoutInflater.java b/src/api-impl/android/view/LayoutInflater.java
+index 94e8d89f8ed360b37da93d62b55d99c1eef27001..ee1943b940053626495e799fc7908fe4dfb0ee6c 100644
+--- a/src/api-impl/android/view/LayoutInflater.java
++++ b/src/api-impl/android/view/LayoutInflater.java
+@@ -69,6 +69,8 @@ public class LayoutInflater {
+ 
+ 	private Factory2 mFactory2;
+ 	private Context context;
++	/* AOSP field, read and written by reflection (ViewPump/Calligraphy: "mConstructorArgs") */
++	final Object[] mConstructorArgs = new Object[2];
+ 	private LinkedList<Factory2> factories = new LinkedList<>();
+ 
+ 	public LayoutInflater(Context context) {
+@@ -107,6 +109,13 @@ public class LayoutInflater {
+ 	}
+ 
+ 	public final View createView(String name, String prefix, AttributeSet attrs) throws Exception {
++		return createView(name, prefix, this.context, attrs);
++	}
++
++	/* AOSP threads the caller's Context through view creation.
++	 * A view created under a theme-wrapped parent must itself be built with that
++	 * wrapped context, so android:theme on a container wraps its whole subtree. */
++	public final View createView(String name, String prefix, Context context, AttributeSet attrs) throws Exception {
+ 		Slog.v(TAG, tabs(indent) + "createView(" + name + ", " + prefix + ", " + attrs + ");");
+ 
+ 		String view_class_name = prefix != null ? prefix + name : name;
+@@ -117,11 +126,12 @@ public class LayoutInflater {
+ 
+ 		Constructor constructor = view_class.getConstructor(Context.class, AttributeSet.class);
+ 
+-		Context context = this.context;
+ 		final TypedArray ta = context.obtainStyledAttributes(attrs, new int[] {com.android.internal.R.attr.theme});
+ 		final int themeResId = ta.getResourceId(0, 0);
+ 		if (themeResId != 0) {
+ 			context = new ContextThemeWrapper(context, themeResId);
++			System.out.println("tv32 99982 createView name=" + name
++					+ " wrapped themeResId=0x" + Integer.toHexString(themeResId));
+ 		}
+ 		ta.recycle();
+ 		constructor.setAccessible(true);
+@@ -134,13 +144,19 @@ public class LayoutInflater {
+ 	 * taken as-is
+ 	 */
+ 	protected View onCreateView(String name, AttributeSet attrs) throws Exception {
++		return onCreateView(name, this.context, attrs);
++	}
++
++	/* AOSP onCreateView takes the caller's Context so
++	 * framework views are built under the parent's (possibly wrapped) theme. */
++	protected View onCreateView(String name, Context context, AttributeSet attrs) throws Exception {
+ 		try { // FIXME ugly
+-			return createView(name, "android.view.", attrs);
++			return createView(name, "android.view.", context, attrs);
+ 		} catch (java.lang.ClassNotFoundException e) {
+ 			try {
+-				return createView(name, "android.widget.", attrs);
++				return createView(name, "android.widget.", context, attrs);
+ 			} catch (java.lang.ClassNotFoundException e1) {
+-				return createView(name, "android.webkit.", attrs);
++				return createView(name, "android.webkit.", context, attrs);
+ 			}
+ 		}
+ 	}
+@@ -149,7 +165,11 @@ public class LayoutInflater {
+ 	 * taken as-is
+ 	 */
+ 	protected View onCreateView(View parent, String name, AttributeSet attrs) throws Exception {
+-		return onCreateView(name, attrs);
++		return onCreateView(parent, name, this.context, attrs);
++	}
++
++	protected View onCreateView(View parent, String name, Context context, AttributeSet attrs) throws Exception {
++		return onCreateView(name, context, attrs);
+ 	}
+ 
+ 	View createViewFromTag(View parent, String name, AttributeSet attrs) throws Exception {
+@@ -296,8 +316,9 @@ public class LayoutInflater {
+ 			final String name = parser.getName();
+ 
+ 			if (name.equals("requestFocus")) {
+-				Slog.w(TAG, "<requestFocus /> not supported atm");
+-				// parseRequestFocus(parser, parent);
++				/* Android parseRequestFocus: the enclosing view asks for the focus (tv: the first D-pad focus) */
++				if (!parent.requestFocus())
++					android.atl.DpadFocus.requested(parent);
+ 			} else if (name.equals("include")) {
+ 				if (parser.getDepth() == 0) {
+ 					throw new Exception("<include /> cannot be the root element");
+@@ -368,11 +389,20 @@ public class LayoutInflater {
+ 			// Inflate all children.
+ 			rInflate(childParser, view, childAttrs, true);
+ 
+-			TypedArray ta = context.obtainStyledAttributes(attrs, new int[] {com.android.internal.R.attr.id});
++			/* AOSP parseInclude also applies android:visibility of the <include> tag
++			 * to the included root (0 visible, 1 invisible, 2 gone). Without it, views included as
++			 * visibility="gone" (full-screen loading/empty/error overlays) were shown over the content. */
++			TypedArray ta = context.obtainStyledAttributes(attrs, new int[] {com.android.internal.R.attr.id, com.android.internal.R.attr.visibility});
+ 			int id = ta.getResourceId(0, 0);
++			int visibility = ta.getInt(1, -1);
+ 			if (id != 0)
+ 				view.setId(id);
+ 			ta.recycle();
++			switch (visibility) {
++				case 0: view.setVisibility(View.VISIBLE); break;
++				case 1: view.setVisibility(View.INVISIBLE); break;
++				case 2: view.setVisibility(View.GONE); break;
++			}
+ 
+ 			group.addView(view);
+ 		}
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index faa0a1bfb875a13c58a7e01c8d1c6b68c962de64..e7b4ff8792691dbc0aa9a4f9d63f353461d85b5a 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -717,7 +717,7 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public interface OnApplyWindowInsetsListener {
+-		// TODO
++		WindowInsets onApplyWindowInsets(View v, WindowInsets insets);
+ 	}
+ 
+ 	public interface OnLayoutChangeListener {
+@@ -929,6 +929,7 @@ public class View implements Drawable.Callback {
+ 	private Context context;
+ 	private Map<Integer, Object> tags = new HashMap<>();
+ 	private Object tag;
++	private String transitionName; // opus2 97100 (androidx addSharedElement needs a real name)
+ 	int gravity = -1; // fallback gravity for layout children
+ 
+ 	int measuredWidth = 0;
+@@ -975,6 +976,14 @@ public class View implements Drawable.Callback {
+ 	private boolean atl_enabled = true;
+ 	private boolean atl_focusable = true;
+ 	private boolean atl_takes_focus = false; /* a D-pad focus candidate (android.atl.DpadFocus) */
++	/* the real clickable flags (AOSP mViewFlags CLICKABLE/LONG_CLICKABLE).
++	 * isClickable() used to return true for every view, so full-screen layouts reported clk=true
++	 * in the DpadFocus dump and any code trusting isClickable() believed them clickable. Default
++	 * false; set from android:clickable / android:longClickable in XML, by setClickable /
++	 * setLongClickable, by setOnClickListener (AOSP makes a view clickable when it gets a click
++	 * listener), and by the Button/ImageButton/CompoundButton/EditText constructors (AOSP Widget.*
++	 * styles make them clickable; ATL does not apply those styles). */
++	private int mViewFlags;
+ 	private boolean atl_dpad_focused = false;
+ 	private OnFocusChangeListener on_focus_change_listener = null;
+ 	private OnKeyListener on_key_listener = null;
+@@ -1042,6 +1051,7 @@ public class View implements Drawable.Callback {
+ 
+ 		TypedArray a = context.obtainStyledAttributes(attrs, com.android.internal.R.styleable.View, defStyle, defStyleRes);
+ 		this.id = a.getResourceId(com.android.internal.R.styleable.View_id, View.NO_ID);
++		fitsSystemWindows = a.getBoolean(com.android.internal.R.styleable.View_fitsSystemWindows, false);
+ 		if (a.hasValue(com.android.internal.R.styleable.View_backgroundTint))
+ 			backgroundTint = a.getColor(com.android.internal.R.styleable.View_backgroundTint, 0);
+ 		if (a.hasValue(com.android.internal.R.styleable.View_background)) {
+@@ -1055,12 +1065,21 @@ public class View implements Drawable.Callback {
+ 				e.printStackTrace();
+ 			}
+ 		}
++		if (background == null && attrs != null && attrs.getAttributeResourceValue("http://schemas.android.com/apk/res/android", "background", -1) == 0) {
++			/* android:background="@null" in the layout means no background at all (AOSP: the
++			 * attribute resolves to TYPE_NULL, so the style default is not used and nothing is drawn behind the
++			 * view). The GTK widget has a theme look of its own (GtkButton: white box + border), which stayed:
++			 * borderless text/icon Buttons and ImageButtons showed as white GTK boxes. Clear it like setBackground(null). */
++			setBackgroundDrawable(null);
++		}
+ 		if (a.hasValue(com.android.internal.R.styleable.View_focusable)) {
+ 			atl_focusable = a.getBoolean(com.android.internal.R.styleable.View_focusable, true);
+ 			atl_takes_focus |= atl_focusable;
+ 		}
+-		if (a.hasValue(com.android.internal.R.styleable.View_clickable) && a.getBoolean(com.android.internal.R.styleable.View_clickable, false))
+-			atl_takes_focus = true;
++		if (a.getBoolean(com.android.internal.R.styleable.View_clickable, false))
++			setClickable(true);
++		if (a.getBoolean(com.android.internal.R.styleable.View_longClickable, false))
++			setLongClickable(true);
+ 		if (a.hasValue(com.android.internal.R.styleable.View_alpha)) // XML android:alpha (CloudStream brightness overlay)
+ 			alpha = Math.max(0f, Math.min(1f, a.getFloat(com.android.internal.R.styleable.View_alpha, 1f)));
+ 		if (a.hasValue(com.android.internal.R.styleable.View_visibility))
+@@ -1115,6 +1134,13 @@ public class View implements Drawable.Callback {
+ 
+ 		if (a.hasValue(com.android.internal.R.styleable.View_tag))
+ 			tag = a.getText(com.android.internal.R.styleable.View_tag);
++		if (a.hasValue(com.android.internal.R.styleable.View_transitionName))
++			transitionName = a.getString(com.android.internal.R.styleable.View_transitionName);
++		next_focus_left_id = a.getResourceId(com.android.internal.R.styleable.View_nextFocusLeft, NO_ID);
++		next_focus_right_id = a.getResourceId(com.android.internal.R.styleable.View_nextFocusRight, NO_ID);
++		next_focus_up_id = a.getResourceId(com.android.internal.R.styleable.View_nextFocusUp, NO_ID);
++		next_focus_down_id = a.getResourceId(com.android.internal.R.styleable.View_nextFocusDown, NO_ID);
++		next_focus_forward_id = a.getResourceId(com.android.internal.R.styleable.View_nextFocusForward, NO_ID);
+ 
+ 		if (a.hasValue(com.android.internal.R.styleable.View_textAlignment)) {
+ 			int textAlignment = a.getInt(com.android.internal.R.styleable.View_textAlignment, 0);
+@@ -1130,18 +1156,40 @@ public class View implements Drawable.Callback {
+ 			setStateListAnimator(AnimatorInflater.loadStateListAnimator(context, resId));
+ 		}
+ 		a.recycle();
+-		onCreateDrawableState(0);
+ 	}
+ 
++	/* as in AOSP: the view's own states, with extraSpace free (0) slots at the end for subclasses
++	 * (mergeDrawableStates) */
+ 	protected int[] onCreateDrawableState(int extraSpace) {
+-		return new int[0];
++		int[] state = baseDrawableState();
++		return extraSpace == 0 ? state : java.util.Arrays.copyOf(state, state.length + extraSpace);
++	}
++
++	protected static int[] mergeDrawableStates(int[] baseState, int[] additionalState) {
++		int i = baseState.length - 1;
++		while (i >= 0 && baseState[i] == 0)
++			i--;
++		System.arraycopy(additionalState, 0, baseState, i + 1, additionalState.length);
++		return baseState;
+ 	}
+ 
+-	protected static int[] mergeDrawableStates(int[] curState, int[] newState) {
+-		return new int[0];
++	/* as in AOSP: tells the stateful drawables about the current state; subclasses override it (and call super) to
++	 * update their own state-dependent looks */
++	protected void drawableStateChanged() {
++		if (background != null && background.isStateful() && background.setState(getDrawableState()))
++			invalidate();
+ 	}
+ 
++	private boolean selected = false;
++	private boolean activated = false;
++	private boolean drawable_state_warned = false;
++
++	protected void dispatchSetSelected(boolean selected) {}
++	protected void dispatchSetActivated(boolean activated) {}
++
+ 	public View findViewById(int id) {
++		if (id == NO_ID) /* as on AOSP: views without an id are never found (429 Wynk: findViewById(-1) cast to Toolbar) */
++			return null;
+ 		if (this.id == id)
+ 			return this;
+ 		else
+@@ -1201,6 +1249,17 @@ public class View implements Drawable.Callback {
+ 		native_setLayoutParams(widget, params.width, params.height, gravity, params.weight, leftMargin, topMargin, rightMargin, bottomMargin);
+ 
+ 		layout_params = params;
++
++		/* AOSP's setLayoutParams ends with requestLayout() — the new size only takes
++		 * effect when the view is re-measured and re-laid-out. ATL stored the params (and
++		 * updated the GTK size request) but never re-queued layout, so a view resized after
++		 * its first layout via setLayoutParams kept its initial size forever: a secondary
++		 * SurfaceView inflated tiny (1dip placeholder, 2x2 px at ATL_DENSITY=320) and resized
++		 * by its owner once the content size was known never grew, its surfaceChanged never
++		 * fired with a real size, and the client saw an invalid surface. The primary surface
++		 * of the same layout survived only because it starts MATCH_PARENT. Request layout
++		 * here, as AOSP does, so the new params are measured and laid out on the next frame. */
++		requestLayout();
+ 	}
+ 
+ 	public ViewGroup.LayoutParams getLayoutParams() {
+@@ -1247,9 +1306,14 @@ public class View implements Drawable.Callback {
+ 	protected native void nativeSetOnTouchListener(long widget);
+ 	private OnClickListener on_click_listener = null;
+ 	public void setOnClickListener(OnClickListener l) {
++		/* AOSP: a view that gets a click listener becomes clickable */
++		setClickable(true);
+ 		nativeSetOnClickListener(widget);
+ 		on_click_listener = l;
+ 	}
++
++	/* DpadFocus diagnostics - whether this view has a click listener */
++	public boolean atlHasOnClickListener() { return on_click_listener != null; }
+ 	protected native void nativeSetOnClickListener(long widget);
+ 
+ 	private OnScrollChangeListener on_scroll_change_listener = null;
+@@ -1317,8 +1381,29 @@ public class View implements Drawable.Callback {
+ 	public final boolean requestFocus(int direction) {
+ 		return requestFocus(direction, null);
+ 	}
++	/* RecyclerView/Leanback navigate with focusSearch; ATL had no such method at all, so a
++	 * grid/list that asks for the next item in a direction could never find one. Delegate to DpadFocus, which
++	 * already implements the directional search over D-pad candidates. */
++	public View focusSearch(int direction) {
++		return android.atl.DpadFocus.findNext(this, direction);
++	}
++
+ 	public boolean requestFocus(int direction, Rect previouslyFocusedRect) {
+ 		if (atl_enabled && atl_focusable && visibility == VISIBLE) {
++			/* a view of an activity that is paused (another activity is on top) only becomes
++			 * the focused view of its own window on Android; it does not take the key focus from the window on top.
++			 * ATL grabbed the GTK focus and moved the D-pad focus anyway, so a background view that handles keys
++			 * itself swallowed every key of the new screen (087 TCL Channel: MediaDetailActivity's play button
++			 * requested focus after PrivacyNoticeActivity opened, the Agree/Cancel dialog never got a key). */
++			for (android.content.Context c = getContext(); c != null; c = c instanceof android.content.ContextWrapper ? ((android.content.ContextWrapper)c).getBaseContext() : null) {
++				if (c instanceof android.app.Activity) {
++					if (((android.app.Activity)c).atlPaused())
++						return true;
++					break;
++				}
++				if (!(c instanceof android.content.ContextWrapper))
++					break;
++			}
+ 			android.atl.DpadFocus.requested(this);
+ 			nativeRequestFocus(widget, direction);
+ 			return true;
+@@ -1354,12 +1439,18 @@ public class View implements Drawable.Callback {
+ 		Slog.w(TAG, "calling setPressed on " + this + " with value: " + pressed);
+ 		if (this.pressed != pressed) {
+ 			this.pressed = pressed;
+-			if (background != null && background.isStateful())
+-				background.setState(getDrawableState());
++			refreshDrawableState();
+ 		}
+ 	}
+ 
+-	public void setSelected(boolean selected) {}
++	public void setSelected(boolean selected) {
++		if (this.selected != selected) {
++			this.selected = selected;
++			invalidate();
++			refreshDrawableState();
++			dispatchSetSelected(selected);
++		}
++	}
+ 
+ 	public native Window native_get_window(long widget);
+ 	public ViewTreeObserver getViewTreeObserver() {
+@@ -1369,7 +1460,11 @@ public class View implements Drawable.Callback {
+ 				window.view_tree_observer = new ViewTreeObserver(window);
+ 			return window.view_tree_observer;
+ 		} else {
+-			floating_observer = new ViewTreeObserver(null);
++			/* as AOSP: one floating observer per view until it is attached, merged in onAttachedToWindow.
++			 * A new one per call lost the listeners added through earlier calls (androidx SplashScreen
++			 * predraw listener, so the compat splash view stayed over the content: Kanopy) */
++			if (floating_observer == null || !floating_observer.isAlive())
++				floating_observer = new ViewTreeObserver(null);
+ 			return floating_observer;
+ 		}
+ 	}
+@@ -1377,6 +1472,8 @@ public class View implements Drawable.Callback {
+ 	protected void onFinishInflate() {}
+ 
+ 	public void invalidateDrawable(Drawable drawable) {
++		if (drawable != null && drawable == background && drawable instanceof ColorDrawable)
++			native_setBackgroundColor(widget, ((ColorDrawable)drawable).getColor());
+ 		invalidate();
+ 	}
+ 
+@@ -1411,6 +1508,7 @@ public class View implements Drawable.Callback {
+ 	protected native void native_setBackgroundColor(long widget, int color);
+ 	public void setBackgroundColor(int color) {
+ 		background = new ColorDrawable(color);
++		background.setCallback(this);
+ 		native_setBackgroundColor(widget, color);
+ 	}
+ 
+@@ -1426,6 +1524,11 @@ public class View implements Drawable.Callback {
+ 	public void setVisibility(int visibility) {
+ 		if (visibility == this.visibility)
+ 			return;
++		if (!"0".equals(System.getenv("ATL_DPAD_DEBUG"))) /* log GONE<->VISIBLE
++		 * flips — the toolbar/sidebar branch stayed GONE for 60+ s after load-complete in one probe and
++		 * flipped in another; this is what identifies the flip trigger. */
++			android.util.Log.i("DpadFocus", "visibility " + getClass().getName() + "@"
++			      + Integer.toHexString(System.identityHashCode(this)) + " " + this.visibility + " -> " + visibility);
+ 		if ((visibility == View.GONE) != (this.visibility == View.GONE) && parent instanceof ViewGroup) {
+ 			((ViewGroup)parent).requestLayout();
+ 		}
+@@ -1466,7 +1569,7 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	protected int computeVerticalScrollOffset() {
+-		return -1;
++		return scrollY; /* as on Android (was -1); NestedScrollView adds its own range on top of it */
+ 	}
+ 
+ 	protected void onScrollChanged(int l, int t, int oldl, int oldt) {}
+@@ -1533,8 +1636,13 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setOnGenericMotionListener(View.OnGenericMotionListener l) {}
+ 
++	/* AOSP: the token of the window the view is attached to, null while detached. ATL returned a new Binder even
++	 * for a detached view, so androidx ViewPager.populate() (which waits for a window token) ran before the
++	 * hierarchy was attached: AppIntro "PagerAdapter changed the adapter's contents" (618), FragmentStatePagerAdapter
++	 * "FragmentManager is already executing transactions" (619). One token for the one ATL window. */
++	private static final IBinder ATL_WINDOW_TOKEN = new Binder();
+ 	public IBinder getWindowToken() {
+-		return new Binder();
++		return isAttachedToWindow() ? ATL_WINDOW_TOKEN : null;
+ 	}
+ 
+ 	public void getLocationInWindow(int[] location) {
+@@ -1550,6 +1658,7 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public void refreshDrawableState() {
++		drawableStateChanged();
+ 	}
+ 
+ 	public void setDescendantFocusability(int value) {}
+@@ -1565,8 +1674,12 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public void setClickable(boolean clickable) {
+-		if (clickable)
++		if (clickable) {
++			mViewFlags |= CLICKABLE;
+ 			atl_takes_focus = true;
++		} else {
++			mViewFlags &= ~CLICKABLE;
++		}
+ 	}
+ 
+ 	public void setEnabled(boolean enabled) {
+@@ -1589,12 +1702,19 @@ public class View implements Drawable.Callback {
+ 		return performLongClick(Float.NaN, Float.NaN);
+ 	}
+ 	public void setOnLongClickListener(OnLongClickListener listener) {
++		/* AOSP: a view that gets a long-click listener becomes long-clickable */
++		setLongClickable(true);
+ 		nativeSetOnLongClickListener(widget);
+ 		on_long_click_listener = listener;
+ 	}
+ 	protected native void nativeSetOnLongClickListener(long widget);
+ 
+-	public void setLongClickable(boolean longClickable) {}
++	public void setLongClickable(boolean longClickable) {
++		if (longClickable)
++			mViewFlags |= LONG_CLICKABLE;
++		else
++			mViewFlags &= ~LONG_CLICKABLE;
++	}
+ 
+ 	public void setOnHoverListener(OnHoverListener listener) {}
+ 
+@@ -1729,6 +1849,8 @@ public class View implements Drawable.Callback {
+ 		}
+ 		oldWidth = width;
+ 		oldHeight = height;
++		if (!(parent instanceof ViewGroup)) /* a root finished its layout pass: run the View.post() actions it held */
++			atlFlushAfterLayout(this);
+ 	}
+ 
+ 	/** Prefill the measureSpec cache, so that AndroidLayout can use it from native code if GTK measure spec is incomplete */
+@@ -1762,6 +1884,9 @@ public class View implements Drawable.Callback {
+ 	public void setBackgroundDrawable(Drawable backgroundDrawable) {
+ 		this.background = backgroundDrawable;
+ 		if (backgroundDrawable instanceof ColorDrawable) {
++			/* the colour is a native widget background, so a later setAlpha/setColor on the drawable
++			 * comes back here through invalidateDrawable (a faded-out scrim stayed at its full colour) */
++			backgroundDrawable.setCallback(this);
+ 			native_setBackgroundColor(widget, ((ColorDrawable)backgroundDrawable).getColor());
+ 			return;
+ 		}
+@@ -1770,12 +1895,16 @@ public class View implements Drawable.Callback {
+ 			if (backgroundTint != 0)
+ 				backgroundDrawable.setTint(backgroundTint);
+ 		}
++		atlApplyBackgroundTint();
+ 		native_setBackgroundDrawable(widget, backgroundDrawable != null ? backgroundDrawable.paintable : 0);
+ 	}
+ 
+ 	public int getOverScrollMode() { return 0; }
+ 
+-	public void setFitsSystemWindows(boolean fitsSystemWindows) {}
++	/* android:fitsSystemWindows / setFitsSystemWindows, default false as on Android (was always true: Gramophone's
++	 * edge-to-edge helper throws 'must have fitsSystemWindows disabled') */
++	private boolean fitsSystemWindows = false;
++	public void setFitsSystemWindows(boolean fitsSystemWindows) { this.fitsSystemWindows = fitsSystemWindows; }
+ 
+ 	public void setWillNotDraw(boolean value) {}
+ 
+@@ -1783,6 +1912,10 @@ public class View implements Drawable.Callback {
+ 
+ 	public boolean removeCallbacks(Runnable action) {
+ 		getHandler().removeCallbacks(action);
++		if (action != null)
++			for (java.util.Iterator<Object[]> it = atl_after_layout.iterator(); it.hasNext();) /* also one held for after the layout */
++				if (it.next()[1] == action)
++					it.remove();
+ 		return true;
+ 	}
+ 
+@@ -1830,7 +1963,75 @@ public class View implements Drawable.Callback {
+ 		return true;
+ 	}
+ 
++	/* as on Android, View.post() while a layout is pending (or before the view is attached) runs
++	 * after that layout pass. Android's ViewRootImpl blocks the main queue with a sync barrier until the scheduled
++	 * traversal ran, and unattached views keep their runnables in a RunQueue until attach. Here post() went straight to
++	 * the Handler, so code that measures views in a post() read 0: OneTrust's TV consent banner sized its buttons
++	 * from getHeight() in a post() right after adding them and set their height to 0 (Accept/Reject unreachable:
++	 * 161 158 337 151). Runnables wait for the next root layout; a fallback timer runs them if no layout comes. */
++	private static final java.util.ArrayList<Object[]> atl_after_layout = new java.util.ArrayList<>(); /* {view, action, posted-at ms} */
++	private static Handler atl_after_layout_handler;
++	private static final long ATL_AFTER_LAYOUT_FALLBACK_MS = 500;
++	/* the 500 ms fallback ran the held actions even when the view was attached and its root's
++	 * layout was still pending, so a slow first layout on the TV (a large fragment added to the window) lost the
++	 * race: OneTrust's newer TV banner (cmp.ui.tv) posted its equal-height pass on the button bar while the fragment
++	 * was still detached, the fallback fired 600 ms later, the buttons were attached but not measured yet
++	 * (getHeight() 0), and it set every button's height to 0 (Red Bull TV: Allow All / Reject All / Privacy
++	 * Settings unreachable, focus stuck on the notice text). On Android the action waits for the traversal however
++	 * long it takes. Keep waiting while the view is attached under a root whose layout is pending, up to a hard
++	 * cap so an action can never be held forever. */
++	private static final long ATL_AFTER_LAYOUT_MAX_MS = 5000;
++	private static final Runnable atl_after_layout_fallback = new Runnable() {
++		@Override
++		public void run() {
++			atlFlushAfterLayout(null);
++		}
++	};
++
++	/* root == null: all (fallback); else the actions of views now attached under this root, which just laid out */
++	private static void atlFlushAfterLayout(View root) {
++		if (atl_after_layout.isEmpty())
++			return;
++		java.util.ArrayList<Runnable> run = new java.util.ArrayList<>();
++		for (java.util.Iterator<Object[]> it = atl_after_layout.iterator(); it.hasNext();) {
++			Object[] e = it.next();
++			View v = (View)e[0];
++			boolean waiting = root == null && v.isAttachedToWindow() && v.atlRoot().layoutRequested
++					&& SystemClock.uptimeMillis() - (Long)e[2] < ATL_AFTER_LAYOUT_MAX_MS; /* opusB 95102 */
++			if ((root == null && !waiting) || (root != null && v.atlRoot() == root && v.isAttachedToWindow())) {
++				run.add((Runnable)e[1]);
++				it.remove();
++			}
++		}
++		atl_after_layout_handler.removeCallbacks(atl_after_layout_fallback);
++		if (!atl_after_layout.isEmpty())
++			atl_after_layout_handler.postDelayed(atl_after_layout_fallback, ATL_AFTER_LAYOUT_FALLBACK_MS);
++		for (Runnable r : run)
++			atl_after_layout_handler.post(r);
++	}
++
++	private View atlRoot() {
++		View v = this;
++		while (v.parent instanceof View)
++			v = (View)v.parent;
++		return v;
++	}
++
++	private boolean atlLayoutPending() {
++		if (Looper.myLooper() != Looper.getMainLooper())
++			return false;
++		return atlRoot().layoutRequested || !isAttachedToWindow();
++	}
++
+ 	public boolean post(Runnable action) {
++		if (action != null && atlLayoutPending()) {
++			if (atl_after_layout_handler == null)
++				atl_after_layout_handler = new Handler(Looper.getMainLooper());
++			if (atl_after_layout.isEmpty())
++				atl_after_layout_handler.postDelayed(atl_after_layout_fallback, ATL_AFTER_LAYOUT_FALLBACK_MS);
++			atl_after_layout.add(new Object[] {this, action, SystemClock.uptimeMillis()});
++			return true;
++		}
+ 		getHandler().post(action);
+ 		return true;
+ 	}
+@@ -1861,7 +2062,7 @@ public class View implements Drawable.Callback {
+ 			on_layout_change_listeners.remove(listener);
+ 	}
+ 
+-	public boolean isSelected() { return false; }
++	public boolean isSelected() { return selected; }
+ 
+ 	public void sendAccessibilityEvent(int eventType) {}
+ 
+@@ -1872,9 +2073,16 @@ public class View implements Drawable.Callback {
+ 		this.minWidth = minWidth;
+ 	}
+ 
+-	public void setActivated(boolean activated) {}
++	public void setActivated(boolean activated) {
++		if (this.activated != activated) {
++			this.activated = activated;
++			invalidate();
++			refreshDrawableState();
++			dispatchSetActivated(activated);
++		}
++	}
+ 
+-	public boolean isActivated() { return false; }
++	public boolean isActivated() { return activated; }
+ 
+ 	public int getVisibility() { return visibility; }
+ 
+@@ -1891,20 +2099,41 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public final int[] getDrawableState() {
+-		int[] state = new int[3];
+-		state[0] = R.attr.state_enabled;
+-		if (pressed) {
+-			state[1] = R.attr.state_pressed;
+-		}
+-		if (atl_dpad_focused) {
+-			state[2] = R.attr.state_focused;
++		try {
++			return onCreateDrawableState(0);
++		} catch (RuntimeException e) {
++			// an app override that runs before its own fields are set (Kotlin lateinit): use the view's own state
++			if (!drawable_state_warned) {
++				drawable_state_warned = true;
++				Slog.w(TAG, "onCreateDrawableState of " + this + " failed: " + e);
++			}
++			return baseDrawableState();
+ 		}
+-		return state;
++	}
++
++	private int[] baseDrawableState() {
++		int[] tmp = new int[6];
++		int n = 0;
++		if (atl_enabled)
++			tmp[n++] = R.attr.state_enabled;
++		if (atl_dpad_focused)
++			tmp[n++] = R.attr.state_focused;
++		if (pressed)
++			tmp[n++] = R.attr.state_pressed;
++		if (selected)
++			tmp[n++] = R.attr.state_selected;
++		if (activated)
++			tmp[n++] = R.attr.state_activated;
++		tmp[n++] = R.attr.state_window_focused;
++		return java.util.Arrays.copyOf(tmp, n);
+ 	}
+ 
+ 	public float getRotation() { return 0.f; }
+ 
+-	public void bringToFront() {}
++	public void bringToFront() {
++		if (parent instanceof ViewGroup)
++			((ViewGroup)parent).bringChildToFront(this);
++	}
+ 
+ 	public boolean isEnabled() { return atl_enabled; }
+ 	public boolean hasFocus() { return android.atl.DpadFocus.hasFocus(this); }
+@@ -2008,9 +2237,39 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public static class BaseSavedState extends AbsSavedState {
++		public BaseSavedState(android.os.Parcel source) {
++			super(source);
++		}
++
++		public BaseSavedState(android.os.Parcel source, ClassLoader loader) {
++			super(source, loader);
++		}
++
++		public BaseSavedState(Parcelable superState) {
++			super(superState);
++		}
++
++		public static final Parcelable.Creator<BaseSavedState> CREATOR = new Parcelable.Creator<BaseSavedState>() {
++			public BaseSavedState createFromParcel(android.os.Parcel in) {
++				return new BaseSavedState(in);
++			}
++
++			public BaseSavedState[] newArray(int size) {
++				return new BaseSavedState[size];
++			}
++		};
+ 	}
+ 
+-	public void clearFocus() {}
++	/* AOSP View instance state hooks (IllegalAccessError/NoSuchMethodError onSaveInstanceState) */
++	protected Parcelable onSaveInstanceState() {
++		return BaseSavedState.EMPTY_STATE;
++	}
++
++	protected void onRestoreInstanceState(Parcelable state) {}
++
++	public void clearFocus() {
++		android.atl.DpadFocus.cleared(this);
++	}
+ 
+ 	public static View inflate(Context context, int resource, ViewGroup root) {
+ 		LayoutInflater factory = LayoutInflater.from(context);
+@@ -2074,13 +2333,16 @@ public class View implements Drawable.Callback {
+ 		return importantForAccessibility;
+ 	}
+ 
+-	public boolean getFitsSystemWindows() { return true; }
++	public boolean getFitsSystemWindows() { return fitsSystemWindows; }
+ 
+-	public void setOnApplyWindowInsetsListener(View.OnApplyWindowInsetsListener l) {}
++	private View.OnApplyWindowInsetsListener onApplyWindowInsetsListener;
++	public void setOnApplyWindowInsetsListener(View.OnApplyWindowInsetsListener l) {
++		onApplyWindowInsetsListener = l;
++	}
+ 
+ 	public final boolean isFocusable() { return atl_focusable; }
+-	public boolean isClickable() { return true; }
+-	public boolean isLongClickable() { return true; }
++	public boolean isClickable() { return (mViewFlags & CLICKABLE) != 0; }
++	public boolean isLongClickable() { return (mViewFlags & LONG_CLICKABLE) != 0; }
+ 
+ 	public int getLayoutDirection() { return LAYOUT_DIRECTION_LTR; }
+ 
+@@ -2123,7 +2385,24 @@ public class View implements Drawable.Callback {
+ 		return nativeIsAttachedToWindow(widget);
+ 	}
+ 
+-	public void requestApplyInsets() {}
++	private static boolean applyInsetsPending;
++	/* AOSP: ViewRootImpl dispatches the window insets from the root on the next traversal. ATL has no traversal, so
++	 * post one dispatch from the root (coalesced). All ATL insets are zero. */
++	public void requestApplyInsets() {
++		if (applyInsetsPending)
++			return;
++		applyInsetsPending = true;
++		new Handler(Looper.getMainLooper()).post(new Runnable() {
++			public void run() {
++				// requests made by listeners during this dispatch are dropped (no dispatch loop)
++				try {
++					getRootView().dispatchApplyWindowInsets(new WindowInsets());
++				} finally {
++					applyInsetsPending = false;
++				}
++			}
++		});
++	}
+ 
+ 	public View getRootView() {
+ 		View view = this;
+@@ -2157,8 +2436,17 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setStateListAnimator(StateListAnimator stateListAnimator) {
+ 		if (stateListAnimator != null && stateListAnimator.enabledAnimator != null) {
+-			stateListAnimator.enabledAnimator.setTarget(this);
+-			stateListAnimator.enabledAnimator.start();
++			final android.animation.Animator anim = stateListAnimator.enabledAnimator;
++			anim.setTarget(this);
++			/* views may be inflated on a worker thread (AOSP only starts state animators on a state change on
++			 * the UI thread); Animator.start() throws without a Looper, so start it on the main Looper then */
++			if (Looper.myLooper() != null)
++				anim.start();
++			else
++				new Handler(Looper.getMainLooper()).post(new Runnable() {
++					@Override
++					public void run() { anim.start(); }
++				});
+ 		}
+ 	}
+ 
+@@ -2182,6 +2470,16 @@ public class View implements Drawable.Callback {
+ 		}
+ 	}
+ 
++	/* unique per view, as on Android (the generated stub returned 0 for every view); Compose keys its layers by it */
++	private static final java.util.concurrent.atomic.AtomicLong nextDrawingId = new java.util.concurrent.atomic.AtomicLong(1);
++	private long uniqueDrawingId;
++
++	public long getUniqueDrawingId() {
++		if (uniqueDrawingId == 0)
++			uniqueDrawingId = nextDrawingId.getAndIncrement();
++		return uniqueDrawingId;
++	}
++
+ 	public boolean isLayoutDirectionResolved() { return true; }
+ 
+ 	public boolean canResolveLayoutDirection() { return true; }
+@@ -2194,7 +2492,16 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setForegroundGravity(int gravity) { mForegroundGravity = gravity; }
+ 
+-	public boolean canScrollVertically(int value) { return false; }
++	/* as on Android, from the compute*Scroll* values (ATL's defaults give range 0: false). RecyclerView and
++	 * NestedScrollView override them; without this DpadFocus never scrolled a RecyclerView (NewPipe: DOWN on a row
++	 * that was cut off at the bottom did nothing) */
++	public boolean canScrollVertically(int direction) {
++		final int offset = computeVerticalScrollOffset();
++		final int range = computeVerticalScrollRange() - computeVerticalScrollExtent();
++		if (range <= 0 || offset < 0)
++			return false;
++		return direction < 0 ? offset > 0 : offset < range - 1;
++	}
+ 
+ 	public boolean isInTouchMode() { return false; }
+ 
+@@ -2216,7 +2523,32 @@ public class View implements Drawable.Callback {
+ 		return keepScreenOn;
+ 	}
+ 
++	/* AOSP keeps the window state in View.mAttachInfo (non-null while attached) and ViewRootImpl.mAttachInfo.
++	 * androidx.core WindowInsetsCompat reads View.mAttachInfo.mStableInsets/mContentInsets (getRootWindowInsets on
++	 * API < 23) and getViewRootImpl().mAttachInfo.mVisibleInsets (copyRootViewBounds on API < 30) by reflection, and
++	 * logged NoSuchFieldException/NoSuchMethodException. ATL has zero insets: one shared AttachInfo with empty Rects. */
++	static final class AttachInfo {
++		static final AttachInfo INSTANCE = new AttachInfo();
++		final Rect mContentInsets = new Rect();
++		final Rect mVisibleInsets = new Rect();
++		final Rect mStableInsets = new Rect();
++		final ViewRootImpl mViewRootImpl = new ViewRootImpl(this);
++	}
++
++	AttachInfo mAttachInfo;
++
++	public ViewRootImpl getViewRootImpl() {
++		if (mAttachInfo != null)
++			return mAttachInfo.mViewRootImpl;
++		/* GTK attaches children before their parents get onAttachedToWindow (and a root whose override skips
++		 * super never sets mAttachInfo), so androidx asked the root view from a child's onAttachedToWindow and got
++		 * null: "Failed to get visible insets" NullPointerException (186 203 213 394 476 578 610). A view whose
++		 * widget is in a window is attached. */
++		return isAttachedToWindow() ? AttachInfo.INSTANCE.mViewRootImpl : null;
++	}
++
+ 	protected void onAttachedToWindow() {
++		mAttachInfo = AttachInfo.INSTANCE;
+ 		if (onAttachStateChangeListener != null) {
+ 			onAttachStateChangeListener.onViewAttachedToWindow(this);
+ 		}
+@@ -2233,6 +2565,7 @@ public class View implements Drawable.Callback {
+ 		}
+ 		if (keepScreenOn)
+ 			native_keep_screen_on(widget, false);
++		mAttachInfo = null;
+ 	}
+ 
+ 	public void setLayerType(int layerType, Paint paint) {}
+@@ -2243,7 +2576,30 @@ public class View implements Drawable.Callback {
+ 
+ 	protected void onSizeChanged(int w, int h, int oldw, int oldh) {}
+ 
+-	public void setBackgroundTintList(ColorStateList tint) {}
++	/* setBackgroundTintList/Mode were no-ops, so app/AppCompat/Material background tints
++	 * (ViewCompat.setBackgroundTintList, android:backgroundTint as a ColorStateList) never reached the background
++	 * drawable (454 AnkiDroid FAB). Applied as AOSP View.applyBackgroundTint does. */
++	private ColorStateList atlBackgroundTintList;
++	private PorterDuff.Mode atlBackgroundTintMode;
++
++	public void setBackgroundTintList(ColorStateList tint) {
++		atlBackgroundTintList = tint;
++		atlApplyBackgroundTint();
++	}
++
++	private void atlApplyBackgroundTint() {
++		Drawable d = background;
++		if (d == null || d instanceof ColorDrawable || (atlBackgroundTintList == null && atlBackgroundTintMode == null))
++			return;
++		d = d.mutate();
++		if (atlBackgroundTintList != null)
++			d.setTintList(atlBackgroundTintList);
++		if (atlBackgroundTintMode != null)
++			d.setTintMode(atlBackgroundTintMode);
++		if (d.isStateful())
++			d.setState(getDrawableState());
++		invalidate();
++	}
+ 
+ 	protected int computeHorizontalScrollRange() {
+ 		return getWidth();
+@@ -2293,7 +2649,17 @@ public class View implements Drawable.Callback {
+ 
+ 	public boolean dispatchTouchEvent(MotionEvent event) { return false; }
+ 
+-	public boolean canScrollHorizontally(int direction) { return false; }
++	public boolean canScrollHorizontally(int direction) {
++		final int offset = computeHorizontalScrollOffset();
++		final int range = computeHorizontalScrollRange() - computeHorizontalScrollExtent();
++		if (range <= 0 || offset < 0)
++			return false;
++		return direction < 0 ? offset > 0 : offset < range - 1;
++	}
++
++	protected int computeHorizontalScrollOffset() {
++		return scrollX;
++	}
+ 
+ 	protected native boolean native_getGlobalVisibleRect(long widget, Rect visibleRect);
+ 
+@@ -2330,7 +2696,11 @@ public class View implements Drawable.Callback {
+ 
+ 	public void requestFitSystemWindows() {}
+ 
+-	public boolean isPressed() { return false; }
++	/* upstream ATL stubbed isPressed() to always return false, even though setPressed()
++	 * stores the state in the pressed field. AbsListView.onKeyUp gates performItemClick on isPressed(), so a
++	 * confirm key on a focused list could never activate the selected row — the key-up fell through to
++	 * DpadFocus, which tapped the list centre instead. Returning the stored state (AOSP behaviour). */
++	public boolean isPressed() { return pressed; }
+ 
+ 	public native void getWindowVisibleDisplayFrame(Rect rect);
+ 
+@@ -2365,11 +2735,11 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setLayoutDirection(int layoutDirection) {}
+ 
+-	public ColorStateList getBackgroundTintList() { return null; }
++	public ColorStateList getBackgroundTintList() { return atlBackgroundTintList; }
+ 
+-	public PorterDuff.Mode getBackgroundTintMode() { return null; }
++	public PorterDuff.Mode getBackgroundTintMode() { return atlBackgroundTintMode; }
+ 
+-	public String getTransitionName() { return null; }
++	public String getTransitionName() { return transitionName; }
+ 
+ 	public WindowId getWindowId() { return null; }
+ 
+@@ -2393,7 +2763,7 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setOnDragListener(OnDragListener onDragListener) {}
+ 
+-	public void setTransitionName(String transitionName) {}
++	public void setTransitionName(String transitionName) { this.transitionName = transitionName; }
+ 
+ 	public Animation getAnimation() { return null; }
+ 
+@@ -2478,13 +2848,18 @@ public class View implements Drawable.Callback {
+ 	public boolean dispatchKeyEvent(KeyEvent event) {
+ 		if (on_key_listener != null && atl_enabled && on_key_listener.onKey(this, event.getKeyCode(), event))
+ 			return true;
++		boolean r;
+ 		if (event.getAction() == KeyEvent.ACTION_DOWN)
+-			return onKeyDown(event.getKeyCode(), event);
++			r = onKeyDown(event.getKeyCode(), event);
+ 		else if (event.getAction() == KeyEvent.ACTION_UP)
+-			return onKeyUp(event.getKeyCode(), event);
++			r = onKeyUp(event.getKeyCode(), event);
+ 		else
+-			return false;
++			r = false;
++		if (!r && atl_decor_window != null) /* the decor view passes the key on to its Activity or Dialog */
++			r = atl_decor_window.atlForwardKey(event);
++		return r;
+ 	}
++	Window atl_decor_window; /* set on a Window's decor view */
+ 
+ 	/* android.atl.DpadFocus */
+ 	public boolean atlTakesFocus() {
+@@ -2504,25 +2879,62 @@ public class View implements Drawable.Callback {
+ 		}
+ 		return b;
+ 	}
++	private static java.util.HashMap<Class, Boolean> atl_inner_focus = new java.util.HashMap<>();
++	public boolean atlInnerFocus() { /* an app or library class (Compose's AndroidComposeView) reports an inner focus through getFocusedRect */
++		Class c = getClass();
++		Boolean b = atl_inner_focus.get(c);
++		if (b == null) {
++			b = false;
++			for (Class k = c; k != null && !k.getName().startsWith("android."); k = k.getSuperclass()) {
++				try { k.getDeclaredMethod("getFocusedRect", Rect.class); b = true; break; } catch (NoSuchMethodException e) {}
++			}
++			atl_inner_focus.put(c, b);
++		}
++		return b;
++	}
++	/* the D-pad frame around a part of this view (r in view coordinates; null: no frame) */
++	public void atlSetDpadOutlineRect(Rect r) {
++		if (r == null)
++			nativeSetDpadOutlineRect(widget, 0, 0, 0, 0, 0, 0);
++		else
++			nativeSetDpadOutlineRect(widget, r.left, r.top, r.right, r.bottom, getWidth(), getHeight());
++	}
++	private native void nativeSetDpadOutlineRect(long widget, int left, int top, int right, int bottom, int width, int height);
+ 	protected void onFocusChanged(boolean gainFocus, int direction, android.graphics.Rect previouslyFocusedRect) {}
+ 	private native void nativeSetDpadOutline(long widget, boolean on);
++	private native void nativeSetDpadOutlineGlobal(long widget, int left, int top, int right, int bottom);
+ 	public void atlSetDpadFocused(boolean focused, int direction) {
+ 		if (atl_dpad_focused == focused)
+ 			return;
+ 		atl_dpad_focused = focused;
+-		if (background != null && background.isStateful())
+-			background.setState(getDrawableState());
+-		if (!focused || (android.atl.DpadFocus.OUTLINE && !atlCustomKeys()))
++		refreshDrawableState();
++		if (!focused || (android.atl.DpadFocus.OUTLINE && !atlCustomKeys())) {
+ 			nativeSetDpadOutline(widget, focused);
++			android.graphics.Rect g = new android.graphics.Rect();
++			if (focused && getGlobalVisibleRect(g))
++				nativeSetDpadOutlineGlobal(widget, g.left, g.top, g.right, g.bottom);
++		}
+ 		invalidate();
++		atlNotifyFocus(focused || (atlCustomKeys() && atlGtkFocused()), direction); /* GTK focus: atlGtkFocusChanged */
++	}
++	private boolean atl_focus_notified; /* the focus state onFocusChanged last reported (D-pad focus or GTK focus) */
++	private void atlNotifyFocus(boolean focused, int direction) {
++		if (atl_focus_notified == focused)
++			return;
++		atl_focus_notified = focused;
+ 		try {
+ 			onFocusChanged(focused, direction, null);
+ 			if (on_focus_change_listener != null)
+ 				on_focus_change_listener.onFocusChange(this, focused);
+ 		} catch (RuntimeException e) {
+-			android.util.Log.w("DpadFocus", "focus change of " + this + " threw " + e);
++			android.util.Log.w("DpadFocus", "focus change of " + this + " threw " + e, e);
+ 		}
+ 	}
++	/* native: the GTK focus of a view with its own key handling changed */
++	public void atlGtkFocusChanged(boolean focused) {
++		atlNotifyFocus(focused || atl_dpad_focused, View.FOCUS_DOWN);
++		android.atl.DpadFocus.gtkFocus(this, focused);
++	}
+ 
+ 	public WindowInsets getRootWindowInsets() { return new WindowInsets(); }
+ 
+@@ -2584,32 +2996,110 @@ public class View implements Drawable.Callback {
+ 
+ 	public boolean isDuplicateParentStateEnabled() { return false; }
+ 
+-	public void setBackgroundTintMode(PorterDuff.Mode tintMode) {}
++	public void setBackgroundTintMode(PorterDuff.Mode tintMode) {
++		atlBackgroundTintMode = tintMode;
++		atlApplyBackgroundTint();
++	}
++
++	/* android:nextFocusLeft/Right/Up/Down/Forward and setNextFocus*Id() were dropped, so D-pad
++	 * moves only ever used the geometric search. AOSP FocusFinder asks the focused view for its user-set next
++	 * focus first (OneTrust/leanback/TV menus route focus through these ids, often to small redirector views). */
++	private int next_focus_left_id = NO_ID, next_focus_right_id = NO_ID, next_focus_up_id = NO_ID, next_focus_down_id = NO_ID, next_focus_forward_id = NO_ID;
++
++	public void setNextFocusLeftId(int id) { next_focus_left_id = id; }
++
++	public void setNextFocusRightId(int id) { next_focus_right_id = id; }
++
++	public void setNextFocusDownId(int id) { next_focus_down_id = id; }
++
++	public void setNextFocusUpId(int id) { next_focus_up_id = id; }
++
++	public void setNextFocusForwardId(int id) { next_focus_forward_id = id; }
+ 
+-	public void setNextFocusLeftId(int id) {}
++	public int getNextFocusLeftId() { return next_focus_left_id; }
+ 
+-	public void setNextFocusRightId(int id) {}
++	public int getNextFocusRightId() { return next_focus_right_id; }
+ 
+-	public void setNextFocusDownId(int id) {}
++	public int getNextFocusUpId() { return next_focus_up_id; }
+ 
+-	public void setNextFocusUpId(int id) {}
++	public int getNextFocusDownId() { return next_focus_down_id; }
++
++	public int getNextFocusForwardId() { return next_focus_forward_id; }
++
++	/* AOSP View.findUserSetNextFocus + findViewInsideOutShouldExist: the view with the id set for `direction`,
++	 * searched in this view's subtree first, then in each ancestor's subtree up to `root` */
++	public View atlFindUserSetNextFocus(View root, int direction) {
++		int id;
++		switch (direction) {
++			case FOCUS_LEFT: id = next_focus_left_id; break;
++			case FOCUS_RIGHT: id = next_focus_right_id; break;
++			case FOCUS_UP: id = next_focus_up_id; break;
++			case FOCUS_DOWN: id = next_focus_down_id; break;
++			case FOCUS_FORWARD: id = next_focus_forward_id; break;
++			default: return null;
++		}
++		if (id == NO_ID)
++			return null;
++		for (View p = this; p != null; ) {
++			View r = p.findViewById(id);
++			if (r != null)
++				return r;
++			if (p == root)
++				break;
++			ViewParent pp = p.getParent();
++			p = pp instanceof View ? (View)pp : null;
++		}
++		return null;
++	}
+ 
+ 	public void setHasTransientState(boolean hasTransientState) {}
+ 
+ 	protected void onConfigurationChanged(Configuration newConfig) {}
+ 
+-	public boolean isDrawingCacheEnabled() { return false; }
++	/* the drawing cache was always null; Blurry (jp.wasabeef.blurry, FitOn) draws getDrawingCache() after
++	 * setDrawingCacheEnabled(true) and NPEs. As in AOSP the cache exists only while enabled and the view has a
++	 * size; ATL draws views through GSK only, so the bitmap stays blank (transparent). */
++	private boolean drawingCacheEnabled;
++	private Bitmap drawingCache;
+ 
+-	public void setDrawingCacheEnabled(boolean enabled) {}
++	public boolean isDrawingCacheEnabled() { return drawingCacheEnabled; }
+ 
+-	public void buildDrawingCache(boolean autoScale) {}
++	public void setDrawingCacheEnabled(boolean enabled) {
++		drawingCacheEnabled = enabled;
++		if (!enabled)
++			destroyDrawingCache();
++	}
++
++	public void buildDrawingCache(boolean autoScale) {
++		int w = getWidth(), h = getHeight();
++		if (w <= 0 || h <= 0)
++			return;
++		if (drawingCache == null || drawingCache.getWidth() != w || drawingCache.getHeight() != h)
++			drawingCache = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
++	}
+ 
+-	public Bitmap getDrawingCache() { return null; }
++	public void buildDrawingCache() { buildDrawingCache(false); }
++
++	public Bitmap getDrawingCache(boolean autoScale) {
++		if (drawingCacheEnabled)
++			buildDrawingCache(autoScale);
++		return drawingCache;
++	}
++
++	public Bitmap getDrawingCache() { return getDrawingCache(false); }
+ 
+ 	public void announceForAccessibility(CharSequence text) {}
+ 
+ 	public WindowInsetsController getWindowInsetsController() {
+-		return native_get_window(widget).getInsetsController();
++		Window window = native_get_window(widget);
++		if (window != null) {
++			return window.getInsetsController();
++		}
++		// No window (view detached / activity destroying): a posted
++		// edge-to-edge runnable still calls this. Return the no-op
++		// controller instead of throwing NPE on the null window (550:
++		// BACK -> onDestroy -> mw5.run -> ART abort, exit -11).
++		return new InsetsController();
+ 	}
+ 
+ 	public final boolean isKeyboardNavigationCluster() { return false; }
+@@ -2715,7 +3205,7 @@ public class View implements Drawable.Callback {
+ 		}
+ 	}
+ 
+-	public void destroyDrawingCache() {}
++	public void destroyDrawingCache() { drawingCache = null; }
+ 
+ 	public void setHovered(boolean isHovered) {}
+ 
+@@ -2727,13 +3217,31 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setLabelFor(int id) {}
+ 
+-	public ArrayList<View> getFocusables(int direction) { return new ArrayList<View>(); }
++	/* the D-pad candidates of this view and its children (android.atl.DpadFocus collects through the root's
++	 * addFocusables, so app overrides apply as on Android: DrawerLayout offers only the open drawer, the content behind
++	 * it is skipped; a ViewGroup with FOCUS_BLOCK_DESCENDANTS hides its children) */
++	public ArrayList<View> getFocusables(int direction) {
++		ArrayList<View> r = new ArrayList<View>();
++		addFocusables(r, direction);
++		return r;
++	}
++
++	public void addFocusables(ArrayList<View> views, int direction) {
++		addFocusables(views, direction, FOCUSABLES_ALL);
++	}
++
++	public void addFocusables(ArrayList<View> views, int direction, int focusableMode) {
++		if (views != null && android.atl.DpadFocus.candidate(this))
++			views.add(this);
++	}
+ 
+ 	public WindowInsets onApplyWindowInsets(WindowInsets insets) {
+ 		return insets;
+ 	}
+ 
+ 	public WindowInsets dispatchApplyWindowInsets(WindowInsets insets) {
++		if (onApplyWindowInsetsListener != null)
++			return onApplyWindowInsetsListener.onApplyWindowInsets(this, insets);
+ 		return onApplyWindowInsets(insets);
+ 	}
+ 
+@@ -2750,4 +3258,8 @@ public class View implements Drawable.Callback {
+ 	public int getTextDirection() { return 0; /* TEXT_DIRECTION_INHERIT */ }
+ 
+ 	public TouchDelegate getTouchDelegate() { return null; }
++	// Samsung One UI (sem*) API: present on Samsung firmware, called unguarded by Samsung apps (e.g. TV Plus)
++	public void semSetHoverPopupType(int type) {}
++	public void semSetRoundedCorners(int corners) {}
++
+ }
+diff --git a/src/api-impl/android/view/ViewConfiguration.java b/src/api-impl/android/view/ViewConfiguration.java
+index 207adaf37f84f73836fe7d54999ce4158f72bec2..c046eb10a039c74376a9cfd607560de5b1dc94e6 100644
+--- a/src/api-impl/android/view/ViewConfiguration.java
++++ b/src/api-impl/android/view/ViewConfiguration.java
+@@ -82,4 +82,136 @@ public class ViewConfiguration {
+ 	public static int getKeyRepeatDelay() {
+ 		return 100;
+ 	}
++
++	/* The rest returned 0 from generated stubs: a touch slop of 0 turns every pointer jitter into a drag, a pressed
++	 * state duration of 0 never shows the pressed state, a maximum fling velocity of 0 stops every fling. AOSP
++	 * defaults, unscaled like the getters above. */
++
++	public static int getScrollBarSize() {
++		return 4;
++	}
++
++	public int getScaledScrollBarSize() {
++		return 4;
++	}
++
++	public static int getFadingEdgeLength() {
++		return 12;
++	}
++
++	public int getScaledFadingEdgeLength() {
++		return 12;
++	}
++
++	public static int getPressedStateDuration() {
++		return 64;
++	}
++
++	public static int getJumpTapTimeout() {
++		return 500;
++	}
++
++	public static int getDoubleTapMinTime() {
++		return 40;
++	}
++
++	public static int getHoverTapTimeout() {
++		return 150;
++	}
++
++	public static int getHoverTapSlop() {
++		return 20;
++	}
++
++	public static int getMultiPressTimeout() {
++		return 300;
++	}
++
++	public static int getEdgeSlop() {
++		return 12;
++	}
++
++	public int getScaledEdgeSlop() {
++		return 12;
++	}
++
++	public static int getTouchSlop() {
++		return 8;
++	}
++
++	public int getScaledHoverSlop() {
++		return 4;
++	}
++
++	public static int getWindowTouchSlop() {
++		return 16;
++	}
++
++	public static int getMinimumFlingVelocity() {
++		return 50;
++	}
++
++	public static int getMaximumFlingVelocity() {
++		return 8000;
++	}
++
++	public int getScaledMinimumFlingVelocity(int inputDeviceId, int axis, int source) {
++		return getScaledMinimumFlingVelocity();
++	}
++
++	public int getScaledMaximumFlingVelocity(int inputDeviceId, int axis, int source) {
++		return getScaledMaximumFlingVelocity();
++	}
++
++	public static int getMaximumDrawingCacheSize() {
++		return 480 * 800 * 4;
++	}
++
++	public int getScaledMaximumDrawingCacheSize() {
++		return 1920 * 1080 * 4;
++	}
++
++	public int getScaledOverscrollDistance() {
++		return 0;
++	}
++
++	public int getScaledOverflingDistance() {
++		return 6;
++	}
++
++	public static long getZoomControlsTimeout() {
++		return 3000;
++	}
++
++	public static long getGlobalActionKeyTimeout() {
++		return 500;
++	}
++
++	public static int getDefaultActionModeHideDuration() {
++		return 2000;
++	}
++
++	public static float getAmbiguousGestureMultiplier() {
++		return 2f;
++	}
++
++	public float getScaledAmbiguousGestureMultiplier() {
++		return 2f;
++	}
++
++	public int getScaledMinimumScalingSpan() {
++		return 170;
++	}
++
++	public int getScaledHandwritingSlop() {
++		return 2;
++	}
++
++	public int getScaledHandwritingGestureLineMargin() {
++		return 16;
++	}
++
++	public boolean isFadingMarqueeEnabled() {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 554052d8cb1b53b20bb180da03a9d319580df793..d1458012513d7991aae233cca57c1ab265108aed 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -61,6 +61,53 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 
+ 		children = new ArrayList<View>();
+ 		detachedChildren = new ArrayList<View>();
++		if (attrs != null) { /* android:descendantFocusability (beforeDescendants 0, afterDescendants 1, blocksDescendants 2) */
++			try {
++				android.content.res.TypedArray a = context.obtainStyledAttributes(attrs, new int[] {android.R.attr.descendantFocusability});
++				int v = a.getInt(0, -1);
++				a.recycle();
++				if (v >= 0 && v <= 2)
++					descendantFocusability = (v + 1) << 17;
++			} catch (RuntimeException e) {
++			}
++		}
++	}
++
++	/* kept and used for D-pad focus (android.atl.DpadFocus via addFocusables), as on Android */
++	private int descendantFocusability = FOCUS_BEFORE_DESCENDANTS;
++
++	@Override
++	public void setDescendantFocusability(int focusability) {
++		switch (focusability) {
++			case FOCUS_BEFORE_DESCENDANTS:
++			case FOCUS_AFTER_DESCENDANTS:
++			case FOCUS_BLOCK_DESCENDANTS:
++				descendantFocusability = focusability;
++				break;
++			default:
++				throw new IllegalArgumentException("must be one of FOCUS_BEFORE_DESCENDANTS, FOCUS_AFTER_DESCENDANTS, FOCUS_BLOCK_DESCENDANTS");
++		}
++	}
++
++	@Override
++	public void addFocusables(java.util.ArrayList<View> views, int direction, int focusableMode) {
++		if (views == null)
++			return;
++		final int count = views.size();
++		final int fd = getDescendantFocusability();
++		if (fd == FOCUS_BLOCK_DESCENDANTS) {
++			super.addFocusables(views, direction, focusableMode);
++			return;
++		}
++		if (fd == FOCUS_BEFORE_DESCENDANTS)
++			super.addFocusables(views, direction, focusableMode);
++		for (int i = 0; i < children.size(); i++) {
++			View c = children.get(i);
++			if (c != null && c.getVisibility() == VISIBLE)
++				c.addFocusables(views, direction, focusableMode);
++		}
++		if (fd == FOCUS_AFTER_DESCENDANTS && views.size() == count)
++			super.addFocusables(views, direction, focusableMode);
+ 	}
+ 
+ 	public void addView(View child) {
+@@ -194,7 +241,11 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 
+ 	public void attachViewToParent(View view, int index, LayoutParams params) {
+ 		if (!detachedChildren.remove(view)) {
++			/* addViewInternal already sets parent/params and adds the child
++			 * to children; adding it again below would list it twice, so
++			 * getChildCount()/getChildAt() (and DpadFocus dumps) see a duplicate */
+ 			addViewInternal(view, index, params, false);
++			return;
+ 		}
+ 		if (!checkLayoutParams(params))
+ 			params = generateLayoutParams(params);
+@@ -260,7 +311,17 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 	}
+ 
+ 	public void bringChildToFront(View child) {
+-		// TODO: actually implement this (might make sense to implement it in the subclasses instead), when applicable
++		// AOSP moves the child to the end of the child list (last laid out and drawn). ATL lays children out from
++		// this list, so moving it here is what layouts see (androidx ButtonBarLayout stacks buttons by reversing
++		// them with bringChildToFront: 289 IPTV consent dialog had Exit on top, focused first). The GTK child order
++		// (drawing order of overlapping children) is left as is.
++		int index = children.indexOf(child);
++		if (index >= 0 && index < children.size() - 1) {
++			children.remove(index);
++			children.add(child);
++			requestLayout();
++			invalidate();
++		}
+ 	}
+ 
+ 	/**
+@@ -269,6 +330,18 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 	 * @return a positive integer representing the number of children in
+ 	 *         the group
+ 	 */
++	@Override
++	protected void dispatchSetSelected(boolean selected) {
++		for (int i = 0; i < getChildCount(); i++)
++			getChildAt(i).setSelected(selected);
++	}
++
++	@Override
++	protected void dispatchSetActivated(boolean activated) {
++		for (int i = 0; i < getChildCount(); i++)
++			getChildAt(i).setActivated(activated);
++	}
++
+ 	public int getChildCount() {
+ 		return children.size();
+ 	}
+@@ -380,7 +453,27 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 
+ 	public View getFocusedChild() { return null; }
+ 
+-	public int getDescendantFocusability() { return 0; }
++	/* as in AOSP, this view if it is focused, else the focused descendant, else null. View.findFocus
++	 * always answered `this`; Compose's AndroidComposeView.getFocusedRect, when not focused itself, measures
++	 * findFocus().getFocusedRect() and so called itself until StackOverflowError (264 Al Arabiya, D-pad focus on an
++	 * embedded PlayerView). */
++	@Override
++	public View findFocus() {
++		if (isFocused())
++			return this;
++		View c = android.atl.DpadFocus.current;
++		if (c != null && c != this && android.atl.DpadFocus.hasFocus(this))
++			return c;
++		for (int i = 0; i < children.size(); i++) {
++			View child = children.get(i);
++			View f = (child instanceof ViewGroup) ? child.findFocus() : (child.isFocused() ? child : null);
++			if (f != null)
++				return f;
++		}
++		return null;
++	}
++
++	public int getDescendantFocusability() { return descendantFocusability; }
+ 
+ 	public void startViewTransition(View view) {}
+ 	public void endViewTransition(View view) {}
+@@ -429,6 +522,8 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 	public void setClipToPadding(boolean clipToPadding) {}
+ 
+ 	public View findViewById(int id) {
++		if (id == NO_ID) /* as on AOSP: views without an id are never found */
++			return null;
+ 		Slog.v(TAG, "findViewById: looking for id: " + String.format("%x", id) + "(" + getResources().getAssets().getResourceName(id) + ")"
+ 		            + " | checking: " + this + ",id: " + String.format("%x", this.getId()) + ", id_str: " + this.getIdName());
+ 		if (this.id == id) {
+@@ -541,6 +636,12 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 			this.weight = weight;
+ 		}
+ 
++		/* AOSP copy constructor (was an ATLSTUB: a subclass calling super(source) got width/height 0) */
++		public LayoutParams(LayoutParams source) {
++			this.width = source.width;
++			this.height = source.height;
++		}
++
+ 		public LayoutParams(Context context, AttributeSet attrs) {
+ 			TypedArray a = context.obtainStyledAttributes(attrs, R.styleable.ViewGroup_Layout);
+ 			setBaseAttributes(a, R.styleable.ViewGroup_Layout_layout_width, R.styleable.ViewGroup_Layout_layout_height);
+@@ -729,7 +830,9 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 
+ 	@Override
+ 	public WindowInsets dispatchApplyWindowInsets(WindowInsets insets) {
+-		insets = super.dispatchApplyWindowInsets(insets);
++		WindowInsets result = super.dispatchApplyWindowInsets(insets);
++		if (result != null)
++			insets = result;
+ 		for (int i = 0; i < getChildCount(); i++)
+ 			getChildAt(i).dispatchApplyWindowInsets(insets);
+ 		return insets;
+diff --git a/src/api-impl/android/widget/CheckedTextView.java b/src/api-impl/android/widget/CheckedTextView.java
+index 731766f229c617e368865104cad1a3907c77ccea..df8def51fecee8dc1c0c849fb1c25dd0301bb0b5 100644
+--- a/src/api-impl/android/widget/CheckedTextView.java
++++ b/src/api-impl/android/widget/CheckedTextView.java
+@@ -14,6 +14,16 @@ public class CheckedTextView extends TextView {
+ 		super(context, attributeSet);
+ 	}
+ 
++	/* the defStyle constructors were missing (ATLSTUB <init>(Context, AttributeSet, int): the object was never
++	 * initialised, the window stayed blank). Run the full (Context, AttributeSet) setup; defStyle is not applied. */
++	public CheckedTextView(Context context, AttributeSet attrs, int defStyleAttr) {
++		this(context, attrs);
++	}
++
++	public CheckedTextView(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
++		this(context, attrs);
++	}
++
+ 	public void setChecked(boolean checked) {}
+ 
+ 	public void setCheckMarkDrawable(Drawable d) {}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 8cc333923063558da107eae77f8d1f9b4d0247fb..4a3bdf9612ecc464e07b13eacdb47991250140a2 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -47,6 +47,7 @@ srcs = [
+ 	'android/app/ContextImpl.java',
+ 	'android/app/DatePickerDialog.java',
+ 	'android/app/Dialog.java',
++	'android/app/DialogFragment.java',
+ 	'android/app/DownloadManager.java',
+ 	'android/app/Fragment.java',
+ 	'android/app/FragmentManager.java',
+@@ -54,7 +55,12 @@ srcs = [
+ 	'android/app/Instrumentation.java',
+ 	'android/app/IntentService.java',
+ 	'android/app/KeyguardManager.java',
++	'android/app/LoadedApk.java',
+ 	'android/app/ListActivity.java',
++	'android/app/ListFragment.java',
++	'android/app/LoaderManager.java',
++	'android/app/LocaleConfig.java',
++	'android/app/LocaleManager.java',
+ 	'android/app/NativeActivity.java',
+ 	'android/app/Notification.java',
+ 	'android/app/NotificationChannel.java',
+@@ -62,8 +68,10 @@ srcs = [
+ 	'android/app/NotificationManager.java',
+ 	'android/app/PendingIntent.java',
+ 	'android/app/Person.java',
++	'android/app/Presentation.java',
+ 	'android/app/ProgressDialog.java',
+ 	'android/app/RemoteInput.java',
++	'android/app/ResourcesManager.java',
+ 	'android/app/SearchableInfo.java',
+ 	'android/app/SearchManager.java',
+ 	'android/app/Service.java',
+@@ -71,6 +79,7 @@ srcs = [
+ 	'android/app/SharedPreferencesImpl.java',
+ 	'android/app/StatusBarManager.java',
+ 	'android/app/TabActivity.java',
++	'android/app/TaskStackBuilder.java',
+ 	'android/app/TimePickerDialog.java',
+ 	'android/app/UiModeManager.java',
+ 	'android/app/WallpaperManager.java',
+@@ -82,20 +91,28 @@ srcs = [
+ 	'android/app/job/JobParameters.java',
+ 	'android/app/job/JobScheduler.java',
+ 	'android/app/job/JobService.java',
++	'android/app/job/JobServiceEngine.java',
+ 	'android/app/job/JobWorkItem.java',
+ 	'android/app/usage/UsageStatsManager.java',
+ 	'android/appwidget/AppWidgetManager.java',
+ 	'android/appwidget/AppWidgetProvider.java',
++	'android/atl/ATLAuthAccountsProvider.java',
++	'android/atl/ATLChimeraContentProvider.java',
++	'android/atl/ATLDocumentsProvider.java',
+ 	'android/atl/ATLGStub.java',
+ 	'android/atl/ATLKeyboardDialog.java',
+ 	'android/atl/ATLKeyboardViewer.java',
+ 	'android/atl/ATLLoadedApp.java',
++	'android/atl/ATLExternalLaunch.java',
+ 	'android/atl/ATLLoadedAppManager.java',
+ 	'android/atl/ATLMediaContentProvider.java',
++	'android/atl/ATLPathClassLoader.java',
++	'android/atl/ATLMemory.java',
+ 	'android/atl/ATLPaths.java',
+ 	'android/atl/ATLProvider.java',
+ 	'android/atl/ATLServices.java',
+ 	'android/atl/ATLSigHelper.java',
++	'android/atl/ATLTVContentProvider.java',
+ 	'android/atl/ATLToggles.java',
+ 	'android/atl/ATLTv.java',
+ 	'android/atl/EarlyPackageParser.java',
+@@ -104,12 +121,15 @@ srcs = [
+ 	'android/atl/GVariantBuilderParcel.java',
+ 	'android/atl/GVariantIterParcel.java',
+ 	'android/bluetooth/BluetoothAdapter.java',
++	'android/bluetooth/BluetoothDevice.java',
+ 	'android/bluetooth/BluetoothManager.java',
+ 	'android/bluetooth/BluetoothProfile.java',
+ 	'android/bluetooth/le/ScanCallback.java',
++	'android/bluetooth/le/ScanSettings.java',
+ 	'android/content/AbstractThreadedSyncAdapter.java',
+ 	'android/content/ActivityNotFoundException.java',
+ 	'android/content/AsyncQueryHandler.java',
++	'android/content/AsyncTaskLoader.java',
+ 	'android/content/BroadcastReceiver.java',
+ 	'android/content/ClipboardManager.java',
+ 	'android/content/ClipData.java',
+@@ -120,11 +140,14 @@ srcs = [
+ 	'android/content/ContentCaptureOptions.java',
+ 	'android/content/ContentProvider.java',
+ 	'android/content/ContentProviderClient.java',
++	'android/content/ContentProviderOperation.java',
++	'android/content/ContentProviderResult.java',
+ 	'android/content/ContentResolver.java',
+ 	'android/content/ContentUris.java',
+ 	'android/content/ContentValues.java',
+ 	'android/content/Context.java',
+ 	'android/content/ContextWrapper.java',
++	'android/content/CursorLoader.java',
+ 	'android/content/DialogInterface.java',
+ 	'android/content/Intent.java',
+ 	'android/content/IntentFilter.java',
+@@ -140,16 +163,21 @@ srcs = [
+ 	'android/content/UriMatcher.java',
+ 	'android/content/pm/ActivityInfo.java',
+ 	'android/content/pm/ApplicationInfo.java',
++	'android/content/pm/AtlGmsRegistry.java',
+ 	'android/content/pm/ComponentInfo.java',
+ 	'android/content/pm/ConfigurationInfo.java',
++	'android/content/pm/FeatureGroupInfo.java',
+ 	'android/content/pm/FeatureInfo.java',
++	'android/content/pm/InstallSourceInfo.java',
+ 	'android/content/pm/InstrumentationInfo.java',
++	'android/content/pm/IPackageMoveObserver.java',
+ 	'android/content/pm/LabeledIntent.java',
+ 	'android/content/pm/LauncherApps.java',
+ 	'android/content/pm/ManifestDigest.java',
+ 	'android/content/pm/PackageInfo.java',
+ 	'android/content/pm/PackageInstaller.java',
+ 	'android/content/pm/PackageItemInfo.java',
++	'android/content/pm/IPackageManager.java',
+ 	'android/content/pm/PackageManager.java',
+ 	'android/content/pm/ApkSigBlock.java',
+ 	'android/content/pm/PackageParser.java',
+@@ -174,7 +202,9 @@ srcs = [
+ 	'android/content/res/ConfigurationBoundResourceCache.java',
+ 	'android/content/res/ConstantState.java',
+ 	'android/content/res/GradientColor.java',
++	'android/content/res/ObbInfo.java',
+ 	'android/content/res/Resources.java',
++	'android/content/res/ResourcesImpl.java',
+ 	'android/content/res/StringBlock.java',
+ 	'android/content/res/ThemedResourceCache.java',
+ 	'android/content/res/TypedArray.java',
+@@ -258,6 +288,7 @@ srcs = [
+ 	'android/graphics/DashPathEffect.java',
+ 	'android/graphics/FontFamily.java',
+ 	'android/graphics/HardwareRenderer.java',
++	'android/graphics/ImageDecoder.java',
+ 	'android/graphics/Insets.java',
+ 	'android/graphics/LightingColorFilter.java',
+ 	'android/graphics/LinearGradient.java',
+@@ -276,9 +307,11 @@ srcs = [
+ 	'android/graphics/PorterDuffColorFilter.java',
+ 	'android/graphics/PorterDuffXfermode.java',
+ 	'android/graphics/RadialGradient.java',
++	'android/graphics/RecordingCanvas.java',
+ 	'android/graphics/Rect.java',
+ 	'android/graphics/RectF.java',
+ 	'android/graphics/Region.java',
++	'android/graphics/RenderNode.java',
+ 	'android/graphics/Shader.java',
+ 	'android/graphics/SurfaceTexture.java',
+ 	'android/graphics/SweepGradient.java',
+@@ -304,6 +337,7 @@ srcs = [
+ 	'android/graphics/drawable/NinePatchDrawable.java',
+ 	'android/graphics/drawable/PictureDrawable.java',
+ 	'android/graphics/drawable/RippleDrawable.java',
++	'android/graphics/drawable/RotateDrawable.java',
+ 	'android/graphics/drawable/ScaleDrawable.java',
+ 	'android/graphics/drawable/ShapeDrawable.java',
+ 	'android/graphics/drawable/StateListDrawable.java',
+@@ -314,6 +348,8 @@ srcs = [
+ 	'android/graphics/drawable/shapes/RectShape.java',
+ 	'android/graphics/drawable/shapes/RoundRectShape.java',
+ 	'android/graphics/drawable/shapes/Shape.java',
++	'android/graphics/fonts/Font.java',
++	'android/graphics/fonts/FontFamily.java',
+ 	'android/graphics/fonts/FontStyle.java',
+ 	'android/graphics/fonts/FontVariationAxis.java',
+ 	'android/hardware/Camera.java',
+@@ -327,6 +363,7 @@ srcs = [
+ 	'android/hardware/camera2/CameraManager.java',
+ 	'android/hardware/display/ColorDisplayManager.java',
+ 	'android/hardware/display/DisplayManager.java',
++	'android/hardware/display/DisplayManagerGlobal.java',
+ 	'android/hardware/fingerprint/FingerprintManager.java',
+ 	'android/hardware/input/InputManager.java',
+ 	'android/hardware/usb/UsbManager.java',
+@@ -351,35 +388,54 @@ srcs = [
+ 	'android/media/AudioTimestamp.java',
+ 	'android/media/AudioTrack.java',
+ 	'android/media/ExifInterface.java',
++	'android/media/ImageReader.java',
+ 	'android/media/MediaCodec.java',
+ 	'android/media/MediaCodecInfo.java',
+ 	'android/media/MediaCodecList.java',
+ 	'android/media/MediaCrypto.java',
+ 	'android/media/MediaDescription.java',
++	'android/media/MediaDrm.java',
++	'android/media/MediaDrmException.java',
++	'android/media/MediaExtractor.java',
+ 	'android/media/MediaFormat.java',
+ 	'android/media/MediaMetadata.java',
++	'android/media/MediaMetadataEditor.java',
+ 	'android/media/MediaMetadataRetriever.java',
+ 	'android/media/MediaPlayer.java',
+ 	'android/media/MediaRecorder.java',
+ 	'android/media/MediaRouter.java',
+ 	'android/media/MediaScannerConnection.java',
++	'android/media/RemoteControlClient.java',
+ 	'android/media/Ringtone.java',
+ 	'android/media/RingtoneManager.java',
++	'android/media/Session2Token.java',
+ 	'android/media/SoundPool.java',
+ 	'android/media/ThumbnailUtils.java',
+ 	'android/media/ToneGenerator.java',
++	'android/media/UnsupportedSchemeException.java',
+ 	'android/media/audiofx/AudioEffect.java',
+ 	'android/media/audiofx/Equalizer.java',
++	'android/media/browse/MediaBrowser.java',
++	'android/media/metrics/BundleSession.java',
++	'android/media/metrics/EditingSession.java',
++	'android/media/metrics/LogSessionId.java',
++	'android/media/metrics/MediaMetricsManager.java',
++	'android/media/metrics/PlaybackSession.java',
++	'android/media/metrics/RecordingSession.java',
++	'android/media/metrics/TranscodingSession.java',
+ 	'android/media/projection/MediaProjectionManager.java',
+ 	'android/media/session/MediaController.java',
+ 	'android/media/session/MediaSession.java',
+ 	'android/media/session/MediaSessionManager.java',
+ 	'android/media/session/PlaybackState.java',
++	'android/media/tv/TvContract.java',
+ 	'android/media/tv/TvInputManager.java',
+ 	'android/net/ConnectivityManager.java',
++	'android/net/DhcpInfo.java',
+ 	'android/net/LinkProperties.java',
+ 	'android/net/LocalServerSocket.java',
+ 	'android/net/LocalSocket.java',
++	'android/net/LocalSocketAddress.java',
+ 	'android/net/Network.java',
+ 	'android/net/NetworkCapabilities.java',
+ 	'android/net/NetworkInfo.java',
+@@ -391,21 +447,27 @@ srcs = [
+ 	'android/net/UriCodec.java',
+ 	'android/net/UrlQuerySanitizer.java',
+ 	'android/net/http/X509TrustManagerExtensions.java',
++	'android/net/nsd/DiscoveryRequest.java',
+ 	'android/net/nsd/NsdManager.java',
++	'android/net/nsd/NsdServiceInfo.java',
+ 	'android/net/ssl/SSLSockets.java',
++	'android/net/wifi/SupplicantState.java',
+ 	'android/net/wifi/WifiInfo.java',
+ 	'android/net/wifi/WifiManager.java',
+ 	'android/net/wifi/p2p/WifiP2pManager.java',
+ 	'android/nfc/NfcAdapter.java',
+ 	'android/nfc/NfcManager.java',
+ 	'android/opengl/EGL14.java',
++	'android/opengl/EGLExt.java',
+ 	'android/opengl/EGLConfig.java',
+ 	'android/opengl/EGLContext.java',
+ 	'android/opengl/EGLDisplay.java',
+ 	'android/opengl/EGLObjectHandle.java',
+ 	'android/opengl/EGLSurface.java',
++	'android/opengl/GLDebugHelper.java',
+ 	'android/opengl/GLES10.java',
+ 	'android/opengl/GLES20.java',
++	'android/opengl/GLES30.java',
+ 	'android/opengl/GLSurfaceView.java',
+ 	'android/opengl/GLU.java',
+ 	'android/opengl/GLUtils.java',
+@@ -425,11 +487,14 @@ srcs = [
+ 	'android/os/DropBoxManager.java',
+ 	'android/os/Environment.java',
+ 	'android/os/FileObserver.java',
++	'android/os/FileUtils.java',
++	'android/os/SELinux.java',
+ 	'android/os/Handler.java',
+ 	'android/os/HandlerThread.java',
+ 	'android/os/IBinder.java',
+ 	'android/os/IInterface.java',
+ 	'android/os/IMessenger.java',
++	'android/os/IVoldTaskListener.java',
+ 	'android/os/LocaleList.java',
+ 	'android/os/Looper.java',
+ 	'android/os/MemoryFile.java',
+@@ -452,6 +517,7 @@ srcs = [
+ 	'android/os/StatFs.java',
+ 	'android/os/StrictMode.java',
+ 	'android/os/SystemClock.java',
++	'android/os/SemSystemProperties.java',
+ 	'android/os/SystemProperties.java',
+ 	'android/os/Trace.java',
+ 	'android/os/UserHandle.java',
+@@ -460,25 +526,73 @@ srcs = [
+ 	'android/os/Vibrator.java',
+ 	'android/os/WorkSource.java',
+ 	'android/os/ext/SdkExtensions.java',
++	'android/os/storage/DiskInfo.java',
++	'android/os/storage/IObbActionListener.java',
++	'android/os/storage/IStorageEventListener.java',
++	'android/os/storage/IStorageManager.java',
++	'android/os/storage/IStorageShutdownObserver.java',
+ 	'android/os/storage/StorageManager.java',
+ 	'android/os/storage/StorageVolume.java',
++	'android/os/storage/VolumeInfo.java',
++	'android/os/storage/VolumeRecord.java',
++	'android/preference/CheckBoxPreference.java',
++	'android/preference/DialogPreference.java',
++	'android/preference/EditTextPreference.java',
+ 	'android/preference/ListPreference.java',
++	'android/preference/MultiSelectListPreference.java',
+ 	'android/preference/Preference.java',
+ 	'android/preference/PreferenceActivity.java',
++	'android/preference/PreferenceCategory.java',
++	'android/preference/PreferenceFragment.java',
++	'android/preference/PreferenceGroup.java',
+ 	'android/preference/PreferenceManager.java',
++	'android/preference/PreferenceScreen.java',
++	'android/preference/SwitchPreference.java',
++	'android/preference/TwoStatePreference.java',
++	'android/print/PrintAttributes.java',
++	'android/print/PrintDocumentAdapter.java',
++	'android/print/PrintDocumentInfo.java',
++	'android/print/PrintJob.java',
++	'android/print/PrintJobId.java',
++	'android/print/PrintJobInfo.java',
+ 	'android/print/PrintManager.java',
++	'android/print/PrinterId.java',
+ 	'android/provider/BaseColumns.java',
+ 	'android/provider/CalendarContract.java',
+ 	'android/provider/Contacts.java',
+ 	'android/provider/ContactsContract.java',
+ 	'android/provider/DocumentsContract.java',
++	'android/provider/DocumentsProvider.java',
+ 	'android/provider/MediaStore.java',
+ 	'android/provider/Settings.java',
+ 	'android/provider/Telephony.java',
+ 	'android/provider/UserDictionary.java',
++	'android/renderscript/RenderScript.java',
++	'android/sax/BadXmlException.java',
++	'android/sax/Children.java',
++	'android/sax/Element.java',
++	'android/sax/ElementListener.java',
++	'android/sax/EndElementListener.java',
++	'android/sax/EndTextElementListener.java',
++	'android/sax/RootElement.java',
++	'android/sax/StartElementListener.java',
++	'android/sax/TextElementListener.java',
++	'android/security/KeyPairGeneratorSpec.java',
++	'android/security/NetworkSecurityPolicy.java',
++	'android/security/keystore/AndroidCAStore.java',
+ 	'android/security/keystore/AndroidKeyStore.java',
++	'android/security/keystore/AndroidKeyStoreBCWorkaroundProvider.java',
++	'android/security/keystore/AndroidKeyStoreGcmProvider.java',
++	'android/security/keystore/AndroidOpenSSLAliasProvider.java',
++	'android/security/keystore/AndroidKeyStoreKeyFactory.java',
++	'android/security/keystore/AndroidKeyStoreKeyPairGenerator.java',
++	'android/security/keystore/AndroidKeyStoreProvider.java',
++	'android/security/keystore/AndroidKeyStoreSecretKey.java',
+ 	'android/security/keystore/KeyGenerator.java',
+ 	'android/security/keystore/KeyGenParameterSpec.java',
++	'android/security/keystore/KeyInfo.java',
++	'android/security/keystore/KeyProtection.java',
++	'android/service/dreams/IDreamManager.java',
+ 	'android/service/media/MediaBrowserService.java',
+ 	'android/service/notification/StatusBarNotification.java',
+ 	'android/speech/tts/TextToSpeech.java',
+@@ -599,6 +713,7 @@ srcs = [
+ 	'android/util/PrefixPrinter.java',
+ 	'android/util/Printer.java',
+ 	'android/util/Property.java',
++	'android/util/Range.java',
+ 	'android/util/Rational.java',
+ 	'android/util/Size.java',
+ 	'android/util/SizeF.java',
+@@ -619,6 +734,7 @@ srcs = [
+ 	'android/view/ContextMenu.java',
+ 	'android/view/ContextThemeWrapper.java',
+ 	'android/view/Display.java',
++	'android/view/DisplayInfo.java',
+ 	'android/view/DisplayCutout.java',
+ 	'android/view/DisplayListCanvas.java',
+ 	'android/view/FocusFinder.java',
+@@ -660,6 +776,7 @@ srcs = [
+ 	'android/view/ViewOverlay.java',
+ 	'android/view/ViewParent.java',
+ 	'android/view/ViewPropertyAnimator.java',
++	'android/view/ViewRootImpl.java',
+ 	'android/view/ViewStub.java',
+ 	'android/view/ViewTreeObserver.java',
+ 	'android/view/Window.java',
+@@ -669,9 +786,12 @@ srcs = [
+ 	'android/view/WindowManager.java',
+ 	'android/view/WindowManagerGlobal.java',
+ 	'android/view/WindowManagerImpl.java',
++	'android/view/WindowMetrics.java',
++	'android/view/accessibility/AccessibilityEvent.java',
+ 	'android/view/accessibility/AccessibilityManager.java',
+ 	'android/view/accessibility/AccessibilityNodeInfo.java',
+ 	'android/view/accessibility/AccessibilityNodeProvider.java',
++	'android/view/accessibility/AccessibilityRecord.java',
+ 	'android/view/accessibility/CaptioningManager.java',
+ 	'android/view/animation/AccelerateDecelerateInterpolator.java',
+ 	'android/view/animation/AccelerateInterpolator.java',
+@@ -681,12 +801,14 @@ srcs = [
+ 	'android/view/animation/AnimationUtils.java',
+ 	'android/view/animation/AnticipateInterpolator.java',
+ 	'android/view/animation/BaseInterpolator.java',
++	'android/view/animation/BounceInterpolator.java',
+ 	'android/view/animation/CycleInterpolator.java',
+ 	'android/view/animation/DecelerateInterpolator.java',
+ 	'android/view/animation/Interpolator.java',
+ 	'android/view/animation/LinearInterpolator.java',
+ 	'android/view/animation/OvershootInterpolator.java',
+ 	'android/view/animation/PathInterpolator.java',
++	'android/view/animation/RotateAnimation.java',
+ 	'android/view/animation/ScaleAnimation.java',
+ 	'android/view/animation/Transformation.java',
+ 	'android/view/animation/TranslateAnimation.java',
+@@ -698,10 +820,12 @@ srcs = [
+ 	'android/view/inputmethod/CorrectionInfo.java',
+ 	'android/view/inputmethod/CursorAnchorInfo.java',
+ 	'android/view/inputmethod/EditorInfo.java',
++	'android/view/inputmethod/ExtractedText.java',
+ 	'android/view/inputmethod/ExtractedTextRequest.java',
+ 	'android/view/inputmethod/InputBinding.java',
+ 	'android/view/inputmethod/InputConnection.java',
+ 	'android/view/inputmethod/InputConnectionWrapper.java',
++	'android/view/inputmethod/InputContentInfo.java',
+ 	'android/view/inputmethod/InputMethod.java',
+ 	'android/view/inputmethod/InputMethodInfo.java',
+ 	'android/view/inputmethod/InputMethodManager.java',
+@@ -712,6 +836,9 @@ srcs = [
+ 	'android/webkit/CookieManager.java',
+ 	'android/webkit/CookieSyncManager.java',
+ 	'android/webkit/DownloadListener.java',
++	'android/webkit/JavascriptInterface.java',
++	'android/webkit/JsPromptResult.java',
++	'android/webkit/JsResult.java',
+ 	'android/webkit/MimeTypeMap.java',
+ 	'android/webkit/ServiceWorkerClient.java',
+ 	'android/webkit/ServiceWorkerController.java',
+@@ -720,24 +847,31 @@ srcs = [
+ 	'android/webkit/ValueCallback.java',
+ 	'android/webkit/ViewAnimator.java',
+ 	'android/webkit/WebChromeClient.java',
++	'android/webkit/WebResourceError.java',
+ 	'android/webkit/WebResourceRequest.java',
+ 	'android/webkit/WebResourceResponse.java',
+ 	'android/webkit/WebSettings.java',
+ 	'android/webkit/WebStorage.java',
+ 	'android/webkit/WebView.java',
++	'android/webkit/WebIconDatabase.java',
++	'android/webkit/WebViewDatabase.java',
+ 	'android/webkit/WebViewClient.java',
++	'android/webkit/WebViewFactory.java',
++	'android/webkit/WebViewUpdateService.java',
+ 	'android/widget/AbsListView.java',
+ 	'android/widget/AbsoluteLayout.java',
+ 	'android/widget/AbsSeekBar.java',
+ 	'android/widget/AbsSpinner.java',
+ 	'android/widget/Adapter.java',
+ 	'android/widget/AdapterView.java',
++	'android/widget/AnalogClock.java',
+ 	'android/widget/ArrayAdapter.java',
+ 	'android/widget/AutoCompleteTextView.java',
+ 	'android/widget/BaseAdapter.java',
+ 	'android/widget/BaseExpandableListAdapter.java',
+ 	'android/widget/Button.java',
+ 	'android/widget/Checkable.java',
++	'android/widget/CalendarView.java',
+ 	'android/widget/CheckBox.java',
+ 	'android/widget/CheckedTextView.java',
+ 	'android/widget/CompoundButton.java',
+@@ -745,6 +879,7 @@ srcs = [
+ 	'android/widget/CursorTreeAdapter.java',
+ 	'android/widget/DatePicker.java',
+ 	'android/widget/EdgeEffect.java',
++	'android/widget/DigitalClock.java',
+ 	'android/widget/EditText.java',
+ 	'android/widget/ExpandableListAdapter.java',
+ 	'android/widget/ExpandableListConnector.java',
+@@ -768,6 +903,7 @@ srcs = [
+ 	'android/widget/ListView.java',
+ 	'android/widget/MediaController.java',
+ 	'android/widget/MultiAutoCompleteTextView.java',
++	'android/widget/NumberPicker.java',
+ 	'android/widget/OverScroller.java',
+ 	'android/widget/PopupMenu.java',
+ 	'android/widget/PopupWindow.java',
+@@ -779,6 +915,7 @@ srcs = [
+ 	'android/widget/RemoteViews.java',
+ 	'android/widget/Scroller.java',
+ 	'android/widget/ScrollView.java',
++	'android/widget/SearchView.java',
+ 	'android/widget/SectionIndexer.java',
+ 	'android/widget/SeekBar.java',
+ 	'android/widget/SimpleAdapter.java',
+@@ -798,11 +935,13 @@ srcs = [
+ 	'android/widget/Toast.java',
+ 	'android/widget/ToggleButton.java',
+ 	'android/widget/Toolbar.java',
++	'android/widget/VideoView.java',
+ 	'android/widget/ViewAnimator.java',
+ 	'android/widget/ViewFlipper.java',
+ 	'android/widget/ViewSwitcher.java',
+ 	'android/widget/ZoomButton.java',
+ 	'android/widget/ZoomButtonsController.java',
++	'androidx/sqlite/SQLiteException.java',
+ 	'com/android/internal/Manifest.java',
+ 	'com/android/internal/R.java',
+ 	'com/android/internal/graphics/ColorUtils.java',
+@@ -810,10 +949,12 @@ srcs = [
+ 	'com/android/internal/graphics/cam/CamUtils.java',
+ 	'com/android/internal/graphics/cam/Frame.java',
+ 	'com/android/internal/graphics/cam/HctSolver.java',
++	'com/android/internal/os/AppFuseMount.java',
+ 	'com/android/internal/util/ArrayUtils.java',
+ 	'com/android/internal/util/FastXmlSerializer.java',
+ 	'com/android/internal/util/GrowingArrayUtils.java',
+ 	'com/android/internal/util/XmlUtils.java',
++	'com/android/internal/widget/PreferenceImageView.java',
+ 	'com/android/org/conscrypt/OpenSSLSocketFactoryImpl.java',
+ 	'com/android/org/conscrypt/OpenSSLSocketImpl.java',
+ 	'com/android/org/conscrypt/SSLParametersImpl.java',
+@@ -827,6 +968,7 @@ srcs = [
+ 	'com/google/android/vending/licensing/LicenseCheckerCallback.java',
+ 	'com/google/android/vending/licensing/Policy.java',
+ 	'com/htc/util/htcresutil/resutil.java',
++	'com/samsung/android/feature/SemFloatingFeature.java',
+ 	'com/htc/widget/HtcAlertDialog.java',
+ 	'javax/microedition/khronos/egl/EGL.java',
+ 	'javax/microedition/khronos/egl/EGL10.java',
+@@ -841,6 +983,7 @@ srcs = [
+ 	'javax/microedition/khronos/opengles/GL11.java',
+ 	'javax/microedition/khronos/opengles/GL11Ext.java',
+ 	'javax/microedition/khronos/opengles/GL11ExtensionPack.java',
++	'org/apache/harmony/xnet/provider/jsse/NativeCrypto.java',
+ 	'org/apache/harmony/xnet/provider/jsse/SSLParametersImpl.java',
+ ]
+ java_args = [

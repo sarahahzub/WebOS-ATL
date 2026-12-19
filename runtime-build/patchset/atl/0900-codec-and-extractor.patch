@@ -1,0 +1,2222 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Codec and extractor
+
+diff --git a/src/api-impl/android/media/AtlEncodedTrack.java b/src/api-impl/android/media/AtlEncodedTrack.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9434a0610654eb49a8255eab3124346603e8e25
+--- /dev/null
++++ b/src/api-impl/android/media/AtlEncodedTrack.java
+@@ -0,0 +1,271 @@
++package android.media;
++
++import java.io.ByteArrayOutputStream;
++import java.nio.ByteBuffer;
++
++/* tv32: an AudioTrack of AC-3 (AudioFormat ENCODING_AC3, 5) or E-AC-3 (ENCODING_E_AC3, 6) frames, the passthrough
++ * that players such as ExoPlayer use when the device says it takes them (offered() below: the sticky
++ * HDMI_AUDIO_PLUG broadcast, AudioTrack.isDirectPlaybackSupported). The frames go as they are into the hardware
++ * video's Starfish pipeline (Mode B, atl_avb.c; ATL_AV_MODE=B): LG's decoder plays them, 5.1 stays 5.1, and the TV
++ * passes them on to a sound bar as its sound settings say, as Chromium's webOS launcher and Kodi's webOS player
++ * send them. The position counts the PCM samples the frames hold, as on Android.
++ *
++ * A track made before the video opens (ExoPlayer makes its AudioTrack first) holds what the app writes until it
++ * does; with no hardware video by play(), or when the hold is full, the frames are decoded here (ATL's MediaCodec,
++ * FFmpeg) and played as PCM through a 16-bit AudioTrack, as Android does for a device without passthrough. */
++final class AtlEncodedTrack {
++	static final int ENCODING_AC3 = 5;
++	static final int ENCODING_E_AC3 = 6;
++
++	/* whether apps are told the TV takes this encoding: Mode B on, a TV whose pipeline takes compressed audio
++	 * (webOS 5+, LG's buffered player), and not turned off with ATL_AV_DOLBY=0 */
++	static boolean offered(int encoding) {
++		if (encoding != ENCODING_AC3 && encoding != ENCODING_E_AC3)
++			return false;
++		String m = System.getenv("ATL_AV_MODE");
++		if (m == null || !m.equalsIgnoreCase("B") || "0".equals(System.getenv("ATL_AV_DOLBY")))
++			return false;
++		return AtlHwCaps.active() && AtlHwCaps.webos() >= 5;
++	}
++
++	private final int rate, channels, encoding, bufferBytes;
++	private long avb;                  /* the Mode B track (atl_avb.c), 0 while pending or decoded here */
++	private boolean pending = true;    /* made before the video: writes held */
++	private final ByteArrayOutputStream held = new ByteArrayOutputStream();
++	private boolean playing;
++	private boolean broken;
++	private float volume = 1f;
++	/* decoded here */
++	private MediaCodec dec;
++	private AudioTrack pcm;
++	private byte[] pcmLeft;            /* decoded PCM the PCM track had no room for yet */
++	private int pcmLeftOff;
++	private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
++	private long decodedBase;          /* position of the PCM track's 0 (after a flush) */
++
++	AtlEncodedTrack(int rate, int channels, int encoding, int bufferBytes) {
++		this.rate = rate > 0 ? rate : 48000;
++		this.channels = channels;
++		this.encoding = encoding;
++		this.bufferBytes = Math.max(bufferBytes, 16384);
++		if (nativeVideoOpen())
++			attach();
++		System.out.println("ATL: " + name() + " track (" + this.rate + " Hz, " + channels + " channels): " +
++		                   (avb != 0 ? "into the video's pipeline" : "held until the video opens"));
++	}
++
++	private String name() {
++		return encoding == ENCODING_AC3 ? "AC-3" : "E-AC-3";
++	}
++
++	/* into the video's pipeline, with what was held; false if the helper does not take it */
++	private boolean attach() {
++		avb = nativeOpen(rate, channels, encoding, rate /* 1 s, as atl_avb.c's floor */);
++		if (avb == 0)
++			return false;
++		pending = false;
++		byte[] h = held.toByteArray();
++		held.reset();
++		int off = 0;
++		while (off < h.length) {
++			int k = nativeWrite(avb, h, off, h.length - off, false);
++			if (k <= 0)
++				break;
++			off += k;
++		}
++		if (playing)
++			nativeCtl(avb, 0);
++		System.out.println("ATL: " + name() + " track goes into the video's pipeline (" + h.length + " bytes held)");
++		return true;
++	}
++
++	/* decoded here: ATL's MediaCodec and a PCM AudioTrack */
++	private void toDecoder() {
++		pending = false;
++		try {
++			dec = MediaCodec.createDecoderByType(encoding == ENCODING_AC3 ? "audio/ac3" : "audio/eac3");
++			MediaFormat f = MediaFormat.createAudioFormat(encoding == ENCODING_AC3 ? "audio/ac3" : "audio/eac3", rate, channels);
++			dec.configure(f, null, null, 0);
++			dec.start();
++		} catch (Exception e) {
++			System.out.println("ATL: " + name() + " track: no decoder (" + e + "): silent");
++			dec = null;
++			broken = true;
++		}
++		System.out.println("ATL: " + name() + " track: no hardware video, decoded here");
++		byte[] h = held.toByteArray();
++		held.reset();
++		if (h.length > 0)
++			decode(h, 0, h.length, false);
++		if (pcm != null && playing)
++			pcm.play();
++	}
++
++	private void ensurePcm(MediaFormat f) {
++		if (pcm != null)
++			return;
++		int r = f != null && f.containsKey("sample-rate") ? f.getInteger("sample-rate") : rate;
++		int ch = f != null && f.containsKey("channel-count") ? f.getInteger("channel-count") : 2;
++		pcm = new AudioTrack(3 /* STREAM_MUSIC */, r, ch == 1 ? 0x4 : 0xc, 2, r * ch * 2 / 2, 1);
++		pcm.setVolume(volume);
++		if (playing)
++			pcm.play();
++	}
++
++	/* PCM the PCM track had no room for: written now; false if some is still left */
++	private boolean drainLeft(boolean nonblocking) {
++		while (pcmLeft != null) {
++			int n = pcm.write(pcmLeft, pcmLeftOff, pcmLeft.length - pcmLeftOff,
++			                  nonblocking ? AudioTrack.WRITE_NON_BLOCKING : AudioTrack.WRITE_BLOCKING);
++			if (n <= 0)
++				return false;
++			pcmLeftOff += n;
++			if (pcmLeftOff >= pcmLeft.length)
++				pcmLeft = null;
++			else if (nonblocking)
++				return false;
++		}
++		return true;
++	}
++
++	/* whole frames of b into the decoder and what comes out to the PCM track; bytes taken */
++	private int decode(byte[] b, int off, int len, boolean nonblocking) {
++		if (dec == null)
++			return len; /* no decoder: taken and dropped (silence), the app goes on */
++		if (pcm != null && !drainLeft(nonblocking))
++			return 0;
++		int done = 0;
++		while (done < len) {
++			long fr = nativeFrame(b, off + done, len - done);
++			if (fr < 0)
++				return done > 0 ? done : len; /* not a frame: dropped */
++			int bytes = (int)(fr >> 16);
++			int in = dec.dequeueInputBuffer(20000);
++			if (in < 0)
++				break;
++			ByteBuffer ib = dec.getInputBuffer(in);
++			ib.clear();
++			ib.put(b, off + done, bytes);
++			dec.queueInputBuffer(in, 0, bytes, 0, 0);
++			done += bytes;
++			if (!pullOutput(nonblocking))
++				break;
++		}
++		return done;
++	}
++
++	/* decoded output to the PCM track; false when the track is full (the rest waits in pcmLeft) */
++	private boolean pullOutput(boolean nonblocking) {
++		while (true) {
++			int out = dec.dequeueOutputBuffer(info, 5000);
++			if (out == -2 /* INFO_OUTPUT_FORMAT_CHANGED */) {
++				ensurePcm(dec.getOutputFormat());
++				continue;
++			}
++			if (out < 0)
++				return true;
++			ByteBuffer ob = dec.getOutputBuffer(out);
++			byte[] p = new byte[info.size];
++			ob.position(info.offset);
++			ob.get(p, 0, info.size);
++			dec.releaseOutputBuffer(out, false);
++			ensurePcm(null);
++			pcmLeft = p;
++			pcmLeftOff = 0;
++			if (!drainLeft(nonblocking))
++				return false;
++		}
++	}
++
++	int write(byte[] b, int off, int len, boolean nonblocking) {
++		if (broken)
++			return len;
++		if (pending && nativeVideoOpen())
++			attach();
++		if (pending) {
++			if (held.size() + len <= bufferBytes) {
++				held.write(b, off, len);
++				return len;
++			}
++			if (nonblocking)
++				return 0; /* full: the app writes again (play() decides) */
++			toDecoder();
++		}
++		if (avb != 0) {
++			int k = nativeWrite(avb, b, off, len, nonblocking);
++			if (k == -1) { /* the helper is gone: decoded here from now on */
++				nativeCtl(avb, 3);
++				avb = 0;
++				toDecoder();
++				return decode(b, off, len, nonblocking);
++			}
++			return k == -2 ? len /* not whole frames: dropped */ : k;
++		}
++		return decode(b, off, len, nonblocking);
++	}
++
++	/* frames played (PCM samples at the track's rate) */
++	long position() {
++		if (avb != 0)
++			return nativePosition(avb);
++		if (pcm != null)
++			return decodedBase + (pcm.getPlaybackHeadPosition() & 0xFFFFFFFFL);
++		return 0;
++	}
++
++	void play() {
++		playing = true;
++		if (pending && !(nativeVideoOpen() && attach()))
++			toDecoder();
++		else if (avb != 0)
++			nativeCtl(avb, 0);
++		else if (pcm != null)
++			pcm.play();
++	}
++
++	void pause() {
++		playing = false;
++		if (avb != 0)
++			nativeCtl(avb, 1);
++		else if (pcm != null)
++			pcm.pause();
++	}
++
++	void flush() {
++		held.reset();
++		pcmLeft = null;
++		if (avb != 0)
++			nativeCtl(avb, 2);
++		if (dec != null)
++			dec.flush();
++		if (pcm != null) {
++			pcm.flush();
++			decodedBase = 0;
++		}
++	}
++
++	void setVolume(float v) {
++		volume = v;
++		if (pcm != null)
++			pcm.setVolume(v);
++	}
++
++	void release() {
++		if (avb != 0)
++			nativeCtl(avb, 3);
++		avb = 0;
++		if (dec != null)
++			dec.release();
++		dec = null;
++		if (pcm != null)
++			pcm.release();
++		pcm = null;
++	}
++
++	private static native boolean nativeVideoOpen();
++	private static native long nativeOpen(int rate, int channels, int encoding, int bufferFrames);
++	private static native int nativeWrite(long h, byte[] b, int off, int len, boolean nonblocking);
++	private static native long nativePosition(long h);
++	private static native void nativeCtl(long h, int op); /* 0 play, 1 pause, 2 flush, 3 close */
++	private static native long nativeFrame(byte[] b, int off, int len); /* bytes << 16 | samples, -1 if none */
++}
+diff --git a/src/api-impl/android/media/AtlHwCaps.java b/src/api-impl/android/media/AtlHwCaps.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbf44d0ef3cca92000168c7209124c88e7b175b5
+--- /dev/null
++++ b/src/api-impl/android/media/AtlHwCaps.java
+@@ -0,0 +1,158 @@
++package android.media;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.util.HashMap;
++import java.util.Map;
++import org.json.JSONObject;
++
++/* tv32: what the TV's hardware decodes, as atlvdec probed it (native/atlvdec/caps.c writes the JSON to the file
++ * ATL_HWDEC_CAPS names; the launcher keeps one per firmware). MediaCodecList advertises from it:
++ *   - AV1 and VP8 go to the hardware decoder only where the TV's decoder reports them;
++ *   - HDR10/HLG profiles (HEVC Main10 HDR10, VP9 Profile 2 HDR, AV1 Main10 HDR10) only where the TV says it shows
++ *     HDR (getConfigs tv.model.supportHDR) and its pipeline takes HDR metadata (setHdrInfo);
++ *   - sizes above 1080p only when the app's settings opt in (ATL_HWDEC_4K=1): a larger size changes the track every
++ *     player picks, and the 32-bit app process could not feed 2160p VP9 in time on a 1.2 GB TV (2026-11-02); H.264
++ *     stays at 1080p on webOS 25+, whose pipeline refuses H.264 declared as 4K.
++ * ATL_HWCAPS=0 (an app's settings) ignores the file: the list ATL advertised before (AVC, HEVC, VP9, 1080p). */
++public final class AtlHwCaps {
++
++	static final class Limit {
++		final int w, h, fps;
++		Limit(int w, int h, int fps) {
++			this.w = w;
++			this.h = h;
++			this.fps = fps;
++		}
++	}
++
++	private static long stamp = -1;
++	private static boolean ok;
++	private static int webos;
++	private static boolean hdr, dv, dts, atmos;
++	private static final Map<String, Limit> video = new HashMap<String, Limit>();
++
++	private static String key(String mime) {
++		if (mime == null)
++			return null;
++		switch (mime) {
++			case "video/avc": return "h264";
++			case "video/hevc": return "hevc";
++			case "video/x-vnd.on2.vp9": return "vp9";
++			case "video/av01": return "av1";
++			case "video/x-vnd.on2.vp8": return "vp8";
++		}
++		return null;
++	}
++
++	/* (re)read the file when it changed: the helper rewrites it when the TV's flags arrive */
++	private static synchronized void load() {
++		String path = System.getenv("ATL_HWDEC_CAPS");
++		if (path == null || path.isEmpty() || "0".equals(System.getenv("ATL_HWCAPS")) || !MediaCodecList.hwdec()) {
++			ok = false;
++			return;
++		}
++		File f = new File(path);
++		long s = f.lastModified() ^ f.length();
++		if (s == stamp)
++			return;
++		stamp = s;
++		ok = false;
++		video.clear();
++		hdr = dv = dts = atmos = false;
++		if (!f.isFile())
++			return;
++		try (FileInputStream in = new FileInputStream(f)) {
++			byte[] b = new byte[(int)Math.min(f.length(), 65536)];
++			int n = 0, k;
++			while (n < b.length && (k = in.read(b, n, b.length - n)) > 0)
++				n += k;
++			JSONObject j = new JSONObject(new String(b, 0, n, "UTF-8"));
++			webos = j.optInt("webos", 0);
++			JSONObject v = j.optJSONObject("video");
++			if (v != null)
++				for (java.util.Iterator<String> it = v.keys(); it.hasNext();) {
++					String c = it.next();
++					JSONObject l = v.optJSONObject(c);
++					if (l != null && l.optInt("w") > 0 && l.optInt("h") > 0)
++						video.put(c, new Limit(l.optInt("w"), l.optInt("h"), l.optInt("fps", 60)));
++				}
++			JSONObject tv = j.optJSONObject("tv");
++			if (tv != null) {
++				hdr = tv.optBoolean("hdr10", false) && j.optBoolean("setHdrInfo", false);
++				dv = tv.optBoolean("dolbyVision", false);
++				dts = tv.optBoolean("dts", false);
++				atmos = tv.optBoolean("atmos", false);
++			}
++			ok = true;
++			System.err.println("ATL_HWDEC: TV capabilities " + path + ": webOS " + j.optString("fw", "?") + ", backend " +
++			                   j.optString("backend", "?") + ", video " + video.keySet() + (hdr ? ", HDR10" : "") +
++			                   (dv ? ", Dolby Vision" : "") + (dts ? ", DTS" : "") + (atmos ? ", Atmos" : ""));
++		} catch (Exception e) {
++			System.err.println("ATL_HWDEC: cannot read " + path + ": " + e);
++		}
++	}
++
++	/* the file is there and used: false = the behaviour before it */
++	static boolean active() {
++		load();
++		return ok;
++	}
++
++	/* the TV's hardware decoder takes this MIME type (only meaningful when active()) */
++	static boolean decodes(String mime) {
++		load();
++		String k = key(mime);
++		return ok && k != null && video.containsKey(k);
++	}
++
++	static Limit limit(String mime) {
++		load();
++		String k = key(mime);
++		return ok && k != null ? video.get(k) : null;
++	}
++
++	static boolean hdr() {
++		load();
++		return ok && hdr;
++	}
++
++	static boolean dolbyVision() {
++		load();
++		return ok && dv;
++	}
++
++	/* Display.getHdrCapabilities (android.view): the HDR types the TV shows, from the same report as the codecs */
++	public static int[] displayHdrTypes() {
++		boolean h = hdr(), d = dolbyVision();
++		int n = (h ? 2 : 0) + (d ? 1 : 0), i = 0;
++		int[] t = new int[n];
++		if (d)
++			t[i++] = 1; /* HDR_TYPE_DOLBY_VISION */
++		if (h) {
++			t[i++] = 2; /* HDR_TYPE_HDR10 */
++			t[i++] = 3; /* HDR_TYPE_HLG */
++		}
++		return t;
++	}
++
++	static boolean dts() {
++		load();
++		return ok && dts;
++	}
++
++	static boolean atmos() {
++		load();
++		return ok && atmos;
++	}
++
++	static int webos() {
++		load();
++		return ok ? webos : 0;
++	}
++
++	/* the per-app opt-in for sizes above 1080p */
++	static boolean uhdOptIn() {
++		return "1".equals(System.getenv("ATL_HWDEC_4K"));
++	}
++}
+diff --git a/src/api-impl/android/media/AtlVideoRate.java b/src/api-impl/android/media/AtlVideoRate.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f502efcfd060accdc6b7dd7c30d88e26dfb3dc90
+--- /dev/null
++++ b/src/api-impl/android/media/AtlVideoRate.java
+@@ -0,0 +1,195 @@
++package android.media;
++
++import java.nio.ByteBuffer;
++
++/* The frame rate of an H.264 stream from the timing information of its sequence parameter set (csd-0), for a video
++ * format without "frame-rate". The TV's pipeline paces frames by the rate it is given; with none it guessed one from
++ * the timestamps of the frames as they came in and changed its mind as they did (60, 30, 24, 15 fps in one minute):
++ * the picture ran slower than the sound and fell seconds behind (12 s after 90 s of a 24 fps film). Returns 0 when
++ * the stream does not say (no VUI or no timing information) or cannot be read. */
++final class AtlVideoRate {
++	private final byte[] b; /* RBSP: emulation prevention bytes removed */
++	private final int len;
++	private int pos; /* in bits */
++
++	private AtlVideoRate(byte[] b, int len) {
++		this.b = b;
++		this.len = len;
++	}
++
++	private int bit() {
++		if (pos >= len * 8)
++			throw new IndexOutOfBoundsException();
++		int v = (b[pos >> 3] >> (7 - (pos & 7))) & 1;
++		pos++;
++		return v;
++	}
++
++	private long bits(int n) {
++		long v = 0;
++		for (int i = 0; i < n; i++)
++			v = (v << 1) | bit();
++		return v;
++	}
++
++	private int ue() {
++		int zeros = 0;
++		while (bit() == 0) {
++			if (++zeros > 31)
++				throw new IndexOutOfBoundsException();
++		}
++		return (int)((1L << zeros) - 1 + bits(zeros));
++	}
++
++	private int se() {
++		int v = ue();
++		return (v & 1) != 0 ? (v + 1) / 2 : -(v / 2);
++	}
++
++	private void scalingList(int size) {
++		int last = 8, next = 8;
++		for (int j = 0; j < size; j++) {
++			if (next != 0)
++				next = (last + se() + 256) % 256;
++			last = next == 0 ? last : next;
++		}
++	}
++
++	/* MPEG-2 video: frame_rate_code of the sequence header (00 00 01 B3), with the sequence extension's
++	 * frame_rate_extension_n/d (00 00 01 B5, id 1) when present; frames per second, or 0 */
++	static float mpeg2(ByteBuffer csd) {
++		if (csd == null)
++			return 0;
++		try {
++			ByteBuffer d = csd.duplicate();
++			d.position(0);
++			byte[] a = new byte[d.remaining()];
++			d.get(a);
++			final float[] rates = {0, 24000f / 1001, 24, 25, 30000f / 1001, 30, 50, 60000f / 1001, 60};
++			float fps = 0;
++			for (int i = 0; i + 7 < a.length; i++) {
++				if (a[i] != 0 || a[i + 1] != 0 || a[i + 2] != 1)
++					continue;
++				int code = a[i + 3] & 0xff;
++				if (code == 0xb3) {
++					int fr = a[i + 7] & 0x0f;
++					fps = fr < rates.length ? rates[fr] : 0;
++				} else if (code == 0xb5 && fps > 0 && ((a[i + 4] >> 4) & 0x0f) == 1 && i + 9 < a.length) {
++					/* sequence extension: frame_rate_extension_n (2 bits) and _d (5 bits) at bits 70..76 */
++					int n = (a[i + 9] >> 5) & 0x03, dd = a[i + 9] & 0x1f;
++					fps = fps * (n + 1) / (dd + 1);
++				}
++			}
++			return fps >= 5 && fps <= 121 ? fps : 0;
++		} catch (RuntimeException e) {
++			return 0;
++		}
++	}
++
++	/* frames per second, or 0 */
++	static float h264(ByteBuffer csd) {
++		if (csd == null)
++			return 0;
++		try {
++			ByteBuffer d = csd.duplicate();
++			d.position(0);
++			byte[] a = new byte[d.remaining()];
++			d.get(a);
++			/* the SPS NAL unit (type 7), after a start code or at the start (no start code) */
++			int start = -1;
++			for (int i = 0; i + 3 < a.length; i++) {
++				if (a[i] == 0 && a[i + 1] == 0 && a[i + 2] == 1 && (a[i + 3] & 0x1f) == 7) {
++					start = i + 4;
++					break;
++				}
++			}
++			if (start < 0 && a.length > 1 && (a[0] & 0x1f) == 7)
++				start = 1;
++			if (start < 0)
++				return 0;
++			byte[] r = new byte[a.length - start];
++			int n = 0, zeros = 0;
++			for (int i = start; i < a.length; i++) {
++				if (zeros >= 2 && a[i] == 3) {
++					zeros = 0;
++					continue;
++				}
++				if (zeros >= 2 && a[i] == 0 && i + 2 < a.length && a[i + 1] == 0 && a[i + 2] == 1)
++					break; /* next start code */
++				zeros = a[i] == 0 ? zeros + 1 : 0;
++				r[n++] = a[i];
++			}
++			return new AtlVideoRate(r, n).spsRate();
++		} catch (RuntimeException e) {
++			return 0;
++		}
++	}
++
++	private float spsRate() {
++		int profile = (int)bits(8);
++		bits(16); /* constraint flags, level */
++		ue(); /* seq_parameter_set_id */
++		if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83 ||
++		    profile == 86 || profile == 118 || profile == 128 || profile == 138 || profile == 139 || profile == 134 ||
++		    profile == 135) {
++			int chroma = ue();
++			if (chroma == 3)
++				bit();
++			ue();
++			ue();
++			bit();
++			if (bit() != 0) {
++				for (int i = 0; i < (chroma != 3 ? 8 : 12); i++)
++					if (bit() != 0)
++						scalingList(i < 6 ? 16 : 64);
++			}
++		}
++		ue(); /* log2_max_frame_num_minus4 */
++		int pocType = ue();
++		if (pocType == 0) {
++			ue();
++		} else if (pocType == 1) {
++			bit();
++			se();
++			se();
++			int cycle = ue();
++			for (int i = 0; i < cycle; i++)
++				se();
++		}
++		ue(); /* max_num_ref_frames */
++		bit();
++		ue();
++		ue();
++		if (bit() == 0) /* frame_mbs_only_flag */
++			bit();
++		bit();
++		if (bit() != 0) { /* frame_cropping_flag */
++			ue();
++			ue();
++			ue();
++			ue();
++		}
++		if (bit() == 0) /* vui_parameters_present_flag */
++			return 0;
++		if (bit() != 0 && bits(8) == 255) /* aspect ratio, extended SAR */
++			bits(32);
++		if (bit() != 0) /* overscan */
++			bit();
++		if (bit() != 0) { /* video signal type */
++			bits(4);
++			if (bit() != 0)
++				bits(24);
++		}
++		if (bit() != 0) { /* chroma location */
++			ue();
++			ue();
++		}
++		if (bit() == 0) /* timing_info_present_flag */
++			return 0;
++		long units = bits(32), scale = bits(32);
++		if (units == 0 || scale == 0)
++			return 0;
++		float fps = scale / (2f * units);
++		return fps >= 5 && fps <= 121 ? fps : 0;
++	}
++}
+diff --git a/src/api-impl/android/media/MediaCodec.java b/src/api-impl/android/media/MediaCodec.java
+index b41c47f100cbd2376e404169cc71b528e53c75ee..9c7679a446229d361b2a9848eab41e5835255aba 100644
+--- a/src/api-impl/android/media/MediaCodec.java
++++ b/src/api-impl/android/media/MediaCodec.java
+@@ -12,18 +12,32 @@ import java.util.Queue;
+ public class MediaCodec {
+ 
+ 	public static final int BUFFER_FLAG_END_OF_STREAM = 0x4;
++	public static final int CRYPTO_MODE_UNENCRYPTED = 0;
++	public static final int CRYPTO_MODE_AES_CTR = 1;
++	public static final int CRYPTO_MODE_AES_CBC = 2;
+ 
+ 	private String codecName;
+ 	private ByteBuffer[] inputBuffers;
+ 	private ByteBuffer[] outputBuffers;
++	private int yuvStride, yuvHeight;
++
++	private boolean videoDecoder() {
++		return "h264".equals(codecName) || "hevc".equals(codecName) || "vp8".equals(codecName)
++		    || "vp9".equals(codecName) || "mpeg2video".equals(codecName) || "libdav1d".equals(codecName)
++		    || "av1".equals(codecName);
++	}
+ 	private long[] inputBufferTimestamps;
+-	private long native_codec;
++	long native_codec; /* package: MediaCodecAsync */
+ 	private boolean outputFormatSet = false;
+ 	private MediaFormat mediaFormat;
+ 
+-	private Queue<Integer> freeOutputBuffers;
++	Queue<Integer> freeOutputBuffers;
+ 	private Queue<Integer> queuedInputBuffers;
+-	private Queue<Integer> freeInputBuffers;
++	Queue<Integer> freeInputBuffers;
++	private MediaCodecAsync async; /* setCallback: the asynchronous mode */
++	private boolean nativeStarted;
++	private MediaCrypto crypto; /* configure(): encrypted input comes with queueSecureInputBuffer */
++	private byte[] cryptoScratch;
+ 
+ 	private MediaCodec(String codecName) throws IOException {
+ 		this.codecName = codecName;
+@@ -37,12 +51,35 @@ public class MediaCodec {
+ 		return new MediaCodec(codecName);
+ 	}
+ 
++	/* These three were stubs that returned null: players that pick their decoder by type, or read the name of the
++	 * one they got, threw, marked the codec as broken and tried again in a loop, and never played video. */
++	public static MediaCodec createDecoderByType(String type) throws IOException {
++		String name = MediaCodecList.decoderFor(type);
++		if (name == null)
++			throw new IllegalArgumentException("no decoder for " + type);
++		return createByCodecName(name);
++	}
++
++	public String getName() {
++		return codecName;
++	}
++
++	public MediaCodecInfo getCodecInfo() {
++		for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.ALL_CODECS).getCodecInfos())
++			if (info != null && info.getName().equals(codecName))
++				return info;
++		return new MediaCodecInfo(codecName, "");
++	}
++
+ 	public void configure(MediaFormat format, Surface surface, MediaCrypto crypto, int flags) {
+ 		System.out.println("MediaCodec.configure(" + format + ", " + surface + ", " + crypto + ", " + flags + "): codecName=" + codecName);
+ 		this.mediaFormat = format;
++		this.crypto = crypto;
+ 
+-		int maxInputSize = 262144;
+-		if (format.containsKey("max-input-size")) {
++		/* max-input-size 0 (VLC) or absent: the codec chooses. A 0-byte buffer took no data, every access unit
++		 * reached the decoder empty and the TV refused them; big enough for a 4K key frame */
++		int maxInputSize = 2 << 20;
++		if (format.containsKey("max-input-size") && format.getInteger("max-input-size") > 0) {
+ 			maxInputSize = format.getInteger("max-input-size");
+ 		}
+ 		inputBuffers = new ByteBuffer[1];
+@@ -50,22 +87,39 @@ public class MediaCodec {
+ 		freeInputBuffers = new ArrayDeque<>(inputBuffers.length);
+ 		queuedInputBuffers = new ArrayDeque<>(inputBuffers.length);
+ 		for (int i = 0; i < inputBuffers.length; i++) {
+-			inputBuffers[i] = ByteBuffer.allocate(maxInputSize).order(ByteOrder.LITTLE_ENDIAN);
++			/* direct, as on Android: native callers (VLC) write through GetDirectBufferAddress, which is NULL for a
++			 * heap buffer (memcpy to NULL: SIGSEGV) */
++			inputBuffers[i] = ByteBuffer.allocateDirect(maxInputSize).order(ByteOrder.LITTLE_ENDIAN);
+ 			freeInputBuffers.add(i);
+ 		}
+-		outputBuffers = new ByteBuffer[4];
++		// A null video Surface means the caller consumes decoded pixels in ByteBuffers.
++		// Keep normal Surface and audio queues small. Two slots bound the cost of raw video.
++		yuvStride = yuvHeight = 0;
++		int capacity = 65536;
++		if (surface == null && videoDecoder()) {
++			int w = format.getInteger("width", 0), h = format.getInteger("height", 0);
++			if (w > 0 && h > 0) {
++				if (w > 4096 || h > 4096 || (long)w * h > 4096L * 2160)
++					throw new IllegalArgumentException("Video too large for ByteBuffer output");
++				yuvStride = (w + 1) & ~1;
++				yuvHeight = (h + 1) & ~1;
++				capacity = yuvStride * yuvHeight * 3 / 2;
++			}
++		}
++		outputBuffers = new ByteBuffer[yuvStride != 0 ? 2 : 4];
+ 		freeOutputBuffers = new ArrayDeque<>(outputBuffers.length);
+ 		for (int i = 0; i < outputBuffers.length; i++) {
+-			outputBuffers[i] = ByteBuffer.allocate(16384).order(ByteOrder.LITTLE_ENDIAN);
++			outputBuffers[i] = ByteBuffer.allocateDirect(capacity).order(ByteOrder.LITTLE_ENDIAN);  /* a FLAC or DTS frame in 16-bit stereo: up to 18 KB */
+ 			freeOutputBuffers.add(i);
+ 		}
+ 
+-		if ("aac".equals(codecName) || "mp3".equals(codecName) || "opus".equals(codecName)) {
+-			native_configure_audio(native_codec, format.getByteBuffer("csd-0"), format.getInteger("sample-rate"), format.getInteger("channel-count"));
+-		} else if ("h264".equals(codecName) || "hevc".equals(codecName) || "vp8".equals(codecName) || "vp9".equals(codecName)) {
++		if (MediaCodecList.isAudioDecoder(codecName)) {
++			native_configure_audio(native_codec, format.containsKey("csd-0") ? format.getByteBuffer("csd-0") : null,
++			                       format.getInteger("sample-rate"), format.getInteger("channel-count"));
++		} else if (videoDecoder()) {
+ 			native_set_video_size(native_codec, format.containsKey("width") ? format.getInteger("width") : 0,
+ 			                      format.containsKey("height") ? format.getInteger("height") : 0);
+-			native_set_video_info(native_codec, Math.round(number(format, "frame-rate") * 1000), (int)number(format, "color-standard"),
++			native_set_video_info(native_codec, Math.round(frameRate(format) * 1000), (int)number(format, "color-standard"),
+ 			                      (int)number(format, "color-transfer"), (int)number(format, "color-range"),
+ 			                      format.containsKey("hdr-static-info") ? format.getByteBuffer("hdr-static-info") : null);
+ 			native_configure_video(native_codec, format.getByteBuffer("csd-0"), format.getByteBuffer("csd-1"), surface);
+@@ -77,6 +131,18 @@ public class MediaCodec {
+ 	}
+ 
+ 	/* a numeric MediaFormat entry (apps set frame-rate as int or float), 0 when absent or not a number */
++	/* "frame-rate", or for H.264 without one the rate its sequence parameter set gives (AtlVideoRate): the TV's
++	 * pipeline paces the picture by it */
++	private float frameRate(MediaFormat format) {
++		float fps = number(format, "frame-rate");
++		if (fps <= 0 && ("h264".equals(codecName) || "mpeg2video".equals(codecName)) && format.containsKey("csd-0")) {
++			fps = "h264".equals(codecName) ? AtlVideoRate.h264(format.getByteBuffer("csd-0"))
++			                               : AtlVideoRate.mpeg2(format.getByteBuffer("csd-0"));
++			System.out.println("MediaCodec: no frame-rate in the format; " + (fps > 0 ? fps + " fps from the stream" : "the stream gives none"));
++		}
++		return fps;
++	}
++
+ 	private static float number(MediaFormat format, String key) {
+ 		try {
+ 			return format.containsKey(key) ? format.getFloat(key) : 0;
+@@ -85,9 +151,73 @@ public class MediaCodec {
+ 		}
+ 	}
+ 
+-	public void start() {
+-		System.out.println("MediaCodec.start(): codecName=" + codecName);
+-		native_start(native_codec);
++	public synchronized void start() {
++		System.out.println("MediaCodec.start(): codecName=" + codecName + (async != null ? " (asynchronous)" : ""));
++		/* in the asynchronous mode start() also resumes after a flush; the decoder is opened only once */
++		if (!nativeStarted) {
++			native_start(native_codec);
++			nativeStarted = true;
++		}
++		if (async != null)
++			async.start();
++	}
++
++	public void setCallback(Callback cb) {
++		setCallback(cb, null);
++	}
++
++	private Callback asyncCallback;
++	private android.os.Handler asyncHandler;
++
++	public synchronized void setCallback(Callback cb, android.os.Handler handler) {
++		if (async != null)
++			async.release();
++		async = cb != null ? new MediaCodecAsync(this, cb, handler) : null;
++		asyncCallback = cb;
++		asyncHandler = handler;
++	}
++
++	/* AOSP: back to the state right after creation (configure() and start() again), keeping the callback. It was a
++	 * stub, so a player that reset its decoder after an error or a format change configured the running decoder a
++	 * second time. */
++	public synchronized void reset() {
++		Callback cb = asyncCallback;
++		android.os.Handler h = asyncHandler;
++		release();
++		native_codec = native_constructor(codecName);
++		if (native_codec == 0)
++			throw new IllegalStateException("MediaCodec.reset: could not create " + codecName + " again");
++		nativeStarted = false;
++		outputFormatSet = false;
++		mediaFormat = null;
++		crypto = null;
++		if (cb != null)
++			async = new MediaCodecAsync(this, cb, h);
++	}
++
++	/* the format given to configure() (a StubGen null) */
++	public synchronized MediaFormat getInputFormat() {
++		if (mediaFormat == null)
++			throw new IllegalStateException("MediaCodec.getInputFormat: not configured");
++		return new MediaFormat(mediaFormat);
++	}
++
++	public static abstract class Callback {
++		public abstract void onInputBufferAvailable(MediaCodec codec, int index);
++		public abstract void onOutputBufferAvailable(MediaCodec codec, int index, BufferInfo info);
++		public abstract void onError(MediaCodec codec, CodecException e);
++		public abstract void onOutputFormatChanged(MediaCodec codec, MediaFormat format);
++	}
++
++	public final static class CodecException extends IllegalStateException {
++		CodecException(String message) {
++			super(message);
++		}
++
++		public boolean isTransient() { return false; }
++		public boolean isRecoverable() { return false; }
++		public String getDiagnosticInfo() { return getMessage(); }
++		public int getErrorCode() { return 0; }
+ 	}
+ 
+ 	public ByteBuffer[] getInputBuffers() {
+@@ -106,7 +236,37 @@ public class MediaCodec {
+ 		return outputBuffers[index];
+ 	}
+ 
++	/* tv32: timeoutUs is honoured as on Android (< 0: wait until an output is there). VLC dequeues output on its own
++	 * thread with -1 and ends that thread on INFO_TRY_AGAIN_LATER, so an immediate -1 stopped its video after one
++	 * frame ("OutThread stopped", "buffer deadlock prevented"). flush, stop and release end a wait. The codec is then
++	 * used from two threads (input and output): every entry point holds its lock, and a wait gives it up between
++	 * attempts. */
++	private int waitGeneration;
++
+ 	public int dequeueOutputBuffer(BufferInfo info, long timeoutUs) {
++		long deadline = timeoutUs > 0 ? System.nanoTime() + timeoutUs * 1000 : 0;
++		synchronized (this) {
++			int gen = waitGeneration;
++			for (;;) {
++				int ret = dequeueOutputBufferOnce(info);
++				if (ret != -1 || timeoutUs == 0 || native_codec == 0 || gen != waitGeneration)
++					return ret;
++				long left = timeoutUs > 0 ? deadline - System.nanoTime() : 4000000;
++				if (left <= 0)
++					return ret;
++				tryProcessInputBuffer();
++				try {
++					wait(Math.max(1, Math.min(4, left / 1000000)));
++				} catch (InterruptedException e) {
++					return ret;
++				}
++			}
++		}
++	}
++
++	int dequeueOutputBufferOnce(BufferInfo info) {
++		if (native_codec == 0)
++			return /*INFO_TRY_AGAIN_LATER*/ -1;
+ 		if (!outputFormatSet) {
+ 			outputFormatSet = true;
+ 			return /*INFO_OUTPUT_FORMAT_CHANGED*/ -2;
+@@ -118,6 +278,8 @@ public class MediaCodec {
+ 		outputBuffers[index].clear();
+ 		int ret = native_dequeueOutputBuffer(native_codec, outputBuffers[index], info);
+ 		if (ret == 0) {
++			if (yuvStride != 0)
++				outputBuffers[index].limit(info.size);
+ 			ret = index;
+ 		} else {
+ 			freeOutputBuffers.add(index);
+@@ -126,22 +288,53 @@ public class MediaCodec {
+ 		return ret;
+ 	}
+ 
+-	public void releaseOutputBuffer(int index, boolean render) {
++	public synchronized void releaseOutputBuffer(int index, boolean render) {
+ 		native_releaseOutputBuffer(native_codec, outputBuffers[index], render, 0);
+ 		freeOutputBuffers.add(index);
++		notifyAll();
+ 	}
+ 
+ 	// AOSP calls the parameter `presentationTimeUs`, but actually it is nanoseconds
+-	public void releaseOutputBuffer(int index, long releaseTimeNs) {
++	public synchronized void releaseOutputBuffer(int index, long releaseTimeNs) {
+ 		native_releaseOutputBuffer(native_codec, outputBuffers[index], true, releaseTimeNs);
+ 		freeOutputBuffers.add(index);
++		notifyAll();
+ 	}
+ 
++	/* audio comes out as 16-bit PCM, at most stereo (multichannel is downmixed): the output format says so, or the
++	 * app would set up a 6-channel AudioTrack for a 5.1 stream */
++	/* COLOR_FormatSurface: frames go to the Surface the codec was configured with */
++	private static final int COLOR_FORMAT_SURFACE = 0x7F000789;
++
+ 	public MediaFormat getOutputFormat() {
++		if (yuvStride != 0 && mediaFormat != null) {
++			MediaFormat out = new MediaFormat(mediaFormat);
++			out.setString("mime", "video/raw");
++			out.setInteger("color-format", 19); // COLOR_FormatYUV420Planar
++			out.setInteger("stride", yuvStride);
++			out.setInteger("slice-height", yuvHeight);
++			return out;
++		}
++		/* a video decoder's output format has a colour format on Android; it had none, and FFmpeg's MediaCodec
++		 * decoder (mpv, hwdec=mediacodec) requires one: it closed the hardware decoder right after start() and
++		 * decoded in software */
++		if (mediaFormat != null && !mediaFormat.containsKey("color-format") && videoDecoder()) {
++			MediaFormat out = new MediaFormat(mediaFormat);
++			out.setInteger("color-format", COLOR_FORMAT_SURFACE);
++			return out;
++		}
++		if (mediaFormat != null && MediaCodecList.isAudioDecoder(codecName) && mediaFormat.containsKey("channel-count")
++		    && mediaFormat.getInteger("channel-count") > 2) {
++			MediaFormat out = MediaFormat.createAudioFormat("audio/raw", mediaFormat.getInteger("sample-rate"), 2);
++			out.setInteger("pcm-encoding", 2);
++			return out;
++		}
+ 		return mediaFormat;
+ 	}
+ 
+-	public void flush() {
++	public synchronized void flush() {
++		waitGeneration++;
++		notifyAll();
+ 		native_flush(native_codec);
+ 		freeInputBuffers.clear();
+ 		for (int i = 0; i < inputBuffers.length; i++)
+@@ -151,9 +344,11 @@ public class MediaCodec {
+ 		for (int i = 0; i < outputBuffers.length; i++)
+ 			freeOutputBuffers.add(i);
+ 		outputFormatSet = false;
++		if (async != null)
++			async.pause();
+ 	}
+ 
+-	private void tryProcessInputBuffer() {
++	void tryProcessInputBuffer() {
+ 		Integer index = queuedInputBuffers.peek();
+ 		if (index != null) {
+ 			int ret;
+@@ -170,17 +365,32 @@ public class MediaCodec {
+ 		}
+ 	}
+ 
+-	public int dequeueInputBuffer(long timeoutUs) {
+-		tryProcessInputBuffer();
+-		Integer index = freeInputBuffers.poll();
+-		if (index == null) {
+-			return /*INFO_TRY_AGAIN_LATER*/ -1;
+-		} else {
+-			return index;
++	/* timeoutUs honoured here too: VLC waits up to 2 s for an input buffer and takes an immediate
++	 * INFO_TRY_AGAIN_LATER for a stuck decoder (it drops every picture, then gives up: one frame on screen, its
++	 * main thread blocked). The wait ends when the decoder takes the queued buffer (an output release frees room),
++	 * or on flush, stop and release. */
++	public synchronized int dequeueInputBuffer(long timeoutUs) {
++		long deadline = timeoutUs > 0 ? System.nanoTime() + timeoutUs * 1000 : 0;
++		int gen = waitGeneration;
++		for (;;) {
++			tryProcessInputBuffer();
++			Integer index = freeInputBuffers.poll();
++			if (index != null)
++				return index;
++			if (timeoutUs == 0 || native_codec == 0 || gen != waitGeneration)
++				return /*INFO_TRY_AGAIN_LATER*/ -1;
++			long left = timeoutUs > 0 ? deadline - System.nanoTime() : 4000000;
++			if (left <= 0)
++				return /*INFO_TRY_AGAIN_LATER*/ -1;
++			try {
++				wait(Math.max(1, Math.min(4, left / 1000000)));
++			} catch (InterruptedException e) {
++				return /*INFO_TRY_AGAIN_LATER*/ -1;
++			}
+ 		}
+ 	}
+ 
+-	public void queueInputBuffer(int index, int offset, int size, long presentationTimeUs, int flags) {
++	public synchronized void queueInputBuffer(int index, int offset, int size, long presentationTimeUs, int flags) {
+ 		if ((flags & BUFFER_FLAG_END_OF_STREAM) != 0) {
+ 			queuedInputBuffers.add(-1);
+ 			tryProcessInputBuffer();
+@@ -197,16 +407,60 @@ public class MediaCodec {
+ 		inputBufferTimestamps[index] = presentationTimeUs;
+ 		queuedInputBuffers.add(index);
+ 		tryProcessInputBuffer();
++		notifyAll();
++	}
++
++	/* tv32: an encrypted sample. A ClearKey session's AES-CTR is undone here, in place (AtlClearKey), and the sample
++	 * goes on as a clear one, to whichever decoder this is. The subsamples give its size: Android's signature has
++	 * none. Other DRM systems have no keys in ATL: their samples fail as on a device without that CDM. */
++	public synchronized void queueSecureInputBuffer(int index, int offset, CryptoInfo info, long presentationTimeUs, int flags) {
++		int size = info.size();
++		if (info.mode != CRYPTO_MODE_UNENCRYPTED && size > 0 && (flags & BUFFER_FLAG_END_OF_STREAM) == 0) {
++			if (crypto == null)
++				throw new CryptoException(CryptoException.ERROR_SESSION_NOT_OPENED,
++				                          "ATL: encrypted input to " + codecName + ", configured without a MediaCrypto");
++			ByteBuffer in = inputBuffers[index];
++			if (offset < 0 || offset + size > in.capacity())
++				throw new CryptoException(CryptoException.ERROR_FRAME_TOO_LARGE,
++				                          "ATL: encrypted sample of " + size + " bytes at " + offset + " in a buffer of " + in.capacity());
++			if (cryptoScratch == null || cryptoScratch.length < size)
++				cryptoScratch = new byte[Math.max(size, 256 << 10)];
++			in.clear();
++			in.position(offset);
++			in.get(cryptoScratch, 0, size);
++			try {
++				AtlClearKey.decrypt(AtlClearKey.is(crypto.scheme()) ? crypto.session() : null, info.key, info.iv, info.mode,
++				                    info.pattern.getEncryptBlocks(), info.pattern.getSkipBlocks(), info.numSubSamples,
++				                    info.numBytesOfClearData, info.numBytesOfEncryptedData, cryptoScratch, 0, codecName);
++			} catch (AtlClearKey.Failure e) {
++				System.err.println(e.getMessage());
++				throw new CryptoException(e.code, e.getMessage());
++			}
++			in.position(offset);
++			in.put(cryptoScratch, 0, size);
++		}
++		queueInputBuffer(index, offset, size, presentationTimeUs, flags);
+ 	}
+ 
+ 	public void setVideoScalingMode(int mode) {
+ 		System.out.println("MediaCodec.setVideoScalingMode(" + mode + "): codecName=" + codecName);
+ 	}
+ 
+-	public void stop() {}
++	public synchronized void stop() {
++		waitGeneration++;
++		notifyAll();
++		if (async != null)
++			async.pause();
++	}
+ 
+-	public void release() {
++	public synchronized void release() {
+ 		System.out.println("MediaCodec.release(): codecName=" + codecName);
++		waitGeneration++;
++		notifyAll();
++		if (async != null) {
++			async.release();
++			async = null;
++		}
+ 		if (native_codec != 0) {
+ 			if (outputBuffers != null) {
+ 				for (int i = 0; i < outputBuffers.length; i++) {
+@@ -215,11 +469,15 @@ public class MediaCodec {
+ 				}
+ 			}
+ 			native_release(native_codec);
++			outputBuffers = null;
++			inputBuffers = null;
+ 		}
+ 		native_codec = 0;
+ 	}
+ 
+-	public void setOutputSurface(Surface surface) {
++	public synchronized void setOutputSurface(Surface surface) {
++		if (yuvStride != 0)
++			throw new IllegalStateException("Codec configured for ByteBuffer output");
+ 		if (native_codec != 0)
+ 			native_set_output_surface(native_codec, surface);
+ 	}
+@@ -254,7 +512,45 @@ public class MediaCodec {
+ 	private native void native_flush(long codec);
+ 	private native void native_release(long codec);
+ 
++	/* tv32: the fields are public on Android and players write them directly (ExoPlayer's CryptoInfo); they were
++	 * missing, so the first encrypted sample died with NoSuchFieldError */
+ 	public static final class CryptoInfo {
++		public int numSubSamples;
++		public int[] numBytesOfClearData;
++		public int[] numBytesOfEncryptedData;
++		public byte[] key;
++		public byte[] iv;
++		public int mode;
++		private Pattern pattern = new Pattern(0, 0);
++
++		public void set(int newNumSubSamples, int[] newNumBytesOfClearData, int[] newNumBytesOfEncryptedData,
++		                byte[] newKey, byte[] newIV, int newMode) {
++			numSubSamples = newNumSubSamples;
++			numBytesOfClearData = newNumBytesOfClearData;
++			numBytesOfEncryptedData = newNumBytesOfEncryptedData;
++			key = newKey;
++			iv = newIV;
++			mode = newMode;
++			pattern = new Pattern(0, 0);
++		}
++
++		public void setPattern(Pattern newPattern) {
++			pattern = newPattern != null ? newPattern : new Pattern(0, 0);
++		}
++
++		public Pattern getPattern() {
++			return new Pattern(pattern.getEncryptBlocks(), pattern.getSkipBlocks());
++		}
++
++		/* the sample's size: its subsamples' clear and encrypted bytes */
++		int size() {
++			int n = 0;
++			for (int i = 0; i < numSubSamples; i++)
++				n += (numBytesOfClearData != null ? numBytesOfClearData[i] : 0)
++				     + (numBytesOfEncryptedData != null ? numBytesOfEncryptedData[i] : 0);
++			return n;
++		}
++
+ 		public static final class Pattern {
+ 			private int blocksToEncrypt;
+ 			private int blocksToSkip;
+@@ -279,11 +575,42 @@ public class MediaCodec {
+ 		}
+ 	}
+ 
++	public final static class CryptoException extends RuntimeException {
++		public static final int ERROR_NO_KEY = 1;
++		public static final int ERROR_KEY_EXPIRED = 2;
++		public static final int ERROR_RESOURCE_BUSY = 3;
++		public static final int ERROR_INSUFFICIENT_OUTPUT_PROTECTION = 4;
++		public static final int ERROR_SESSION_NOT_OPENED = 5;
++		public static final int ERROR_UNSUPPORTED_OPERATION = 6;
++		public static final int ERROR_INSUFFICIENT_SECURITY = 7;
++		public static final int ERROR_FRAME_TOO_LARGE = 8;
++		public static final int ERROR_LOST_STATE = 9;
++
++		private final int errorCode;
++
++		public CryptoException(int errorCode, String detailMessage) {
++			super(detailMessage);
++			this.errorCode = errorCode;
++		}
++
++		public int getErrorCode() {
++			return errorCode;
++		}
++	}
++
+ 	public static final class BufferInfo {
+ 		public int size;
+ 		public int flags;
+ 		public int offset;
+ 		public long presentationTimeUs;
++
++		/* players in the asynchronous mode copy the info they were given with set() */
++		public void set(int newOffset, int newSize, long newTimeUs, int newFlags) {
++			offset = newOffset;
++			size = newSize;
++			presentationTimeUs = newTimeUs;
++			flags = newFlags;
++		}
+ 	}
+ 
+ 	public static interface OnFrameRenderedListener {}
+diff --git a/src/api-impl/android/media/MediaCodecAsync.java b/src/api-impl/android/media/MediaCodecAsync.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d522a0862bf3201eec62f2526b51479cd78cc49a
+--- /dev/null
++++ b/src/api-impl/android/media/MediaCodecAsync.java
+@@ -0,0 +1,141 @@
++package android.media;
++
++import android.os.Handler;
++import android.os.HandlerThread;
++
++/* MediaCodec's asynchronous mode (setCallback, API 21), as on Android: after start() the codec offers every free
++ * input buffer through onInputBufferAvailable and every decoded output through onOutputBufferAvailable /
++ * onOutputFormatChanged, on the Handler's thread (a thread of its own for a null Handler). The app fills and queues
++ * input with queueInputBuffer and gives output back with releaseOutputBuffer, as in the synchronous mode. After
++ * flush() nothing is offered until start() is called again. setCallback was a stub, so players in this mode (newer
++ * ExoPlayer/Media3 use it on Android 12+) waited for buffers that never came: the player stayed on its spinner and
++ * the decoder got no data at all. A pump thread runs the synchronous calls under the codec's lock and posts the
++ * callbacks; a callback posted before a flush, stop or release is dropped. */
++final class MediaCodecAsync {
++	private final MediaCodec codec;
++	private final MediaCodec.Callback callback;
++	private final Handler handler;
++	private HandlerThread ownThread;
++	private Thread pump;
++	private boolean running;
++	private int generation;
++
++	MediaCodecAsync(MediaCodec codec, MediaCodec.Callback callback, Handler handler) {
++		this.codec = codec;
++		this.callback = callback;
++		if (handler == null) {
++			ownThread = new HandlerThread("MediaCodec callbacks");
++			ownThread.start();
++			handler = new Handler(ownThread.getLooper());
++		}
++		this.handler = handler;
++	}
++
++	/* called with the codec's lock held */
++	void start() {
++		generation++;
++		running = true;
++		if (pump == null) {
++			pump = new Thread(new Runnable() {
++				public void run() {
++					loop();
++				}
++			}, "MediaCodec async");
++			pump.setDaemon(true);
++			pump.start();
++		}
++		codec.notifyAll();
++	}
++
++	/* flush, stop: nothing more is offered until the next start(); callbacks already posted are dropped */
++	void pause() {
++		generation++;
++		running = false;
++		codec.notifyAll();
++	}
++
++	void release() {
++		pause();
++		pump = null;
++		if (ownThread != null) {
++			ownThread.quitSafely();
++			ownThread = null;
++		}
++	}
++
++	private void loop() {
++		Thread me = Thread.currentThread();
++		synchronized (codec) {
++			while (pump == me && codec.native_codec != 0) {
++				if (!running) {
++					try {
++						codec.wait(50);
++					} catch (InterruptedException e) {
++						return;
++					}
++					continue;
++				}
++				final int gen = generation;
++				boolean posted = false;
++				codec.tryProcessInputBuffer();
++				Integer in;
++				while ((in = codec.freeInputBuffers.poll()) != null) {
++					final int index = in;
++					post(gen, new Runnable() {
++						public void run() {
++							callback.onInputBufferAvailable(codec, index);
++						}
++					});
++					posted = true;
++				}
++				final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
++				final int out = codec.dequeueOutputBufferOnce(info);
++				if (out == -2) {
++					final MediaFormat format = codec.getOutputFormat();
++					post(gen, new Runnable() {
++						public void run() {
++							callback.onOutputFormatChanged(codec, format);
++						}
++					});
++					posted = true;
++				} else if (out >= 0) {
++					post(gen, new Runnable() {
++						public void run() {
++							callback.onOutputBufferAvailable(codec, out, info);
++						}
++					});
++					posted = true;
++				}
++				if (!posted) {
++					try {
++						codec.wait(4);
++					} catch (InterruptedException e) {
++						return;
++					}
++				}
++			}
++		}
++	}
++
++	private void post(final int gen, final Runnable r) {
++		handler.post(new Runnable() {
++			public void run() {
++				synchronized (codec) {
++					if (gen != generation || !running)
++						return;
++				}
++				try {
++					r.run();
++				} catch (RuntimeException e) {
++					/* an app callback that throws: on Android the codec goes to the error state; report it */
++					MediaCodec.CodecException ce = new MediaCodec.CodecException(String.valueOf(e));
++					try {
++						callback.onError(codec, ce);
++					} catch (RuntimeException e2) {
++					}
++					throw e;
++				}
++			}
++		});
++	}
++}
+diff --git a/src/api-impl/android/media/MediaCodecInfo.java b/src/api-impl/android/media/MediaCodecInfo.java
+index b055b87751ab99fb17624490ad45479ca89122e2..1489d822d97ea0edada1daa9e602c8978f7329d1 100644
+--- a/src/api-impl/android/media/MediaCodecInfo.java
++++ b/src/api-impl/android/media/MediaCodecInfo.java
+@@ -1,5 +1,7 @@
+ package android.media;
+ 
++import android.util.Range;
++
+ public class MediaCodecInfo {
+ 
+ 	private String name;
+@@ -18,12 +20,33 @@ public class MediaCodecInfo {
+ 		return false;
+ 	}
+ 
++	/* API 29 queries (media3 MediaCodecUtil/MediaCodecInfo); StubGen gave null/false */
++	public String getCanonicalName() {
++		return name;
++	}
++
++	public boolean isAlias() {
++		return false;
++	}
++
++	public boolean isHardwareAccelerated() {
++		return MediaCodecList.hwCodec(mime);
++	}
++
++	public boolean isSoftwareOnly() {
++		return !isHardwareAccelerated();
++	}
++
++	public boolean isVendor() {
++		return isHardwareAccelerated();
++	}
++
+ 	public String[] getSupportedTypes() {
+ 		return new String[] {mime};
+ 	}
+ 
+ 	public CodecCapabilities getCapabilitiesForType(String type) {
+-		CodecCapabilities caps = new CodecCapabilities();
++		CodecCapabilities caps = new CodecCapabilities(type);
+ 		if ("video/avc".equals(type)) {
+ 			caps.profileLevels = new CodecProfileLevel[] {
+ 				new CodecProfileLevel(CodecProfileLevel.AVCProfileBaseline, CodecProfileLevel.AVCLevel61),
+@@ -34,19 +57,80 @@ public class MediaCodecInfo {
+ 					new CodecProfileLevel(CodecProfileLevel.AVCProfileBaseline, CodecProfileLevel.AVCLevel51),
+ 					new CodecProfileLevel(CodecProfileLevel.AVCProfileMain, CodecProfileLevel.AVCLevel51),
+ 					new CodecProfileLevel(CodecProfileLevel.AVCProfileHigh, CodecProfileLevel.AVCLevel51),
++					// FFmpeg matches these subsets by exact profile ID before creating a decoder.
++					new CodecProfileLevel(CodecProfileLevel.AVCProfileConstrainedBaseline, CodecProfileLevel.AVCLevel51),
++					new CodecProfileLevel(CodecProfileLevel.AVCProfileConstrainedHigh, CodecProfileLevel.AVCLevel51),
+ 				};
++		} else if ("video/mpeg2".equals(type)) {
++			caps.profileLevels = new CodecProfileLevel[] {
++				new CodecProfileLevel(CodecProfileLevel.MPEG2ProfileMain, CodecProfileLevel.MPEG2LevelHL),
++				new CodecProfileLevel(CodecProfileLevel.MPEG2ProfileHigh, CodecProfileLevel.MPEG2LevelHL),
++			};
+ 		} else if ("video/hevc".equals(type)) {
+ 			caps.profileLevels = new CodecProfileLevel[] {
+ 				new CodecProfileLevel(CodecProfileLevel.HEVCProfileMain, CodecProfileLevel.HEVCMainTierLevel51),
+ 				new CodecProfileLevel(CodecProfileLevel.HEVCProfileMain10, CodecProfileLevel.HEVCMainTierLevel51),
+ 			};
++			if (AtlHwCaps.hdr() && MediaCodecList.hwCodec(type)) /* tv32: the TV shows HDR10 (AtlHwCaps) */
++				caps.profileLevels = new CodecProfileLevel[] {
++					new CodecProfileLevel(CodecProfileLevel.HEVCProfileMain, CodecProfileLevel.HEVCMainTierLevel51),
++					new CodecProfileLevel(CodecProfileLevel.HEVCProfileMain10, CodecProfileLevel.HEVCMainTierLevel51),
++					new CodecProfileLevel(CodecProfileLevel.HEVCProfileMain10HDR10, CodecProfileLevel.HEVCMainTierLevel51),
++				};
++		} else if ("video/x-vnd.on2.vp9".equals(type)) {
++			/* empty before (any profile); with the TV's HDR confirmed, the profiles it decodes and shows */
++			if (AtlHwCaps.hdr() && MediaCodecList.hwCodec(type))
++				caps.profileLevels = new CodecProfileLevel[] {
++					new CodecProfileLevel(CodecProfileLevel.VP9Profile0, CodecProfileLevel.VP9Level51),
++					new CodecProfileLevel(CodecProfileLevel.VP9Profile2, CodecProfileLevel.VP9Level51),
++					new CodecProfileLevel(CodecProfileLevel.VP9Profile2HDR, CodecProfileLevel.VP9Level51),
++				};
++		} else if ("video/av01".equals(type)) {
++			caps.profileLevels = AtlHwCaps.hdr() ? new CodecProfileLevel[] {
++				new CodecProfileLevel(CodecProfileLevel.AV1ProfileMain8, CodecProfileLevel.AV1Level51),
++				new CodecProfileLevel(CodecProfileLevel.AV1ProfileMain10, CodecProfileLevel.AV1Level51),
++				new CodecProfileLevel(CodecProfileLevel.AV1ProfileMain10HDR10, CodecProfileLevel.AV1Level51),
++			} : new CodecProfileLevel[] {
++				new CodecProfileLevel(CodecProfileLevel.AV1ProfileMain8, CodecProfileLevel.AV1Level51),
++				new CodecProfileLevel(CodecProfileLevel.AV1ProfileMain10, CodecProfileLevel.AV1Level51),
++			};
++		} else if ("video/x-vnd.on2.vp8".equals(type) && MediaCodecList.hwCodec(type)) {
++			caps.profileLevels = new CodecProfileLevel[] {
++				new CodecProfileLevel(CodecProfileLevel.VP8ProfileMain, CodecProfileLevel.VP8LevelMain),
++			};
+ 		}
+ 		return caps;
+ 	}
+ 
+ 	public static class CodecCapabilities {
+ 
+-		public CodecProfileLevel[] profileLevels;
++		public static final int COLOR_FormatYUV420Planar = 19;
++		public static final int COLOR_FormatYUV420Flexible = 0x7F420888;
++
++		public CodecProfileLevel[] profileLevels = new CodecProfileLevel[0];
++		public int[] colorFormats;
++		private final String mime;
++
++		public CodecCapabilities() {
++			this(null);
++		}
++
++		CodecCapabilities(String mime) {
++			this.mime = mime;
++			colorFormats = isVideo() ? new int[] {COLOR_FormatYUV420Flexible, COLOR_FormatYUV420Planar} : new int[0];
++		}
++
++		private boolean isVideo() {
++			return mime == null || mime.startsWith("video/");
++		}
++
++		public String getMimeType() {
++			return mime;
++		}
++
++		public boolean isFormatSupported(MediaFormat format) {
++			return true;
++		}
+ 
+ 		public boolean isFeatureSupported(String feature) {
+ 			System.out.println("CodecCapabilities.isFeatureSupported(" + feature + ")");
+@@ -58,12 +142,13 @@ public class MediaCodecInfo {
+ 			return false;
+ 		}
+ 
++		/* as on Android: null for the other kind of codec */
+ 		public AudioCapabilities getAudioCapabilities() {
+-			return new AudioCapabilities();
++			return mime != null && mime.startsWith("video/") ? null : new AudioCapabilities(mime);
+ 		}
+ 
+ 		public VideoCapabilities getVideoCapabilities() {
+-			return new VideoCapabilities();
++			return isVideo() ? new VideoCapabilities(mime) : null;
+ 		}
+ 
+ 		public int getMaxSupportedInstances() {
+@@ -84,7 +169,20 @@ public class MediaCodecInfo {
+ 		}
+ 
+ 		// AVC profiles
++		public static final int MPEG2ProfileSimple = 0x00;
++		public static final int MPEG2ProfileMain = 0x01;
++		public static final int MPEG2Profile422 = 0x02;
++		public static final int MPEG2ProfileSNR = 0x03;
++		public static final int MPEG2ProfileSpatial = 0x04;
++		public static final int MPEG2ProfileHigh = 0x05;
++		public static final int MPEG2LevelLL = 0x00;
++		public static final int MPEG2LevelML = 0x01;
++		public static final int MPEG2LevelH14 = 0x02;
++		public static final int MPEG2LevelHL = 0x03;
++		public static final int MPEG2LevelHP = 0x04;
+ 		public static final int AVCProfileBaseline = 0x01;
++		public static final int AVCProfileConstrainedBaseline = 0x10000;
++		public static final int AVCProfileConstrainedHigh = 0x80000;
+ 		public static final int AVCProfileMain = 0x02;
+ 		public static final int AVCProfileExtended = 0x04;
+ 		public static final int AVCProfileHigh = 0x08;
+@@ -119,8 +217,33 @@ public class MediaCodecInfo {
+ 		public static final int VP9Profile1 = 0x02;
+ 		public static final int VP9Profile2 = 0x04;
+ 		public static final int VP9Profile3 = 0x08;
+-		public static final int VP9Profile2HDR10Plus = 0x1000;
+-		public static final int VP9Profile3HDR10Plus = 0x2000;
++		public static final int VP9Profile2HDR = 0x1000; /* AOSP values (0x1000/0x2000 were named HDR10Plus here) */
++		public static final int VP9Profile3HDR = 0x2000;
++		public static final int VP9Profile2HDR10Plus = 0x4000;
++		public static final int VP9Profile3HDR10Plus = 0x8000;
++
++		// AV1 profiles and levels (AOSP values)
++		public static final int AV1ProfileMain8 = 0x1;
++		public static final int AV1ProfileMain10 = 0x2;
++		public static final int AV1ProfileMain10HDR10 = 0x1000;
++		public static final int AV1ProfileMain10HDR10Plus = 0x2000;
++		public static final int AV1Level2 = 0x1;
++		public static final int AV1Level21 = 0x2;
++		public static final int AV1Level22 = 0x4;
++		public static final int AV1Level23 = 0x8;
++		public static final int AV1Level3 = 0x10;
++		public static final int AV1Level31 = 0x20;
++		public static final int AV1Level32 = 0x40;
++		public static final int AV1Level33 = 0x80;
++		public static final int AV1Level4 = 0x100;
++		public static final int AV1Level41 = 0x200;
++		public static final int AV1Level42 = 0x400;
++		public static final int AV1Level43 = 0x800;
++		public static final int AV1Level5 = 0x1000;
++		public static final int AV1Level51 = 0x2000;
++		public static final int AV1Level52 = 0x4000;
++		public static final int AV1Level53 = 0x8000;
++		public static final int AV1Level6 = 0x10000;
+ 
+ 		// VP9 levels
+ 		public static final int VP9Level1 = 0x1;
+@@ -191,8 +314,91 @@ public class MediaCodecInfo {
+ 		public static final int AACObjectXHE = 42;
+ 	}
+ 
++	/* real ranges instead of StubGen's null Range (Apple TV Range.getUpper() on null, p028 Plex,
++	 * media3 track selection). Sizes up to 4096 wide/high and 4096x2304 pixels, 0-960 fps (the AOSP c2.android.*
++	 * decoders' range), alignment 1 as before; bit rate up to 120 Mbit/s for AVC/HEVC, 40 Mbit/s otherwise. */
+ 	public static class VideoCapabilities {
+ 
++		private static final int MAX_FPS = 960;
++		private final int maxBitrate;
++		/* FFmpeg on the TV's 32-bit CPU cannot decode above 1080p in time (TV 2026-11-02: SmartTube chose VP9
++		 * 3840x2160 and showed no frame). Video that is decoded in software (ATL_HWDEC off, or a codec atlvdec does
++		 * not decode) reports at most 1920 wide/high and 1920x1088 pixels, so apps pick a size that plays;
++		 * hardware-decoded AVC/HEVC/VP9 keep 4096x2304. ATL_SWDEC_MAX=<w>x<h> sets the software limit. */
++		private final int MAX_WIDTH, MAX_HEIGHT;
++		private final long MAX_AREA;
++
++		VideoCapabilities(String mime) {
++			if ("video/hevc".equals(mime) || "video/avc".equals(mime))
++				maxBitrate = 120000000;
++			else
++				maxBitrate = 40000000;
++			/* hardware decode too reports 1080p by default: above that the 32-bit app process cannot feed
++			 * the TV's decoder in time (TV 2026-11-02, VP9 2160p). ATL_HWDEC_MAX=<w>x<h> raises it, and so does
++			 * ATL_HWDEC_4K=1 up to what the TV's decoder reports for the codec (AtlHwCaps; H.264 stays at 1080p on
++			 * webOS 25+, which refuses H.264 declared as 4K) */
++			int w = 1920, h = 1088;
++			AtlHwCaps.Limit tl = MediaCodecList.hwCodec(mime) ? AtlHwCaps.limit(mime) : null;
++			if (tl != null && AtlHwCaps.uhdOptIn() && !("video/avc".equals(mime) && AtlHwCaps.webos() >= 10)) {
++				w = Math.max(w, Math.min(tl.w, 3840));
++				h = Math.max(h, Math.min(tl.h, 2160));
++			}
++			String lim = System.getenv("ATL_HWDEC_MAX");
++			if (!MediaCodecList.hwCodec(mime))
++				lim = System.getenv("ATL_SWDEC_MAX");
++			if (lim != null && lim.matches("[0-9]+x[0-9]+")) {
++				w = Integer.parseInt(lim.substring(0, lim.indexOf('x')));
++				h = Integer.parseInt(lim.substring(lim.indexOf('x') + 1));
++			}
++			MAX_WIDTH = Math.max(w, h);
++			MAX_HEIGHT = Math.max(w, h);
++			MAX_AREA = (long)w * h;
++		}
++
++		public VideoCapabilities() {
++			this(null);
++		}
++
++		public Range<Integer> getBitrateRange() {
++			return Range.create(1, maxBitrate);
++		}
++
++		public Range<Integer> getSupportedWidths() {
++			return Range.create(1, MAX_WIDTH);
++		}
++
++		public Range<Integer> getSupportedHeights() {
++			return Range.create(1, MAX_HEIGHT);
++		}
++
++		public Range<Integer> getSupportedFrameRates() {
++			return Range.create(0, MAX_FPS);
++		}
++
++		public Range<Integer> getSupportedWidthsFor(int height) {
++			if (height < 1 || height > MAX_HEIGHT)
++				throw new IllegalArgumentException("unsupported height");
++			return Range.create(1, (int)Math.min(MAX_WIDTH, MAX_AREA / height));
++		}
++
++		public Range<Integer> getSupportedHeightsFor(int width) {
++			if (width < 1 || width > MAX_WIDTH)
++				throw new IllegalArgumentException("unsupported width");
++			return Range.create(1, (int)Math.min(MAX_HEIGHT, MAX_AREA / width));
++		}
++
++		public Range<Double> getSupportedFrameRatesFor(int width, int height) {
++			if (!isSizeSupported(width, height))
++				throw new IllegalArgumentException("unsupported size");
++			return Range.create(0.0, (double)MAX_FPS);
++		}
++
++		public Range<Double> getAchievableFrameRatesFor(int width, int height) {
++			if (!isSizeSupported(width, height))
++				throw new IllegalArgumentException("unsupported size");
++			return Range.create(1.0, 60.0);
++		}
++
+ 		public int getWidthAlignment() {
+ 			return 1;
+ 		}
+@@ -201,19 +407,51 @@ public class MediaCodecInfo {
+ 			return 1;
+ 		}
+ 
++		public boolean isSizeSupported(int width, int height) {
++			return width > 0 && height > 0 && width <= MAX_WIDTH && height <= MAX_HEIGHT && (long)width * height <= MAX_AREA;
++		}
++
+ 		public boolean areSizeAndRateSupported(int width, int height, double frameRate) {
+-			return width > 0 && height > 0 && frameRate > 0;
++			return isSizeSupported(width, height) && frameRate > 0 && frameRate <= MAX_FPS;
+ 		}
+ 	}
+ 
+ 	public static class AudioCapabilities {
+ 
++		AudioCapabilities(String mime) {}
++
++		public AudioCapabilities() {}
++
++		public Range<Integer> getBitrateRange() {
++			return Range.create(8000, 510000);
++		}
++
++		/* null: any rate in getSupportedSampleRateRanges() (Android's answer for continuous ranges) */
++		public int[] getSupportedSampleRates() {
++			return null;
++		}
++
++		@SuppressWarnings("unchecked")
++		public Range<Integer>[] getSupportedSampleRateRanges() {
++			return new Range[] {Range.create(7350, 192000)};
++		}
++
+ 		public boolean isSampleRateSupported(int sampleRate) {
+ 			return true;
+ 		}
+ 
++		/* up to 7.1 in (Dolby, DTS): the decoder downmixes to stereo. 2 made ExoPlayer refuse every 5.1 track */
+ 		public int getMaxInputChannelCount() {
+-			return 2;
++			return 8;
++		}
++
++		public int getMinInputChannelCount() {
++			return 1;
++		}
++
++		@SuppressWarnings("unchecked")
++		public Range<Integer>[] getInputChannelCountRanges() {
++			return new Range[] {Range.create(1, getMaxInputChannelCount())};
+ 		}
+ 	}
+ }
+diff --git a/src/api-impl/android/media/MediaCodecList.java b/src/api-impl/android/media/MediaCodecList.java
+index e2ca40258a130451939d9ca24cff96b0afe17027..42565136eca0adb6917b69ebaf9e8966256aa87a 100644
+--- a/src/api-impl/android/media/MediaCodecList.java
++++ b/src/api-impl/android/media/MediaCodecList.java
+@@ -2,35 +2,96 @@ package android.media;
+ 
+ public class MediaCodecList {
+ 
++	public static final int REGULAR_CODECS = 0;
++	public static final int ALL_CODECS = 1;
++
+ 	public MediaCodecList(int kind) {}
+ 
++	/* the name of a decoder for a MIME type, or null (findDecoderForFormat was a stub that returned null) */
++	static String decoderFor(String mime) {
++		if (mime == null)
++			return null;
++		for (int i = 0; i < getCodecCount(); i++) {
++			MediaCodecInfo info = getCodecInfoAt(i);
++			if (info == null || info.isEncoder())
++				continue;
++			for (String t : info.getSupportedTypes())
++				if (mime.equalsIgnoreCase(t))
++					return info.getName();
++		}
++		return null;
++	}
++
++	public String findDecoderForFormat(MediaFormat format) {
++		return format == null ? null : decoderFor(format.getString(MediaFormat.KEY_MIME));
++	}
++
+ 	static boolean hwdec() {
+ 		return "1".equals(System.getenv("ATL_HWDEC"));
+ 	}
+ 
++	/* the codecs the TV's hardware decodes through atlvdec: what the helper probed (AtlHwCaps: AVC, HEVC, VP9, AV1,
++	 * VP8 as the TV's decoder reports them), else AVC, HEVC, VP9 and MPEG-2 as before */
++	static boolean hwCodec(String mime) {
++		if (!hwdec())
++			return false;
++		if ("video/mpeg2".equals(mime))
++			return true;
++		if (AtlHwCaps.active())
++			return AtlHwCaps.decodes(mime);
++		return "video/avc".equals(mime) || "video/hevc".equals(mime) || "video/x-vnd.on2.vp9".equals(mime);
++	}
++
++	/* decoders that exist only for the hardware path: HEVC (any helper), AV1 (only where the TV's decoder reports
++	 * it: FFmpeg's dav1d on the TV's CPU is far too slow, so it is no fallback worth advertising) */
++	private static String[][] hwOnly() {
++		if (!hwdec())
++			return new String[0][];
++		if (AtlHwCaps.active() && AtlHwCaps.decodes("video/av01"))
++			return new String[][] {{"hevc", "video/hevc"}, {"libdav1d", "video/av01"}};
++		return new String[][] {{"hevc", "video/hevc"}};
++	}
++
++	/* FFmpeg decoder name and the MIME type apps ask for. Audio is decoded by FFmpeg (multichannel downmixed to
++	 * stereo, see MediaCodec); only AAC, MP3 and Opus were listed, so ExoPlayer played films with Dolby (AC-3,
++	 * E-AC-3) or DTS audio without sound */
++	private static final String[][] CODECS = {
++		{"aac", "audio/mp4a-latm"}, {"h264", "video/avc"}, {"mp3", "audio/mpeg"}, {"opus", "audio/opus"},
++		{"vp8", "video/x-vnd.on2.vp8"}, {"vp9", "video/x-vnd.on2.vp9"},
++		/* MPEG-2 video: broadcast TV (ATSC, DVB; HDHomeRun tuners). There was no decoder for it, so a tuner app played
++		 * the sound only ("audio only", black picture) */
++		{"mpeg2video", "video/mpeg2"},
++		{"ac3", "audio/ac3"}, {"eac3", "audio/eac3"}, {"eac3", "audio/eac3-joc"}, {"dca", "audio/vnd.dts"},
++		{"dca", "audio/vnd.dts.hd"}, {"truehd", "audio/true-hd"}, {"flac", "audio/flac"}, {"vorbis", "audio/vorbis"},
++		{"mp2", "audio/mpeg-L2"}, {"alac", "audio/alac"}, {"pcm_s16le", "audio/raw"},
++	};
++
++	/* FFmpeg's decoder name for an audio MIME type, or null */
++	static String audioDecoder(String mime) {
++		for (String[] c : CODECS)
++			if (c[1].equals(mime) && mime.startsWith("audio/"))
++				return c[0];
++		return null;
++	}
++
++	static boolean isAudioDecoder(String name) {
++		for (String[] c : CODECS)
++			if (c[0].equals(name) && c[1].startsWith("audio/"))
++				return true;
++		return false;
++	}
++
+ 	public static int getCodecCount() {
+-		return hwdec() ? 7 : 6;
++		return CODECS.length + hwOnly().length;
+ 	}
+ 
+ 	public static MediaCodecInfo getCodecInfoAt(int index) {
+-		switch (index) {
+-			case 0:
+-				return new MediaCodecInfo("aac", "audio/mp4a-latm");
+-			case 1:
+-				return new MediaCodecInfo("h264", "video/avc");
+-			case 2:
+-				return new MediaCodecInfo("mp3", "audio/mpeg");
+-			case 3:
+-				return new MediaCodecInfo("opus", "audio/opus");
+-			case 4:
+-				return new MediaCodecInfo("vp8", "video/x-vnd.on2.vp8");
+-			case 5:
+-				return new MediaCodecInfo("vp9", "video/x-vnd.on2.vp9");
+-			case 6:
+-				return hwdec() ? new MediaCodecInfo("hevc", "video/hevc") : null;
+-			default:
+-				return null;
+-		}
++		if (index >= 0 && index < CODECS.length)
++			return new MediaCodecInfo(CODECS[index][0], CODECS[index][1]);
++		String[][] hw = hwOnly();
++		if (index >= CODECS.length && index < CODECS.length + hw.length)
++			return new MediaCodecInfo(hw[index - CODECS.length][0], hw[index - CODECS.length][1]);
++		return null;
+ 	}
+ 
+ 	public MediaCodecInfo[] getCodecInfos() {
+diff --git a/src/api-impl/android/media/MediaExtractor.java b/src/api-impl/android/media/MediaExtractor.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd3c9a775d9269a6cb099b9a2ff8c8fbd31d72ed
+--- /dev/null
++++ b/src/api-impl/android/media/MediaExtractor.java
+@@ -0,0 +1,261 @@
++package android.media;
++
++import android.content.Context;
++import android.content.res.AssetFileDescriptor;
++import android.net.Uri;
++import android.os.ParcelFileDescriptor;
++import java.io.FileDescriptor;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.util.Map;
++
++/* tv32: MediaExtractor on FFmpeg's libavformat (android_media_MediaExtractor.c). It was a stub that failed every
++ * setDataSource, so MediaPlayer, VideoView and apps that demux themselves had nothing to play. Sources: a path,
++ * file:// and content:// Uris, http(s) URLs (with the app's headers), file descriptors with an offset and length
++ * (AssetFileDescriptor: raw resources and assets). Formats: what FFmpeg demuxes (MP4/MOV, Matroska/WebM, MPEG-TS,
++ * HLS, MP3, AAC, Ogg, FLAC, WAV, ...). Samples and track formats are as Android gives them (H.264/HEVC in Annex-B). */
++public final class MediaExtractor {
++	public static final int SEEK_TO_PREVIOUS_SYNC = 0;
++	public static final int SEEK_TO_NEXT_SYNC = 1;
++	public static final int SEEK_TO_CLOSEST_SYNC = 2;
++	public static final int SAMPLE_FLAG_SYNC = 1;
++	public static final int SAMPLE_FLAG_ENCRYPTED = 2;
++	public static final int SAMPLE_FLAG_PARTIAL_FRAME = 4;
++
++	private long h;
++	private final long[] info = new long[4];
++
++	public MediaExtractor() {}
++
++	private void open(String url, Map<String, String> headers, int fd, long offset, long length) throws IOException {
++		release();
++		StringBuilder hs = new StringBuilder();
++		if (headers != null)
++			for (Map.Entry<String, String> e : headers.entrySet())
++				if (e.getKey() != null && e.getValue() != null)
++					hs.append(e.getKey()).append(": ").append(e.getValue()).append("\r\n");
++		h = nOpen(url, hs.toString(), fd, offset, length);
++		if (h == 0)
++			throw new IOException("Failed to instantiate extractor.");
++	}
++
++	private static int fdOf(FileDescriptor fd) throws IOException {
++		if (fd == null || !fd.valid())
++			throw new IllegalArgumentException("invalid file descriptor");
++		try {
++			java.lang.reflect.Field f = FileDescriptor.class.getDeclaredField("descriptor");
++			f.setAccessible(true);
++			return f.getInt(fd);
++		} catch (ReflectiveOperationException e) {
++			throw new IOException("file descriptor: " + e);
++		}
++	}
++
++	public final void setDataSource(String path) throws IOException {
++		setDataSource(path, (Map<String, String>)null);
++	}
++
++	public final void setDataSource(String path, Map<String, String> headers) throws IOException {
++		if (path == null)
++			throw new IllegalArgumentException("null path");
++		open(path.startsWith("file://") ? Uri.parse(path).getPath() : path, headers, -1, 0, -1);
++	}
++
++	public final void setDataSource(Context context, Uri uri, Map<String, String> headers) throws IOException {
++		String scheme = uri.getScheme();
++		if (scheme == null || "file".equals(scheme)) {
++			open(uri.getPath(), null, -1, 0, -1);
++			return;
++		}
++		if ("content".equals(scheme) || "android.resource".equals(scheme)) {
++			AssetFileDescriptor afd = context.getContentResolver().openAssetFileDescriptor(uri, "r");
++			if (afd == null)
++				throw new IOException("cannot open " + uri);
++			try {
++				setDataSource(afd);
++			} finally {
++				afd.close();
++			}
++			return;
++		}
++		open(uri.toString(), headers, -1, 0, -1);
++	}
++
++	public final void setDataSource(FileDescriptor fd) throws IOException {
++		open(null, null, fdOf(fd), 0, -1);
++	}
++
++	public final void setDataSource(FileDescriptor fd, long offset, long length) throws IOException {
++		open(null, null, fdOf(fd), offset, length);
++	}
++
++	public final void setDataSource(AssetFileDescriptor afd) throws IOException {
++		long len = afd.getDeclaredLength();
++		open(null, null, fdOf(afd.getFileDescriptor()), afd.getStartOffset(), len < 0 ? -1 : len);
++	}
++
++	public final void release() {
++		if (h != 0)
++			nClose(h);
++		h = 0;
++	}
++
++	@Override
++	protected void finalize() throws Throwable {
++		release();
++		super.finalize();
++	}
++
++	public final int getTrackCount() {
++		return h != 0 ? nTrackCount(h) : 0;
++	}
++
++	/* FFmpeg codec name -> the MIME type Android uses */
++	static String mimeOf(String codec, int type) {
++		switch (codec) {
++			case "h264": return "video/avc";
++			case "hevc": return "video/hevc";
++			case "vp8": return "video/x-vnd.on2.vp8";
++			case "vp9": return "video/x-vnd.on2.vp9";
++			case "av1": return "video/av01";
++			case "mpeg2video": return "video/mpeg2";
++			case "mpeg4": return "video/mp4v-es";
++			case "h263": return "video/3gpp";
++			case "aac": return "audio/mp4a-latm";
++			case "mp3": return "audio/mpeg";
++			case "mp2": return "audio/mpeg-L2";
++			case "opus": return "audio/opus";
++			case "vorbis": return "audio/vorbis";
++			case "flac": return "audio/flac";
++			case "alac": return "audio/alac";
++			case "ac3": return "audio/ac3";
++			case "eac3": return "audio/eac3";
++			case "dts": return "audio/vnd.dts";
++			case "truehd": return "audio/true-hd";
++			case "amr_nb": return "audio/3gpp";
++			case "amr_wb": return "audio/amr-wb";
++			case "pcm_s16le": return "audio/raw";
++			case "subrip": return "application/x-subrip";
++			case "webvtt": return "text/vtt";
++			case "ass": case "ssa": return "text/x-ssa";
++		}
++		return (type == 0 ? "video/x-atl-" : type == 1 ? "audio/x-atl-" : "application/x-atl-") + codec;
++	}
++
++	public MediaFormat getTrackFormat(int index) {
++		Object[] t = h != 0 ? nTrack(h, index) : null;
++		if (t == null)
++			throw new IllegalArgumentException("no track " + index);
++		String codec = (String)t[0];
++		int[] v = (int[])t[1];
++		long dur = ((long[])t[2])[0];
++		String mime = mimeOf(codec, v[0]);
++		MediaFormat f;
++		if (v[0] == 0) {
++			f = MediaFormat.createVideoFormat(mime, v[1], v[2]);
++			if (v[6] > 0)
++				f.setFloat(MediaFormat.KEY_FRAME_RATE, v[6] / 1000f);
++			if (v[7] != 0)
++				f.setInteger("rotation-degrees", v[7]);
++			f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Math.max(v[1] * v[2] * 3 / 2, 1 << 20));
++		} else if (v[0] == 1) {
++			f = MediaFormat.createAudioFormat(mime, v[3], v[4]);
++			if ("audio/raw".equals(mime))
++				f.setInteger("pcm-encoding", 2);
++		} else {
++			f = new MediaFormat();
++			f.setString(MediaFormat.KEY_MIME, mime);
++		}
++		f.setString("atl-codec", codec); /* FFmpeg's decoder name: MediaPlayer decodes codecs Android has no MIME type for */
++		if (dur > 0)
++			f.setLong(MediaFormat.KEY_DURATION, dur);
++		if (v[5] > 0)
++			f.setInteger("bitrate", v[5]);
++		for (int i = 0; i < 3; i++)
++			if (t[3 + i] != null)
++				f.setByteBuffer("csd-" + i, ByteBuffer.wrap((byte[])t[3 + i]));
++		if (t[6] != null)
++			f.setString(MediaFormat.KEY_LANGUAGE, (String)t[6]);
++		return f;
++	}
++
++	public void selectTrack(int index) {
++		if (h == 0 || index < 0 || index >= getTrackCount())
++			throw new IllegalArgumentException("no track " + index);
++		nSelect(h, index, true);
++	}
++
++	public void unselectTrack(int index) {
++		if (h == 0 || index < 0 || index >= getTrackCount())
++			throw new IllegalArgumentException("no track " + index);
++		nSelect(h, index, false);
++	}
++
++	public void seekTo(long timeUs, int mode) {
++		if (h != 0)
++			nSeek(h, timeUs, mode);
++	}
++
++	public boolean advance() {
++		return h != 0 && nAdvance(h);
++	}
++
++	private boolean current() {
++		return h != 0 && nInfo(h, info);
++	}
++
++	public int readSampleData(ByteBuffer byteBuf, int offset) {
++		if (!current())
++			return -1;
++		int size = (int)info[2];
++		if (byteBuf.capacity() - offset < size)
++			return -1;
++		int n = byteBuf.isDirect() ? nRead(h, byteBuf, null, offset, byteBuf.capacity() - offset)
++		                           : nRead(h, null, byteBuf.array(), byteBuf.arrayOffset() + offset, byteBuf.capacity() - offset);
++		if (n < 0)
++			return -1;
++		byteBuf.position(offset);
++		byteBuf.limit(offset + n);
++		return n;
++	}
++
++	public int getSampleTrackIndex() {
++		return current() ? (int)info[0] : -1;
++	}
++
++	public long getSampleTime() {
++		return current() ? info[3] : -1;
++	}
++
++	public long getSampleSize() {
++		return current() ? info[2] : -1;
++	}
++
++	public int getSampleFlags() {
++		return current() ? (int)info[1] : -1;
++	}
++
++	public long getCachedDuration() {
++		return h != 0 ? nCached(h) : -1;
++	}
++
++	public boolean hasCacheReachedEndOfStream() {
++		return h == 0 || nEos(h);
++	}
++
++	public boolean getSampleCryptoInfo(MediaCodec.CryptoInfo info) {
++		return false;
++	}
++
++	private static native long nOpen(String url, String headers, int fd, long offset, long length) throws IOException;
++	private static native void nClose(long h);
++	private static native int nTrackCount(long h);
++	private static native Object[] nTrack(long h, int i);
++	private static native void nSelect(long h, int i, boolean on);
++	private static native void nSeek(long h, long us, int mode);
++	private static native boolean nAdvance(long h);
++	private static native boolean nInfo(long h, long[] out);
++	private static native int nRead(long h, ByteBuffer buf, byte[] arr, int off, int cap);
++	private static native long nCached(long h);
++	private static native boolean nEos(long h);
++}
+diff --git a/src/api-impl/android/media/MediaFormat.java b/src/api-impl/android/media/MediaFormat.java
+index ee88f3d9010950eb82d0d410cd4979920ad66595..dfb04cbf48c8186e363eb6119a87b4a1c8bd02f0 100644
+--- a/src/api-impl/android/media/MediaFormat.java
++++ b/src/api-impl/android/media/MediaFormat.java
+@@ -3,11 +3,59 @@ package android.media;
+ import java.nio.ByteBuffer;
+ import java.util.HashMap;
+ import java.util.Map;
++import java.util.Set;
+ 
+ public class MediaFormat {
+ 
++	public static final String KEY_MIME = "mime";
++	public static final String KEY_WIDTH = "width";
++	public static final String KEY_HEIGHT = "height";
++	public static final String KEY_FRAME_RATE = "frame-rate";
++	public static final String KEY_MAX_INPUT_SIZE = "max-input-size";
++	public static final String KEY_SAMPLE_RATE = "sample-rate";
++	public static final String KEY_CHANNEL_COUNT = "channel-count";
++	public static final String KEY_LANGUAGE = "language";
++	public static final String KEY_DURATION = "durationUs";
++	public static final String KEY_COLOR_FORMAT = "color-format";
++	public static final String KEY_COLOR_STANDARD = "color-standard";
++	public static final String KEY_COLOR_TRANSFER = "color-transfer";
++	public static final String KEY_COLOR_RANGE = "color-range";
++	public static final String KEY_ROTATION = "rotation-degrees";
++
+ 	private Map<String, Object> map = new HashMap<>();
+ 
++	public MediaFormat() {}
++
++	public MediaFormat(MediaFormat other) {
++		if (other != null)
++			map.putAll(other.map);
++	}
++
++	/* tv32: the factories were missing, so an app's createVideoFormat got an empty format from the stub layer: the
++	 * decoder never learned the mime, width or height (VLC: the TV's player was asked for an unknown-size stream) */
++	public static MediaFormat createVideoFormat(String mime, int width, int height) {
++		MediaFormat f = new MediaFormat();
++		f.setString(KEY_MIME, mime);
++		f.setInteger(KEY_WIDTH, width);
++		f.setInteger(KEY_HEIGHT, height);
++		return f;
++	}
++
++	public static MediaFormat createAudioFormat(String mime, int sampleRate, int channelCount) {
++		MediaFormat f = new MediaFormat();
++		f.setString(KEY_MIME, mime);
++		f.setInteger(KEY_SAMPLE_RATE, sampleRate);
++		f.setInteger(KEY_CHANNEL_COUNT, channelCount);
++		return f;
++	}
++
++	public static MediaFormat createSubtitleFormat(String mime, String language) {
++		MediaFormat f = new MediaFormat();
++		f.setString(KEY_MIME, mime);
++		f.setString(KEY_LANGUAGE, language);
++		return f;
++	}
++
+ 	public void setString(String key, String value) {
+ 		map.put(key, value);
+ 	}
+@@ -16,6 +64,10 @@ public class MediaFormat {
+ 		map.put(key, value);
+ 	}
+ 
++	public void setLong(String key, long value) {
++		map.put(key, value);
++	}
++
+ 	public void setByteBuffer(String key, ByteBuffer value) {
+ 		map.put(key, value);
+ 	}
+@@ -24,31 +76,64 @@ public class MediaFormat {
+ 		map.put(key, value);
+ 	}
+ 
++	public void removeKey(String name) {
++		map.remove(name);
++	}
++
++	public Set<String> getKeys() {
++		return map.keySet();
++	}
++
+ 	public ByteBuffer getByteBuffer(String name) {
+ 		return (ByteBuffer)map.get(name);
+ 	}
+ 
++	public ByteBuffer getByteBuffer(String name, ByteBuffer defaultValue) {
++		Object v = map.get(name);
++		return v instanceof ByteBuffer ? (ByteBuffer)v : defaultValue;
++	}
++
+ 	public float getFloat(String name) {
+ 		return ((Number)map.get(name)).floatValue();
+ 	}
+ 
++	public float getFloat(String name, float defaultValue) {
++		Object v = map.get(name);
++		return v instanceof Number ? ((Number)v).floatValue() : defaultValue;
++	}
++
+ 	public int getInteger(String name) {
+-		return (int)map.get(name);
++		return ((Number)map.get(name)).intValue();
+ 	}
+ 
+-	public boolean containsKey(String name) {
+-		return map.containsKey(name);
++	public int getInteger(String name, int defaultValue) {
++		Object v = map.get(name);
++		return v instanceof Number ? ((Number)v).intValue() : defaultValue;
+ 	}
+ 
+-	public String toString() {
+-		return map.toString();
++	public long getLong(String name) {
++		return ((Number)map.get(name)).longValue();
++	}
++
++	public long getLong(String name, long defaultValue) {
++		Object v = map.get(name);
++		return v instanceof Number ? ((Number)v).longValue() : defaultValue;
+ 	}
+ 
+ 	public String getString(String name) {
+ 		return (String)map.get(name);
+ 	}
+ 
+-	public long getLong(String name) {
+-		return (long)map.get(name);
++	public String getString(String name, String defaultValue) {
++		Object v = map.get(name);
++		return v instanceof String ? (String)v : defaultValue;
++	}
++
++	public boolean containsKey(String name) {
++		return map.containsKey(name);
++	}
++
++	public String toString() {
++		return map.toString();
+ 	}
+ }

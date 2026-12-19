@@ -1,0 +1,1007 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Media player
+
+diff --git a/src/api-impl/android/media/MediaPlayer.java b/src/api-impl/android/media/MediaPlayer.java
+index 37f23b645618fb32391612644dbd1971e47b11e7..975b4e69caf02900b73a885361e3384cb9c9824e 100644
+--- a/src/api-impl/android/media/MediaPlayer.java
++++ b/src/api-impl/android/media/MediaPlayer.java
+@@ -1,101 +1,956 @@
+ package android.media;
+ 
+ import android.content.Context;
++import android.content.res.AssetFileDescriptor;
+ import android.net.Uri;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.ParcelFileDescriptor;
++import android.view.Surface;
++import android.view.SurfaceHolder;
+ import java.io.FileDescriptor;
++import java.io.IOException;
++import java.nio.ByteBuffer;
+ import java.util.Map;
+ 
++/* tv32: MediaPlayer as Android builds it: MediaExtractor (FFmpeg's libavformat) -> MediaCodec -> the Surface (on a
++ * TV with hardware video, ATL's MediaCodec sends it to the TV's decoder through atlvdec) and AudioTrack (PCM; in
++ * Mode B into the video's pipeline). The clock is the audio's (AudioTrack position), the wall clock without audio.
++ * It was a GtkMediaFile wrapper with no media backend in the runtime: nothing played, prepareAsync never prepared,
++ * and URLs lost everything but their path. Android's state machine, listeners and errors (MEDIA_ERROR_UNKNOWN /
++ * MEDIA_ERROR_IO; OnError returning false calls OnCompletion) are kept. */
+ public class MediaPlayer {
+-	private long gtk_media_stream;
++	public static final int MEDIA_ERROR_UNKNOWN = 1;
++	public static final int MEDIA_ERROR_SERVER_DIED = 100;
++	public static final int MEDIA_ERROR_IO = -1004;
++	public static final int MEDIA_ERROR_MALFORMED = -1007;
++	public static final int MEDIA_ERROR_UNSUPPORTED = -1010;
++	public static final int MEDIA_INFO_VIDEO_RENDERING_START = 3;
++	public static final int MEDIA_INFO_BUFFERING_START = 701;
++	public static final int MEDIA_INFO_BUFFERING_END = 702;
++	public static final int SEEK_PREVIOUS_SYNC = 0;
++	public static final int SEEK_NEXT_SYNC = 1;
++	public static final int SEEK_CLOSEST_SYNC = 2;
++	public static final int SEEK_CLOSEST = 3;
++	public static final int VIDEO_SCALING_MODE_SCALE_TO_FIT = 1;
++	public static final int VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING = 2;
+ 
+ 	public interface OnCompletionListener {
+-		void onCompletion(MediaPlayer media_player);
++		void onCompletion(MediaPlayer mp);
+ 	}
+ 	public interface OnErrorListener {
++		boolean onError(MediaPlayer mp, int what, int extra);
+ 	}
+ 	public interface OnPreparedListener {
++		void onPrepared(MediaPlayer mp);
+ 	}
+ 	public interface OnBufferingUpdateListener {
++		void onBufferingUpdate(MediaPlayer mp, int percent);
+ 	}
+ 	public interface OnInfoListener {
++		boolean onInfo(MediaPlayer mp, int what, int extra);
+ 	}
+ 	public interface OnSeekCompleteListener {
++		void onSeekComplete(MediaPlayer mp);
+ 	}
+ 	public interface OnVideoSizeChangedListener {
++		void onVideoSizeChanged(MediaPlayer mp, int width, int height);
+ 	}
+ 	public interface MediaPlayerControl {
+ 	}
+ 
+-	public static MediaPlayer create(Context context, int dummy) { return new MediaPlayer(); }
++	private static final int IDLE = 0, INITIALIZED = 1, PREPARING = 2, PREPARED = 3, STARTED = 4, PAUSED = 5,
++	                         STOPPED = 6, COMPLETED = 7, ERROR = 8, END = 9;
++	private int state = IDLE;
+ 
+-	public void setDataSource(FileDescriptor src, long offset, long length) {}
++	/* the source */
++	private String path;
++	private Map<String, String> headers;
++	private Context ctx;
++	private Uri uri;
++	private FileDescriptor fd;
++	private ParcelFileDescriptor fdOwned;
++	private long fdOffset, fdLength = -1;
+ 
+-	public void setDataSource(String path) {
+-		gtk_media_stream = native_setDataSource(path);
++	private Surface surface;
++	private SurfaceHolder holder;
++	private boolean looping;
++	private float volL = 1f, volR = 1f;
++	private int sessionId = 0;
++	private final Handler events;
++
++	private OnCompletionListener onCompletion;
++	private OnErrorListener onError;
++	private OnPreparedListener onPrepared;
++	private OnBufferingUpdateListener onBuffering;
++	private OnInfoListener onInfo;
++	private OnSeekCompleteListener onSeekComplete;
++	private OnVideoSizeChangedListener onVideoSize;
++
++	private Engine engine;
++
++	public MediaPlayer() {
++		Looper l = Looper.myLooper();
++		events = new Handler(l != null ? l : Looper.getMainLooper());
++	}
++
++	public static MediaPlayer create(Context context, int resid) {
++		try {
++			AssetFileDescriptor afd = context.getResources().openRawResourceFd(resid);
++			if (afd == null)
++				return null;
++			MediaPlayer mp = new MediaPlayer();
++			mp.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
++			afd.close();
++			mp.prepare();
++			return mp;
++		} catch (Exception e) {
++			System.err.println("MediaPlayer.create(" + resid + "): " + e);
++			return null;
++		}
++	}
++
++	public static MediaPlayer create(Context context, Uri uri) {
++		return create(context, uri, null);
++	}
++
++	public static MediaPlayer create(Context context, Uri uri, SurfaceHolder holder) {
++		try {
++			MediaPlayer mp = new MediaPlayer();
++			if (holder != null)
++				mp.setDisplay(holder);
++			mp.setDataSource(context, uri);
++			mp.prepare();
++			return mp;
++		} catch (Exception e) {
++			System.err.println("MediaPlayer.create(" + uri + "): " + e);
++			return null;
++		}
++	}
++
++	private void source() {
++		if (state != IDLE)
++			throw new IllegalStateException("setDataSource in state " + state);
++		state = INITIALIZED;
++	}
++
++	public void setDataSource(String path) throws IOException {
++		setDataSource(path, (Map<String, String>)null);
++	}
++
++	public void setDataSource(String path, Map<String, String> headers) throws IOException {
++		source();
++		this.path = path;
++		this.headers = headers;
+ 	}
+ 
+-	public void setDataSource(Context context, Uri uri) {
+-		System.out.println("setDataSource(" + uri + ") called");
+-		setDataSource(uri.getPath());
++	public void setDataSource(Context context, Uri uri) throws IOException {
++		setDataSource(context, uri, null);
+ 	}
+ 
+-	public void setDataSource(Context context, Uri uri, Map<String, String> headers) {
+-		System.out.println("setDataSource(" + uri + ") called");
+-		setDataSource(uri.getPath());
++	public void setDataSource(Context context, Uri uri, Map<String, String> headers) throws IOException {
++		source();
++		this.ctx = context;
++		this.uri = uri;
++		this.headers = headers;
+ 	}
+ 
+-	public void setLooping(boolean dummy) {}
++	public void setDataSource(Context context, Uri uri, Map<String, String> headers, java.util.List<java.net.HttpCookie> cookies) throws IOException {
++		setDataSource(context, uri, headers);
++	}
++
++	public void setDataSource(FileDescriptor fd) throws IOException {
++		setDataSource(fd, 0, -1);
++	}
++
++	/* a dup, as Android's: apps close their AssetFileDescriptor right after setDataSource */
++	public void setDataSource(FileDescriptor fd, long offset, long length) throws IOException {
++		if (fd == null || !fd.valid())
++			throw new IllegalArgumentException("invalid file descriptor");
++		ParcelFileDescriptor dup = ParcelFileDescriptor.dup(fd);
++		source();
++		closeFd();
++		this.fdOwned = dup;
++		this.fd = dup.getFileDescriptor();
++		this.fdOffset = offset;
++		this.fdLength = length >= 0 && length < (1L << 62) ? length : -1;
++	}
+ 
+-	public void setOnCompletionListener(MediaPlayer.OnCompletionListener listener) {
+-		native_setOnCompletionListener(gtk_media_stream, listener);
++	public void setDataSource(AssetFileDescriptor afd) throws IOException {
++		setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getDeclaredLength());
+ 	}
+ 
+-	public void setOnErrorListener(MediaPlayer.OnErrorListener dummy) {}
+-	public void setOnPreparedListener(MediaPlayer.OnPreparedListener dummy) {}
+-	public void setOnBufferingUpdateListener(MediaPlayer.OnBufferingUpdateListener dummy) {}
+-	public void setOnInfoListener(MediaPlayer.OnInfoListener dummy) {}
+-	public void setOnSeekCompleteListener(MediaPlayer.OnSeekCompleteListener dummy) {}
+-	public void setOnVideoSizeChangedListener(MediaPlayer.OnVideoSizeChangedListener dummy) {}
++	public void setDisplay(SurfaceHolder sh) {
++		holder = sh;
++		surface = sh != null ? sh.getSurface() : null;
++	}
++
++	public void setSurface(Surface s) {
++		holder = null;
++		surface = s;
++	}
++
++	public void setScreenOnWhilePlaying(boolean screenOn) {}
++	public void setVideoScalingMode(int mode) {}
++	public void setWakeMode(Context context, int mode) {}
+ 	public void setAudioAttributes(AudioAttributes attributes) {}
+-	public void setAudioStreamType(int dummy) {}
++	public void setAudioStreamType(int streamtype) {}
++	public void setAudioSessionId(int id) { sessionId = id; }
++	public int getAudioSessionId() { return sessionId; }
++	public void setAuxEffectSendLevel(float level) {}
++	public void attachAuxEffect(int effectId) {}
++
++	public void setLooping(boolean looping) {
++		this.looping = looping;
++	}
++
++	public boolean isLooping() {
++		return looping;
++	}
++
++	public void setVolume(float left, float right) {
++		volL = left;
++		volR = right;
++		Engine e = engine;
++		if (e != null)
++			e.volume();
++	}
++
++	public void setVolume(float v) {
++		setVolume(v, v);
++	}
++
++	public void prepare() throws IOException {
++		if (state != INITIALIZED && state != STOPPED)
++			throw new IllegalStateException("prepare in state " + state);
++		Engine e = new Engine();
++		try {
++			e.open();
++		} catch (IOException x) {
++			e.close();
++			state = ERROR;
++			throw x;
++		}
++		engine = e;
++		state = PREPARED;
++		e.begin();
++		postSize();
++	}
++
++	public void prepareAsync() {
++		if (state != INITIALIZED && state != STOPPED)
++			throw new IllegalStateException("prepareAsync in state " + state);
++		state = PREPARING;
++		final Engine e = new Engine();
++		new Thread("MediaPlayer prepare") {
++			@Override
++			public void run() {
++				try {
++					e.open();
++				} catch (Exception x) {
++					System.err.println("MediaPlayer: " + x);
++					e.close();
++					events.post(new Runnable() {
++						public void run() {
++							if (state == PREPARING)
++								error(MEDIA_ERROR_UNKNOWN, MEDIA_ERROR_IO);
++						}
++					});
++					return;
++				}
++				events.post(new Runnable() {
++					public void run() {
++						if (state != PREPARING) { /* reset() or release() meanwhile */
++							e.close();
++							return;
++						}
++						engine = e;
++						state = PREPARED;
++						e.begin();
++						postSize();
++						if (onPrepared != null)
++							onPrepared.onPrepared(MediaPlayer.this);
++					}
++				});
++			}
++		}.start();
++	}
++
++	private void postSize() {
++		final Engine e = engine;
++		if (e == null || e.width <= 0 || onVideoSize == null)
++			return;
++		events.post(new Runnable() {
++			public void run() {
++				if (onVideoSize != null && engine == e)
++					onVideoSize.onVideoSizeChanged(MediaPlayer.this, e.width, e.height);
++			}
++		});
++	}
+ 
+ 	public void start() {
+-		native_start(gtk_media_stream);
++		if (state == ERROR || state == END || engine == null)
++			throw new IllegalStateException("start in state " + state);
++		if (state == COMPLETED)
++			engine.seek(0);
++		state = STARTED;
++		engine.play(true);
+ 	}
+ 
+-	public void stop() {}
+-	public void pause() {}
++	public void pause() {
++		if (state == STARTED) {
++			state = PAUSED;
++			engine.play(false);
++		}
++	}
++
++	public void stop() {
++		if (engine != null) {
++			engine.close();
++			engine = null;
++		}
++		if (state != IDLE && state != ERROR && state != END)
++			state = STOPPED;
++	}
++
++	private void closeFd() {
++		if (fdOwned != null) {
++			try {
++				fdOwned.close();
++			} catch (IOException e) {
++			}
++		}
++		fdOwned = null;
++	}
+ 
+-	public void prepare() {
+-		native_prepare(gtk_media_stream);
++	public void reset() {
++		if (engine != null)
++			engine.close();
++		closeFd();
++		engine = null;
++		state = IDLE;
++		path = null;
++		headers = null;
++		ctx = null;
++		uri = null;
++		fd = null;
+ 	}
+ 
+-	public void prepareAsync() {}
+-	public void reset() {}
+-	public void release() {}
++	public void release() {
++		reset();
++		state = END;
++		onCompletion = null;
++		onError = null;
++		onPrepared = null;
++		onInfo = null;
++		onSeekComplete = null;
++		onVideoSize = null;
++		onBuffering = null;
++	}
+ 
+-	public boolean isPlaying() { return false; }
++	public boolean isPlaying() {
++		return state == STARTED;
++	}
+ 
+-	public void seekTo(int dummy) {}
++	public void seekTo(int msec) {
++		seekTo((long)msec, SEEK_PREVIOUS_SYNC);
++	}
+ 
+-	public void setVolume(float leftVolume, float rightVolume) {}
++	public void seekTo(long msec, int mode) {
++		if (engine == null || (state != PREPARED && state != STARTED && state != PAUSED && state != COMPLETED))
++			throw new IllegalStateException("seekTo in state " + state);
++		if (state == COMPLETED)
++			state = PAUSED;
++		engine.seek(Math.max(0, msec) * 1000);
++	}
+ 
+ 	public int getDuration() {
+-		return native_getDuration(gtk_media_stream);
++		return engine != null && engine.durationUs > 0 ? (int)(engine.durationUs / 1000) : -1;
+ 	}
+ 
+ 	public int getCurrentPosition() {
+-		return native_getCurrentPosition(gtk_media_stream);
++		return engine != null ? (int)(engine.positionUs() / 1000) : 0;
++	}
++
++	public int getVideoWidth() {
++		return engine != null ? engine.width : 0;
+ 	}
+ 
+-	public int getAudioSessionId() { return 0; }
++	public int getVideoHeight() {
++		return engine != null ? engine.height : 0;
++	}
+ 
+-	public void setWakeMode(Context context, int mode) {}
++	public void setOnCompletionListener(OnCompletionListener l) { onCompletion = l; }
++	public void setOnErrorListener(OnErrorListener l) { onError = l; }
++	public void setOnPreparedListener(OnPreparedListener l) { onPrepared = l; }
++	public void setOnBufferingUpdateListener(OnBufferingUpdateListener l) { onBuffering = l; }
++	public void setOnInfoListener(OnInfoListener l) { onInfo = l; }
++	public void setOnSeekCompleteListener(OnSeekCompleteListener l) { onSeekComplete = l; }
++	public void setOnVideoSizeChangedListener(OnVideoSizeChangedListener l) { onVideoSize = l; }
++
++	private void error(int what, int extra) {
++		if (engine != null)
++			engine.close();
++		engine = null;
++		state = ERROR;
++		boolean handled = onError != null && onError.onError(this, what, extra);
++		if (!handled && onCompletion != null)
++			onCompletion.onCompletion(this);
++	}
++
++	/* ------------------------------------------------------------------------------------------- the player */
++
++	private static final boolean DEBUG = "1".equals(System.getenv("ATL_MP_DEBUG"));
++
++	private static final class Sample {
++		byte[] data;
++		long pts;
++		int flags;
++	}
++
++	private final class Engine implements Runnable {
++		MediaExtractor ex;
++		MediaCodec vdec, adec;
++		AudioTrack at;
++		int vtrack = -1, atrack = -1;
++		int width, height;
++		long durationUs = -1;
++		volatile boolean closed;
++		private Thread thread;
++		private final Object lock = new Object();
++		private boolean playing;
++		private long seekTo = -1;          /* pending seek (us), -1 none */
++		private boolean inEos, vEos, aEos, done;
++		private final MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
++		/* clock */
++		private long basePts = 0;          /* media time of the AudioTrack's position 0 / of wallStart */
++		private long audioFramesBase;      /* AudioTrack frames before basePts (after a flush: 0) */
++		private int arate = 44100, ach = 2;
++		private long written;              /* PCM frames written since the last flush */
++		private long wallStart = -1, wallPausedAt = -1;
++		private long lastPos;
++		private byte[] pcmLeft;
++		private int pcmOff;
++		private long pendingV = -1;        /* a decoded frame waiting for its time: index; its pts in pendingPts */
++		private long pendingPts;
++		private boolean firstFrameShown;
++		private boolean audioClockDone;     /* the audio ended: the wall clock from where it stopped */
++		private long skipUntil = -1;       /* after a seek: output before this media time (us) is dropped */
++		private boolean audioStarted;
+ 
+-	public static native void native_prepare(long gtk_media_stream);
+-	public native long native_setDataSource(String path);
+-	public static native void native_setOnCompletionListener(long gtk_media_stream, MediaPlayer.OnCompletionListener listener);
+-	public static native void native_start(long gtk_media_stream);
+-	public static native int native_getDuration(long gtk_media_stream);
+-	public static native int native_getCurrentPosition(long gtk_media_stream);
++		void open() throws IOException {
++			ex = new MediaExtractor();
++			if (fd != null)
++				ex.setDataSource(fd, fdOffset, fdLength);
++			else if (uri != null)
++				ex.setDataSource(ctx, uri, headers);
++			else
++				ex.setDataSource(path, headers);
++			MediaFormat vf = null, af = null;
++			for (int i = 0; i < ex.getTrackCount(); i++) {
++				MediaFormat f = ex.getTrackFormat(i);
++				String mime = f.getString(MediaFormat.KEY_MIME);
++				if (f.containsKey(MediaFormat.KEY_DURATION))
++					durationUs = Math.max(durationUs, f.getLong(MediaFormat.KEY_DURATION));
++				if (mime.startsWith("video/") && vtrack < 0) {
++					vtrack = i;
++					vf = f;
++				} else if (mime.startsWith("audio/") && atrack < 0) {
++					atrack = i;
++					af = f;
++				}
++			}
++			if (vf != null) {
++				width = vf.getInteger(MediaFormat.KEY_WIDTH);
++				height = vf.getInteger(MediaFormat.KEY_HEIGHT);
++				if (surface != null || holder != null) {
++					Surface s = surface != null ? surface : holder.getSurface();
++					try {
++						vdec = MediaCodec.createDecoderByType(vf.getString(MediaFormat.KEY_MIME));
++						vdec.configure(vf, s, null, 0);
++						vdec.start();
++						ex.selectTrack(vtrack);
++					} catch (Exception e) {
++						System.err.println("MediaPlayer: no video decoder for " + vf.getString(MediaFormat.KEY_MIME) + ": " + e);
++						vdec = null;
++					}
++				}
++				if (vdec == null)
++					vtrack = -1;
++			}
++			if (af != null) {
++				try {
++					String mime = af.getString(MediaFormat.KEY_MIME);
++					adec = mime.startsWith("audio/x-atl-") ? MediaCodec.createByCodecName(af.getString("atl-codec"))
++					                                        : MediaCodec.createDecoderByType(mime);
++					adec.configure(af, null, null, 0);
++					adec.start();
++					arate = af.getInteger(MediaFormat.KEY_SAMPLE_RATE);
++					ach = Math.min(2, Math.max(1, af.getInteger(MediaFormat.KEY_CHANNEL_COUNT)));
++					ex.selectTrack(atrack);
++				} catch (Exception e) {
++					System.err.println("MediaPlayer: no audio decoder for " + af.getString(MediaFormat.KEY_MIME) + ": " + e);
++					adec = null;
++					atrack = -1;
++				}
++			}
++			if (vdec == null && adec == null)
++				throw new IOException("MediaPlayer: nothing playable in this source");
++			System.err.println("MediaPlayer: " + (vdec != null ? width + "x" + height + " video" : "no video") + ", " +
++			                   (adec != null ? arate + " Hz audio" : "no audio") + ", " + durationUs / 1000 + " ms");
++		}
++
++		void begin() {
++			thread = new Thread(this, "MediaPlayer");
++			thread.start();
++		}
++
++		void play(boolean on) {
++			synchronized (lock) {
++				playing = on;
++				long now = System.nanoTime();
++				if (on) {
++					if (wallPausedAt >= 0 && wallStart >= 0)
++						wallStart += now - wallPausedAt;
++					wallPausedAt = -1;
++					if (at != null && audioStarted)
++						at.play();
++				} else {
++					wallPausedAt = now;
++					if (at != null)
++						at.pause();
++				}
++				lock.notifyAll();
++			}
++		}
++
++		void seek(long us) {
++			synchronized (lock) {
++				seekTo = us;
++				lastPos = us;
++				lock.notifyAll();
++			}
++		}
++
++		void volume() {
++			if (at != null)
++				at.setStereoVolume(volL, volR);
++		}
++
++		void close() {
++			closed = true;
++			synchronized (lock) {
++				lock.notifyAll();
++			}
++			if (thread != null && thread != Thread.currentThread()) {
++				try {
++					thread.join(2000);
++				} catch (InterruptedException e) {
++				}
++			}
++			freeAll();
++		}
++
++		private synchronized void freeAll() {
++			if (vdec != null)
++				vdec.release();
++			if (adec != null)
++				adec.release();
++			if (at != null)
++				at.release();
++			if (ex != null)
++				ex.release();
++			vdec = adec = null;
++			at = null;
++			ex = null;
++		}
++
++		/* media time now (us) */
++		long positionUs() {
++			synchronized (lock) {
++				if (seekTo >= 0)
++					return seekTo;
++				long p;
++				if (at != null && audioStarted && !audioClockDone) {
++					long head = at.getPlaybackHeadPosition() & 0xFFFFFFFFL;
++					p = basePts + head * 1000000L / arate;
++					/* the sound ended (a shorter audio track) and has played out: the wall clock goes on from there, as
++					 * Android's player does, or the picture stopped where the sound did */
++					if (aEos && pcmLeft == null && head >= written - arate / 50) {
++						audioClockDone = true;
++						long now = System.nanoTime();
++						basePts = p;
++						wallStart = now;
++						wallPausedAt = playing ? -1 : now;
++					}
++				} else if (wallStart >= 0) {
++					long now = wallPausedAt >= 0 ? wallPausedAt : System.nanoTime();
++					p = basePts + (now - wallStart) / 1000;
++				} else {
++					p = lastPos;
++				}
++				if (durationUs > 0 && p > durationUs)
++					p = durationUs;
++				if (p < lastPos && !done)
++					p = lastPos;
++				lastPos = p;
++				return p;
++			}
++		}
++
++		public void run() {
++			try {
++				while (!closed) {
++					boolean busy;
++					synchronized (lock) {
++						if (seekTo >= 0)
++							doSeek();
++						if (!playing && firstFrameShown || done) {
++							try {
++								lock.wait(50);
++							} catch (InterruptedException e) {
++							}
++							continue;
++						}
++					}
++					busy = feed();
++					busy |= drainAudio();
++					busy |= drainVideo();
++					checkEnd();
++					if (DEBUG && System.nanoTime() - lastDebug > 1000000000L) {
++						lastDebug = System.nanoTime();
++						System.err.println("MediaPlayer: pos " + positionUs() / 1000 + " ms, queued v " + vq.size() + " a " + aq.size() + " (" +
++						                   queued / 1024 + " KB), frame waiting " + (pendingV >= 0 ? pendingPts / 1000 + " ms" : "none") +
++						                   ", audio " + (audioStarted ? "started" : "not started") + " head " +
++						                   (at != null ? at.getPlaybackHeadPosition() : -1) + " written " + written + (pcmLeft != null ? " (part left)" : "") +
++						                   (inEos ? ", input ended" : "") + (vEos ? ", video ended" : "") + (aEos ? ", audio ended" : ""));
++					}
++					if (!busy) {
++						try {
++							Thread.sleep(5);
++						} catch (InterruptedException e) {
++						}
++					}
++				}
++			} catch (final Exception e) {
++				if (closed)
++					return;
++				System.err.println("MediaPlayer: playback failed: " + e);
++				e.printStackTrace();
++				events.post(new Runnable() {
++					public void run() {
++						if (engine == Engine.this)
++							error(MEDIA_ERROR_UNKNOWN, MEDIA_ERROR_IO);
++					}
++				});
++			}
++		}
++
++		private void doSeek() {
++			long us = seekTo;
++			ex.seekTo(us, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
++			if (vdec != null)
++				vdec.flush();
++			if (adec != null)
++				adec.flush();
++			if (at != null) {
++				at.pause();
++				at.flush();
++			}
++			pendingV = -1;
++			pcmLeft = null;
++			written = 0;
++			vq.clear();
++			aq.clear();
++			queued = 0;
++			inEos = vEos = aEos = done = vEosSent = aEosSent = false;
++			audioStarted = false;
++			audioClockDone = false;
++			/* from the sync sample before it, the frames and sound before the target are decoded and dropped: the seek
++			 * lands where it was asked for (a clip with one key frame every 10 s went back up to 10 s) */
++			basePts = us;
++			skipUntil = us;
++			wallStart = -1;
++			wallPausedAt = -1;
++			firstFrameShown = false;
++			seekTo = -1;
++			lastPos = basePts;
++			events.post(new Runnable() {
++				public void run() {
++					if (onSeekComplete != null && engine == Engine.this)
++						onSeekComplete.onSeekComplete(MediaPlayer.this);
++				}
++			});
++		}
++
++		/* demuxed samples to the decoders, through a queue per track: a container interleaves up to a second or more of
++		 * one track ahead of the other (an MP4's chunks), and a decoder that cannot take more (its frames wait for the
++		 * clock) must not keep the other track's samples from being read, or the audio (the clock) stops and both wait
++		 * for ever. Up to QUEUE_MAX bytes are read ahead. */
++		private static final int QUEUE_MAX = 12 << 20;
++		private final java.util.ArrayDeque<Sample> vq = new java.util.ArrayDeque<Sample>(), aq = new java.util.ArrayDeque<Sample>();
++		private int queued;
++		private final ByteBuffer readBuf = ByteBuffer.allocateDirect(4 << 20);
++
++		private boolean feed() {
++			boolean any = false;
++			/* read while a decoder is hungry for a track whose queue is empty, up to QUEUE_MAX */
++			for (int k = 0; k < 64 && !inEos && queued < QUEUE_MAX; k++) {
++				boolean vHungry = vdec != null && vq.isEmpty(), aHungry = adec != null && aq.isEmpty();
++				if (!vHungry && !aHungry && k > 0)
++					break;
++				int tr = ex.getSampleTrackIndex();
++				if (tr < 0) {
++					inEos = true;
++					break;
++				}
++				if (tr != vtrack && tr != atrack) {
++					ex.advance();
++					continue;
++				}
++				int size = (int)ex.getSampleSize();
++				ByteBuffer b = size <= readBuf.capacity() ? readBuf : ByteBuffer.allocateDirect(size);
++				b.clear();
++				int n = ex.readSampleData(b, 0);
++				Sample sm = new Sample();
++				sm.data = new byte[Math.max(n, 0)];
++				if (n > 0)
++					b.get(sm.data, 0, n);
++				sm.pts = ex.getSampleTime();
++				sm.flags = (ex.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0 ? 1 /*BUFFER_FLAG_KEY_FRAME*/ : 0;
++				(tr == vtrack ? vq : aq).add(sm);
++				queued += sm.data.length;
++				ex.advance();
++				any = true;
++			}
++			any |= push(vdec, vq);
++			any |= push(adec, aq);
++			if (inEos) {
++				if (vq.isEmpty() && !vEosSent) {
++					vEosSent = eos(vdec);
++				}
++				if (aq.isEmpty() && !aEosSent) {
++					aEosSent = eos(adec);
++				}
++			}
++			return any;
++		}
++
++		private boolean vEosSent, aEosSent;
++		private long lastDebug;
++
++		private boolean push(MediaCodec c, java.util.ArrayDeque<Sample> q) {
++			boolean any = false;
++			while (c != null && !q.isEmpty()) {
++				int in = c.dequeueInputBuffer(0);
++				if (in < 0)
++					break;
++				Sample sm = q.poll();
++				queued -= sm.data.length;
++				ByteBuffer b = c.getInputBuffer(in);
++				b.clear();
++				int n = Math.min(sm.data.length, b.capacity());
++				b.put(sm.data, 0, n);
++				c.queueInputBuffer(in, 0, n, sm.pts, sm.flags);
++				any = true;
++			}
++			return any;
++		}
++
++		private boolean eos(MediaCodec c) {
++			if (c == null)
++				return true;
++			int in = c.dequeueInputBuffer(0);
++			if (in < 0)
++				return false;
++			c.queueInputBuffer(in, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
++			return true;
++		}
++
++		private void ensureTrack(MediaFormat f) {
++			if (at != null)
++				return;
++			if (f != null) {
++				if (f.containsKey(MediaFormat.KEY_SAMPLE_RATE))
++					arate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE);
++				if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT))
++					ach = Math.min(2, Math.max(1, f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)));
++			}
++			at = new AudioTrack(3 /* STREAM_MUSIC */, arate, ach == 1 ? 0x4 : 0xc, 2, arate * ach * 2 / 2, 1);
++			at.setStereoVolume(volL, volR);
++		}
++
++		/* decoded audio to the AudioTrack (the clock) */
++		private boolean drainAudio() {
++			if (adec == null || aEos)
++				return false;
++			boolean any = false;
++			while (true) {
++				if (pcmLeft != null) {
++					int n = at.write(pcmLeft, pcmOff, pcmLeft.length - pcmOff, AudioTrack.WRITE_NON_BLOCKING);
++					if (n > 0) {
++						pcmOff += n;
++						written += n / (2 * ach);
++						any = true;
++					}
++					if (pcmOff < pcmLeft.length)
++						return any;
++					pcmLeft = null;
++				}
++				int o = adec.dequeueOutputBuffer(bi, 0);
++				if (o == -2 /*INFO_OUTPUT_FORMAT_CHANGED*/) {
++					ensureTrack(adec.getOutputFormat());
++					continue;
++				}
++				if (o < 0)
++					return any;
++				if ((bi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 && bi.size == 0) {
++					adec.releaseOutputBuffer(o, false);
++					aEos = true;
++					return true;
++				}
++				ensureTrack(null);
++				ByteBuffer ob = adec.getOutputBuffer(o);
++				int skip = 0;
++				long pts = bi.presentationTimeUs;
++				if (skipUntil >= 0 && pts < skipUntil) {
++					skip = (int)Math.min(bi.size, (skipUntil - pts) * arate / 1000000L * 2 * ach);
++					skip -= skip % (2 * ach);
++					pts = skipUntil;
++				}
++				if (skip >= bi.size && (bi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) == 0) {
++					adec.releaseOutputBuffer(o, false); /* all before the seek's target */
++					any = true;
++					continue;
++				}
++				byte[] p = new byte[Math.max(0, bi.size - skip)];
++				ob.position(bi.offset + skip);
++				ob.get(p, 0, p.length);
++				if (!audioStarted) {
++					synchronized (lock) {
++						basePts = pts;
++						audioStarted = true;
++						if (playing)
++							at.play();
++					}
++				}
++				boolean end = (bi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
++				adec.releaseOutputBuffer(o, false);
++				pcmLeft = p;
++				pcmOff = 0;
++				any = true;
++				if (end) {
++					aEos = true;
++					return true;
++				}
++			}
++		}
++
++		/* decoded frames to the Surface at their time */
++		private boolean drainVideo() {
++			if (vdec == null || vEos)
++				return false;
++			boolean any = false;
++			while (true) {
++				if (pendingV < 0) {
++					int o = vdec.dequeueOutputBuffer(bi, 0);
++					if (o == -2 /*INFO_OUTPUT_FORMAT_CHANGED*/ || o == -3 /*INFO_OUTPUT_BUFFERS_CHANGED*/)
++						continue;
++					if (o < 0)
++						return any;
++					if ((bi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
++						vdec.releaseOutputBuffer(o, false);
++						vEos = true;
++						return true;
++					}
++					if (skipUntil >= 0 && bi.presentationTimeUs < skipUntil - 1000) {
++						vdec.releaseOutputBuffer(o, false); /* before the seek's target */
++						any = true;
++						continue;
++					}
++					pendingV = o;
++					pendingPts = bi.presentationTimeUs;
++				}
++				long now = System.nanoTime();
++				if (!firstFrameShown) { /* the first frame at once (also while paused: Android shows it after prepare) */
++					vdec.releaseOutputBuffer((int)pendingV, now);
++					pendingV = -1;
++					firstFrameShown = true;
++					synchronized (lock) {
++						if (adec == null && wallStart < 0 && playing)
++							wallStart = now - (pendingPts - basePts) * 1000;
++					}
++					events.post(new Runnable() {
++						public void run() {
++							if (onInfo != null && engine == Engine.this)
++								onInfo.onInfo(MediaPlayer.this, MEDIA_INFO_VIDEO_RENDERING_START, 0);
++						}
++					});
++					any = true;
++					continue;
++				}
++				if (!playing)
++					return any;
++				synchronized (lock) {
++					if (seekTo >= 0)
++						return any; /* a seek is coming: these frames go with the flush (positionUs is already the target) */
++					if (adec == null && wallStart < 0) {
++						wallStart = now - (pendingPts - basePts) * 1000;
++					}
++				}
++				if (adec != null && !audioStarted && !aEos)
++					return any; /* the clock starts with the sound */
++				if (adec != null && !audioStarted && aEos) { /* no sound after this point: the wall clock */
++					synchronized (lock) {
++						if (wallStart < 0) {
++							wallStart = now - (pendingPts - basePts) * 1000;
++							if (!playing)
++								wallPausedAt = now;
++						}
++					}
++				}
++				long early = pendingPts - positionUs();
++				if (early > 40000)
++					return any;
++				if (early < -100000) {
++					if (DEBUG)
++						System.err.println("MediaPlayer: dropped the frame of " + pendingPts / 1000 + " ms, " + (-early / 1000) + " ms late (base " +
++						                   basePts / 1000 + " ms, head " + (at != null ? at.getPlaybackHeadPosition() : -1) + ", written " + written + ")");
++					vdec.releaseOutputBuffer((int)pendingV, false); /* late: dropped, as Android does */
++				} else {
++					vdec.releaseOutputBuffer((int)pendingV, now + Math.max(0, early) * 1000);
++				}
++				pendingV = -1;
++				any = true;
++			}
++		}
++
++		private void checkEnd() {
++			if (done)
++				return;
++			boolean vDone = vdec == null || vEos;
++			boolean aDone = adec == null || (aEos && pcmLeft == null && (at == null || (at.getPlaybackHeadPosition() & 0xFFFFFFFFL) >= written - arate / 50));
++			if (!vDone || !aDone || !inEos)
++				return;
++			if (looping) {
++				synchronized (lock) {
++					seekTo = 0;
++				}
++				return;
++			}
++			done = true;
++			synchronized (lock) {
++				lastPos = durationUs > 0 ? durationUs : lastPos;
++			}
++			events.post(new Runnable() {
++				public void run() {
++					if (engine != Engine.this)
++						return;
++					state = COMPLETED;
++					if (onCompletion != null)
++						onCompletion.onCompletion(MediaPlayer.this);
++				}
++			});
++		}
++	}
+ }

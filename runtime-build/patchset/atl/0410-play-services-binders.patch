@@ -1,0 +1,2453 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Play services binders
+
+diff --git a/src/gstub/com/android/vending/billing/AtlBillingBinder.java b/src/gstub/com/android/vending/billing/AtlBillingBinder.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..be756d22c7af4239fdbff9f68b63adab66cdb0ac
+--- /dev/null
++++ b/src/gstub/com/android/vending/billing/AtlBillingBinder.java
+@@ -0,0 +1,475 @@
++package com.android.vending.billing;
++
++import android.os.Binder;
++import android.os.Bundle;
++import android.os.IBinder;
++import android.os.Parcel;
++import android.os.RemoteException;
++import android.util.Slog;
++import java.util.ArrayList;
++import java.util.HashSet;
++
++/**
++ * In-process stub for the Play Billing AIDL service
++ * ({@code com.android.vending.billing.IInAppBillingService}), Wave-6 GMS
++ * piece 2 (patch 99686; DESIGN.md §3 piece 2).
++ *
++ * <p>Honest semantics, all synchronous, no network:
++ * {@code isBillingSupported} returns OK — nothing was ever bought through
++ * ATL, so "no purchases exist" is a true statement; SKU-details and
++ * purchase / purchase-history queries return OK with EMPTY lists; purchase
++ * attempts fail fast with BILLING_UNAVAILABLE and no BUY_INTENT — the stub
++ * never pretends to charge anything; consume returns ITEM_NOT_OWNED;
++ * acknowledge is a no-op OK. Real purchases are impossible (no Play Store,
++ * no payment method, no order pipeline).
++ *
++ * <p>Transaction codes were recovered from the Play Billing client library
++ * itself, not guessed: the billing 5.1.0 AAR
++ * ({@code com.google.android.gms.internal.play_billing.zzc}, the AIDL
++ * Proxy — the code is the first int pushed in each Proxy method, kept on
++ * the stack via {@code dup_x1} until the transact helper) — and the billing
++ * 4.0.0 Proxy agrees on every code it uses. The 5.1.0 client never sends
++ * codes 6 or 7: 6 is getBuyIntentToReplaceSkus (documented AIDL-v5 method,
++ * handled defensively with the documented signature); 7 is unused by
++ * billing 4.x/5.x clients and gets the generic reply + a log line.
++ *
++ * <p>Code table (Proxy, confirmed by the call sites in BillingClientImpl:
++ * codes 1+10 from startConnection; 4+11 from the queryPurchases helper,
++ * which tries the extra-params call first; 5+12 from the consume helper;
++ * 902 from the acknowledge task; 2+901 from the querySkuDetails helper;
++ * 8 from launchBillingFlow; 9 from queryPurchaseHistory). The parcel
++ * layouts are exact (read from the Proxy write sequences); the names for
++ * 11/12/902 are inferred from those call sites.
++ * <pre>
++ *   1 isBillingSupported(int, String, String) -> int
++ *   2 getSkuDetails(int, String, String, Bundle) -> Bundle
++ *   3 getBuyIntent(int, String, String, String, String) -> Bundle
++ *   4 getPurchases(int, String, String, String) -> Bundle
++ *   5 consumePurchase(int, String, String) -> int
++ *   6 getBuyIntentToReplaceSkus(int, String, List&lt;String&gt;, String, String, String) -> Bundle
++ *   8 getBuyIntentExtraParams(int, String, String, String, String, Bundle) -> Bundle
++ *   9 getPurchaseHistory(int, String, String, String, Bundle) -> Bundle
++ *  10 isBillingSupportedExtraParams(int, String, String, Bundle) -> int
++ *  11 getPurchasesExtraParams(int, String, String, String, Bundle) -> Bundle
++ *  12 consumePurchaseExtraParams(int, String, String, Bundle) -> Bundle
++ * 801 getBuyIntentExtraParams-shaped call (apiVersion 8) -> Bundle
++ * 901 getSkuDetailsExtraParams(int, String, String, Bundle, Bundle) -> Bundle
++ * 902 acknowledgePurchase(int, String, String, Bundle) -> Bundle
++ * 1201 oneway async registration (int, String, Bundle, IBinder) -> void
++ * 1301/1401/1501/1601/1701/1801/1901/2001/2101 oneway listener
++ *   registrations (billingclient 7.x Proxy {@code play_billing.zzap}
++ *   zzk-zzt; each (int, String, Bundle, IBinder) except 2001
++ *   (Bundle, IBinder)). 2101 registers the
++ *   {@code IInAppBillingInitializeCallback} the client waits on inside
++ *   startConnection: the service must invoke the callback's zza(Bundle),
++ *   or setup never completes and the app waits forever (818 Orbia sat at
++ *   100% loading: the old default case NPEd writing a reply to the
++ *   oneway call's null reply Parcel and the callback never fired).
++ * </pre>
++ */
++public class AtlBillingBinder extends Binder {
++
++	static final String DESCRIPTOR = "com.android.vending.billing.IInAppBillingService";
++	private static final String TAG = "AtlBilling";
++
++	/* AIDL transaction codes (see class doc for provenance). */
++	static final int TRANSACTION_isBillingSupported = 1;
++	static final int TRANSACTION_getSkuDetails = 2;
++	static final int TRANSACTION_getBuyIntent = 3;
++	static final int TRANSACTION_getPurchases = 4;
++	static final int TRANSACTION_consumePurchase = 5;
++	static final int TRANSACTION_getBuyIntentToReplaceSkus = 6;
++	/* 7: no billing 4.x/5.x client sends it; generic reply below. */
++	static final int TRANSACTION_getBuyIntentExtraParams = 8;
++	static final int TRANSACTION_getPurchaseHistory = 9;
++	static final int TRANSACTION_isBillingSupportedExtraParams = 10;
++	static final int TRANSACTION_getPurchasesExtraParams = 11;
++	static final int TRANSACTION_consumePurchaseExtraParams = 12;
++	static final int TRANSACTION_getBuyIntentAltBilling = 801;
++	static final int TRANSACTION_getSkuDetailsExtraParams = 901;
++	static final int TRANSACTION_acknowledgePurchase = 902;
++	static final int TRANSACTION_registerListener = 1201;
++	/* Oneway listener registrations (billingclient 7.x Proxy zzap zzk-zzt).
++	 * 2101 is the initialize callback (see below); the rest are feature
++	 * listeners the client registers during startConnection. All are void
++	 * oneway calls, so reply is null and must never be written to. */
++	static final int TRANSACTION_registerListener1301 = 1301;
++	static final int TRANSACTION_registerListener1401 = 1401;
++	static final int TRANSACTION_registerListener1501 = 1501;
++	static final int TRANSACTION_registerListener1601 = 1601;
++	static final int TRANSACTION_registerListener1701 = 1701;
++	static final int TRANSACTION_registerListener1801 = 1801;
++	static final int TRANSACTION_registerListener1901 = 1901;
++	static final int TRANSACTION_registerListener2001 = 2001;
++	static final int TRANSACTION_registerInitializeCallback = 2101;
++
++	/* IInAppBillingInitializeCallback (billingclient 7.x initialize flow):
++	 * the service answers a 2101 registration by invoking zza(Bundle)
++	 * (transaction code 1) on the registered callback. */
++	static final String INITIALIZE_CALLBACK_DESCRIPTOR =
++		"com.android.vending.billing.IInAppBillingInitializeCallback";
++	static final int INITIALIZE_CALLBACK_TRANSACTION_onResult = 1;
++
++	/* Billing response codes (BILLING_RESPONSE_RESULT_*). */
++	static final int BILLING_RESPONSE_RESULT_OK = 0;
++	static final int BILLING_RESPONSE_RESULT_BILLING_UNAVAILABLE = 3;
++	static final int BILLING_RESPONSE_RESULT_ITEM_NOT_OWNED = 8;
++
++	/* First-call logging only (getPurchases is polled). */
++	private static final HashSet<Integer> sLoggedCodes = new HashSet<Integer>();
++
++	public AtlBillingBinder() {
++		super(DESCRIPTOR);
++	}
++
++	/**
++	 * Reads an AIDL Parcelable arg: int(1) + Parcelable, int(0) if null
++	 * (the {@code zzj.zzc} encoding the client uses for every Bundle arg).
++	 */
++	private static Bundle readNullableBundle(Parcel data) throws RemoteException {
++		if (data.readInt() == 0)
++			return null;
++		try {
++			return data.readBundle();
++		} catch (ReflectiveOperationException e) {
++			throw new RemoteException("AtlBilling: readBundle failed: " + e);
++		}
++	}
++
++	private static Bundle emptyPurchases(int responseCode) {
++		Bundle b = new Bundle();
++		b.putInt("RESPONSE_CODE", responseCode);
++		b.putStringArrayList("INAPP_PURCHASE_ITEM_LIST", new ArrayList<String>());
++		b.putStringArrayList("INAPP_PURCHASE_DATA_LIST", new ArrayList<String>());
++		b.putStringArrayList("INAPP_DATA_SIGNATURE_LIST", new ArrayList<String>());
++		/* No INAPP_CONTINUATION_TOKEN key: getString() returns null, i.e. no more pages. */
++		return b;
++	}
++
++	private static Bundle emptySkuDetails(int responseCode) {
++		Bundle b = new Bundle();
++		b.putInt("RESPONSE_CODE", responseCode);
++		b.putStringArrayList("DETAILS_LIST", new ArrayList<String>());
++		return b;
++	}
++
++	private static Bundle billingUnavailable() {
++		Bundle b = new Bundle();
++		b.putInt("RESPONSE_CODE", BILLING_RESPONSE_RESULT_BILLING_UNAVAILABLE);
++		/* No BUY_INTENT: a purchase attempt fails fast, never pretends to charge. */
++		return b;
++	}
++
++	private static void writeBundleReply(Parcel reply, Bundle b) {
++		if (reply == null)
++			return;
++		reply.writeNoException();
++		if (b == null) {
++			reply.writeInt(0);
++			return;
++		}
++		reply.writeInt(1);
++		b.writeToParcel(reply, 0);
++	}
++
++	/**
++	 * Invokes IInAppBillingInitializeCallback.zza(Bundle) on a callback
++	 * registered via 2101. The result Bundle carries an honest
++	 * BILLING_UNAVAILABLE: there is no Play Store here, so setup must fail
++	 * fast instead of hanging the client, which waits for this callback
++	 * before onBillingSetupFinished. One-way call, no reply expected.
++	 */
++	private static void fireInitializeCallback(IBinder callback) {
++		if (callback == null)
++			return;
++		Bundle result = new Bundle();
++		result.putInt("RESPONSE_CODE", BILLING_RESPONSE_RESULT_BILLING_UNAVAILABLE);
++		result.putString("DEBUG_MESSAGE", "Play Billing unavailable on ATL");
++		result.putInt("BILLING_API_VERSION_KEY", 9);
++		Parcel data = Parcel.obtain();
++		try {
++			data.writeInterfaceToken(INITIALIZE_CALLBACK_DESCRIPTOR);
++			data.writeInt(1);
++			result.writeToParcel(data, 0);
++			callback.transact(INITIALIZE_CALLBACK_TRANSACTION_onResult,
++				data, null, IBinder.FLAG_ONEWAY);
++		} catch (Exception e) {
++			Slog.w(TAG, "billing initialize callback failed: " + e);
++		} finally {
++			data.recycle();
++		}
++	}
++
++	private void logFirstCall(int code, String packageName) {
++		synchronized (sLoggedCodes) {
++			if (sLoggedCodes.add(code))
++				Slog.i(TAG, "billing transact " + code + " from " + packageName);
++		}
++	}
++
++	@Override
++	protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
++			throws RemoteException {
++		if (code == INTERFACE_TRANSACTION || code == PING_TRANSACTION
++				|| code == DUMP_TRANSACTION) {
++			return super.onTransact(code, data, reply, flags);
++		}
++		try {
++			data.enforceInterface(DESCRIPTOR);
++			String packageName;
++			switch (code) {
++			case TRANSACTION_isBillingSupported: {
++				/* (int apiVersion, String packageName, String type) -> int */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				logFirstCall(code, packageName);
++				reply.writeNoException();
++				reply.writeInt(AtlBillingService.FAIL_SETUP
++					? BILLING_RESPONSE_RESULT_BILLING_UNAVAILABLE
++					: BILLING_RESPONSE_RESULT_OK);
++				return true;
++			}
++			case TRANSACTION_getSkuDetails: {
++				/* (int, String, String, Bundle skusBundle) -> Bundle */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, emptySkuDetails(BILLING_RESPONSE_RESULT_OK));
++				return true;
++			}
++			case TRANSACTION_getBuyIntent: {
++				/* (int, String, String sku, String type, String developerPayload) -> Bundle */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				data.readString();
++				data.readString();
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, billingUnavailable());
++				return true;
++			}
++			case TRANSACTION_getPurchases: {
++				/* (int, String, String type, String continuationToken) -> Bundle */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				data.readString();
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, emptyPurchases(BILLING_RESPONSE_RESULT_OK));
++				return true;
++			}
++			case TRANSACTION_consumePurchase: {
++				/* (int, String, String purchaseToken) -> int */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				logFirstCall(code, packageName);
++				reply.writeNoException();
++				reply.writeInt(BILLING_RESPONSE_RESULT_ITEM_NOT_OWNED);
++				return true;
++			}
++			case TRANSACTION_getBuyIntentToReplaceSkus: {
++				/* (int, String, List<String> oldSkus, String newSku, String type,
++				 *  String developerPayload) -> Bundle. Not sent by billing 4.x/5.x
++				 *  clients; handled defensively with the documented signature. */
++				data.readInt();
++				packageName = data.readString();
++				data.createStringArrayList();
++				data.readString();
++				data.readString();
++				data.readString();
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, billingUnavailable());
++				return true;
++			}
++			case TRANSACTION_getBuyIntentExtraParams: {
++				/* (int, String, String, String, String, Bundle extraParams) -> Bundle */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, billingUnavailable());
++				return true;
++			}
++			case TRANSACTION_getPurchaseHistory: {
++				/* (int, String, String type, String continuationToken,
++				 *  Bundle extraParams) -> Bundle */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, emptyPurchases(BILLING_RESPONSE_RESULT_OK));
++				return true;
++			}
++			case TRANSACTION_isBillingSupportedExtraParams: {
++				/* (int, String, String type, Bundle extraParams) -> int */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				reply.writeNoException();
++				reply.writeInt(AtlBillingService.FAIL_SETUP
++					? BILLING_RESPONSE_RESULT_BILLING_UNAVAILABLE
++					: BILLING_RESPONSE_RESULT_OK);
++				return true;
++			}
++			case TRANSACTION_getPurchasesExtraParams: {
++				/* (int, String, String type, String continuationToken,
++				 *  Bundle extraParams) -> Bundle. queryPurchasesAsync tries
++				 *  this first (apiVersion 9) and falls back to getPurchases. */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, emptyPurchases(BILLING_RESPONSE_RESULT_OK));
++				return true;
++			}
++			case TRANSACTION_consumePurchaseExtraParams: {
++				/* (int, String, String purchaseToken, Bundle extraParams) -> Bundle.
++				 * consumeAsync tries this first (apiVersion 9); the client reads
++				 * RESPONSE_CODE out of the Bundle. */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				Bundle b = new Bundle();
++				b.putInt("RESPONSE_CODE", BILLING_RESPONSE_RESULT_ITEM_NOT_OWNED);
++				writeBundleReply(reply, b);
++				return true;
++			}
++			case TRANSACTION_getBuyIntentAltBilling: {
++				/* (int, String, String, String, Bundle) -> Bundle. Same shape
++				 * as getBuyIntentExtraParams (apiVersion 8 path). */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, billingUnavailable());
++				return true;
++			}
++			case TRANSACTION_getSkuDetailsExtraParams: {
++				/* (int, String, String type, Bundle skusBundle,
++				 *  Bundle extraParams) -> Bundle */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				readNullableBundle(data);
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				writeBundleReply(reply, emptySkuDetails(BILLING_RESPONSE_RESULT_OK));
++				return true;
++			}
++			case TRANSACTION_acknowledgePurchase: {
++				/* (int, String, String purchaseToken, Bundle extraParams) -> Bundle.
++				 * No-op OK: nothing was ever bought here. */
++				data.readInt();
++				packageName = data.readString();
++				data.readString();
++				readNullableBundle(data);
++				logFirstCall(code, packageName);
++				Bundle b = new Bundle();
++				b.putInt("RESPONSE_CODE", BILLING_RESPONSE_RESULT_OK);
++				writeBundleReply(reply, b);
++				return true;
++			}
++			case TRANSACTION_registerListener: {
++				/* (int, String, Bundle, IBinder callback) -> void. The 7.x
++				 * client sends it two-way (reply discarded); accept and
++				 * reply NoException. No server-side listener exists
++				 * (push/registration is out of scope); the call is
++				 * accepted and the callback never fires. */
++				data.readInt();
++				packageName = data.readString();
++				readNullableBundle(data);
++				IBinder callback = data.readStrongBinder();
++				logFirstCall(code, packageName);
++				if (callback != null)
++					Slog.i(TAG, "billing listener registered (never fires) for " + packageName);
++				if (reply != null)
++					reply.writeNoException();
++				return true;
++			}
++			case TRANSACTION_registerInitializeCallback: {
++				/* (int apiVersion, String packageName, Bundle extraParams,
++				 * IBinder callback) -> void, oneway. billingclient 7.x
++				 * initialize(): the client waits for the service to invoke
++				 * IInAppBillingInitializeCallback.zza(Bundle) on the
++				 * registered callback, and startConnection never completes
++				 * until it fires. Never touch reply: a oneway call arrives
++				 * with a null reply Parcel. */
++				data.readInt();
++				packageName = data.readString();
++				readNullableBundle(data);
++				IBinder callback = data.readStrongBinder();
++				logFirstCall(code, packageName);
++				fireInitializeCallback(callback);
++				return true;
++			}
++			case TRANSACTION_registerListener1301:
++			case TRANSACTION_registerListener1401:
++			case TRANSACTION_registerListener1501:
++			case TRANSACTION_registerListener1601:
++			case TRANSACTION_registerListener1701:
++			case TRANSACTION_registerListener1801:
++			case TRANSACTION_registerListener1901: {
++				/* (int, String, Bundle, IBinder) -> void, oneway listener
++				 * registrations for other billing 7.x features. None gates
++				 * startConnection in the observed flow; accept and never
++				 * touch the (null) reply. */
++				data.readInt();
++				packageName = data.readString();
++				readNullableBundle(data);
++				data.readStrongBinder();
++				logFirstCall(code, packageName);
++				return true;
++			}
++			case TRANSACTION_registerListener2001: {
++				/* (Bundle, IBinder) -> void, oneway. Same as above minus
++				 * the apiVersion/package prefix. */
++				readNullableBundle(data);
++				data.readStrongBinder();
++				logFirstCall(code, "?");
++				return true;
++			}
++			default: {
++				/* Unknown code (incl. 7, sent by no billing 4.x/5.x client):
++				 * generic reply so the client fails cleanly instead of hanging.
++				 * A oneway call arrives with a null reply: never write to it. */
++				Slog.w(TAG, "billing: unknown transaction code " + code);
++				if (reply != null) {
++					reply.writeNoException();
++					reply.writeInt(0);
++				}
++				return true;
++			}
++			}
++		} catch (Exception e) {
++			/* A stub that throws is worse than no stub: the client's call
++			 * would surface as a RemoteException and wedge setup. Log and
++			 * answer with the generic reply instead. */
++			Slog.w(TAG, "billing transact " + code + " failed: " + e);
++			try {
++				if (reply != null) {
++					reply.writeNoException();
++					reply.writeInt(0);
++				}
++			} catch (Exception ignored) {
++			}
++			return true;
++		}
++	}
++}
+diff --git a/src/gstub/com/android/vending/billing/AtlBillingService.java b/src/gstub/com/android/vending/billing/AtlBillingService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9eb16146993a90dac3e7a53ed534da5b6ffb989
+--- /dev/null
++++ b/src/gstub/com/android/vending/billing/AtlBillingService.java
+@@ -0,0 +1,45 @@
++package com.android.vending.billing;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++
++/**
++ * In-process Play Billing service in the fake {@code com.android.vending}
++ * package (Wave-6 GMS piece 2, patch 99686; DESIGN.md §3 piece 2).
++ *
++ * <p>Bound by the Play Billing client library
++ * ({@code com.android.vending.billing.InAppBillingService.BIND}) via the
++ * fake vending package declared in ATLGStub; {@link #onBind} returns the
++ * {@link AtlBillingBinder}, which answers the AIDL calls with honest
++ * empty/OK semantics (see that class). All synchronous, no network.
++ */
++public class AtlBillingService extends Service {
++
++	private static final String TAG = "AtlBilling";
++
++	/**
++	 * Kill-switch for the 080 A/B experiment (DESIGN.md §3 piece 2): when
++	 * true, BillingClient setup fails fast with SERVICE_UNAVAILABLE
++	 * ({@code isBillingSupported} returns 3) instead of OK+empty, so an app
++	 * can skip its purchase-history sync entirely. One-line flip; no AIDL
++	 * change, no new transaction codes. Default false (OK + empty).
++	 */
++	static boolean FAIL_SETUP = false;
++
++	private final AtlBillingBinder mBinder = new AtlBillingBinder();
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		Slog.i(TAG, "AtlBillingService created (fake com.android.vending billing stub)");
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "AtlBillingService bound for "
++			+ (intent != null ? intent.getPackage() : "?"));
++		return mBinder;
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/ads/identifier/internal/AtlAdsIdBinder.java b/src/gstub/com/google/android/gms/ads/identifier/internal/AtlAdsIdBinder.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..66b0eee745fb297240b5bf640b479f2c3c98a62c
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/ads/identifier/internal/AtlAdsIdBinder.java
+@@ -0,0 +1,93 @@
++package com.google.android.gms.ads.identifier.internal;
++
++import android.os.IBinder;
++import android.os.IInterface;
++import android.os.Parcel;
++import android.util.Slog;
++
++/*
++ * stand-in for the Play Services Advertising ID
++ * service (IAdvertisingIdService).
++ *
++ * Protocol (interface descriptor and service action dex-verified from the
++ * Crunchyroll 3.129.1 APK, 2026-11-15; transaction codes are the AIDL
++ * declaration order of the two methods):
++ * - Service action: com.google.android.gms.ads.identifier.service.START.
++ * - Interface descriptor:
++ *   com.google.android.gms.ads.identifier.internal.IAdvertisingIdService.
++ * - Transaction 1, getId: no arguments; reply is writeNoException() + the
++ *   Advertising ID String. Transaction 2, isLimitAdTrackingEnabled: no
++ *   arguments; reply is writeNoException() + int 0 (false).
++ * - The returned ID is the zero ID, matching
++ *   AdvertisingIdClient.getAdvertisingIdInfo in the ghax stub (which answers
++ *   "00000000-0000-0000-0000-000000000000", limitAdTracking false).
++ *
++ * ATL note: stub binders implement IBinder directly and answer transact()
++ * themselves (Binder.transact() in ATL is a no-op returning false and Binder
++ * has no onTransact). The binder never throws and never blocks.
++ */
++public class AtlAdsIdBinder implements IBinder {
++
++	public static final String DESCRIPTOR =
++	    "com.google.android.gms.ads.identifier.internal.IAdvertisingIdService";
++
++	public static final String ZERO_ID = "00000000-0000-0000-0000-000000000000";
++
++	private static final String TAG = "AtlAdsId";
++	private static final int TRANSACTION_GET_ID = 1;
++	private static final int TRANSACTION_IS_LIMIT_AD_TRACKING_ENABLED = 2;
++	private static final int INTERFACE_TRANSACTION = 1598968902;
++
++	private volatile boolean loggedFirstCall;
++
++	@Override
++	public String getInterfaceDescriptor() {
++		return DESCRIPTOR;
++	}
++
++	@Override
++	public IInterface queryLocalInterface(String descriptor) {
++		return null;
++	}
++
++	@Override
++	public boolean transact(int code, Parcel data, Parcel reply, int flags) {
++		/* The app's AIDL Proxy writes the request and calls transact without
++		 * resetting the parcel position, so reset it here before reading. */
++		data.setDataPosition(0);
++		if (code == INTERFACE_TRANSACTION) {
++			reply.writeString(DESCRIPTOR);
++			reply.setDataPosition(0);
++			return true;
++		}
++		if (code != TRANSACTION_GET_ID && code != TRANSACTION_IS_LIMIT_AD_TRACKING_ENABLED) {
++			Slog.w(TAG, "unknown transaction " + code);
++			if (reply != null) {
++				reply.writeNoException();
++				reply.setDataPosition(0);
++			}
++			return true;
++		}
++		try {
++			data.enforceInterface(DESCRIPTOR);
++		} catch (RuntimeException e) {
++			Slog.w(TAG, "could not enforce interface", e);
++		}
++		if (!loggedFirstCall) {
++			loggedFirstCall = true;
++			Slog.i(TAG, code == TRANSACTION_GET_ID
++			    ? "getId: issuing zero Advertising ID"
++			    : "isLimitAdTrackingEnabled: false");
++		}
++		if (reply != null) {
++			reply.writeNoException();
++			if (code == TRANSACTION_GET_ID) {
++				reply.writeString(ZERO_ID);
++			} else {
++				reply.writeInt(0);
++			}
++			reply.setDataPosition(0);
++		}
++		return true;
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/ads/identifier/internal/AtlAdsIdService.java b/src/gstub/com/google/android/gms/ads/identifier/internal/AtlAdsIdService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e163b5c9b49b0a4ffe29930f5c211e95497d6e46
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/ads/identifier/internal/AtlAdsIdService.java
+@@ -0,0 +1,50 @@
++package com.google.android.gms.ads.identifier.internal;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++
++/*
++ * stand-in for the Play Services Advertising ID
++ * service (IAdvertisingIdService).
++ *
++ * Bound by GMS ads-identifier clients on action
++ * com.google.android.gms.ads.identifier.service.START (declared in the fake
++ * GMS package by the 99996 glue registry). The service never touches the
++ * network and never blocks: getId answers the zero Advertising ID and
++ * isLimitAdTrackingEnabled answers false, matching
++ * AdvertisingIdClient.getAdvertisingIdInfo in the ghax stub. Reached via
++ * ATLLoadedApp.startService; without this class the bind fails with
++ * ClassNotFoundException and the app sits on a blank screen (Crunchyroll
++ * 3.129.1, ).
++ */
++public class AtlAdsIdService extends Service {
++
++	private static final String TAG = "AtlAdsId";
++
++	private AtlAdsIdBinder binder;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		binder = new AtlAdsIdBinder();
++		Slog.i(TAG, "Ads ID service created");
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "Ads ID service bound for " + intent.getAction());
++		return binder;
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		return super.onStartCommand(intent, flags, startId);
++	}
++
++	@Override
++	public void onDestroy() {
++		super.onDestroy();
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/ads/internal/AtlGassService.java b/src/gstub/com/google/android/gms/ads/internal/AtlGassService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4787cd4d09bc5f39978728bc21350a98246848f9
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/ads/internal/AtlGassService.java
+@@ -0,0 +1,54 @@
++package com.google.android.gms.ads.internal;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++import com.google.android.gms.common.internal.AtlGenericGmsBinder;
++
++/*
++ * stand-in for the Play Services GASS service
++ * (ad-request signing / attestation).
++ *
++ * Class name is the one the registry declares:
++ * com.google.android.gms.ads.internal.AtlGassService. NOTE the registry row
++ * declares the action com.google.android.gms.ads.service.GASS, but the dex
++ * of every app checked (249 Flipboard) binds com.google.android.gms.gass.START
++ * with descriptor com.google.android.gms.gass.internal.IGassService — so the
++ * registry row alone never matches a real bind; the ATLLoadedApp fallback in
++ * this patch routes gass.START to this class. The registry action should be
++ * corrected to gass.START in a later patch (needs a number above 99997,
++ * which sorts after the registry patches). Replies are generic (see
++ * AtlGenericGmsBinder).
++ */
++public class AtlGassService extends Service {
++
++	private static final String TAG = "AtlGass";
++	private static final String DESCRIPTOR =
++	    "com.google.android.gms.gass.internal.IGassService";
++
++	private IBinder binder;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		binder = new AtlGenericGmsBinder(DESCRIPTOR);
++		Slog.i(TAG, "Gass service created");
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "Gass service bound for " + intent.getAction());
++		return binder;
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		return super.onStartCommand(intent, flags, startId);
++	}
++
++	@Override
++	public void onDestroy() {
++		super.onDestroy();
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/analytics/service/AnalyticsService.java b/src/gstub/com/google/android/gms/analytics/service/AnalyticsService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..78c07a42b3eeafb53cd8ba4cf070f37b8da91474
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/analytics/service/AnalyticsService.java
+@@ -0,0 +1,49 @@
++package com.google.android.gms.analytics.service;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++
++/*
++ * minimal stand-in for the Google Analytics v4 service.
++ *
++ * Apps using Google Analytics (e.g. HIDIVE, RTL+, EPIC ON) bind to this
++ * service in the GMS app (explicit component com.google.android.gms /
++ * com.google.android.gms.analytics.service.AnalyticsService, action
++ * com.google.android.gms.analytics.service.START). ATL has no GMS, so the
++ * bind used to fail with ClassNotFoundException in ATLLoadedApp and the
++ * client waited out its whole connect timeout ("Successfully bound to
++ * service but never got onServiceConnected callback").
++ *
++ * The real service's onBind() also returns null (verified against the
++ * AnalyticsService shipped in HIDIVE's dex): GAv4 dispatches hits through
++ * onStartCommand intents, and its AnalyticsServiceConnection handles a null
++ * binder explicitly ("Service connected with null binder"), so a null
++ * binder here makes the client fall back to local dispatch immediately
++ * instead of timing out. There is no analytics backend on ATL: hits sent
++ * via onStartCommand are dropped silently.
++ */
++public class AnalyticsService extends Service {
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		// Same as the real service: GAv4 does not use the binder.
++		return null;
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		// No analytics backend: drop the hit, do not restart.
++		return super.onStartCommand(intent, flags, startId);
++	}
++
++	@Override
++	public void onDestroy() {
++		super.onDestroy();
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/appset/internal/AtlAppSetBinder.java b/src/gstub/com/google/android/gms/appset/internal/AtlAppSetBinder.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0e0062933377f82c3c05e83f7bdc45c5c8ef9b0
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/appset/internal/AtlAppSetBinder.java
+@@ -0,0 +1,250 @@
++package com.google.android.gms.appset.internal;
++
++import android.os.IBinder;
++import android.os.IInterface;
++import android.os.Parcel;
++import android.util.Slog;
++import com.google.android.gms.common.internal.AtlConnectionBinder;
++
++/*
++ * stand-in for the Play Services
++ * App Set service (IAppSetService).
++ *
++ * Protocol (reverse-engineered from the Podcast Addict 424 APK dex, 2026-11-13;
++ * do not "fix" these from memory — they are dex facts):
++ * - Service action: com.google.android.gms.appset.service.START.
++ * - Interface descriptor: com.google.android.gms.appset.internal.IAppSetService.
++ * - Single method getAppSetIdInfo, transaction code 1. The request parcel is:
++ *   interface token, int 1 (a SafeParcel "zza" present flag) + the zza
++ *   SafeParcel (two null Strings), then the IAppSetIdCallback binder.
++ *   The reply is void: just writeNoException(). The result travels on the
++ *   CALLBACK binder, transaction code 1: interface token
++ *   (com.google.android.gms.appset.internal.IAppSetIdCallback), int 1 +
++ *   a Status SafeParcel (field 1 = statusCode int, 0 = SUCCESS; field 2 =
++ *   statusMessage String null; fields 3/4 = PendingIntent/ConnectionResult
++ *   null), int 1 + a "zzc" SafeParcel (field 1 = id String, field 2 = scope
++ *   int). The client builds AppSetIdInfo(id, scope) from those and completes
++ *   its Task; if the callback is never invoked the client's App Set dialog
++ *   sits on "In progress" forever (424's exact failure).
++ * - The returned id is a stable per-install UUID, scope 1 (Scope.APP). It is
++ *   NOT the Advertising ID (which stays the zero ID) and NOT an FCM token.
++ *
++ * ATL note: stub binders implement IBinder directly and answer transact()
++ * themselves (CreatorImpl / Messenger pattern). android.os.Binder.transact()
++ * in ATL is a no-op returning false and Binder has no onTransact, so a
++ * Binder subclass's onTransact is never called. The app's callback Stub is
++ * such a Binder subclass, so the callback is invoked via transact() first
++ * and, if that returns false, by calling its onTransact reflectively (same
++ * process, same JVM — a plain Java call). Both paths are attempted; the
++ * callback is invoked at most once.
++ *
++ * Broker handshake + ConnectionInfo (99687 — the 99698 PARTIAL root cause,
++ * reverse-engineered from the 424 APK dex, 2026-11-13):
++ * the App Set client is a GmsClient (BaseGmsClient). After onServiceConnected
++ * it does NOT call getAppSetIdInfo directly: its ServiceConnection wraps the
++ * binder as an IGmsServiceBroker and getRemoteService calls
++ * IGmsServiceBroker.getService with transact code 46 (token
++ * IGmsServiceBroker, the IGmsCallbacks binder, int 1 + the GetServiceRequest
++ * SafeParcel). The broker MUST answer by invoking a callback on that
++ * callbacks binder — only then does BaseGmsClient consider itself connected
++ * and hand the client the IAppSetService, which is when getAppSetIdInfo
++ * (code 1) is finally called. 99684 answered code 46 with a silent
++ * writeNoException and never invoked the callback, so the client waited
++ * forever and the ID was never issued (0/6 apps, no appset_id file).
++ * A code-1 onPostInit reply is NOT enough either: it carries only a Bundle,
++ * so the connection advertises NO available features, and GoogleApiManager
++ * refuses the App Set call — "jh8 could not execute call because it requires
++ * feature (app_set_id, 1)". The available features come from the
++ * ConnectionInfo (zzj, Lcom/google/android/gms/common/internal/zzj)
++ * delivered via IGmsCallbacks.onPostInitCompleteWithConnectionInfo (transact
++ * code 3: int statusCode, service binder, zzj via CREATOR; the client stores
++ * it and getAvailableFeatures() returns zzj.b). The required feature is
++ * declared by the App Set API itself (appset/zze: new Feature("app_set_id",
++ * 1L)). This binder therefore answers 46 with code 3 carrying a zzj whose
++ * Feature[] is exactly [Feature("app_set_id", 1)] — code 3 REPLACES code 1
++ * (the client enforces "onPostInitComplete can be called only once per call
++ * to getRemoteService", and code 3 is the superset: it passes zzj.a to the
++ * same handler code 1 calls with its Bundle).
++ * Parcel layouts derived from the dex: zzj fields 1 Bundle / 2 Feature[] /
++ * 3 int / 4 telemetry / 5 throttling / 6 String (only field 2 written; a
++ * null Bundle is the normal no-connection-hint case); Feature fields 1 name
++ * / 2 int b (-1) / 3 long c (version; U() returns c when c != -1) /
++ * 4 boolean d (false), all four written explicitly.
++ * Encoding choice (deliberate, differs from the 99699 attempt): this patch
++ * uses ONLY short-form SafeParcel field headers ((size << 16) | fieldId),
++ * with every size computed exactly (the only variable part is the feature
++ * name string, measured on a scratch parcel). No long-form header
++ * (0xFFFF0000 | fieldId + size int) appears anywhere, so the fix does not
++ * depend on the client's SafeParcelReader accepting the long form.
++ * Typed-array element presence is one byte: ATL's Parcel.createTypedArray
++ * reads it with readBoolean (Parcel.java:609-615), and writeBoolean is one
++ * byte (DataOutputStream.writeBoolean) — verified against the ATL source,
++ * not assumed from AOSP.
++ *
++ * The binder never throws and never blocks: a malformed request still gets
++ * writeNoException() and the Task fails fast on the client only if the
++ * callback itself cannot be reached.
++ */
++public class AtlAppSetBinder extends AtlConnectionBinder {
++
++	public static final String DESCRIPTOR =
++	    "com.google.android.gms.appset.internal.IAppSetService";
++	public static final String CALLBACK_DESCRIPTOR =
++	    "com.google.android.gms.appset.internal.IAppSetIdCallback";
++	private static final String TAG = "AtlAppSet";
++	private static final int TRANSACTION_GET_APP_SET_ID_INFO = 1;
++	private static final int TRANSACTION_ON_APP_SET_ID_INFO = 1;
++	private static final int INTERFACE_TRANSACTION = 1598968902;
++	private static final int SCOPE_APP = 1;
++
++	private volatile boolean loggedFirstCall;
++
++	@Override
++	public String getInterfaceDescriptor() {
++		return DESCRIPTOR;
++	}
++
++	@Override
++	public IInterface queryLocalInterface(String descriptor) {
++		return null;
++	}
++
++	@Override
++	public boolean transact(int code, Parcel data, Parcel reply, int flags) {
++		/* The app's AIDL Proxy writes the request and calls transact without
++		 * resetting the parcel position, so reset it here before reading. */
++		data.setDataPosition(0);
++		/* Diagnostic: log every transact code the client sends, so a
++		 * future hang shows whether the client even probes the binder. */
++		Slog.i(TAG, "transact code=" + code);
++		if (code == INTERFACE_TRANSACTION) {
++			reply.writeString(DESCRIPTOR);
++			reply.setDataPosition(0);
++			return true;
++		}
++		if (code == TRANSACTION_GET_SERVICE) {
++			return handleGetService(data, reply);
++		}
++		if (code != TRANSACTION_GET_APP_SET_ID_INFO) {
++			if (reply != null) {
++				reply.writeNoException();
++				reply.setDataPosition(0);
++			}
++			return true;
++		}
++		IBinder callback = null;
++		try {
++			data.enforceInterface(DESCRIPTOR);
++			int present = data.readInt();
++			if (present != 0) {
++				/* Skip the zza request SafeParcel: header int, then size bytes. */
++				int header = data.readInt();
++				int size = header >>> 16;
++				if (size > 0 && size <= data.dataAvail())
++					data.setDataPosition(data.dataPosition() + size);
++			}
++			callback = data.readStrongBinder();
++		} catch (RuntimeException e) {
++			Slog.w(TAG, "getAppSetIdInfo: could not parse request", e);
++		}
++		if (callback != null) {
++			if (!loggedFirstCall) {
++				loggedFirstCall = true;
++				Slog.i(TAG, "getAppSetIdInfo: issuing App Set ID (scope APP)");
++			}
++			invokeCallback(callback);
++		} else {
++			Slog.w(TAG, "getAppSetIdInfo: no callback binder in request");
++		}
++		if (reply != null) {
++			reply.writeNoException();
++			reply.setDataPosition(0);
++		}
++		return true;
++	}
++
++	/* IGmsServiceBroker.getService: parse the IGmsCallbacks binder out of
++	 * the request (token, callbacks binder, int 1 + GetServiceRequest) and
++	 * answer by invoking onPostInitCompleteWithConnectionInfo(SUCCESS, this
++	 * binder, ConnectionInfo[app_set_id:1]) on it. The requested service is
++	 * this binder by construction (the client bound the App Set action), so
++	 * the GetServiceRequest itself is not parsed. The getService reply itself
++	 * is void (writeNoException). */
++	private boolean handleGetService(Parcel data, Parcel reply) {
++		IBinder callbacks = null;
++		try {
++			data.enforceInterface(BROKER_DESCRIPTOR);
++			callbacks = data.readStrongBinder();
++		} catch (RuntimeException e) {
++			Slog.w(TAG, "getService: could not parse request", e);
++		}
++		if (callbacks != null) {
++			Slog.i(TAG, "getService: replying onPostInitCompleteWithConnectionInfo(SUCCESS, App Set binder, features=[app_set_id:1])");
++			invokeOnPostInitWithConnectionInfo(callbacks);
++		} else {
++			Slog.w(TAG, "getService: no callbacks binder in request");
++		}
++		if (reply != null) {
++			reply.writeNoException();
++			reply.setDataPosition(0);
++		}
++		return true;
++	}
++
++	private void invokeCallback(IBinder callback) {
++		String id = AtlAppSetStore.getAppSetId();
++		Parcel data = Parcel.obtain();
++		Parcel reply = Parcel.obtain();
++		try {
++			data.writeInterfaceToken(CALLBACK_DESCRIPTOR);
++			data.writeInt(1); /* Status present */
++			writeStatus(data, 0, null);
++			data.writeInt(1); /* AppSetIdInfo (zzc) present */
++			writeAppSetInfo(data, id, SCOPE_APP);
++			data.setDataPosition(0);
++			boolean handled = false;
++			try {
++				handled = callback.transact(TRANSACTION_ON_APP_SET_ID_INFO, data, reply, 0);
++			} catch (RuntimeException e) {
++				Slog.w(TAG, "App Set callback transact threw", e);
++			}
++			if (!handled) {
++				handled = invokeOnTransact(callback,
++				    TRANSACTION_ON_APP_SET_ID_INFO, data, reply);
++			}
++			if (!handled) {
++				Slog.w(TAG, "App Set callback could not be delivered; client Task will hang");
++			}
++		} finally {
++			reply.recycle();
++			data.recycle();
++		}
++	}
++
++	/* Status SafeParcel: field 1 = statusCode (int), field 2 = statusMessage
++	 * (String), field 3 = resolution PendingIntent (null), field 4 =
++	 * ConnectionResult (null). */
++	private static void writeStatus(Parcel out, int statusCode, String message) {
++		int start = out.dataPosition();
++		out.writeInt(SAFE_PARCEL_MAGIC); /* placeholder, patched by finishSafeObject */
++		out.writeInt((4 << 16) | 1);
++		out.writeInt(statusCode);
++		out.writeInt((stringFieldSize(message) << 16) | 2);
++		out.writeString(message);
++		out.writeInt(3); /* field 3, size 0 */
++		out.writeInt(4); /* field 4, size 0 */
++		finishSafeObject(out, start);
++	}
++
++	/* zzc SafeParcel (the AppSetIdInfo payload): field 1 = id (String),
++	 * field 2 = scope (int). */
++	private static void writeAppSetInfo(Parcel out, String id, int scope) {
++		int start = out.dataPosition();
++		out.writeInt(SAFE_PARCEL_MAGIC); /* placeholder, patched by finishSafeObject */
++		out.writeInt((stringFieldSize(id) << 16) | 1);
++		out.writeString(id);
++		out.writeInt((4 << 16) | 2);
++		out.writeInt(scope);
++		finishSafeObject(out, start);
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/appset/internal/AtlAppSetService.java b/src/gstub/com/google/android/gms/appset/internal/AtlAppSetService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..07a7cf653596f50530cd260de1bb6eab25dcac25
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/appset/internal/AtlAppSetService.java
+@@ -0,0 +1,48 @@
++package com.google.android.gms.appset.internal;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++
++/*
++ * stand-in for the Play Services
++ * App Set service.
++ *
++ * Bound by GMS clients on action com.google.android.gms.appset.service.START
++ * (see AtlAppSetBinder for the dex-verified protocol). The service never
++ * touches the network and never blocks: getAppSetIdInfo answers synchronously
++ * from a persisted per-install UUID (AtlAppSetStore). Reached via the
++ * ContextImpl routing shim until glue piece 99696 declares the
++ * service in the fake GMS package's pkg.services; explicit-component binds
++ * (Chimera piece 99694) reach it directly through ATLLoadedApp.
++ */
++public class AtlAppSetService extends Service {
++
++	private static final String TAG = "AtlAppSet";
++
++	private AtlAppSetBinder binder;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		binder = new AtlAppSetBinder();
++		Slog.i(TAG, "App Set service created");
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "App Set service bound for " + intent.getAction());
++		return binder;
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		return super.onStartCommand(intent, flags, startId);
++	}
++
++	@Override
++	public void onDestroy() {
++		super.onDestroy();
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/appset/internal/AtlAppSetStore.java b/src/gstub/com/google/android/gms/appset/internal/AtlAppSetStore.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a34aa85bcb33ecc6794a523924b764b28d41a41
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/appset/internal/AtlAppSetStore.java
+@@ -0,0 +1,95 @@
++package com.google.android.gms.appset.internal;
++
++import android.atl.ATLPaths;
++import android.util.Slog;
++import java.io.ByteArrayOutputStream;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.util.UUID;
++
++/*
++ * the stable App Set ID store.
++ *
++ * One random UUID, generated once and persisted under the ATL app-data base
++ * for the fake GMS package (ATLPaths.app_data_dir_base +
++ * "/com.google.android.gms/appset_id"). On the twin atld sets
++ * ANDROID_APP_DATA_DIR per app, so the file — and the ID — is per app, which
++ * is the correct App Set scope (Scope.APP = one ID per app install). If the
++ * file cannot be read or written (permissions, read-only base), the ID falls
++ * back to a per-process UUID and the limitation is logged: apps keying server
++ * state on the ID would see a new ID per launch (none of the 47 is known to
++ * do that). The ID is a random UUID with no device identifiers in it.
++ */
++final class AtlAppSetStore {
++
++	private static final String TAG = "AtlAppSet";
++	private static final String REL_PATH = "com.google.android.gms/appset_id";
++
++	private static String cachedId;
++	private static String processId;
++
++	private AtlAppSetStore() {
++	}
++
++	static synchronized String getAppSetId() {
++		if (cachedId != null)
++			return cachedId;
++		File file = new File(ATLPaths.app_data_dir_base, REL_PATH);
++		try {
++			if (file.isFile()) {
++				String saved = readFile(file);
++				if (saved != null && isUuid(saved)) {
++					cachedId = saved;
++					return cachedId;
++				}
++				Slog.w(TAG, "App Set ID file unreadable or malformed, regenerating: " + file);
++			}
++		} catch (Exception e) {
++			Slog.w(TAG, "App Set ID: cannot read " + file, e);
++		}
++		String fresh = UUID.randomUUID().toString();
++		try {
++			File parent = file.getParentFile();
++			if (parent != null)
++				parent.mkdirs();
++			FileOutputStream out = new FileOutputStream(file);
++			try {
++				out.write(fresh.getBytes("UTF-8"));
++			} finally {
++				out.close();
++			}
++		} catch (Exception e) {
++			Slog.w(TAG, "App Set ID: cannot persist " + file
++			    + "; using a per-process ID", e);
++			if (processId == null)
++				processId = fresh;
++			return processId;
++		}
++		cachedId = fresh;
++		return cachedId;
++	}
++
++	private static String readFile(File file) throws Exception {
++		FileInputStream in = new FileInputStream(file);
++		ByteArrayOutputStream out = new ByteArrayOutputStream();
++		try {
++			byte[] buf = new byte[256];
++			int n;
++			while ((n = in.read(buf)) != -1)
++				out.write(buf, 0, n);
++		} finally {
++			in.close();
++		}
++		return new String(out.toByteArray(), "UTF-8").trim();
++	}
++
++	private static boolean isUuid(String value) {
++		try {
++			UUID.fromString(value);
++			return true;
++		} catch (IllegalArgumentException e) {
++			return false;
++		}
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/auth/api/identity/internal/AtlIdentitySignInService.java b/src/gstub/com/google/android/gms/auth/api/identity/internal/AtlIdentitySignInService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8dfbcdc9cb36484ba8e57ac32a83f4d6d4928f3
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/auth/api/identity/internal/AtlIdentitySignInService.java
+@@ -0,0 +1,59 @@
++package com.google.android.gms.auth.api.identity.internal;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++import com.google.android.gms.common.internal.AtlGenericGmsBinder;
++
++/*
++ * stand-in for the Play Services Identity
++ * Sign-In service (Auth.Api.Identity.SignIn.API, used by the Credential
++ * Manager / passkey flow).
++ *
++ * Bound by GMS clients on action
++ * com.google.android.gms.auth.api.identity.service.signin.START
++ * (dex-verified in the 249 Flipboard APK). This is the service whose
++ * absence kills 249 Flipboard: the Credential Manager fallback flow gets
++ * ApiException 17 ("Auth.Api.Identity.SignIn.API is not available") and the
++ * app calls System.exit(10). The registry has NO row for this
++ * action — it cannot be added by this patch (sorts after 98140), so
++ * the ATLLoadedApp fallback in this patch routes the action to this class
++ * directly; a registry row belongs in a later patch (needs a number above
++ * 99997). The descriptor is the identity one, distinct from the older
++ * sign-in API (see AtlSignInService). Replies are generic (see
++ * AtlGenericGmsBinder); a call whose reply a client parses as a specific
++ * layout gets an explicit handler in a later iteration if the twin log
++ * shows a misparse.
++ */
++public class AtlIdentitySignInService extends Service {
++
++	private static final String TAG = "AtlIdentitySignIn";
++	private static final String DESCRIPTOR =
++	    "com.google.android.gms.auth.api.identity.internal.ISignInService";
++
++	private IBinder binder;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		binder = new AtlGenericGmsBinder(DESCRIPTOR);
++		Slog.i(TAG, "Identity SignIn service created");
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "Identity SignIn service bound for " + intent.getAction());
++		return binder;
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		return super.onStartCommand(intent, flags, startId);
++	}
++
++	@Override
++	public void onDestroy() {
++		super.onDestroy();
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/auth/api/signin/internal/AtlSignInService.java b/src/gstub/com/google/android/gms/auth/api/signin/internal/AtlSignInService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb80aaea878f897e7dc4fb5cbc28633eb7fac0aa
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/auth/api/signin/internal/AtlSignInService.java
+@@ -0,0 +1,54 @@
++package com.google.android.gms.auth.api.signin.internal;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++import com.google.android.gms.common.internal.AtlGenericGmsBinder;
++
++/*
++ * stand-in for the Play Services sign-in service.
++ *
++ * Bound by Google Sign-In clients on action
++ * com.google.android.gms.auth.api.signin.service.START (declared in
++ * AtlGmsRegistry since 99997, but the class never existed — the bind
++ * died with ClassNotFoundException: ...AtlSignInService, e.g. 
++ * Retro's "Continue With Google" path). Replies are generic (see
++ * AtlGenericGmsBinder); the service exists so the bind succeeds instead
++ * of throwing. Actual sign-in is NOT implemented: there is no Google
++ * account on ATL, so a client that proceeds past the bind gets generic
++ * replies and its sign-in flow fails/cancels cleanly rather than
++ * crashing on a missing class. Sign-in itself is a separate piece of
++ * work (account UI + credentials), not this stub.
++ */
++public class AtlSignInService extends Service {
++
++	private static final String TAG = "AtlSignIn";
++	private static final String DESCRIPTOR =
++	    "com.google.android.gms.auth.api.signin.internal.ISignInService";
++
++	private IBinder binder;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		binder = new AtlGenericGmsBinder(DESCRIPTOR);
++		Slog.i(TAG, "Sign-in service created");
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "Sign-in service bound for " + intent.getAction());
++		return binder;
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		return super.onStartCommand(intent, flags, startId);
++	}
++
++	@Override
++	public void onDestroy() {
++		super.onDestroy();
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/auth/blockstore/internal/AtlBlockstoreService.java b/src/gstub/com/google/android/gms/auth/blockstore/internal/AtlBlockstoreService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc1ecfec88bea1e22998cb3f7c29cad95f38fd94
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/auth/blockstore/internal/AtlBlockstoreService.java
+@@ -0,0 +1,52 @@
++package com.google.android.gms.auth.blockstore.internal;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++import com.google.android.gms.common.internal.AtlGenericGmsBinder;
++
++/*
++ * stand-in for the Play Services Blockstore
++ * service (credential storage).
++ *
++ * Bound by GMS clients on action com.google.android.gms.auth.blockstore.service.START
++ * (registry row 99996; descriptor dex-verified in the 249 Flipboard APK).
++ * Without this class the registry declaration dangles: ATLLoadedApp logs
++ * ClassNotFoundException and the client cannot connect. Stored credentials
++ * are accepted and dropped — no storage. Replies are generic (see
++ * AtlGenericGmsBinder); a call whose reply a client parses as a specific
++ * layout gets an explicit handler in a later iteration if the twin log
++ * shows a misparse.
++ */
++public class AtlBlockstoreService extends Service {
++
++	private static final String TAG = "AtlBlockstore";
++	private static final String DESCRIPTOR =
++	    "com.google.android.gms.auth.blockstore.internal.IBlockstoreService";
++
++	private IBinder binder;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		binder = new AtlGenericGmsBinder(DESCRIPTOR);
++		Slog.i(TAG, "Blockstore service created");
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "Blockstore service bound for " + intent.getAction());
++		return binder;
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		return super.onStartCommand(intent, flags, startId);
++	}
++
++	@Override
++	public void onDestroy() {
++		super.onDestroy();
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/cast/framework/internal/AtlCastNullWrapper.java b/src/gstub/com/google/android/gms/cast/framework/internal/AtlCastNullWrapper.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..969ab6d66ea99420cd50e3cab3eeb0038a016cde
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/cast/framework/internal/AtlCastNullWrapper.java
+@@ -0,0 +1,14 @@
++package com.google.android.gms.cast.framework.internal;
++
++import android.os.Binder;
++
++/*
++ * gstub copy of the ghax AtlCastNullWrapper (same package/name, different
++ * classloader: the fake-GMS loader cannot see ghax classes, so the class is
++ * duplicated here, not shared). An IObjectWrapper binder that wraps null.
++ * ObjectWrapper.unwrap() of a foreign binder reads its only declared
++ * (private) field, so this class must keep exactly one field.
++ */
++final class AtlCastNullWrapper extends Binder {
++	private Object wrapped;
++}
+diff --git a/src/gstub/com/google/android/gms/cast/framework/internal/AtlCastService.java b/src/gstub/com/google/android/gms/cast/framework/internal/AtlCastService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f16b29906a0f2fc39e6e07c4ccf0bd8c454dd3f
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/cast/framework/internal/AtlCastService.java
+@@ -0,0 +1,51 @@
++package com.google.android.gms.cast.framework.internal;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++
++/*
++ * Wave-6 GMS stub, piece 5 (patch 99692): fake Cast device-controller service.
++ *
++ * Serves action com.google.android.gms.cast.service.BIND_CAST_DEVICE_CONTROLLER_SERVICE
++ * (429: com.bsbportal.music; : com.nostalgiatv). Dex evidence:
++ *  - 429 classes3.dex: the action string is loaded by the bundled GMS ads SDK
++ *    (com.google.android.gms.internal.ads.zzfpl.zza, zzfr.<clinit>, zzfru.zza).
++ *  - classes.dex: com.google.android.gms.cast.internal.zzo.getStartServiceAction
++ *    returns it (the Cast SDK GmsClient for the device controller).
++ *  - No second cast bind action exists in either dex: the only other cast
++ *    service string, DeviceSuggestionsApiService.START, is a static constant
++ *    with no bind call site in either app.
++ *  - The client proxy com.google.android.gms.cast.internal.zzah calls the
++ *    ICastDeviceController interface only via oneway transact (base
++ *    com.google.android.gms.internal.cast.zza.zzd, flags=1, reply=null):
++ *    codes 1,4,5,6,7,8,9,11,12,13,14,17,18,19 observed in 429's dex.
++ *
++ * There are no Cast devices and no sessions: onBind returns a binder in the
++ * proven ghax AtlCastBinder generic-reply pattern (see AtlCastServiceBinder).
++ * Cast state itself is NOT answered here — it comes from the Dynamite
++ * SessionManager, already stubbed in ghax (AtlCastBinder code 8 returns
++ * CAST_STATE_NO_DEVICES_AVAILABLE = 1). Real Cast is impossible on ATL: no
++ * Cast protocol, no receiver devices, no network discovery. This service
++ * only lets apps proceed past cast discovery; any app whose core function
++ * IS casting stays blocked.
++ */
++public class AtlCastService extends Service {
++
++	private static final String TAG = "AtlCastService";
++
++	private AtlCastServiceBinder binder;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		binder = new AtlCastServiceBinder();
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "onBind: " + intent.getAction() + " (no Cast devices on ATL)");
++		return binder;
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/cast/framework/internal/AtlCastServiceBinder.java b/src/gstub/com/google/android/gms/cast/framework/internal/AtlCastServiceBinder.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3626f38ad426c25bcf64ffd1545e0cf50b321b83
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/cast/framework/internal/AtlCastServiceBinder.java
+@@ -0,0 +1,51 @@
++package com.google.android.gms.cast.framework.internal;
++
++import android.os.Binder;
++import android.os.Parcel;
++import android.util.Slog;
++
++/*
++ * Generic-reply binder for the fake Cast device-controller service (patch 99692).
++ *
++ * Mirrors the proven ghax AtlCastBinder pattern (same package/name family, but a
++ * separate class: the fake-GMS classloader cannot see ghax classes, so the
++ * pattern is duplicated here, not shared — DESIGN.md section 3, piece 5).
++ *
++ * Every unhandled call gets writeNoException() + a null-wrapper binder. On ATL's
++ * Parcel that reads back as int 0 / boolean false / null Parcelable / a binder,
++ * so a void call ignores it and a value-returning call gets a harmless zero.
++ * Never throws from onTransact, never returns null from a two-way call.
++ *
++ * All client calls observed in dex are oneway (reply == null): the proxy
++ * com.google.android.gms.cast.internal.zzah routes every ICastDeviceController
++ * method through zza.zzd (transact with flags=1). A oneway call is accepted
++ * and dropped — there is no device to control and no status to report.
++ */
++public class AtlCastServiceBinder extends Binder {
++
++	private static final String TAG = "AtlCastService";
++
++	private boolean firstCallLogged;
++
++	@Override
++	protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
++		if (code == INTERFACE_TRANSACTION || code == PING_TRANSACTION || code == DUMP_TRANSACTION) {
++			try {
++				return super.onTransact(code, data, reply, flags);
++			} catch (android.os.RemoteException e) {
++				return true;
++			}
++		}
++		if (!firstCallLogged) {
++			firstCallLogged = true;
++			Slog.i(TAG, "first ICastDeviceController call: code=" + code
++			    + " flags=" + flags + " uid=" + Binder.getCallingUid());
++		}
++		if (reply == null) {
++			return true; // oneway call: nothing to answer
++		}
++		reply.writeNoException();
++		reply.writeStrongBinder(new AtlCastNullWrapper());
++		return true;
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/common/internal/AtlConnectionBinder.java b/src/gstub/com/google/android/gms/common/internal/AtlConnectionBinder.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..65ad8eeb802f4205c3b48d0102f0f61bfab95951
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/common/internal/AtlConnectionBinder.java
+@@ -0,0 +1,148 @@
++package com.google.android.gms.common.internal;
++
++import android.os.IBinder;
++import android.os.Parcel;
++import android.util.Slog;
++import java.lang.reflect.Method;
++
++/** Shared broker callback and SafeParcel encoding for services advertising app_set_id. */
++public abstract class AtlConnectionBinder implements IBinder {
++	private static final String TAG = "AtlConnectionBinder";
++	public static final String BROKER_DESCRIPTOR =
++	    "com.google.android.gms.common.internal.IGmsServiceBroker";
++	public static final String CALLBACKS_DESCRIPTOR =
++	    "com.google.android.gms.common.internal.IGmsCallbacks";
++	protected static final int TRANSACTION_GET_SERVICE = 46;
++	/* IGmsCallbacks.onPostInitCompleteWithConnectionInfo (code 3) REPLACES
++	 * onPostInit (code 1). The advertised feature is the one the App Set
++	 * API itself declares (appset/zze.<clinit>). */
++	private static final int TRANSACTION_ON_POST_INIT_COMPLETE_WITH_CONNECTION_INFO = 3;
++	private static final int CONNECTION_SUCCESS = 0;
++	private static final String FEATURE_APP_SET_ID = "app_set_id";
++	private static final long FEATURE_APP_SET_ID_VERSION = 1L;
++	protected static final int SAFE_PARCEL_MAGIC = 0x4F45;
++
++
++	/* IGmsCallbacks.onPostInitCompleteWithConnectionInfo (code 3): token,
++	 * int 0/SUCCESS, the service binder, int 1 (zzj present) + the zzj
++	 * ConnectionInfo (field 2 = [Feature("app_set_id", 1)]). transact()
++	 * first, reflective onTransact second — same pattern as the App Set
++	 * callback. */
++	protected final void invokeOnPostInitWithConnectionInfo(IBinder callbacks) {
++		Parcel data = Parcel.obtain();
++		Parcel reply = Parcel.obtain();
++		try {
++			data.writeInterfaceToken(CALLBACKS_DESCRIPTOR);
++			data.writeInt(CONNECTION_SUCCESS);
++			data.writeStrongBinder(this);
++			data.writeInt(1); /* zzj ConnectionInfo present */
++			writeConnectionInfo(data);
++			data.setDataPosition(0);
++			boolean handled = false;
++			try {
++				handled = callbacks.transact(
++				    TRANSACTION_ON_POST_INIT_COMPLETE_WITH_CONNECTION_INFO,
++				    data, reply, 0);
++			} catch (RuntimeException e) {
++				Slog.w(TAG, "onPostInitCompleteWithConnectionInfo transact threw", e);
++			}
++			if (!handled) {
++				handled = invokeOnTransact(callbacks,
++				    TRANSACTION_ON_POST_INIT_COMPLETE_WITH_CONNECTION_INFO,
++				    data, reply);
++			}
++			if (!handled) {
++				Slog.w(TAG, "onPostInitCompleteWithConnectionInfo could not be delivered; client will never connect");
++			}
++		} finally {
++			reply.recycle();
++			data.recycle();
++		}
++	}
++
++	/* Calls a Binder subclass's onTransact directly (same process). ATL's
++	 * Binder.transact is a no-op, so this is the path that actually fires. */
++	protected final boolean invokeOnTransact(IBinder callback, int code,
++	    Parcel data, Parcel reply) {
++		try {
++			Method onTransact;
++			try {
++				onTransact = callback.getClass().getMethod("onTransact",
++				    int.class, Parcel.class, Parcel.class, int.class);
++			} catch (NoSuchMethodException e) {
++				onTransact = callback.getClass().getDeclaredMethod("onTransact",
++				    int.class, Parcel.class, Parcel.class, int.class);
++				onTransact.setAccessible(true);
++			}
++			data.setDataPosition(0);
++			Object result = onTransact.invoke(callback,
++			    code, data, reply, 0);
++			return result instanceof Boolean && (Boolean) result;
++		} catch (Exception e) {
++			Slog.w(TAG, "callback onTransact failed for "
++			    + callback.getClass().getName(), e);
++			return false;
++		}
++	}
++
++	/* --- SafeParcel writers (GMS SafeParcelWriter format, hand-encoded:
++	 * object header int = (size << 16) | 0x4F45; field header int =
++	 * (fieldSize << 16) | fieldId. Short form only — see the 99687 header
++	 * note on AtlAppSetBinder. --- */
++
++	protected static void finishSafeObject(Parcel out, int start) {
++		int end = out.dataPosition();
++		int size = end - start - 4;
++		out.setDataPosition(start);
++		out.writeInt((size << 16) | SAFE_PARCEL_MAGIC);
++		out.setDataPosition(end);
++	}
++
++	protected static int stringFieldSize(String value) {
++		Parcel tmp = Parcel.obtain();
++		tmp.writeString(value);
++		int size = tmp.dataSize();
++		tmp.recycle();
++		return size;
++	}
++
++	/* Feature SafeParcel (com.google.android.gms.common.Feature):
++	 * field 1 = name String, field 2 = b int (-1), field 3 = c long
++	 * (version), field 4 = d boolean (false). Exact size: header 4 +
++	 * f1 (4 + S) + f2 (4 + 4) + f3 (4 + 8) + f4 (4 + 4) = 36 + S, where
++	 * S = stringFieldSize(name). */
++	private static int featureObjectSize(String name) {
++		return 36 + stringFieldSize(name);
++	}
++
++	private static void writeFeature(Parcel out, String name, long version) {
++		int start = out.dataPosition();
++		out.writeInt(SAFE_PARCEL_MAGIC); /* placeholder, patched by finishSafeObject */
++		out.writeInt((stringFieldSize(name) << 16) | 1);
++		out.writeString(name);
++		out.writeInt((4 << 16) | 2);
++		out.writeInt(-1);
++		out.writeInt((8 << 16) | 3);
++		out.writeLong(version);
++		out.writeInt((4 << 16) | 4);
++		out.writeInt(0);
++		finishSafeObject(out, start);
++	}
++
++	/* zzj ConnectionInfo SafeParcel
++	 * (com.google.android.gms.common.internal.zzj): ONLY field 2
++	 * (Feature[] b) is written. Field 2 uses the SHORT header form with
++	 * its size computed exactly: int count (4) + boolean present (1) +
++	 * Feature (36 + S). The boolean is one byte — ATL
++	 * Parcel.createTypedArray reads it with readBoolean, not readInt. */
++	private static void writeConnectionInfo(Parcel out) {
++		int start = out.dataPosition();
++		out.writeInt(SAFE_PARCEL_MAGIC); /* placeholder, patched by finishSafeObject */
++		int fieldSize = 4 + 1 + featureObjectSize(FEATURE_APP_SET_ID);
++		out.writeInt((fieldSize << 16) | 2); /* field 2, SHORT form */
++		out.writeInt(1); /* one feature */
++		out.writeBoolean(true); /* element present: 1 byte, see above */
++		writeFeature(out, FEATURE_APP_SET_ID, FEATURE_APP_SET_ID_VERSION);
++		finishSafeObject(out, start);
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/common/internal/AtlGenericGmsBinder.java b/src/gstub/com/google/android/gms/common/internal/AtlGenericGmsBinder.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3346cfd719f4da8f4d87f7f46be11c7a03858d5
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/common/internal/AtlGenericGmsBinder.java
+@@ -0,0 +1,142 @@
++package com.google.android.gms.common.internal;
++
++import android.os.IBinder;
++import android.os.IInterface;
++import android.os.Parcel;
++import android.util.Slog;
++
++/*
++ * generic-reply binder for GMS
++ * services that only need to exist and answer, in the AtlCastBinder pattern:
++ * every call gets writeNoException() plus a zero/null default, so a void
++ * call ignores the reply, an int or boolean reads 0/false, a Parcelable
++ * reads null and an interface reads a binder. Never throws, never blocks,
++ * never returns null.
++ *
++ * ATL note: stub binders implement IBinder directly and answer transact()
++ * themselves (CreatorImpl / Messenger pattern). android.os.Binder.transact()
++ * in ATL is a no-op returning false and Binder has no onTransact, so a
++ * Binder subclass's onTransact is never called. The null-object wrapper
++ * below is likewise a direct IBinder.
++ *
++ * Known limit (design §3.1): a measurement/telemetry call whose reply the
++ * client parses as a specific parcel layout may misparse a generic reply.
++ * If a specific app crashes parsing one, that call gets an explicit handler
++ * in the 99685 iteration — the generic reply is the starting point.
++ *
++ * Broker handshake + ConnectionInfo (99687 — same defect as the App Set
++ * binder, same fix: its clients share the BaseGmsClient path). The client
++ * wraps this binder as an IGmsServiceBroker and calls getService with
++ * transact code 46; the broker must answer by invoking
++ * IGmsCallbacks.onPostInitCompleteWithConnectionInfo (code 3) carrying a
++ * zzj ConnectionInfo that advertises Feature("app_set_id", 1) — a code-1
++ * onPostInit carries only a Bundle, so the connection would advertise NO
++ * available features and GoogleApiManager would refuse the call ("requires
++ * feature (app_set_id, 1)"). Layouts and the short-form-only encoding
++ * choice are documented on AtlAppSetBinder (header).
++ * The getService reply itself is void (writeNoException).
++ */
++public class AtlGenericGmsBinder extends AtlConnectionBinder {
++
++	private static final int INTERFACE_TRANSACTION = 1598968902;
++
++	private static final String TAG = "AtlGenericGms";
++
++	private final String descriptor;
++
++	public AtlGenericGmsBinder(String descriptor) {
++		this.descriptor = descriptor;
++	}
++
++	@Override
++	public String getInterfaceDescriptor() {
++		return descriptor;
++	}
++
++	@Override
++	public IInterface queryLocalInterface(String descriptor) {
++		return null;
++	}
++
++	@Override
++	public boolean transact(int code, Parcel data, Parcel reply, int flags) {
++		/* The app's AIDL Proxy writes the request and calls transact without
++		 * resetting the parcel position, so reset it here before reading. */
++		data.setDataPosition(0);
++		/* Diagnostic: log every transact code the client sends, so a
++		 * future hang shows whether the client even probes the binder. */
++		Slog.i(TAG, "transact code=" + code + " (" + descriptor + ")");
++		if (code == INTERFACE_TRANSACTION) {
++			reply.writeString(descriptor);
++			reply.setDataPosition(0);
++			return true;
++		}
++		if (code == TRANSACTION_GET_SERVICE) {
++			return handleGetService(data, reply);
++		}
++		if (reply != null) {
++			reply.writeNoException();
++			reply.writeStrongBinder(new AtlNullBinder());
++			reply.setDataPosition(0);
++		}
++		return true;
++	}
++
++	/* IGmsServiceBroker.getService: parse the IGmsCallbacks binder out of
++	 * the request (token, callbacks binder, int 1 + GetServiceRequest) and
++	 * answer by invoking onPostInitCompleteWithConnectionInfo(SUCCESS, this
++	 * binder, ConnectionInfo[app_set_id:1]) on it. The requested service is
++	 * this binder by construction, so the GetServiceRequest itself is not
++	 * parsed. The getService reply itself is void (writeNoException). */
++	private boolean handleGetService(Parcel data, Parcel reply) {
++		IBinder callbacks = null;
++		try {
++			data.enforceInterface(BROKER_DESCRIPTOR);
++			callbacks = data.readStrongBinder();
++		} catch (RuntimeException e) {
++			Slog.w(TAG, "getService: could not parse request", e);
++		}
++		if (callbacks != null) {
++			Slog.i(TAG, "getService: replying onPostInitCompleteWithConnectionInfo(SUCCESS, " + descriptor + ", features=[app_set_id:1])");
++			invokeOnPostInitWithConnectionInfo(callbacks);
++		} else {
++			Slog.w(TAG, "getService: no callbacks binder in request");
++		}
++		if (reply != null) {
++			reply.writeNoException();
++			reply.setDataPosition(0);
++		}
++		return true;
++	}
++
++	/* Null-object binder: answers every call with the same generic reply,
++	 * so a client holding it as an interface never sees a null binder. */
++	static final class AtlNullBinder implements IBinder {
++
++		@Override
++		public String getInterfaceDescriptor() {
++			return "android.os.IInterface";
++		}
++
++		@Override
++		public IInterface queryLocalInterface(String descriptor) {
++			return null;
++		}
++
++		@Override
++		public boolean transact(int code, Parcel data, Parcel reply, int flags) {
++			data.setDataPosition(0);
++			if (code == INTERFACE_TRANSACTION) {
++				reply.writeString(getInterfaceDescriptor());
++				reply.setDataPosition(0);
++				return true;
++			}
++			if (reply != null) {
++				reply.writeNoException();
++				reply.writeStrongBinder(new AtlNullBinder());
++				reply.setDataPosition(0);
++			}
++			return true;
++		}
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/common/security/AtlGmsCoreProvider.java b/src/gstub/com/google/android/gms/common/security/AtlGmsCoreProvider.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..615202d288f7806a159665d8877f7076a5c3e00e
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/common/security/AtlGmsCoreProvider.java
+@@ -0,0 +1,70 @@
++package com.google.android.gms.common.security;
++
++import android.util.Slog;
++import java.security.Provider;
++import java.security.Security;
++import javax.net.ssl.SSLContext;
++
++/*
++ * the TLS provider GMS clients expect after
++ * ProviderInstaller.installIfNeeded().
++ *
++ * On a real device installIfNeeded() installs the GmsCore_OpenSSL provider
++ * (Conscrypt from the Play Services APK), and libraries such as Ion then do
++ * Security.getProvider("GmsCore_OpenSSL") and insert it at position 1. On ATL
++ * the dynamite module is absent and the ProviderInstallerImpl fallback was a
++ * no-op, so getProvider("GmsCore_OpenSSL") returned null and Ion crashed with
++ * NPE inside Security.insertProviderAt (566 s0und TV: "Conscrypt
++ * initialization failed", then "Network error, please Refresh!" forever).
++ *
++ * ATL has a working TLS provider already (whatever backs
++ * SSLContext.getDefault() — wolfJSSE on the TV twin); we mirror all of its
++ * services under the names GMS clients look up, so the provider they get is
++ * real and functional, just under a different name. Mirroring copies the
++ * service registrations (type/algorithm/implementation class) — no TLS
++ * implementation is reimplemented here.
++ *
++ * only public/protected Provider API is used (ATL's core-all has no
++ * Service.getAliases/getAttributes and putService is protected), so the
++ * mirror registers its services from its own constructor and recovers
++ * aliases/attributes from the base provider's legacy property entries
++ * ("Alg.Alias.<type>.<alias>" and "<type>.<algorithm> <attribute>").
++ */
++public final class AtlGmsCoreProvider {
++
++	private static final String TAG = "AtlGmsCoreProvider";
++	private static boolean installed = false;
++
++	private AtlGmsCoreProvider() {}
++
++	public static synchronized void installIfNeeded() {
++		if (installed) {
++			return;
++		}
++		installed = true;
++		Provider base = null;
++		try {
++			base = SSLContext.getDefault().getProvider();
++		} catch (Exception e) {
++			Slog.w(TAG, "no default SSLContext provider", e);
++		}
++		if (base == null) {
++			Slog.w(TAG, "cannot install GmsCore_OpenSSL: no base TLS provider");
++			return;
++		}
++		installMirror(base, "GmsCore_OpenSSL");
++		if (Security.getProvider("Conscrypt") == null) {
++			installMirror(base, "Conscrypt");
++		}
++	}
++
++	private static void installMirror(Provider base, String name) {
++		if (Security.getProvider(name) != null) {
++			return;
++		}
++		/* under Play Services' class name: gRPC chooses its TLS setup by it */
++		Provider mirror = new com.google.android.gms.org.conscrypt.OpenSSLProvider(name, base);
++		Security.insertProviderAt(mirror, 1);
++		Slog.i(TAG, "installed " + name + " (mirror of " + base.getName() + ")");
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/common/security/ProviderInstallerImpl.java b/src/gstub/com/google/android/gms/common/security/ProviderInstallerImpl.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b67b4be931a40e657855f6c33e4f138575403f0
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/common/security/ProviderInstallerImpl.java
+@@ -0,0 +1,27 @@
++package com.google.android.gms.common.security;
++
++import android.content.Context;
++
++/*
++ * Older play-services-base builds (and the dynamite fallback in newer ones)
++ * load the security provider implementation from this package rather than from
++ * com.google.android.gms.providerinstaller. When the dynamite module is absent
++ * (always, on ATL) ProviderInstaller.installIfNeeded() reflectively loads this
++ * class and calls insertProvider(); a missing class surfaces as
++ * ClassNotFoundException / GooglePlayServicesNotAvailableException and aborts
++ * app start-up. We provide the same no-op implementation as the
++ * providerinstaller package stub.
++ */
++public class ProviderInstallerImpl {
++	public static void insertProvider(Context context) {
++		/* install the GMS TLS provider instead of
++		 * no-op-ing; Ion/OkHttp need Security.getProvider("GmsCore_OpenSSL")
++		 * non-null after installIfNeeded (566 s0und TV NPE). */
++		AtlGmsCoreProvider.installIfNeeded();
++	}
++
++	public static void reportRequestStats(Context context, long elapsedRealtimeBeforeLoad, long elapsedRealtimeAfterLoad) {}
++
++	/* newer play-services-basement ProviderInstaller calls this one by reflection (NoSuchMethodException logged) */
++	public static void reportRequestStats2(Context context, long elapsedRealtimeBeforeLoad, long elapsedRealtimeAfterLoad) {}
++}
+diff --git a/src/gstub/com/google/android/gms/iid/AtlFcmToken.java b/src/gstub/com/google/android/gms/iid/AtlFcmToken.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f5e4f71de43bf1345a55e04e444a7376ecf1ef1
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/iid/AtlFcmToken.java
+@@ -0,0 +1,85 @@
++package com.google.android.gms.iid;
++
++import android.atl.ATLPaths;
++import android.util.Slog;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.util.UUID;
++
++/**
++ * Wave-6 GMS stub: the local FCM token.
++ *
++ * <p>Dex RE (DESIGN.md §8 item 2) on 055 (firebase-iid 20.x), 279 (firebase-iid 20.x)
++ * and 506 (play-services-cloud-messaging Rpc): all three send a token request as an
++ * Intent {action=com.google.android.c2dm.intent.REGISTER, package=com.google.android.gms}
++ * and wait for a REGISTRATION reply carrying a {@code registration_id} extra. There is
++ * no {@code com.google.android.gms.iid} AIDL service in any of the three APKs — the
++ * IInstanceID hypothesis in DESIGN.md §3 piece 3 is refuted by the dex evidence — so
++ * the token is issued by AtlInstanceIdService in this package, not by an AIDL binder.
++ *
++ * <p>Token semantics (DESIGN.md §3 piece 3): {@code atl-stub-<uuid-v4>}, stable per
++ * install, persisted under the fake-GMS app-data dir (same location as the App Set ID,
++ * separate file). It is recognisably NOT a Google token, it is never registered with
++ * Google, and push notifications will never arrive — the token exists only so the
++ * app's startup gate completes. A backend that validates it against FCM server-side
++ * will reject it; that is out of scope. Never fake {@code google_api_key} /
++ * {@code google_app_id} (lesson).
++ */
++public final class AtlFcmToken {
++	private static final String TAG = "AtlFcmToken";
++	private static final String TOKEN_FILE = "fcm_token";
++	private static String token;
++
++	private AtlFcmToken() {
++	}
++
++	/** Returns the stable per-install stub token, issuing and persisting it on first use. */
++	public static synchronized String getToken() {
++		if (token != null)
++			return token;
++		File dir = new File(ATLPaths.app_data_dir_base, "com.google.android.gms");
++		File file = new File(dir, TOKEN_FILE);
++		try {
++			if (file.isFile()) {
++				FileInputStream in = new FileInputStream(file);
++				byte[] buf = new byte[(int) file.length()];
++				int read = 0;
++				while (read < buf.length) {
++					int n = in.read(buf, read, buf.length - read);
++					if (n < 0)
++						break;
++					read += n;
++				}
++				in.close();
++				String saved = new String(buf, 0, read, "UTF-8").trim();
++				if (saved.startsWith("atl-stub-") && saved.length() > 9) {
++					token = saved;
++					return token;
++				}
++				Slog.w(TAG, "saved FCM token has an unexpected format, issuing a new one");
++			}
++		} catch (IOException e) {
++			Slog.w(TAG, "could not read saved FCM token, issuing a new one: " + e);
++		}
++		token = "atl-stub-" + UUID.randomUUID().toString();
++		try {
++			if (!dir.isDirectory())
++				dir.mkdirs();
++			FileOutputStream out = new FileOutputStream(file);
++			out.write(token.getBytes("UTF-8"));
++			out.close();
++			file.setReadable(false, false);
++			file.setReadable(true, true);
++			file.setWritable(false, false);
++			file.setWritable(true, true);
++		} catch (IOException e) {
++			// Per-process fallback (same principle as DESIGN.md §3 piece 1 for the
++			// App Set ID): the token still unblocks startup, it just changes on
++			// the next launch. Apps keying server state on it will see a new id.
++			Slog.w(TAG, "could not persist FCM token, using a per-process token: " + e);
++		}
++		return token;
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/iid/AtlInstanceIdService.java b/src/gstub/com/google/android/gms/iid/AtlInstanceIdService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bcf9cf31d3f788cc361e7294858643d9aaa44b0e
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/iid/AtlInstanceIdService.java
+@@ -0,0 +1,157 @@
++package com.google.android.gms.iid;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.IBinder;
++import android.os.Looper;
++import android.os.Message;
++import android.os.Messenger;
++import android.os.RemoteException;
++import android.util.Slog;
++
++/**
++ * Wave-6 GMS stub: answers Firebase token requests in-process.
++ *
++ * <p>Dex evidence (DESIGN.md §8 item 2 — 055 classes.dex/classes2.dex, 279
++ * classes2.dex, 506 classes2.dex): the Firebase token clients in these apps
++ * (firebase-iid 20.x {@code com.google.firebase.iid} Rpc, play-services-cloud-messaging
++ * {@code com.google.android.gms.cloudmessaging.Rpc}) all use ONE wire protocol:
++ * <ul>
++ * <li>request: Intent {action=com.google.android.c2dm.intent.REGISTER,
++ *     package=com.google.android.gms}, extras {@code com.google.iid.TOKEN_REQUEST},
++ *     {@code kid}, {@code google.messenger} (reply Messenger), {@code app};
++ * <li>transport 1 (bind): {@code bindService(REGISTER)} — the app wraps the returned
++ *     binder in a Messenger and sends a Message whose data Bundle is
++ *     {@code {"data": <request extras>}}, {@code replyTo} set; the reply is a Message
++ *     {@code what=0, arg1=<request arg1>} whose data Bundle is
++ *     {@code {"data": {"registration_id": <token>}}};
++ * <li>transport 2 (fallback): {@code startService(REGISTER)} — the reply is an Intent
++ *     {action=com.google.android.c2dm.intent.REGISTRATION, extras
++ *     {@code registration_id=<token>}} delivered to the request's
++ *     {@code google.messenger} Messenger (as {@code Message.obj}) and broadcast so the
++ *     app's FirebaseInstanceIdReceiver sees it.
++ * <li>on failure the client logs {@code MessengerIpcClient: Timing out request} then
++ *     {@code SERVICE_NOT_AVAILABLE} / {@code MISSING_INSTANCEID_SERVICE} and either
++ *     retries forever (279/954) or gives up without advancing (506 "will not retry").
++ * </ul>
++ * There is no bindable {@code com.google.android.gms.iid.InstanceID} AIDL action in
++ * any of the three APKs, so there is no AIDL binder to implement; the service speaks
++ * the Messenger protocol above. It is reached by explicit component from
++ * ContextImpl (re-routes REGISTER there) — no {@code pkg.services} intent-filter
++ * declaration is needed for routing, and the declaration itself belongs to piece 7's
++ * registry, so this patch deliberately does not touch ATLGStub.
++ *
++ * <p>Honest limit (DESIGN.md §6): real push delivery is impossible — no Google
++ * servers, no registration. The stub token only completes startup. The service never
++ * blocks, never throws from onBind/onStartCommand, and never logs the token value
++ * (DESIGN.md §4).
++ */
++public class AtlInstanceIdService extends Service {
++	private static final String TAG = "AtlInstanceIdService";
++	public static final String ACTION_REGISTER = "com.google.android.c2dm.intent.REGISTER";
++	public static final String ACTION_REGISTRATION = "com.google.android.c2dm.intent.REGISTRATION";
++	private static final String EXTRA_MESSENGER = "google.messenger";
++	private static final String EXTRA_REGISTRATION_ID = "registration_id";
++	private static final String EXTRA_KID = "kid";
++
++	private Messenger messenger;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		ensureMessenger();
++		Slog.i(TAG, "AtlInstanceIdService created (FCM stub 99688)");
++	}
++
++	private void ensureMessenger() {
++		if (messenger != null)
++			return;
++		messenger = new Messenger(new Handler(Looper.getMainLooper()) {
++			@Override
++			public void handleMessage(Message request) {
++				replyToMessengerRequest(request);
++			}
++		});
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		ensureMessenger();
++		String app = intent != null ? intent.getStringExtra("app") : null;
++		Slog.i(TAG, "onBind for " + (intent != null ? intent.getAction() : null)
++		    + " from " + (app != null ? app : "unknown"));
++		return messenger.getBinder();
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		if (intent != null && ACTION_REGISTER.equals(intent.getAction()))
++			replyToStartServiceRequest(intent);
++		return 2; // START_NOT_STICKY (AOSP value; ATL's Service stub defines no constant)
++	}
++
++	/** Transport 1: reply to a bindService Messenger request. Mirrors the response
++	 * mapping ContextImpl's old DBus shim used (Message what=0, arg1 echoed, data
++	 * Bundle {"data": <response extras>}). */
++	private void replyToMessengerRequest(Message request) {
++		if (request == null || request.replyTo == null)
++			return;
++		Bundle reqData = request.getData() != null ? request.getData().getBundle("data") : null;
++		Bundle data = new Bundle();
++		data.putBundle("data", responseExtras(reqData));
++		Message response = Message.obtain(null, 0, request.arg1, 0);
++		response.setData(data);
++		try {
++			request.replyTo.send(response);
++			Slog.i(TAG, "answered Messenger token request (arg1=" + request.arg1 + ")");
++		} catch (RemoteException e) {
++			Slog.w(TAG, "failed to send Messenger token reply: " + e);
++		}
++	}
++
++	/** Transport 2: reply to a startService REGISTER request, both directly to the
++	 * Messenger the request carried and as a REGISTRATION broadcast (the app's
++	 * FirebaseInstanceIdReceiver and ContextImpl's startService bridge both listen
++	 * for it; the client dedups by request id). */
++	private void replyToStartServiceRequest(Intent intent) {
++		Intent response = buildRegistrationIntent(intent.getExtras());
++		Object extra = intent.getParcelableExtra(EXTRA_MESSENGER);
++		if (extra instanceof Messenger) {
++			try {
++				((Messenger) extra).send(Message.obtain(null, 0, response));
++			} catch (RemoteException e) {
++				Slog.w(TAG, "failed to send token reply to request Messenger: " + e);
++			}
++		}
++		try {
++			sendBroadcast(response);
++		} catch (RuntimeException e) {
++			Slog.w(TAG, "failed to broadcast token registration: " + e);
++		}
++		Slog.i(TAG, "answered startService token request for " + intent.getStringExtra("app"));
++	}
++
++	private static Intent buildRegistrationIntent(Bundle requestExtras) {
++		Intent response = new Intent(ACTION_REGISTRATION);
++		response.putExtra(EXTRA_REGISTRATION_ID, AtlFcmToken.getToken());
++		if (requestExtras != null) {
++			String kid = requestExtras.getString(EXTRA_KID);
++			if (kid != null)
++				response.putExtra(EXTRA_KID, kid);
++		}
++		return response;
++	}
++
++	private static Bundle responseExtras(Bundle requestExtras) {
++		Bundle extras = new Bundle();
++		extras.putString(EXTRA_REGISTRATION_ID, AtlFcmToken.getToken());
++		if (requestExtras != null) {
++			String kid = requestExtras.getString(EXTRA_KID);
++			if (kid != null)
++				extras.putString(EXTRA_KID, kid);
++		}
++		return extras;
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/measurement/internal/AtlMeasurementService.java b/src/gstub/com/google/android/gms/measurement/internal/AtlMeasurementService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6dd04c9f1e3dc92cc884940b3afe165103aab35
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/measurement/internal/AtlMeasurementService.java
+@@ -0,0 +1,51 @@
++package com.google.android.gms.measurement.internal;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++import com.google.android.gms.common.internal.AtlGenericGmsBinder;
++
++/*
++ * stand-in for the Play Services
++ * measurement service.
++ *
++ * Bound by Firebase Analytics / GMS clients on action
++ * com.google.android.gms.measurement.START (confirmed in the 058 APK dex).
++ * Analytics events are accepted and dropped — no upload, no storage. The
++ * Dynamite measurement path (ghax DynamiteMeasurementManager) is untouched;
++ * this is the service-bind path only. Replies are generic (see
++ * AtlGenericGmsBinder); a call whose reply a client parses as a specific
++ * layout gets an explicit handler in the 99685 iteration if needed.
++ */
++public class AtlMeasurementService extends Service {
++
++	private static final String TAG = "AtlMeasurement";
++	private static final String DESCRIPTOR =
++	    "com.google.android.gms.measurement.internal.IMeasurementService";
++
++	private IBinder binder;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		binder = new AtlGenericGmsBinder(DESCRIPTOR);
++		Slog.i(TAG, "Measurement service created");
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "Measurement service bound for " + intent.getAction());
++		return binder;
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		return super.onStartCommand(intent, flags, startId);
++	}
++
++	@Override
++	public void onDestroy() {
++		super.onDestroy();
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/org/conscrypt/OpenSSLProvider.java b/src/gstub/com/google/android/gms/org/conscrypt/OpenSSLProvider.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a2a1ee11e207d99502396816412025ab5ed2943
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/org/conscrypt/OpenSSLProvider.java
+@@ -0,0 +1,56 @@
++package com.google.android.gms.org.conscrypt;
++
++import java.security.Provider;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++/*
++ * The GmsCore_OpenSSL provider under the class name Play Services gives it.
++ *
++ * gRPC's OkHttp transport (Firestore, and other Google client libraries) picks
++ * its TLS setup by the provider's class name, not its name: it looks for
++ * com.android.org.conscrypt.OpenSSLProvider, org.conscrypt.OpenSSLProvider or
++ * this class among Security.getProviders(). ATL's mirror of wolfJSSE was
++ * registered as GmsCore_OpenSSL but under another class, so gRPC decided the
++ * device had no ALPN and refused every connection ("We can not do TLS handshake
++ * on this Android version, please install the Google Play Services Dynamic
++ * Security Provider"): an app whose settings come from Firestore stayed
++ * offline ("Something went wrong").
++ *
++ * The services are wolfJSSE's (AtlGmsCoreProvider takes them from
++ * SSLContext.getDefault()); only public/protected Provider API is used (ATL's
++ * core-all has no Service.getAliases/getAttributes and putService is
++ * protected), so aliases and attributes are recovered from the base provider's
++ * legacy entries ("Alg.Alias.<type>.<alias>", "<type>.<algorithm> <attribute>").
++ */
++public final class OpenSSLProvider extends Provider {
++	public OpenSSLProvider(String name, Provider base) {
++		super(name, base.getVersion(), "ATL mirror of " + base.getName() + " for GMS ProviderInstaller");
++		List<Map.Entry<Object, Object>> entries = new ArrayList<Map.Entry<Object, Object>>(base.entrySet());
++		for (Provider.Service s : base.getServices()) {
++			String type = s.getType();
++			String alg = s.getAlgorithm();
++			String aliasPrefix = "Alg.Alias." + type + ".";
++			String attrPrefix = type + "." + alg + " ";
++			List<String> aliases = new ArrayList<String>();
++			Map<String, String> attrs = new HashMap<String, String>();
++			for (Map.Entry<Object, Object> e : entries) {
++				if (!(e.getKey() instanceof String) || !(e.getValue() instanceof String)) {
++					continue;
++				}
++				String k = (String)e.getKey();
++				String v = (String)e.getValue();
++				if (k.regionMatches(true, 0, aliasPrefix, 0, aliasPrefix.length())) {
++					if (v.equalsIgnoreCase(alg)) {
++						aliases.add(k.substring(aliasPrefix.length()));
++					}
++				} else if (k.regionMatches(true, 0, attrPrefix, 0, attrPrefix.length())) {
++					attrs.put(k.substring(attrPrefix.length()), v);
++				}
++			}
++			putService(new Provider.Service(this, type, alg, s.getClassName(), aliases, attrs));
++		}
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/phenotype/internal/AtlPhenotypeService.java b/src/gstub/com/google/android/gms/phenotype/internal/AtlPhenotypeService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..16c0ad3fd55373966306ff5d90859e4f9dfd2a99
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/phenotype/internal/AtlPhenotypeService.java
+@@ -0,0 +1,54 @@
++package com.google.android.gms.phenotype.internal;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++import com.google.android.gms.common.internal.AtlGenericGmsBinder;
++
++/*
++ * stand-in for the Play Services Phenotype service.
++ *
++ * The GMS glue registry (AtlGmsRegistry) already routes
++ * com.google.android.gms.phenotype.service.START to this class, but the class
++ * itself was never written, so every bind/startService died with
++ * ClassNotFoundException (350 SofaScore: "failed to start service
++ * com.google.android.gms.phenotype.internal.AtlPhenotypeService").
++ *
++ * Bound by GMS clients (Firebase Remote Config / flags) on action
++ * com.google.android.gms.phenotype.service.START. Flag reads are answered
++ * with the generic binder's defaults — no flags are stored, no upload.
++ * Replies are generic (see AtlGenericGmsBinder); a call whose reply a client
++ * parses as a specific layout gets an explicit handler if needed.
++ */
++public class AtlPhenotypeService extends Service {
++
++	private static final String TAG = "AtlPhenotype";
++	private static final String DESCRIPTOR =
++	    "com.google.android.gms.phenotype.internal.IPhenotypeService";
++
++	private IBinder binder;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		binder = new AtlGenericGmsBinder(DESCRIPTOR);
++		Slog.i(TAG, "Phenotype service created");
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "Phenotype service bound for " + intent.getAction());
++		return binder;
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		return super.onStartCommand(intent, flags, startId);
++	}
++
++	@Override
++	public void onDestroy() {
++		super.onDestroy();
++	}
++}
+diff --git a/src/gstub/com/google/android/gms/providerinstaller/ProviderInstallerImpl.java b/src/gstub/com/google/android/gms/providerinstaller/ProviderInstallerImpl.java
+index 2eb9ede453431b729b56fa1b2774fd6047dd491c..463239010ab2aae45173b922056933294ab38c21 100644
+--- a/src/gstub/com/google/android/gms/providerinstaller/ProviderInstallerImpl.java
++++ b/src/gstub/com/google/android/gms/providerinstaller/ProviderInstallerImpl.java
+@@ -1,9 +1,16 @@
+ package com.google.android.gms.providerinstaller;
+ 
+ import android.content.Context;
++import com.google.android.gms.common.security.AtlGmsCoreProvider;
+ 
+ public class ProviderInstallerImpl {
+-	public static void insertProvider(Context context) {}
++	public static void insertProvider(Context context) {
++		/* see common.security.ProviderInstallerImpl. */
++		AtlGmsCoreProvider.installIfNeeded();
++	}
+ 
+ 	public static void reportRequestStats(Context context, long elapsedRealtimeBeforeLoad, long elapsedRealtimeAfterLoad) {}
++
++	/* newer play-services-basement ProviderInstaller calls this one by reflection (NoSuchMethodException logged) */
++	public static void reportRequestStats2(Context context, long elapsedRealtimeBeforeLoad, long elapsedRealtimeAfterLoad) {}
+ }
+diff --git a/src/gstub/com/google/android/gms/telemetry/internal/AtlTelemetryService.java b/src/gstub/com/google/android/gms/telemetry/internal/AtlTelemetryService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d7b8dc65d9c3c3b24554db84a4ea2ca83c0d6da3
+--- /dev/null
++++ b/src/gstub/com/google/android/gms/telemetry/internal/AtlTelemetryService.java
+@@ -0,0 +1,48 @@
++package com.google.android.gms.telemetry.internal;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import android.util.Slog;
++import com.google.android.gms.common.internal.AtlGenericGmsBinder;
++
++/*
++ * stand-in for the Play Services
++ * telemetry service.
++ *
++ * Bound by GMS clients on action com.google.android.gms.telemetry.service.START
++ * (133/139 gate logs; design §3.6). Telemetry events are accepted and
++ * dropped — no upload, no storage. Replies are generic (see
++ * AtlGenericGmsBinder).
++ */
++public class AtlTelemetryService extends Service {
++
++	private static final String TAG = "AtlTelemetry";
++	private static final String DESCRIPTOR =
++	    "com.google.android.gms.telemetry.internal.ITelemetryService";
++
++	private IBinder binder;
++
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		binder = new AtlGenericGmsBinder(DESCRIPTOR);
++		Slog.i(TAG, "Telemetry service created");
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		Slog.i(TAG, "Telemetry service bound for " + intent.getAction());
++		return binder;
++	}
++
++	@Override
++	public int onStartCommand(Intent intent, int flags, int startId) {
++		return super.onStartCommand(intent, flags, startId);
++	}
++
++	@Override
++	public void onDestroy() {
++		super.onDestroy();
++	}
++}

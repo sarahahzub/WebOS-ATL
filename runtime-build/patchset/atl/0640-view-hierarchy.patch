@@ -1,0 +1,1987 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: View hierarchy
+
+diff --git a/src/api-impl/android/view/AbsSavedState.java b/src/api-impl/android/view/AbsSavedState.java
+index b9ef9f9804caee7d9c026be0609b24a735e7dca6..ecca41e65c41608f1153021e5a82ead5db78ab63 100644
+--- a/src/api-impl/android/view/AbsSavedState.java
++++ b/src/api-impl/android/view/AbsSavedState.java
+@@ -1,4 +1,65 @@
+ package android.view;
+ 
+-public class AbsSavedState {
++import android.os.Parcel;
++import android.os.Parcelable;
++
++/* AOSP AbsSavedState (custom views' SavedState classes extend View.BaseSavedState) */
++public abstract class AbsSavedState implements Parcelable {
++	public static final AbsSavedState EMPTY_STATE = new AbsSavedState() {};
++
++	private final Parcelable mSuperState;
++
++	private AbsSavedState() {
++		mSuperState = null;
++	}
++
++	protected AbsSavedState(Parcelable superState) {
++		if (superState == null)
++			throw new IllegalArgumentException("superState must not be null");
++		mSuperState = superState != EMPTY_STATE ? superState : null;
++	}
++
++	protected AbsSavedState(Parcel source) {
++		this(source, null);
++	}
++
++	protected AbsSavedState(Parcel source, ClassLoader loader) {
++		Parcelable superState = null;
++		try {
++			superState = source.readParcelable(loader);
++		} catch (Throwable t) {}
++		mSuperState = superState != null ? superState : EMPTY_STATE;
++	}
++
++	public final Parcelable getSuperState() {
++		return mSuperState;
++	}
++
++	@Override
++	public int describeContents() {
++		return 0;
++	}
++
++	@Override
++	public void writeToParcel(Parcel dest, int flags) {
++		try {
++			dest.writeParcelable(mSuperState, flags);
++		} catch (Throwable t) {}
++	}
++
++	public static final Parcelable.Creator<AbsSavedState> CREATOR = new Parcelable.ClassLoaderCreator<AbsSavedState>() {
++		@Override
++		public AbsSavedState createFromParcel(Parcel in) {
++			return createFromParcel(in, null);
++		}
++
++		public AbsSavedState createFromParcel(Parcel in, ClassLoader loader) {
++			return EMPTY_STATE;
++		}
++
++		@Override
++		public AbsSavedState[] newArray(int size) {
++			return new AbsSavedState[size];
++		}
++	};
+ }
+diff --git a/src/api-impl/android/view/FocusFinder.java b/src/api-impl/android/view/FocusFinder.java
+index 60cada3ef889882ce6b6e76b24fd4040a306826a..205f532d58cf960920e2b8745b64a95830bdca91 100644
+--- a/src/api-impl/android/view/FocusFinder.java
++++ b/src/api-impl/android/view/FocusFinder.java
+@@ -6,7 +6,15 @@ public class FocusFinder {
+ 		return new FocusFinder();
+ 	}
+ 
++	/* was always null, so a container that moves the focus itself (ViewPager.arrowScroll on a D-pad arrow)
++	 * found no next view and paged instead: in NewPipe RIGHT from the first card switched the tab instead of moving
++	 * to the next card. The D-pad focus search answers it now, within root, for the four directions. */
+ 	public View findNextFocus(ViewGroup root, View focused, int direction) {
+-		return null;
++		return android.atl.DpadFocus.findNext(root, focused, direction);
++	}
++
++	/* AOSP: the next view in a direction from a rect in root's coordinates (was missing: an ATLSTUB returning null) */
++	public View findNextFocusFromRect(ViewGroup root, android.graphics.Rect focusedRect, int direction) {
++		return android.atl.DpadFocus.findNextFromRect(root, focusedRect, direction);
+ 	}
+ }
+diff --git a/src/api-impl/android/view/PixelCopy.java b/src/api-impl/android/view/PixelCopy.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4ea8a121916be5a56b329fa995b1c6e29a33fcf
+--- /dev/null
++++ b/src/api-impl/android/view/PixelCopy.java
+@@ -0,0 +1,106 @@
++package android.view;
++
++import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.graphics.Rect;
++import android.os.Handler;
++import android.os.Looper;
++
++/**
++ * Copies what a window shows into a Bitmap. ATL draws the window's view tree into the Bitmap on the main thread
++ * (View.draw on a Bitmap's Canvas draws the GTK-drawn parts too) and reports the result on the listener's thread.
++ * SurfaceView and Surface content (GL, video) cannot be read back here: those requests report
++ * ERROR_SOURCE_NO_DATA / ERROR_SOURCE_INVALID, as Android does for a source without a frame.
++ */
++public final class PixelCopy {
++	public static final int SUCCESS = 0;
++	public static final int ERROR_UNKNOWN = 1;
++	public static final int ERROR_TIMEOUT = 2;
++	public static final int ERROR_SOURCE_NO_DATA = 3;
++	public static final int ERROR_SOURCE_INVALID = 4;
++	public static final int ERROR_DESTINATION_INVALID = 5;
++
++	public interface OnPixelCopyFinishedListener {
++		void onPixelCopyFinished(int copyResult);
++	}
++
++	private PixelCopy() {}
++
++	public static void request(Window source, Bitmap dest, OnPixelCopyFinishedListener listener, Handler listenerThread) {
++		request(source, null, dest, listener, listenerThread);
++	}
++
++	public static void request(final Window source, final Rect srcRect, final Bitmap dest,
++	                           final OnPixelCopyFinishedListener listener, final Handler listenerThread) {
++		validate(dest, listener, listenerThread);
++		if (source == null)
++			throw new IllegalArgumentException("source is null");
++		new Handler(Looper.getMainLooper()).post(new Runnable() {
++			@Override
++			public void run() {
++				int result;
++				try {
++					result = copy(source.peekDecorView(), srcRect, dest);
++				} catch (RuntimeException e) {
++					e.printStackTrace();
++					result = ERROR_UNKNOWN;
++				}
++				finish(listener, listenerThread, result);
++			}
++		});
++	}
++
++	public static void request(SurfaceView source, Bitmap dest, OnPixelCopyFinishedListener listener, Handler listenerThread) {
++		request(source, null, dest, listener, listenerThread);
++	}
++
++	public static void request(SurfaceView source, Rect srcRect, Bitmap dest, OnPixelCopyFinishedListener listener, Handler listenerThread) {
++		validate(dest, listener, listenerThread);
++		finish(listener, listenerThread, ERROR_SOURCE_NO_DATA);
++	}
++
++	public static void request(Surface source, Bitmap dest, OnPixelCopyFinishedListener listener, Handler listenerThread) {
++		request(source, null, dest, listener, listenerThread);
++	}
++
++	public static void request(Surface source, Rect srcRect, Bitmap dest, OnPixelCopyFinishedListener listener, Handler listenerThread) {
++		validate(dest, listener, listenerThread);
++		finish(listener, listenerThread, ERROR_SOURCE_INVALID);
++	}
++
++	private static void validate(Bitmap dest, OnPixelCopyFinishedListener listener, Handler listenerThread) {
++		if (dest == null)
++			throw new IllegalArgumentException("dest is null");
++		if (dest.isRecycled())
++			throw new IllegalArgumentException("Bitmap is recycled");
++		if (listener == null || listenerThread == null)
++			throw new IllegalArgumentException("listener and listenerThread must not be null");
++	}
++
++	private static void finish(final OnPixelCopyFinishedListener listener, Handler listenerThread, final int result) {
++		listenerThread.post(new Runnable() {
++			@Override
++			public void run() {
++				listener.onPixelCopyFinished(result);
++			}
++		});
++	}
++
++	/* main thread: the decor view (srcRect of it, scaled to the Bitmap) drawn into dest */
++	static int copy(View decor, Rect srcRect, Bitmap dest) {
++		if (decor == null)
++			return ERROR_SOURCE_INVALID;
++		int w = decor.getWidth(), h = decor.getHeight();
++		if (w <= 0 || h <= 0)
++			return ERROR_SOURCE_NO_DATA;
++		Rect src = srcRect != null && !srcRect.isEmpty() ? new Rect(srcRect) : new Rect(0, 0, w, h);
++		if (!src.intersect(0, 0, w, h))
++			return ERROR_SOURCE_INVALID;
++		dest.eraseColor(0);
++		Canvas canvas = new Canvas(dest);
++		canvas.scale(dest.getWidth() / (float)src.width(), dest.getHeight() / (float)src.height());
++		canvas.translate(-src.left, -src.top);
++		decor.draw(canvas);
++		return SUCCESS;
++	}
++}
+diff --git a/src/api-impl/android/view/RenderNode.java b/src/api-impl/android/view/RenderNode.java
+index 170d6a0190445ed8d08acf061c1e7b8ed7c35c05..967592627e5a9961b727d2009ca1b79ac8c9b2c4 100644
+--- a/src/api-impl/android/view/RenderNode.java
++++ b/src/api-impl/android/view/RenderNode.java
+@@ -9,7 +9,7 @@ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Objects;
+ 
+-public class RenderNode {
++public class RenderNode implements android.atl.SkiaCanvas.NodeOwner {
+ 
+ 	private long render_node = 0;
+ 	private long transformed_node = 0;
+@@ -22,7 +22,16 @@ public class RenderNode {
+ 	private float scaleY = 1.0f;
+ 	private float translationX = 0.0f;
+ 	private float translationY = 0.0f;
++	/* the node's position (setLeftTopRightBottom), kept apart from the translation as on AOSP */
++	private int left = 0;
++	private int top = 0;
+ 	private float elevation = 0.0f;
++	private int spotShadowColor = 0;
++	private int ambientShadowColor = 0;
++	private float shadowRadius = 0.0f;
++	private float shadowDx = 0.0f;
++	private float shadowDy = 0.0f;
++	private int shadowColor = 0;
+ 	private float rotation = 0.0f;
+ 	private float rotationX = 0.0f;
+ 	private float rotationY = 0.0f;
+@@ -32,6 +41,17 @@ public class RenderNode {
+ 	private boolean clipToBounds = true;
+ 	private boolean clipToOutline = false;
+ 	private float alpha = 1.0f;
++
++	/* ATL_SKIA=1: start() gives a Skia recorder (android.atl.SkiaCanvas) and end() keeps what it recorded in a native
++	 * drawable (sk_node) whose children stay live references, as in Android's HWUI: Jetpack Compose's layers on its API 23
++	 * path (GraphicsLayerV23, RenderNodeApi23; ATL reports the app's minSdk). The properties are applied by Skia when the
++	 * node is drawn and pushed to it before (SkiaCanvas.atlFlushNodes). */
++	private long sk_node = 0;
++	private boolean sk_has = false;
++	private boolean sk_dirty = false;
++	private static int skia_mode = -1; /* -1 not decided, 0 GSK, 1 Skia */
++	private final float[] sk_fp = new float[24];
++	private final int[] sk_ip = new int[3];
+ 	private Outline outline = null;
+ 
+ 	private native long nativeCreateSnapshot();
+@@ -39,6 +59,7 @@ public class RenderNode {
+ 	private native long nativePatchNode(long node, long old_child, long new_child);
+ 	private native long nativeTransform(long node, float scaleX, float scaleY, float translationX, float translationY, float rotation, float pivotX, float pivotY);
+ 	private native long nativeClip(long node, float left, float top, float right, float bottom);
++	private native long nativeOpacity(long node, float alpha);
+ 	private native void nativeUnref(long node);
+ 	private native long nativeAddStubNode(long snapshot);
+ 	private native long nativeCreateEmpyNode();
+@@ -58,7 +79,7 @@ public class RenderNode {
+ 			transformed_node = 0;
+ 		}
+ 		this.scaleX = scaleX;
+-		return changed;
++		return skDirty(changed);
+ 	}
+ 
+ 	public float getScaleY() {
+@@ -72,7 +93,7 @@ public class RenderNode {
+ 			transformed_node = 0;
+ 		}
+ 		this.scaleY = scaleY;
+-		return changed;
++		return skDirty(changed);
+ 	}
+ 
+ 	public float getTranslationX() {
+@@ -86,7 +107,7 @@ public class RenderNode {
+ 			transformed_node = 0;
+ 		}
+ 		this.translationX = translationX;
+-		return changed;
++		return skDirty(changed);
+ 	}
+ 
+ 	public float getTranslationY() {
+@@ -100,7 +121,7 @@ public class RenderNode {
+ 			transformed_node = 0;
+ 		}
+ 		this.translationY = translationY;
+-		return changed;
++		return skDirty(changed);
+ 	}
+ 
+ 	public float getElevation() {
+@@ -110,7 +131,50 @@ public class RenderNode {
+ 	public boolean setElevation(float elevation) {
+ 		boolean changed = this.elevation != elevation;
+ 		this.elevation = elevation;
+-		return changed;
++		return skDirty(changed);
++	}
++
++	/* RenderNode shadow/matrix methods were missing;
++	 * apps call them and die with NoSuchMethodError. ATL renders no real shadows,
++	 * so these record the values (matching the setX/getX pattern of this class). */
++	public boolean setSpotShadowColor(int color) {
++		boolean changed = this.spotShadowColor != color;
++		this.spotShadowColor = color;
++		return skDirty(changed);
++	}
++
++	public int getSpotShadowColor() {
++		return spotShadowColor;
++	}
++
++	public boolean setAmbientShadowColor(int color) {
++		boolean changed = this.ambientShadowColor != color;
++		this.ambientShadowColor = color;
++		return skDirty(changed);
++	}
++
++	public int getAmbientShadowColor() {
++		return ambientShadowColor;
++	}
++
++	public boolean setShadowLayer(float radius, float dx, float dy, int color) {
++		boolean changed = this.shadowRadius != radius || this.shadowDx != dx ||
++			this.shadowDy != dy || this.shadowColor != color;
++		this.shadowRadius = radius;
++		this.shadowDx = dx;
++		this.shadowDy = dy;
++		this.shadowColor = color;
++		return skDirty(changed);
++	}
++
++	public boolean setAnimationMatrix(Matrix matrix) {
++		return false;
++	}
++
++	/* AOSP RenderNode.getInverseMatrix. */
++	public void getInverseMatrix(Matrix outMatrix) {
++		getMatrix(outMatrix);
++		outMatrix.invert(outMatrix);
+ 	}
+ 
+ 	public float getRotation() {
+@@ -124,7 +188,7 @@ public class RenderNode {
+ 			transformed_node = 0;
+ 		}
+ 		this.rotation = rotation;
+-		return changed;
++		return skDirty(changed);
+ 	}
+ 
+ 	public float getRotationX() {
+@@ -134,7 +198,7 @@ public class RenderNode {
+ 	public boolean setRotationX(float rotationX) {
+ 		boolean changed = this.rotationX != rotationX;
+ 		this.rotationX = rotationX;
+-		return changed;
++		return skDirty(changed);
+ 	}
+ 
+ 	public float getRotationY() {
+@@ -144,7 +208,7 @@ public class RenderNode {
+ 	public boolean setRotationY(float rotationY) {
+ 		boolean changed = this.rotationY != rotationY;
+ 		this.rotationY = rotationY;
+-		return changed;
++		return skDirty(changed);
+ 	}
+ 
+ 	public float getCameraDistance() {
+@@ -154,7 +218,7 @@ public class RenderNode {
+ 	public boolean setCameraDistance(float cameraDistance) {
+ 		boolean changed = this.cameraDistance != cameraDistance;
+ 		this.cameraDistance = cameraDistance;
+-		return changed;
++		return skDirty(changed);
+ 	}
+ 
+ 	public float getPivotX() {
+@@ -168,7 +232,7 @@ public class RenderNode {
+ 			transformed_node = 0;
+ 		}
+ 		this.pivotX = pivotX;
+-		return changed;
++		return skDirty(changed);
+ 	}
+ 
+ 	public float getPivotY() {
+@@ -182,7 +246,7 @@ public class RenderNode {
+ 			transformed_node = 0;
+ 		}
+ 		this.pivotY = pivotY;
+-		return changed;
++		return skDirty(changed);
+ 	}
+ 
+ 	public boolean getClipToOutline() {
+@@ -196,13 +260,13 @@ public class RenderNode {
+ 			transformed_node = 0;
+ 		}
+ 		this.clipToOutline = clipToOutline;
+-		return changed;
++		return skDirty(changed);
+ 	}
+ 
+ 	public boolean setClipToBounds(boolean clipToBounds) {
+ 		boolean changed = this.clipToBounds != clipToBounds;
+ 		this.clipToBounds = clipToBounds;
+-		return changed;
++		return skDirty(changed);
+ 	}
+ 
+ 	public float getAlpha() {
+@@ -211,31 +275,52 @@ public class RenderNode {
+ 
+ 	public boolean setAlpha(float alpha) {
+ 		boolean changed = this.alpha != alpha;
++		if (changed && transformed_node != 0) {
++			nativeUnref(transformed_node);
++			transformed_node = 0;
++		}
+ 		this.alpha = alpha;
+-		return changed;
++		return skDirty(changed);
+ 	}
+ 
+ 	public boolean isValid() {
+ 		return render_node != 0;
+ 	}
+ 
++	/* the position used to be stored in the translation, behind a short-circuit `||`: when the
++	 * size changed (every first layout) the position was never stored, so a Compose layer (GraphicsLayerV23, ATL reports
++	 * SDK 19) drew at its parent's origin until a later setPosition came with an unchanged size. 808 Couch Puzzles
++	 * painted only the first row of its board (rows 2-4 sat on row 1) and then exactly the tiles that had moved; 841
++	 * stacked its Mood and Genres chips on the first row. A graphicsLayer translation (setTranslationX/Y) also replaced
++	 * the position. AOSP keeps both: the node is drawn at position + translation, and getMatrix() is the transform
++	 * relative to the position. */
+ 	public boolean setLeftTopRightBottom(int left, int top, int right, int bottom) {
+-		float old_width = width;
+-		float old_height = height;
++		boolean changed = width != right - left || height != bottom - top || this.left != left || this.top != top;
+ 		width = right - left;
+ 		height = bottom - top;
+-		return old_width != width || old_height != height || setTranslationX(left) || setTranslationY(top);
++		if (this.left != left || this.top != top) {
++			this.left = left;
++			this.top = top;
++			if (transformed_node != 0) {
++				nativeUnref(transformed_node);
++				transformed_node = 0;
++			}
++		}
++		return skDirty(changed);
+ 	}
+ 
+ 	public boolean offsetLeftAndRight(int offset) {
+-		return setTranslationX(translationX + offset);
++		return setLeftTopRightBottom(left + offset, top, left + offset + (int)width, top + (int)height);
+ 	}
+ 
+ 	public boolean offsetTopAndBottom(int offset) {
+-		return setTranslationY(translationY + offset);
++		return setLeftTopRightBottom(left, top + offset, left + (int)width, top + offset + (int)height);
+ 	}
+ 
+ 	public void discardDisplayList() {
++		if (sk_node != 0)
++			android.atl.SkiaCanvas.atlNodeDiscard(sk_node);
++		sk_has = false;
+ 		nativeUnref(render_node);
+ 		nativeUnref(transformed_node);
+ 		render_node = 0;
+@@ -271,7 +356,7 @@ public class RenderNode {
+ 			transformed_node = 0;
+ 		}
+ 		this.outline = outline;
+-		return changed;
++		return skDirty(changed);
+ 	}
+ 
+ 	public long getGskNode() {
+@@ -287,12 +372,20 @@ public class RenderNode {
+ 		}
+ 		if (transformed_node == 0 || old_render_node != render_node) {
+ 			nativeUnref(transformed_node);
+-			transformed_node = nativeTransform(render_node, scaleX, scaleY, translationX, translationY, rotation, pivotX, pivotY);
+-			if (clipToOutline) {
++			/* the outline clip is in the node's own coordinates, so it goes on before the
++			 * transform (it used to clip the already moved node; harmless only while positions were lost, see
++			 * setLeftTopRightBottom). nativeTransform with identity arguments is a plain reference. */
++			long content = nativeTransform(render_node, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
++			if (clipToOutline && outline != null) {
+ 				Rect bounds = new Rect();
+ 				outline.getRect(bounds);
+-				transformed_node = nativeClip(transformed_node, bounds.left, bounds.top, bounds.right, bounds.bottom);
++				content = nativeClip(content, bounds.left, bounds.top, bounds.right, bounds.bottom);
+ 			}
++			transformed_node = nativeTransform(content, scaleX, scaleY, left + translationX, top + translationY, rotation, pivotX, pivotY);
++			nativeUnref(content);
++			/* RenderNode alpha (Compose graphicsLayer { alpha }): hidden and fading content must not draw opaque */
++			if (alpha < 1.0f)
++				transformed_node = nativeOpacity(transformed_node, alpha);
+ 		}
+ 		return transformed_node;
+ 	}
+@@ -302,7 +395,19 @@ public class RenderNode {
+ 		this.height = height;
+ 		children.clear();
+ 		children_nodes.clear();
+-		return new GskCanvas(nativeCreateSnapshot()) {
++		if (skia_mode < 0)
++			skia_mode = android.atl.SkiaCanvas.picturesWithSkia() ? 1 : 0;
++		if (skia_mode == 1) {
++			android.atl.SkiaCanvas c = android.atl.SkiaCanvas.createRecorder(Math.max(width, 0), Math.max(height, 0));
++			if (c != null) {
++				if (sk_node == 0)
++					sk_node = android.atl.SkiaCanvas.atlNodeCreate();
++				skDirty(true);
++				return c;
++			}
++		}
++		/* a RecordingCanvas (GskCanvas subclass), so android.graphics.RenderNode.beginRecording() can return it */
++		return new android.graphics.RecordingCanvas(nativeCreateSnapshot()) {
+ 			@Override
+ 			public void drawRenderNode(RenderNode node) {
+ 				/* gtk_snapshot_append_node() may unpack container nodes since GTK 4.22 https://gitlab.gnome.org/GNOME/gtk/-/merge_requests/9488
+@@ -315,6 +420,12 @@ public class RenderNode {
+ 	}
+ 
+ 	public void end(DisplayListCanvas canvas) {
++		if (sk_node != 0 && canvas instanceof android.atl.SkiaCanvas) {
++			((android.atl.SkiaCanvas)canvas).atlFinishNode(sk_node);
++			sk_has = true;
++			skDirty(true);
++			return;
++		}
+ 		nativeUnref(render_node);
+ 		render_node = nativeCreateNode(((GskCanvas)canvas).snapshot);
+ 		((GskCanvas)canvas).snapshot = 0;
+@@ -330,4 +441,67 @@ public class RenderNode {
+ 		matrix.preRotate(rotation, pivotX, pivotY);
+ 		matrix.preScale(scaleX, scaleY, pivotX, pivotY);
+ 	}
++
++	/* ---- ATL_SKIA=1 ---- */
++
++	/** the native Skia node (android.atl.SkiaCanvas draws it), 0 when this node recorded with GSK */
++	public long atlSkiaNode() {
++		return sk_has ? sk_node : 0;
++	}
++
++	/** a Skia node drawn by a GSK canvas (a Bitmap's Canvas): its content as an image */
++	public void atlDrawWithGsk(android.graphics.Canvas canvas) {
++		Matrix m = new Matrix();
++		getMatrix(m);
++		m.postTranslate(left, top);
++		android.graphics.RenderNode.atlDrawSkiaNodeWithGsk(canvas, atlSkiaNode(), (int)width, (int)height, m, alpha);
++	}
++
++	private boolean skDirty(boolean changed) {
++		if (sk_node != 0 && !sk_dirty) {
++			sk_dirty = true;
++			android.atl.SkiaCanvas.atlNodeDirty(this);
++		}
++		return changed;
++	}
++
++	@Override
++	public void atlPushSkiaProps() {
++		sk_dirty = false;
++		if (sk_node == 0)
++			return;
++		float[] f = sk_fp;
++		f[0] = left;
++		f[1] = top;
++		f[2] = width;
++		f[3] = height;
++		f[4] = translationX;
++		f[5] = translationY;
++		f[6] = scaleX;
++		f[7] = scaleY;
++		f[8] = rotation;
++		f[9] = pivotX;
++		f[10] = pivotY;
++		f[11] = alpha;
++		f[12] = elevation;
++		f[14] = 0;
++		f[15] = 0;
++		f[16] = width;
++		f[17] = height;
++		/* 0 is ATL's unset colour here; AOSP's default shadow colour is opaque black */
++		android.atl.SkiaCanvas.atlPushNode(sk_node, f, sk_ip, clipToBounds, outline, clipToOutline,
++		                                   ambientShadowColor != 0 ? ambientShadowColor : 0xff000000,
++		                                   spotShadowColor != 0 ? spotShadowColor : 0xff000000);
++	}
++
++	@Override
++	protected void finalize() throws Throwable {
++		try {
++			if (sk_node != 0)
++				android.atl.SkiaCanvas.atlNodeUnref(sk_node);
++			sk_node = 0;
++		} finally {
++			super.finalize();
++		}
++	}
+ }
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 936a28f135dcf0461d3fbaa94f76752dcffa8c38..0664474453328fa9244682ea200fb30a83b19226 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -55,7 +55,6 @@ import java.util.Objects;
+ import java.util.concurrent.CopyOnWriteArrayList;
+ import java.util.concurrent.atomic.AtomicInteger;
+ 
+-class WindowId {}
+ 
+ public class View implements Drawable.Callback {
+ 
+@@ -697,7 +696,7 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public interface OnGenericMotionListener {
+-		// TODO
++		boolean onGenericMotion(View v, MotionEvent e);
+ 	}
+ 
+ 	public interface OnSystemUiVisibilityChangeListener {
+@@ -713,7 +712,7 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public interface OnHoverListener {
+-		// TODO
++		boolean onHover(View v, MotionEvent event);
+ 	}
+ 
+ 	public interface OnApplyWindowInsetsListener {
+@@ -1085,7 +1084,7 @@ public class View implements Drawable.Callback {
+ 		if (a.hasValue(com.android.internal.R.styleable.View_visibility))
+ 			visibility = VISIBILITY_FLAGS[a.getInt(com.android.internal.R.styleable.View_visibility, 0)];
+ 		if (a.hasValue(com.android.internal.R.styleable.View_visibility) || alpha != 1f)
+-			native_setVisibility(widget, visibility, alpha, atl_enabled);
++			native_setVisibility(widget, visibility, alpha * transitionAlpha, atl_enabled);
+ 
+ 		if (a.hasValue(com.android.internal.R.styleable.View_minWidth))
+ 			minWidth = a.getDimensionPixelSize(com.android.internal.R.styleable.View_minWidth, 0);
+@@ -1196,24 +1195,94 @@ public class View implements Drawable.Callback {
+ 			return null;
+ 	}
+ 
+-	public void onDraw(Canvas canvas) {
++	/* The snapshot GTK-drawn parts of a view go to: the on-screen GskCanvas, or on the main thread the GskCanvas
++	 * behind a Bitmap's Canvas. view.draw(new Canvas(bitmap)) (screenshots, blur views, share images) drew only the
++	 * Java onDraw() parts before: no background, no native content, no child views. 0: nothing to draw into. */
++	static long atl_snapshot(Canvas canvas) {
+ 		if (canvas instanceof GskCanvas)
+-			native_drawContent(widget, ((GskCanvas)canvas).snapshot);
++			return ((GskCanvas)canvas).atlSnapshot();
++		if (Looper.myLooper() != Looper.getMainLooper())
++			return 0;
++		GskCanvas gsk = canvas.atl_gsk_canvas();
++		return gsk != null ? gsk.atlSnapshot() : 0;
++	}
++
++	public void onDraw(Canvas canvas) {
++		long snapshot = atl_snapshot(canvas);
++		if (snapshot != 0)
++			native_drawContent(widget, snapshot);
+ 	}
+ 
+ 	protected void dispatchDraw(Canvas canvas) {
+-		if (canvas instanceof GskCanvas)
+-			native_drawChildren(widget, ((GskCanvas)canvas).snapshot);
++		long snapshot = atl_snapshot(canvas);
++		if (snapshot != 0)
++			native_drawChildren(widget, snapshot);
++		else
++			atl_mark_video_views(canvas, this);
++	}
++
++	/* ATL_SKIA: a Skia recorder (the recording of a RenderNode) has no GTK snapshot, so child widgets cannot be drawn
++	 * into it. Compose draws a view it embeds (AndroidView: a player's TextureView or SurfaceView) into its layer's
++	 * RenderNode this way, so the hardware video's hole was never cut and the app's background covered the video. Each
++	 * video view below is marked in the recording at its place instead; when the window is drawn, the mark clears its
++	 * area while the video plays, in the drawing order, so what is drawn above it (controls) stays on top. */
++	static void atl_mark_video_views(Canvas canvas, View view) {
++		if (!(canvas instanceof android.atl.SkiaCanvas) || !(view instanceof ViewGroup))
++			return;
++		android.atl.SkiaCanvas c = (android.atl.SkiaCanvas)canvas;
++		if (!c.atlIsRecorder())
++			return;
++		ViewGroup g = (ViewGroup)view;
++		for (int i = 0; i < g.getChildCount(); i++)
++			atl_mark_video_child(c, g, g.getChildAt(i), 0);
++	}
++
++	static void atl_mark_video_child(android.atl.SkiaCanvas c, ViewGroup g, View v, int depth) {
++		if (v == null || depth > 32 || v.getVisibility() != VISIBLE || v.getWidth() <= 0 || v.getHeight() <= 0)
++			return;
++		boolean video = v instanceof SurfaceView || v instanceof TextureView;
++		if (!video && !(v instanceof ViewGroup))
++			return;
++		int saved = c.save();
++		c.translate(v.getLeft() - g.getScrollX() + v.getTranslationX(), v.getTop() - g.getScrollY() + v.getTranslationY());
++		if (video) {
++			c.atlMarkVideo(v.getWidth(), v.getHeight(), v.widget);
++		} else {
++			ViewGroup vg = (ViewGroup)v;
++			for (int i = 0; i < vg.getChildCount(); i++)
++				atl_mark_video_child(c, vg, vg.getChildAt(i), depth + 1);
++		}
++		c.restoreToCount(saved);
+ 	}
++	/* on-screen draws (GTK snapshot) and layout passes running on the main thread */
++	private static int atl_screen_draws = 0;
++	private static int atl_layouts = 0;
++
+ 	public void draw(Canvas canvas) {
+-		if (canvas instanceof GskCanvas)
+-			native_drawBackground(widget, ((GskCanvas)canvas).snapshot);
+-		onDraw(canvas);
+-		// HACK: catch non critical exceptions happening in some composeUI apps
++		boolean on_screen = canvas instanceof GskCanvas;
++		if (on_screen)
++			atl_screen_draws++;
+ 		try {
+-			dispatchDraw(canvas);
+-		} catch (IllegalArgumentException e) {
+-			e.printStackTrace();
++			long snapshot = atl_snapshot(canvas);
++			/* into a Bitmap outside a frame: GTK snapshots only allocated widgets ("Trying to snapshot ... without a
++			 * current allocation", nothing drawn) and a resize queued since the last frame (a setText) leaves the
++			 * tree unallocated until the next one. Lay the view out at its current place first, as the frame would. */
++			if (!on_screen && snapshot != 0 && atl_screen_draws == 0 && atl_layouts == 0 && right > left && bottom > top)
++				layout(left, top, right, bottom);
++			if (snapshot != 0)
++				snapshot = atl_snapshot(canvas);
++			if (snapshot != 0)
++				native_drawBackground(widget, snapshot);
++			onDraw(canvas);
++			// HACK: catch non critical exceptions happening in some composeUI apps
++			try {
++				dispatchDraw(canvas);
++			} catch (IllegalArgumentException e) {
++				e.printStackTrace();
++			}
++		} finally {
++			if (on_screen)
++				atl_screen_draws--;
+ 		}
+ 	}
+ 
+@@ -1225,7 +1294,16 @@ public class View implements Drawable.Callback {
+ 		return parent;
+ 	}
+ 
++	/* AOSP's setLayoutParams ends with requestLayout(): the new size only takes effect when the view is measured and
++	 * laid out again (a SurfaceView inflated as a 1dip placeholder and resized by its owner never grew without it) */
+ 	public void setLayoutParams(ViewGroup.LayoutParams params) {
++		atlApplyLayoutParams(params);
++		requestLayout();
++	}
++
++	/* setLayoutParams without the layout request: a ViewGroup that adds or attaches a child sets its params directly,
++	 * as AOSP does (mLayoutParams = params), and requests layout through its own requestLayout() if it has to */
++	final void atlApplyLayoutParams(ViewGroup.LayoutParams params) {
+ 		if (params == null) {
+ 			throw new NullPointerException("Layout parameters cannot be null");
+ 		}
+@@ -1249,17 +1327,6 @@ public class View implements Drawable.Callback {
+ 		native_setLayoutParams(widget, params.width, params.height, gravity, params.weight, leftMargin, topMargin, rightMargin, bottomMargin);
+ 
+ 		layout_params = params;
+-
+-		/* AOSP's setLayoutParams ends with requestLayout() — the new size only takes
+-		 * effect when the view is re-measured and re-laid-out. ATL stored the params (and
+-		 * updated the GTK size request) but never re-queued layout, so a view resized after
+-		 * its first layout via setLayoutParams kept its initial size forever: a secondary
+-		 * SurfaceView inflated tiny (1dip placeholder, 2x2 px at ATL_DENSITY=320) and resized
+-		 * by its owner once the content size was known never grew, its surfaceChanged never
+-		 * fired with a real size, and the client saw an invalid surface. The primary surface
+-		 * of the same layout survived only because it starts MATCH_PARENT. Request layout
+-		 * here, as AOSP does, so the new params are measured and laid out on the next frame. */
+-		requestLayout();
+ 	}
+ 
+ 	public ViewGroup.LayoutParams getLayoutParams() {
+@@ -1374,7 +1441,16 @@ public class View implements Drawable.Callback {
+ 		} else if (focusable == 0)
+ 			atl_focusable = false;
+ 	}
+-	public void setFocusableInTouchMode(boolean focusableInTouchMode) {}
++	/* kept for isFocusableInTouchMode (a StubGen false); ATL's D-pad focus does not use touch mode */
++	private boolean atl_focusable_in_touch_mode;
++
++	public void setFocusableInTouchMode(boolean focusableInTouchMode) {
++		atl_focusable_in_touch_mode = focusableInTouchMode;
++	}
++
++	public boolean isFocusableInTouchMode() {
++		return atl_focusable_in_touch_mode;
++	}
+ 	public final boolean requestFocus() {
+ 		return requestFocus(View.FOCUS_DOWN);
+ 	}
+@@ -1385,6 +1461,10 @@ public class View implements Drawable.Callback {
+ 	 * grid/list that asks for the next item in a direction could never find one. Delegate to DpadFocus, which
+ 	 * already implements the directional search over D-pad candidates. */
+ 	public View focusSearch(int direction) {
++		/* AOSP: the parents decide, up to the root, whose FocusFinder searches; RecyclerView and leanback grids override
++		 * ViewGroup.focusSearch to pick (and lay out, and scroll to) the next item themselves */
++		if (android.atl.DpadFocus.CHAIN)
++			return parent != null ? parent.focusSearch(this, direction) : null;
+ 		return android.atl.DpadFocus.findNext(this, direction);
+ 	}
+ 
+@@ -1404,14 +1484,14 @@ public class View implements Drawable.Callback {
+ 				if (!(c instanceof android.content.ContextWrapper))
+ 					break;
+ 			}
+-			android.atl.DpadFocus.requested(this);
++			android.atl.DpadFocus.requested(this, direction);
+ 			nativeRequestFocus(widget, direction);
+ 			return true;
+ 		}
+ 		return false;
+ 	}
+ 	public final boolean requestFocusFromTouch() {
+-		// TODO: if (isInTouchMode()) leave touch mode
++		atlInputMode(false);
+ 		return requestFocus(View.FOCUS_DOWN);
+ 	}
+ 	private native void nativeRequestFocus(long widget, int direction);
+@@ -1436,7 +1516,7 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public void setPressed(boolean pressed) {
+-		Slog.w(TAG, "calling setPressed on " + this + " with value: " + pressed);
++		if (android.atl.DpadFocus.DEBUG) Slog.w(TAG, "setPressed " + this + " " + pressed);
+ 		if (this.pressed != pressed) {
+ 			this.pressed = pressed;
+ 			refreshDrawableState();
+@@ -1533,7 +1613,7 @@ public class View implements Drawable.Callback {
+ 			((ViewGroup)parent).requestLayout();
+ 		}
+ 		this.visibility = visibility;
+-		native_setVisibility(widget, visibility, alpha, atl_enabled);
++		native_setVisibility(widget, visibility, alpha * transitionAlpha, atl_enabled);
+ 		dispatchVisibilityChanged(this, visibility);
+ 	}
+ 
+@@ -1553,7 +1633,15 @@ public class View implements Drawable.Callback {
+ 	public void getHitRect(Rect outRect) {
+ 		outRect.set(left, top, right, bottom);
+ 	}
+-	public final boolean getLocalVisibleRect(Rect r) { return false; }
++	/* AOSP: the visible part of the view in its own coordinates (was always false) */
++	public final boolean getLocalVisibleRect(Rect r) {
++		Point offset = new Point();
++		if (getGlobalVisibleRect(r, offset)) {
++			r.offset(-offset.x, -offset.y);
++			return true;
++		}
++		return false;
++	}
+ 
+ 	public final int getScrollX() {
+ 		return scrollX;
+@@ -1563,8 +1651,11 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public void scrollTo(int x, int y) {
++		int oldX = scrollX, oldY = scrollY;
+ 		scrollX = x;
+ 		scrollY = y;
++		if (oldX != x || oldY != y) /* AOSP: onScrollChanged follows every change of the scroll position */
++			onScrollChanged(x, y, oldX, oldY);
+ 		invalidate();
+ 	}
+ 
+@@ -1576,7 +1667,7 @@ public class View implements Drawable.Callback {
+ 
+ 	public void getLocationOnScreen(int[] location) {
+ 		Rect rect = new Rect();
+-		getGlobalVisibleRect(rect);
++		native_getGlobalVisibleRect(widget, rect); /* the whole rect: getGlobalVisibleRect is clipped by the parents */
+ 		location[0] = rect.left;
+ 		location[1] = rect.top;
+ 	}
+@@ -1634,7 +1725,12 @@ public class View implements Drawable.Callback {
+ 		});
+ 	}
+ 
+-	public void setOnGenericMotionListener(View.OnGenericMotionListener l) {}
++	private OnGenericMotionListener atlGeneric;
++	private native void nativeEnableScroll(long widget);
++	public void setOnGenericMotionListener(View.OnGenericMotionListener l) {
++		atlGeneric = l;
++		if (widget != 0 && l != null) nativeEnableScroll(widget);
++	}
+ 
+ 	/* AOSP: the token of the window the view is attached to, null while detached. ATL returned a new Binder even
+ 	 * for a detached view, so androidx ViewPager.populate() (which waits for a window token) ran before the
+@@ -1645,8 +1741,22 @@ public class View implements Drawable.Callback {
+ 		return isAttachedToWindow() ? ATL_WINDOW_TOKEN : null;
+ 	}
+ 
++	/* relative to the window's root view, as on Android. It returned the screen location, which differs when the
++	 * window is not at the screen's origin (client-side decorations on a desktop or the headless harness put the
++	 * root view below the title bar): code that maps window coordinates (PixelCopy source rectangles, popups, CTS
++	 * test captures) was off by the window's offset. Unchanged on the TV, where the window covers the screen. */
+ 	public void getLocationInWindow(int[] location) {
+ 		getLocationOnScreen(location);
++		View root = getRootView();
++		if (root == this) {
++			location[0] = 0;
++			location[1] = 0;
++		} else if (root != null) {
++			int[] origin = new int[2];
++			root.getLocationOnScreen(origin);
++			location[0] -= origin[0];
++			location[1] -= origin[1];
++		}
+ 	}
+ 
+ 	public void addOnAttachStateChangeListener(OnAttachStateChangeListener l) {
+@@ -1684,7 +1794,7 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setEnabled(boolean enabled) {
+ 		atl_enabled = enabled;
+-		native_setVisibility(widget, visibility, alpha, atl_enabled);
++		native_setVisibility(widget, visibility, alpha * transitionAlpha, atl_enabled);
+ 	}
+ 
+ 	public CharSequence getContentDescription() {
+@@ -1716,7 +1826,13 @@ public class View implements Drawable.Callback {
+ 			mViewFlags &= ~LONG_CLICKABLE;
+ 	}
+ 
+-	public void setOnHoverListener(OnHoverListener listener) {}
++	private OnHoverListener atlHoverListener;
++	private boolean atlHovered;
++	private native void nativeEnableHover(long widget);
++	public void setOnHoverListener(OnHoverListener listener) {
++		atlHoverListener = listener;
++		if (listener != null && widget != 0) nativeEnableHover(widget);
++	}
+ 
+ 	private boolean atl_rtl_resolved;
+ 
+@@ -1740,6 +1856,7 @@ public class View implements Drawable.Callback {
+ 			layoutRequested = false;
+ 			oldWidthMeasureSpec = widthMeasureSpec;
+ 			oldHeightMeasureSpec = heightMeasureSpec;
++			atl_layout_required = true; /* AOSP PFLAG_LAYOUT_REQUIRED: measured again, so laid out again */
+ 			onMeasure(widthMeasureSpec, heightMeasureSpec);
+ 		}
+ 	}
+@@ -1806,34 +1923,108 @@ public class View implements Drawable.Callback {
+ 		return this.measuredHeight & MEASURED_SIZE_MASK;
+ 	}
+ 
++	/* the height with its MEASURED_STATE_TOO_SMALL bit (StubGen returned 0: layouts that measure with it made their
++	 * children 0 high); getMeasuredWidthAndState was there */
++	public final int getMeasuredHeightAndState() {
++		return this.measuredHeight;
++	}
++
+ 	protected void onLayout(boolean changed, int l, int t, int r, int b) {}
+ 
+ 	private boolean layouted = false;
+ 	private boolean in_layout = false;
++	private static int atl_detached_layouts;
++	public int atl_size_changes; /* onSizeChanged calls (the view dump shows them) */
+ 
+ 	public void layout(int l, int t, int r, int b) {
++		int oldL = left, oldT = top, oldR = right, oldB = bottom;
+ 		this.layouted = true;
+ 		this.left = l;
+ 		this.top = t;
+ 		this.right = r;
+ 		this.bottom = b;
+-		if (this.in_layout)                   // check re-entrancy
++		if (this.in_layout) {                 // check re-entrancy
+ 			native_queueAllocate(widget); // GTK is not re-entrant-safe. Queue allocation
+-		else
++		} else {
++			/* tv32: AOSP lays a view out again (onLayout) when it was measured since its last layout, also at the
++			 * same size (PFLAG_LAYOUT_REQUIRED). GTK allocates a widget again only when its size changed or it was
++			 * queued, so a view measured again at its old size kept its children where the old measure put them.
++			 * react-native-video measures and lays out the player controls again when OK shows them
++			 * (reLayoutControls); the row of buttons stayed as it was (no pause or forward button). */
++			if (atl_layout_required && r - l == oldR - oldL && b - t == oldB - oldT)
++				native_queueAllocate(widget);
+ 			native_layout(widget, l, t, r, b);
++		}
++		/* AOSP: layout() tells the OnLayoutChangeListeners at once. ATL told them from GTK's allocation, which a view
++		 * that is in no window never gets. React Native keeps the children it clips away (removeClippedSubviews, a
++		 * FlatList's default on Android) out of the view tree and puts each one back from such a listener once its
++		 * bounds reach the visible area: they were created with empty bounds, the call never came, and lists and
++		 * scroll views stayed empty (a black page with only the side bar). */
++		if (parent == null && on_layout_change_listeners != null && !isAttachedToWindow() &&
++		    (oldL != l || oldT != t || oldR != r || oldB != b)) {
++			if (System.getenv("ATL_VIEW_DUMP_AT") != null && atl_detached_layouts++ < 20)
++				System.out.println("ATL: layout listeners of " + getClass().getName() + " (in no window): " + l + "," + t + " " + (r - l) + "x" + (b - t));
++			for (OnLayoutChangeListener listener : on_layout_change_listeners)
++				listener.onLayoutChange(this, l, t, r, b, oldL, oldT, oldR, oldB);
++		}
+ 	}
+ 
+ 	/** Helper function to be called from GTKs LayoutManager via JNI */
+ 	private void layoutInternal(int width, int height) {
+ 		in_layout = true;
++		atl_layouts++;
++		try {
++			layoutInternalBody(width, height);
++		} finally {
++			atl_layouts--;
++		}
++	}
++
++	/* AOSP View.layout calls onLayout only when the view's frame changed or it was measured again since its last
++	 * layout (PFLAG_LAYOUT_REQUIRED). ATL called it on every GTK allocation, and GTK allocates a view again whenever its
++	 * parent is laid out, also when nothing about the view changed. For a RecyclerView every onLayout is a full layout
++	 * of its items: a focused item still scrolling into view was dropped as out of bounds and the focus jumped to the
++	 * first item (NewPipe: DOWN to the next row, then a sibling's layout). Such a view keeps its layout now and only
++	 * passes the allocation on to its children at their places. ATL_LAYOUT_SKIP=0: onLayout on every allocation. */
++	private static final boolean LAYOUT_SKIP = !"0".equals(System.getenv("ATL_LAYOUT_SKIP"));
++	private boolean atl_layout_required = true;
++	private int atl_laid_left = Integer.MIN_VALUE, atl_laid_top = Integer.MIN_VALUE;
++
++	private void layoutInternalBody(int width, int height) {
+ 		// if the layout is triggered from a native widget, we might not have measured yet
+ 		if (!(parent instanceof ViewGroup) && (width != getMeasuredWidth() || height != getMeasuredHeight())) {
+ 			requestLayout();
+ 			measure(width | MeasureSpec.EXACTLY, height | MeasureSpec.EXACTLY);
++		} else if (parent instanceof ViewGroup && layoutRequested && oldWidthMeasureSpec != -1 && oldHeightMeasureSpec != -1) {
++			/* tv32: a view laid out while it waits to be measured (requestLayout since its last measure) is measured
++			 * again first with its last specs, as AOSP's View.layout does (PFLAG3_MEASURE_NEEDED_BEFORE_LAYOUT).
++			 * ATL needs it more often: GTK takes a request up to the window past a parent that holds it back (React
++			 * Native's ReactViewGroup), then lays out the views between without anyone measuring them.
++			 * react-native-video measures its play/pause slot at the whole player's size once playback starts and
++			 * relies on that being measured away; the row of buttons was laid out on it instead: the pause button
++			 * outside the row, fast-forward and next past the screen's edge. */
++			measure(oldWidthMeasureSpec, oldHeightMeasureSpec);
+ 		}
+ 		boolean changed = oldWidth != width || oldHeight != height;
+-		if (changed)
++		if (LAYOUT_SKIP && !changed && !atl_layout_required && !layoutRequested && atl_laid_left == left && atl_laid_top == top
++				&& this instanceof ViewGroup) {
++			bottom = top + height;
++			right = left + width;
++			for (View child : ((ViewGroup)this).children)
++				if (child.visibility != GONE)
++					child.layout(child.left, child.top, child.right, child.bottom);
++			if (!(parent instanceof ViewGroup))
++				atlFlushAfterLayout(this);
++			in_layout = false;
++			return;
++		}
++		atl_layout_required = false;
++		atl_laid_left = left;
++		atl_laid_top = top;
++		if (changed) {
++			atl_size_changes++;
+ 			onSizeChanged(width, height, oldWidth, oldHeight);
++		}
+ 		bottom = top + height;
+ 		right = left + width;
+ 		if (this instanceof ViewGroup) {
+@@ -1925,18 +2116,24 @@ public class View implements Drawable.Callback {
+ 		return true;
+ 	}
+ 
++	/* AOSP: the request goes up through each parent's requestLayout(), so a parent that overrides it can hold it back.
++	 * RecyclerView does while it scrolls or lays out (it adds and attaches items all the time then). ATL set the flag on
++	 * every ancestor directly, past such overrides: each item attached during a scroll laid out the whole RecyclerView
++	 * again, which dropped the focused item while it was still being scrolled into view and moved the focus to the
++	 * first item (NewPipe). */
+ 	public void requestLayout() {
+ 		native_requestLayout(widget);
+-		View view = this;
+-		while (!view.layoutRequested) {
+-			view.layoutRequested = true;
+-			if (view.parent instanceof View)
+-				view = (View)view.parent;
+-			else
+-				break;
+-		}
++		layoutRequested = true;
++		if (parent instanceof View && !((View)parent).layoutRequested)
++			parent.requestLayout();
+ 	};
+ 
++	/* a view just added to a parent needs measuring and layout (AOSP: PFLAG_FORCE_LAYOUT of a new view) */
++	final void atlMarkLayoutRequested() {
++		layoutRequested = true;
++		native_requestLayout(widget);
++	}
++
+ 	public void setOverScrollMode(int mode) {}
+ 
+ 	public int getId() { return id; }
+@@ -2118,8 +2315,9 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	private int[] baseDrawableState() {
+-		int[] tmp = new int[6];
++		int[] tmp = new int[7];
+ 		int n = 0;
++		if (atlHovered) tmp[n++] = R.attr.state_hovered;
+ 		if (atl_enabled)
+ 			tmp[n++] = R.attr.state_enabled;
+ 		if (atl_dpad_focused)
+@@ -2149,7 +2347,13 @@ public class View implements Drawable.Callback {
+ 	}
+ 	public boolean isLayoutRequested() { return layoutRequested; }
+ 	public int getBaseline() { return -1; }
+-	public boolean hasFocusable() { return false; }
++	/* AOSP: whether this view can take the focus (visible, enabled, focusable). RecyclerView only moves the focus to an
++	 * item that has a focusable view, leanback adds only such items: always false, nothing was ever focusable to them. */
++	public boolean hasFocusable() {
++		if (!android.atl.DpadFocus.CHAIN)
++			return false;
++		return visibility == VISIBLE && atl_enabled && android.atl.DpadFocus.focusableFlag(this);
++	}
+ 	private static native boolean nativeIsFocused(long widget);
+ 	public boolean isFocused() {
+ 		return atl_dpad_focused || nativeIsFocused(widget);
+@@ -2196,14 +2400,14 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public void setAlpha(float alpha) {
+-		native_setVisibility(widget, visibility, alpha, atl_enabled);
++		native_setVisibility(widget, visibility, alpha * transitionAlpha, atl_enabled);
+ 		this.alpha = alpha;
+ 	}
+ 
+ 	public boolean onGenericMotionEvent(MotionEvent event) { return false; }
+ 
+ 	public boolean dispatchGenericMotionEvent(MotionEvent event) {
+-		return onGenericMotionEvent(event);
++		return (atl_enabled && atlGeneric != null && atlGeneric.onGenericMotion(this, event)) || onGenericMotionEvent(event);
+ 	}
+ 
+ 	protected boolean awakenScrollBars() { return false; }
+@@ -2388,6 +2592,11 @@ public class View implements Drawable.Callback {
+ 		postInvalidate();
+ 	}
+ 
++	/* the area form redrew nothing (a StubGen no-op): animated views that invalidate only their changed rect froze */
++	public void postInvalidateOnAnimation(int left, int top, int right, int bottom) {
++		postInvalidate();
++	}
++
+ 	public void setPaddingRelative(int start, int top, int end, int bottom) {}
+ 
+ 	private native boolean nativeIsAttachedToWindow(long widget);
+@@ -2422,13 +2631,52 @@ public class View implements Drawable.Callback {
+ 		return view;
+ 	}
+ 
+-	public boolean isShown() { return true; }
++	/* AOSP: visible, and so are all its parents, up to an attached window (was always true) */
++	public boolean isShown() {
++		if (!android.atl.DpadFocus.CHAIN)
++			return true;
++		for (View v = this;;) {
++			if (v.visibility != VISIBLE)
++				return false;
++			ViewParent p = v.parent;
++			if (p == null)
++				return v.isAttachedToWindow();
++			if (!(p instanceof View))
++				return true;
++			v = (View)p;
++		}
++	}
+ 
+ 	public int getWindowVisibility() { return VISIBLE; }
+ 
+ 	public float getAlpha() { return alpha; }
+ 
+-	public View findFocus() { return this; }
++	/* the transition alpha multiplies the view's alpha, as on Android. androidx/framework Fade animates it; a
++	 * generated stub did nothing, so fading views popped in and fading-out views stayed opaque until removed. */
++	private float transitionAlpha = 1.0f;
++
++	public void setTransitionAlpha(float alpha) {
++		if (alpha == transitionAlpha)
++			return;
++		transitionAlpha = alpha;
++		native_setVisibility(widget, visibility, this.alpha * transitionAlpha, atl_enabled);
++	}
++
++	public float getTransitionAlpha() { return transitionAlpha; }
++
++	/* AOSP: the last chance of the focused view's parents to handle an arrow key that moved no focus (ViewRootImpl
++	 * calls it on the window's root view, ViewGroup passes it down the focus chain). NewPipe's lists return no next
++	 * view from focusSearch on purpose and move the focus, or scroll, only here. */
++	public boolean dispatchUnhandledMove(View focused, int direction) {
++		return false;
++	}
++
++	/* AOSP: this view when it has the focus, else null (it was always this view) */
++	public View findFocus() {
++		if (!android.atl.DpadFocus.CHAIN)
++			return this;
++		return isFocused() ? this : null;
++	}
+ 
+ 	public int getMinimumHeight() { return minHeight; }
+ 	public int getMinimumWidth() { return minWidth; }
+@@ -2513,7 +2761,15 @@ public class View implements Drawable.Callback {
+ 		return direction < 0 ? offset > 0 : offset < range - 1;
+ 	}
+ 
+-	public boolean isInTouchMode() { return false; }
++	private boolean atlTouchMode;
++	public boolean isInTouchMode() { return getRootView().atlTouchMode; }
++
++	public final void atlInputMode(boolean touch) {
++		View root = getRootView();
++		if (root.atlTouchMode == touch) return;
++		root.atlTouchMode = touch;
++		root.getViewTreeObserver().dispatchOnTouchModeChanged(touch);
++	}
+ 
+ 	public void stopNestedScroll() {}
+ 
+@@ -2580,8 +2836,14 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setLayerType(int layerType, Paint paint) {}
+ 
++	/* AOSP: elevation + translation Z. setZ was a StubGen no-op and translation Z was not kept, so leanback's focus
++	 * zoom and shadows (setZ / setTranslationZ on the focused card) did not lift it above its neighbours */
+ 	public float getZ() {
+-		return elevation;
++		return elevation + atl_translation_z;
++	}
++
++	public void setZ(float z) {
++		setTranslationZ(z - elevation);
+ 	}
+ 
+ 	protected void onSizeChanged(int w, int h, int oldw, int oldh) {}
+@@ -2673,8 +2935,17 @@ public class View implements Drawable.Callback {
+ 
+ 	protected native boolean native_getGlobalVisibleRect(long widget, Rect visibleRect);
+ 
++	/* AOSP: the part of the view its parents and the window show, FALSE when nothing of it is visible. It was the whole
++	 * rect and always TRUE, also for a view scrolled out of its list or hidden in a clipped parent (ATL_VISIBLE_RECT_CLIP=0:
++	 * as before). atlGlobalRect is the whole rect. */
+ 	public boolean getGlobalVisibleRect(Rect visibleRect) {
+-		return native_getGlobalVisibleRect(widget, visibleRect);
++		return native_getGlobalVisibleRectClipped(widget, visibleRect, null);
++	}
++	protected native boolean native_getGlobalVisibleRectClipped(long widget, Rect visibleRect, Point globalOffset);
++	/* the view's rect in window coordinates, not clipped by its parents (android.atl.DpadFocus: Android's FocusFinder
++	 * measures views by their layout rect too) */
++	public boolean atlGlobalRect(Rect r) {
++		return native_getGlobalVisibleRect(widget, r);
+ 	}
+ 
+ 	public boolean onCheckIsTextEditor() { return false; }
+@@ -2733,9 +3004,17 @@ public class View implements Drawable.Callback {
+ 	public float getPivotX() { return 0.f; }
+ 	public float getPivotY() { return 0.f; }
+ 
+-	public float getTranslationZ() { return 0.f; }
++	private float atl_translation_z;
+ 
+-	public void setTranslationZ(float translationZ) {}
++	public float getTranslationZ() { return atl_translation_z; }
++
++	public void setTranslationZ(float translationZ) {
++		if (translationZ == atl_translation_z)
++			return;
++		atl_translation_z = translationZ;
++		if (parent instanceof View)
++			((View)parent).invalidate(); /* the parent draws its children in Z order (ViewGroup.dispatchDraw) */
++	}
+ 
+ 	public int getWindowSystemUiVisibility() {
+ 		return 0;
+@@ -2751,7 +3030,19 @@ public class View implements Drawable.Callback {
+ 
+ 	public String getTransitionName() { return transitionName; }
+ 
+-	public WindowId getWindowId() { return null; }
++	/* the window this view is attached to, one WindowId per window (its root view), as on Android. It returned null,
++	 * and AndroidX Transition compares the WindowId of the scene root with the one it captured: every transition
++	 * threw a NullPointerException from its pre-draw listener (CloudStream). Null while detached, as on Android. */
++	public WindowId getWindowId() {
++		if (!isAttachedToWindow())
++			return null;
++		View root = getRootView();
++		if (root.atlWindowId == null)
++			root.atlWindowId = new WindowId(root);
++		return root.atlWindowId;
++	}
++
++	private WindowId atlWindowId;
+ 
+ 	public boolean isInLayout() {
+ 		return false; // FIXME
+@@ -2834,28 +3125,68 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setCameraDistance(float distance) {}
+ 
+-	public boolean requestRectangleOnScreen(Rect rectangle, boolean immediate) { return false; }
++	/* AOSP: each parent up to the root is asked to bring the rectangle (in this view's coordinates) into view;
++	 * ScrollView, HorizontalScrollView, RecyclerView and NestedScrollView scroll. It did nothing. */
++	public boolean requestRectangleOnScreen(Rect rectangle, boolean immediate) {
++		if (rectangle == null)
++			return false;
++		View child = this;
++		ViewParent p = getParent();
++		Rect pos = new Rect(rectangle);
++		boolean scrolled = false;
++		while (p != null) {
++			Rect r = new Rect(pos);
++			scrolled |= p.requestChildRectangleOnScreen(child, r, immediate);
++			if (!(p instanceof View))
++				break;
++			pos.offset(child.getLeft() - child.getScrollX(), child.getTop() - child.getScrollY());
++			child = (View)p;
++			p = child.getParent();
++		}
++		return scrolled;
++	}
+ 
+-	public boolean requestRectangleOnScreen(Rect rectangle) { return false; }
++	public boolean requestRectangleOnScreen(Rect rectangle) {
++		return requestRectangleOnScreen(rectangle, false);
++	}
+ 
++	private boolean atlLongTried, atlLongTaken, atlConfirmHeld;
++	private void atlTryLong(KeyEvent event) {
++		if (!atlLongTried && atlConfirmHeld && isPressed() && isLongClickable()
++				&& event.getEventTime() - event.getDownTime() >= ViewConfiguration.getLongPressTimeout()) {
++			atlLongTried = true;
++			atlLongTaken = performLongClick();
++		}
++	}
+ 	public boolean onKeyDown(int keyCode, KeyEvent event) {
+-		if (android.atl.DpadFocus.isConfirm(keyCode) && atl_enabled && on_click_listener != null) {
++		if (!android.atl.DpadFocus.isConfirm(keyCode) || !atl_enabled ||
++				(on_click_listener == null && on_long_click_listener == null)) return false;
++		event.atlClickOwner = true;
++		if (event.getRepeatCount() == 0) {
++			atlLongTried = atlLongTaken = false;
++			atlConfirmHeld = true;
+ 			setPressed(true);
+-			return true;
+-		}
+-		return false;
++		} else atlTryLong(event);
++		return true;
+ 	}
+ 
+ 	public boolean onKeyUp(int keyCode, KeyEvent event) {
+-		if (android.atl.DpadFocus.isConfirm(keyCode) && atl_enabled && on_click_listener != null) {
+-			setPressed(false);
+-			performClick();
+-			return true;
+-		}
+-		return false;
++		if (!android.atl.DpadFocus.isConfirm(keyCode) || !atlConfirmHeld) return false;
++		boolean valid = atl_enabled && isPressed() && !event.isCanceled();
++		if (valid) atlTryLong(event);
++		atlConfirmHeld = false;
++		setPressed(false);
++		if (valid && !atlLongTaken && on_click_listener != null) performClick();
++		return true;
+ 	}
+ 
+ 	public boolean dispatchKeyEvent(KeyEvent event) {
++		return atlDispatchKeySelf(event);
++	}
++
++	/* the view's own key handling (OnKeyListener, onKeyDown/onKeyUp; a decor view passes the key to its window): what
++	 * View.dispatchKeyEvent does, also for a ViewGroup, whose dispatchKeyEvent passes the key down the focus chain */
++	public final boolean atlDispatchKeySelf(KeyEvent event) {
+ 		if (on_key_listener != null && atl_enabled && on_key_listener.onKey(this, event.getKeyCode(), event))
+ 			return true;
+ 		boolean r;
+@@ -2932,6 +3263,10 @@ public class View implements Drawable.Callback {
+ 		if (atl_focus_notified == focused)
+ 			return;
+ 		atl_focus_notified = focused;
++		if (!focused && atlConfirmHeld) {
++			atlConfirmHeld = false;
++			setPressed(false);
++		}
+ 		try {
+ 			onFocusChanged(focused, direction, null);
+ 			if (on_focus_change_listener != null)
+@@ -2965,10 +3300,6 @@ public class View implements Drawable.Callback {
+ 			throw new IllegalArgumentException("ID does not reference a View inside this View");
+ 		return view;
+ 	}
+-	public float getTransitionAlpha() {
+-		return 1.0f;
+-	}
+-
+ 	public void onWindowFocusChanged(boolean hasFocus) {}
+ 
+ 	public void setAnimation(Animation animation) {}
+@@ -2985,14 +3316,12 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public boolean getGlobalVisibleRect(Rect visibleRect, Point globalOffset) {
+-		boolean result = native_getGlobalVisibleRect(widget, visibleRect);
+-		globalOffset.set(visibleRect.left, visibleRect.top);
+-		return result;
++		return native_getGlobalVisibleRectClipped(widget, visibleRect, globalOffset);
+ 	}
+ 
+ 	public void restoreHierarchyState(SparseArray<Parcelable> container) {}
+ 
+-	public boolean isHovered() { return false; }
++	public boolean isHovered() { return atlHovered; }
+ 
+ 	public void scrollBy(int x, int y) {
+ 		scrollTo(scrollX + x, scrollY + y);
+@@ -3127,7 +3456,15 @@ public class View implements Drawable.Callback {
+ 		this.scrollY = value;
+ 	}
+ 
+-	protected boolean dispatchHoverEvent(MotionEvent event) { return false; }
++	protected boolean dispatchHoverEvent(MotionEvent event) {
++		if (atl_enabled && atlHoverListener != null && atlHoverListener.onHover(this, event)) return true;
++		return onHoverEvent(event);
++	}
++	public boolean onHoverEvent(MotionEvent event) {
++		boolean hot = atl_enabled && (isClickable() || isLongClickable() || atlHoverListener != null);
++		setHovered(hot && event.getActionMasked() != MotionEvent.ACTION_HOVER_EXIT);
++		return hot;
++	}
+ 
+ 	public ActionMode startActionMode(ActionMode.Callback callback, int type) { return null; }
+ 
+@@ -3203,7 +3540,7 @@ public class View implements Drawable.Callback {
+ 	public void clearViewTranslationCallback() {}
+ 	public void transformMatrixToGlobal(Matrix matrix) {}
+ 	public boolean isShowingLayoutBounds() {
+-		return true;
++		return false;
+ 	}
+ 
+ 	public boolean callOnClick() {
+@@ -3217,7 +3554,13 @@ public class View implements Drawable.Callback {
+ 
+ 	public void destroyDrawingCache() { drawingCache = null; }
+ 
+-	public void setHovered(boolean isHovered) {}
++	public void setHovered(boolean value) {
++		if (atlHovered == value) return;
++		atlHovered = value;
++		refreshDrawableState();
++		onHoverChanged(value);
++	}
++	public void onHoverChanged(boolean hovered) {}
+ 
+ 	public void setVerticalFadingEdgeEnabled(boolean verticalFadingEdgeEnabled) {}
+ 
+diff --git a/src/api-impl/android/view/ViewConfiguration.java b/src/api-impl/android/view/ViewConfiguration.java
+index e6811ca9c8bb37e02bd939a88befebcf8710185a..098ef6721a317211be0f6bc62864d4485d33a061 100644
+--- a/src/api-impl/android/view/ViewConfiguration.java
++++ b/src/api-impl/android/view/ViewConfiguration.java
+@@ -76,11 +76,11 @@ public class ViewConfiguration {
+ 	}
+ 
+ 	public static int getKeyRepeatTimeout() {
+-		return 1000;
++		return getLongPressTimeout();
+ 	}
+ 
+ 	public static int getKeyRepeatDelay() {
+-		return 100;
++		return 50;
+ 	}
+ 
+ 	/* The rest returned 0 from generated stubs: a touch slop of 0 turns every pointer jitter into a drag, a pressed
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 71f5b932fa2c254366f411a5b15b20f5d898fb00..ba8f515778a417c01d92ae7e6f19269de402999e 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -149,10 +149,14 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 			params = generateLayoutParams(params);
+ 
+ 		child.parent = this;
+-		child.setLayoutParams(params);
++		/* AOSP addView: the child's params are set directly and the parent asks for layout through its own
++		 * requestLayout(), which a RecyclerView holds back while it adds items during a scroll */
++		child.atlApplyLayoutParams(params);
++		child.atlMarkLayoutRequested();
+ 		if (index < 0)
+ 			index = children.size();
+ 		children.add(index, child);
++		requestLayout();
+ 		int sortedIndex = index;
+ 		for (View v : children) {
+ 			if (v.getZ() != 0.0f) {
+@@ -228,6 +232,13 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		removeView(children.get(index));
+ 	}
+ 
++	/* `count` children from `start` (a StubGen no-op: the views stayed on screen) */
++	public void removeViews(int start, int count) {
++		removeViewsInLayout(start, count);
++		requestLayout();
++		invalidate();
++	}
++
+ 	public void removeAllViews() {
+ 		for (Iterator<View> it = children.iterator(); it.hasNext();) {
+ 			View child = it.next();
+@@ -258,7 +269,7 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 			params = generateLayoutParams(params);
+ 
+ 		view.parent = this;
+-		view.setLayoutParams(params);
++		view.atlApplyLayoutParams(params); /* AOSP attachViewToParent requests no layout: RecyclerView attaches items as it scrolls */
+ 		if (index < 0)
+ 			index = children.size();
+ 		children.add(index, view);
+@@ -458,7 +469,102 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 
+ 	public void setAddStatesFromChildren(boolean addsStates) {}
+ 
+-	public View getFocusedChild() { return null; }
++	/* AOSP: the child that has the focus or contains the focused view (was always null) */
++	public View getFocusedChild() {
++		if (!android.atl.DpadFocus.CHAIN)
++			return null;
++		return android.atl.DpadFocus.childToward(this);
++	}
++
++	/* AOSP: the root asks the FocusFinder; the others ask their parent. RecyclerView, leanback grids and app containers
++	 * override this to choose the next view themselves and call it (super) when they have none. */
++	public View focusSearch(View focused, int direction) {
++		if (!android.atl.DpadFocus.CHAIN)
++			return null;
++		ViewParent p = getParent();
++		if (!(p instanceof ViewGroup))
++			return FocusFinder.getInstance().findNextFocus(this, focused, direction);
++		return p.focusSearch(focused, direction);
++	}
++
++	/* AOSP: a container offers the focus to its children in requestFocus. ATL's D-pad focus picks the child itself for
++	 * ATL's containers; app containers that implement onRequestFocusInDescendants choose (leanback grids: the selected
++	 * item, not the nearest one). Before the container itself with FOCUS_AFTER_DESCENDANTS, or when it is no D-pad
++	 * target itself. */
++	@Override
++	public boolean requestFocus(int direction, Rect previouslyFocusedRect) {
++		if (android.atl.DpadFocus.CHAIN && android.atl.DpadFocus.current != null && isEnabled() && getVisibility() == VISIBLE
++				&& android.atl.DpadFocus.implementsFocusInDescendants(getClass()) && !android.atl.DpadFocus.hasFocus(this)) {
++			int fd = getDescendantFocusability();
++			if (fd == FOCUS_AFTER_DESCENDANTS || (fd == FOCUS_BEFORE_DESCENDANTS && !android.atl.DpadFocus.candidate(this))) {
++				View before = android.atl.DpadFocus.current;
++				try {
++					if (onRequestFocusInDescendants(direction, previouslyFocusedRect) && android.atl.DpadFocus.current != before)
++						return true;
++				} catch (RuntimeException e) {
++					Log.w("DpadFocus", "onRequestFocusInDescendants of " + this + " threw " + e, e);
++				}
++			}
++		}
++		return super.requestFocus(direction, previouslyFocusedRect);
++	}
++
++	/* AOSP gives the focus to the first child that takes it; ATL's View.requestFocus takes it for any view, so the D-pad
++	 * focus chooses instead (super.requestFocus). App classes override this. */
++	protected boolean onRequestFocusInDescendants(int direction, Rect previouslyFocusedRect) {
++		return false;
++	}
++
++	/* android.atl.DpadFocus: the app container's choice of a child for the focus */
++	public final boolean atlRequestFocusInDescendants(int direction) {
++		try {
++			return onRequestFocusInDescendants(direction, null);
++		} catch (RuntimeException e) {
++			Log.w("DpadFocus", "onRequestFocusInDescendants of " + this + " threw " + e, e);
++			return false;
++		}
++	}
++
++	/* AOSP: passed down to the child that holds the focus */
++	@Override
++	public boolean dispatchUnhandledMove(View focused, int direction) {
++		if (!android.atl.DpadFocus.CHAIN)
++			return false;
++		View c = android.atl.DpadFocus.childToward(this);
++		return c != null && c.dispatchUnhandledMove(focused, direction);
++	}
++
++	/* AOSP: whether this view or a view in it can take the focus */
++	@Override
++	public boolean hasFocusable() {
++		if (!android.atl.DpadFocus.CHAIN)
++			return false;
++		if (getVisibility() != VISIBLE)
++			return false;
++		if (isEnabled() && android.atl.DpadFocus.focusableFlag(this))
++			return true;
++		if (getDescendantFocusability() == FOCUS_BLOCK_DESCENDANTS)
++			return false;
++		for (int i = 0; i < children.size(); i++) {
++			View c = children.get(i);
++			if (c != null && c.hasFocusable())
++				return true;
++		}
++		return false;
++	}
++
++	/* AOSP order (android.atl.DpadFocus.dispatchToFocused, from the window root): the key goes down to the child that
++	 * holds the focus, so each parent's dispatchKeyEvent sees it before the focused view. Outside that dispatch (keys
++	 * from a GTK key controller) a ViewGroup handles keys itself, as before. */
++	@Override
++	public boolean dispatchKeyEvent(android.view.KeyEvent event) {
++		if (android.atl.DpadFocus.inKeyChain()) {
++			View c = android.atl.DpadFocus.childToward(this);
++			if (c != null)
++				return android.atl.DpadFocus.dispatchDown(c, event);
++		}
++		return super.dispatchKeyEvent(event);
++	}
+ 
+ 	/* as in AOSP, this view if it is focused, else the focused descendant, else null. View.findFocus
+ 	 * always answered `this`; Compose's AndroidComposeView.getFocusedRect, when not focused itself, measures
+@@ -502,14 +608,79 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		}
+ 	}
+ 
+-	protected void setChildrenDrawingOrderEnabled(boolean enabled) {}
++	/* AOSP: the children are drawn in the order getChildDrawingOrder gives (leanback grids draw the focused, zoomed card
++	 * last, on top of its neighbours), and children with a Z above the others' are drawn after them. It was ignored. Applies
++	 * where the group is drawn through Java (dispatchDraw: RecyclerView, leanback, groups that draw themselves); other
++	 * groups keep GTK's order, which addView sorts by Z. */
++	private boolean atl_children_drawing_order;
++
++	protected void setChildrenDrawingOrderEnabled(boolean enabled) {
++		if (atl_children_drawing_order != enabled) {
++			atl_children_drawing_order = enabled;
++			invalidate();
++		}
++	}
++
++	protected int getChildDrawingOrder(int childCount, int drawingPosition) {
++		return drawingPosition;
++	}
++
++	@Override
++	protected void dispatchDraw(Canvas canvas) {
++		int n = children.size();
++		boolean z = false;
++		if (n > 1)
++			for (int i = 0; i < n && !z; i++)
++				z = children.get(i).getZ() != 0.0f;
++		if (n < 2 || (!atl_children_drawing_order && !z)) {
++			super.dispatchDraw(canvas);
++			return;
++		}
++		long snapshot = atl_snapshot(canvas);
++		if (snapshot == 0) {
++			atl_mark_video_views(canvas, this);
++			return;
++		}
++		View[] order = new View[n];
++		for (int i = 0; i < n; i++) {
++			int k = i;
++			if (atl_children_drawing_order) {
++				k = getChildDrawingOrder(n, i);
++				if (k < 0 || k >= n)
++					k = i;
++			}
++			order[i] = children.get(k);
++		}
++		if (z) /* stable: equal Z keeps the drawing order */
++			for (int i = 1; i < n; i++) {
++				View v = order[i];
++				float vz = v.getZ();
++				int j = i - 1;
++				while (j >= 0 && order[j].getZ() > vz) {
++					order[j + 1] = order[j];
++					j--;
++				}
++				order[j + 1] = v;
++			}
++		long[] widgets = new long[n];
++		for (int i = 0; i < n; i++)
++			widgets[i] = order[i].widget;
++		native_drawChildrenOrdered(widget, widgets, snapshot);
++	}
++
++	private native void native_drawChildrenOrdered(long widget, long[] children, long snapshot);
++
++	/* AOSP's ViewGroup does not scroll (ScrollView and HorizontalScrollView do) */
++	public boolean requestChildRectangleOnScreen(View child, Rect rectangle, boolean immediate) {
++		return false;
++	}
+ 
+ 	public void requestDisallowInterceptTouchEvent(boolean disallowIntercept) {
+ 		for (ViewGroup iter = this; iter != null; iter = iter.parent instanceof ViewGroup ? (ViewGroup)iter.parent : null)
+ 			iter.disallowIntercept = disallowIntercept;
+ 	}
+ 
+-	protected boolean isChildrenDrawingOrderEnabled() { return false; }
++	protected boolean isChildrenDrawingOrderEnabled() { return atl_children_drawing_order; }
+ 
+ 	@Override
+ 	public boolean onStartNestedScroll(View child, View target, int nestedScrollAxes) {
+@@ -587,8 +758,11 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 	}
+ 
+ 	public boolean drawChild(Canvas canvas, View child, long drawingTime) {
+-		if (canvas instanceof GskCanvas)
+-			native_drawChild(widget, child.widget, ((GskCanvas)canvas).snapshot);
++		long snapshot = atl_snapshot(canvas);
++		if (snapshot != 0)
++			native_drawChild(widget, child.widget, snapshot);
++		else if (canvas instanceof android.atl.SkiaCanvas && ((android.atl.SkiaCanvas)canvas).atlIsRecorder())
++			atl_mark_video_child((android.atl.SkiaCanvas)canvas, this, child, 0);
+ 		return false;
+ 	}
+ 
+@@ -596,6 +770,13 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 
+ 	public boolean shouldDelayChildPressedState() { return false; }
+ 
++	/* was a StubGen no-op: React Native takes clipped children out with it, and they stayed in the tree (its own
++	 * count of the children and the real one then disagreed when it put them back) */
++	public void removeViewsInLayout(int start, int count) {
++		for (int i = Math.min(start + count, children.size()) - 1; i >= start && i >= 0; i--)
++			removeViewInternal(children.get(i));
++	}
++
+ 	public void removeAllViewsInLayout() {
+ 		for (int i = getChildCount() - 1; i >= 0; i--) {
+ 			removeViewInLayout(getChildAt(i));
+@@ -814,7 +995,23 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		throw new UnsupportedOperationException("Unimplemented method 'onStopNestedScroll'");
+ 	}
+ 
+-	public void requestChildFocus(View child, View focused) {}
++	/* AOSP: tell the parents up to the root; RecyclerView, ScrollView and leanback grids override this and scroll the
++	 * newly focused child into view (it was empty, so they never knew where the focus was) */
++	public void requestChildFocus(View child, View focused) {
++		if (!android.atl.DpadFocus.CHAIN || getDescendantFocusability() == FOCUS_BLOCK_DESCENDANTS)
++			return;
++		ViewParent p = getParent();
++		if (p != null)
++			p.requestChildFocus(this, focused);
++	}
++
++	public void clearChildFocus(View child) {
++		if (!android.atl.DpadFocus.CHAIN)
++			return;
++		ViewParent p = getParent();
++		if (p != null)
++			p.clearChildFocus(this);
++	}
+ 
+ 	public boolean getClipChildren() {
+ 		return false;
+diff --git a/src/api-impl/android/view/ViewParent.java b/src/api-impl/android/view/ViewParent.java
+index 6f427536c4f25995d28d011aeb2d009e54994e4f..87f9b7b08b44f794e05900f78cf7de98bd7c65ce 100644
+--- a/src/api-impl/android/view/ViewParent.java
++++ b/src/api-impl/android/view/ViewParent.java
+@@ -24,4 +24,22 @@ public interface ViewParent {
+ 	public void onDescendantInvalidated(View child, View target);
+ 
+ 	public void requestLayout();
++
++	/* AOSP: the next view to focus in a direction from `v`, decided by the parents up to the root (ViewGroup implements
++	 * it; RecyclerView and leanback grids override it). A parent that is not a ViewGroup (a WindowManager window) has
++	 * no search of its own. */
++	public default View focusSearch(View v, int direction) {
++		return null;
++	}
++
++	/* AOSP: bring a rectangle of `child` (in its coordinates) into view; a parent that does not scroll returns false */
++	public default boolean requestChildRectangleOnScreen(View child, android.graphics.Rect rectangle, boolean immediate) {
++		return false;
++	}
++
++	/* AOSP: a child of this parent (or a view inside it) took the focus */
++	public default void requestChildFocus(View child, View focused) {}
++
++	/* AOSP: the child of this parent that held the focus gave it up */
++	public default void clearChildFocus(View child) {}
+ }
+diff --git a/src/api-impl/android/view/ViewRootImpl.java b/src/api-impl/android/view/ViewRootImpl.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d3796b9e07a9930cbdf9dc5ca152566384e2782
+--- /dev/null
++++ b/src/api-impl/android/view/ViewRootImpl.java
+@@ -0,0 +1,11 @@
++package android.view;
++
++/* AOSP's per-window root. ATL has no traversal; this holds only the shared View.AttachInfo, which
++ * androidx.core WindowInsetsCompat reads by reflection (getViewRootImpl().mAttachInfo.mVisibleInsets). */
++public final class ViewRootImpl {
++	final View.AttachInfo mAttachInfo;
++
++	ViewRootImpl(View.AttachInfo attachInfo) {
++		mAttachInfo = attachInfo;
++	}
++}
+diff --git a/src/api-impl/android/view/ViewTreeObserver.java b/src/api-impl/android/view/ViewTreeObserver.java
+index 67c52a36e7a31abefb6701fa6b3e036d18016e8f..075925ba8d71584a97eaec9242458b17dbc15b17 100644
+--- a/src/api-impl/android/view/ViewTreeObserver.java
++++ b/src/api-impl/android/view/ViewTreeObserver.java
+@@ -49,6 +49,9 @@ public final class ViewTreeObserver {
+ 	// These listeners cannot be mutated during dispatch
+ 	private ArrayList<OnDrawListener> mOnDrawListeners;
+ 
++	// one-shot, run after the next frame (registerFrameCommitCallback)
++	private ArrayList<Runnable> mFrameCommitCallbacks;
++
+ 	private boolean mAlive = true;
+ 
+ 	// accessed from native code
+@@ -352,9 +355,7 @@ public final class ViewTreeObserver {
+ 		}
+ 
+ 		if (observer.mOnPreDrawListeners != null && observer.mOnPreDrawListeners.size() > 0) {
+-			if (mOnPreDrawListeners == null || mOnPreDrawListeners.size() == 0)
+-				native_set_have_predraw_listeners(true);
+-
++			System.err.println("ViewTreeObserver: " + observer.mOnPreDrawListeners.size() + " predraw listener(s) moved to the window observer");
+ 			if (mOnPreDrawListeners != null) {
+ 				mOnPreDrawListeners.addAll(observer.mOnPreDrawListeners);
+ 			} else {
+@@ -386,6 +387,21 @@ public final class ViewTreeObserver {
+ 			}
+ 		}
+ 
++		if (observer.mOnDrawListeners != null) {
++			if (mOnDrawListeners != null)
++				mOnDrawListeners.addAll(observer.mOnDrawListeners);
++			else
++				mOnDrawListeners = observer.mOnDrawListeners;
++		}
++
++		if (observer.mFrameCommitCallbacks != null) {
++			if (mFrameCommitCallbacks != null)
++				mFrameCommitCallbacks.addAll(observer.mFrameCommitCallbacks);
++			else
++				mFrameCommitCallbacks = observer.mFrameCommitCallbacks;
++		}
++
++		atl_update_frame_hook();
+ 		observer.kill();
+ 	}
+ 
+@@ -562,15 +578,14 @@ public final class ViewTreeObserver {
+ 			mOnPreDrawListeners = new CopyOnWriteArray<OnPreDrawListener>();
+ 		}
+ 
+-		if (mOnPreDrawListeners.size() == 0) {
+-			native_set_have_predraw_listeners(true);
+-		}
+-
+ 		mOnPreDrawListeners.add(listener);
+-
+-		// FIXME haxx
+-
+-		listener.onPreDraw();
++		atl_update_frame_hook();
++		// NOTE: AOSP only registers the listener here; it is invoked by
++		// dispatchOnPreDraw() during the next draw pass. Firing it
++		// synchronously on registration recursed infinitely for listeners
++		// that re-register themselves from inside onPreDraw (e.g. TED's
++		// RemoteImageView): onPreDraw -> addOnPreDrawListener -> onPreDraw,
++		// ending in StackOverflowError before any layout happened.
+ 	}
+ 
+ 	/**
+@@ -588,9 +603,57 @@ public final class ViewTreeObserver {
+ 			return;
+ 		}
+ 
+-		if (mOnPreDrawListeners.remove(victim) && mOnPreDrawListeners.size() == 0) {
++		mOnPreDrawListeners.remove(victim);
++		atl_update_frame_hook();
++	}
++
++	/* ATL: one frame-clock "paint" hook runs the pre-draw listeners, the draw listeners and the frame commit
++	 * callbacks (atl_dispatch_frame). OnDrawListener and registerFrameCommitCallback() were never called before:
++	 * code that waits for the first draw (androidx.test and CTS DrawActivity: "Timeout waiting for draw", Firebase
++	 * Performance first-draw, JankStats) waited forever. The hook exists while any of the three is registered. */
++	private void atl_update_frame_hook() {
++		boolean need = (mOnPreDrawListeners != null && mOnPreDrawListeners.size() > 0)
++		            || (mOnDrawListeners != null && !mOnDrawListeners.isEmpty())
++		            || (mFrameCommitCallbacks != null && !mFrameCommitCallbacks.isEmpty());
++		boolean hooked = onPreDraw_signal_handle != 0;
++		if (need && !hooked && window != 0)
++			native_set_have_predraw_listeners(true);
++		else if (!need && hooked)
+ 			native_set_have_predraw_listeners(false);
++	}
++
++	/* called from native code on every frame while the hook exists, after GTK painted the window */
++	final boolean atl_dispatch_frame() {
++		boolean cancel = dispatchOnPreDraw();
++		dispatchOnDraw();
++		if (mFrameCommitCallbacks != null && !mFrameCommitCallbacks.isEmpty()) {
++			final ArrayList<Runnable> callbacks = new ArrayList<Runnable>(mFrameCommitCallbacks);
++			mFrameCommitCallbacks.clear();
++			/* the frame is on screen once this paint returns; run them after it, as Android does */
++			android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
++			for (Runnable r : callbacks)
++				h.post(r);
+ 		}
++		atl_update_frame_hook();
++		return cancel;
++	}
++
++	/**
++	 * Runs the callback once after the next frame was committed (hidden API; androidx.test and CTS use it).
++	 */
++	public void registerFrameCommitCallback(Runnable callback) {
++		checkIsAlive();
++		if (mFrameCommitCallbacks == null)
++			mFrameCommitCallbacks = new ArrayList<Runnable>();
++		mFrameCommitCallbacks.add(callback);
++		atl_update_frame_hook();
++	}
++
++	public boolean unregisterFrameCommitCallback(Runnable callback) {
++		checkIsAlive();
++		boolean removed = mFrameCommitCallbacks != null && mFrameCommitCallbacks.remove(callback);
++		atl_update_frame_hook();
++		return removed;
+ 	}
+ 
+ 	/**
+@@ -610,6 +673,7 @@ public final class ViewTreeObserver {
+ 		}
+ 
+ 		mOnDrawListeners.add(listener);
++		atl_update_frame_hook();
+ 	}
+ 
+ 	/**
+@@ -629,6 +693,7 @@ public final class ViewTreeObserver {
+ 			return;
+ 		}
+ 		mOnDrawListeners.remove(victim);
++		atl_update_frame_hook();
+ 	}
+ 
+ 	/**
+@@ -814,6 +879,11 @@ public final class ViewTreeObserver {
+ 	/**
+ 	 * Notifies registered listeners that focus has changed.
+ 	 */
++	/* android.atl.DpadFocus: ATL has no ViewRootImpl, the D-pad focus reports its changes here */
++	public final void atlDispatchOnGlobalFocusChange(View oldFocus, View newFocus) {
++		dispatchOnGlobalFocusChange(oldFocus, newFocus);
++	}
++
+ 	final void dispatchOnGlobalFocusChange(View oldFocus, View newFocus) {
+ 		// NOTE: because of the use of CopyOnWriteArrayList, we *must* use an iterator to
+ 		// perform the dispatching. The iterator is a safe guard against listeners that
+@@ -888,8 +958,8 @@ public final class ViewTreeObserver {
+ 	 * Notifies registered listeners that the drawing pass is about to start.
+ 	 */
+ 	public final void dispatchOnDraw() {
+-		if (mOnDrawListeners != null) {
+-			final ArrayList<OnDrawListener> listeners = mOnDrawListeners;
++		if (mOnDrawListeners != null && !mOnDrawListeners.isEmpty()) {
++			final ArrayList<OnDrawListener> listeners = new ArrayList<OnDrawListener>(mOnDrawListeners);
+ 			int numListeners = listeners.size();
+ 			for (int i = 0; i < numListeners; ++i) {
+ 				listeners.get(i).onDraw();

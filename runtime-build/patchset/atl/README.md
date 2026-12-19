@@ -1,0 +1,37 @@
+# ATL runtime patches
+
+These patches apply after the pinned upstream checkout and the Oracle patches. For source review,
+use the assembled tree. Patch numbers specify application order.
+
+| Files | Contents |
+|---|---|
+| 0001 | Changes to the 17 files needed before applying the upstream backports |
+| 0101–0123 | Original upstream series, with attribution and messages intact |
+| 0200–0270 | Build targets, resources, startup and NDK APIs |
+| 0300–0390 | Native rendering, media, windows and JNI bindings |
+| 0400–0420 | Play Services and framework compatibility |
+| 0500–0530 | Directional focus, canvas backends, content providers and application runtime |
+| 0600–0640 | Accessibility, input, surfaces, windows and views |
+| 0700–0750 | Activities, jobs, packages, resources and content |
+| 0800–0820 | Drawables, image decoding and rendering |
+| 0900–0940 | Android media APIs |
+| 1000–1120 | Widgets, text, WebView, networking, platform and device services |
+
+## Read or compare the source
+
+Run these commands from the repository root, using an unused destination.
+
+```sh
+sh runtime-build/patch-tree.sh atl /tmp/atl-source
+git -C /tmp/atl-source diff HEAD^ HEAD -- src/api-impl/android/atl/DpadFocus.java
+```
+
+Set `PATCH_SOURCE` to a local upstream Git checkout containing the pinned revision for offline use.
+The script prints a Git tree ID covering file names, contents, executable bits and symlinks.
+When reorganizing patches, run it on each revision and compare the two tree IDs.
+
+The original 807 patches and the first consolidated series both yield
+`b1053b07ea04d0ac60a54a6658370f3e76e0dc5b`. Later functional changes will change this ID.
+For older reports that cite a historical patch number, search the Git history for its filename.
+For example, `git log --all --name-status -- 'runtime-build/patchset/atl/zzz93627*'`
+shows the earlier patch for application startup failures.

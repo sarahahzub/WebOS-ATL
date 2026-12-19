@@ -1,0 +1,2978 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Graphics and render nodes
+
+diff --git a/src/api-impl/android/graphics/BitmapShader.java b/src/api-impl/android/graphics/BitmapShader.java
+index 79192ce8aae00e2c57c7f03028bd0f09c164b10c..8c80273d6e6711ab2bdd199af52d01f3bb1d442b 100644
+--- a/src/api-impl/android/graphics/BitmapShader.java
++++ b/src/api-impl/android/graphics/BitmapShader.java
+@@ -3,10 +3,36 @@ package android.graphics;
+ public class BitmapShader extends Shader {
+ 
+ 	Bitmap bitmap;
++	private TileMode tileX;
++	private TileMode tileY;
++	private Matrix localMatrix;
+ 
+ 	public BitmapShader(Bitmap bitmap, TileMode tileX, TileMode tileY) {
+ 		this.bitmap = bitmap;
++		this.tileX = tileX;
++		this.tileY = tileY;
+ 	}
+ 
+-	public void setLocalMatrix(Matrix matrix) {}
++	/* AOSP stores the tile modes and the local matrix.
++	 * ATL dropped both (setLocalMatrix was an empty no-op), so every
++	 * shader fill ignored the app's scale/translate. */
++	public void setLocalMatrix(Matrix matrix) {
++		localMatrix = matrix == null ? null : new Matrix(matrix);
++	}
++
++	public Matrix getLocalMatrix() {
++		return localMatrix;
++	}
++
++	public Bitmap getBitmap() {
++		return bitmap;
++	}
++
++	public TileMode getTileX() {
++		return tileX;
++	}
++
++	public TileMode getTileY() {
++		return tileY;
++	}
+ }
+diff --git a/src/api-impl/android/graphics/BlendMode.java b/src/api-impl/android/graphics/BlendMode.java
+index ac6ce2ccd8b7dd8aca9ef1d5cfd4e3a34927a3e6..90ada2a2041dcb254e6090089c1808274f2c67ad 100644
+--- a/src/api-impl/android/graphics/BlendMode.java
++++ b/src/api-impl/android/graphics/BlendMode.java
+@@ -576,6 +576,7 @@ public enum BlendMode {
+ 	BlendMode(int mode) {
+ 		mXfermode = new PorterDuffXfermode();
+ 		mXfermode.porterDuffMode = mode;
++		mXfermode.atlSkiaNumbering = true;
+ 	}
+ 
+ 	/**
+diff --git a/src/api-impl/android/graphics/Canvas.java b/src/api-impl/android/graphics/Canvas.java
+index 2c796bc1ddc98ecadca0e59a3bf630f4486e21ca..3a30cae17b1a6adfeb46439ff3b374e5ec56ed00 100644
+--- a/src/api-impl/android/graphics/Canvas.java
++++ b/src/api-impl/android/graphics/Canvas.java
+@@ -21,10 +21,27 @@ public class Canvas {
+ 	}
+ 
+ 	public Canvas(Bitmap bmp) {
++		throwIfCannotDraw(bmp);
+ 		this.bitmap = bmp;
+ 		gsk_canvas = new GskCanvas(bmp.getSnapshot());
+ 	}
+ 
++	/**
++	 * ATL: the GskCanvas this canvas draws through, with the current snapshot of its Bitmap, or null when it has no
++	 * Bitmap. GTK-drawn parts (a view's background, native content and child widgets, a drawable's paintable) are
++	 * drawn into that snapshot, so View.draw()/Drawable.draw() on a Bitmap's Canvas draw what the screen shows.
++	 */
++	public GskCanvas atl_gsk_canvas() {
++		if (this instanceof GskCanvas)
++			return (GskCanvas)this;
++		if (bitmap == null || gsk_canvas == null)
++			return null;
++		synchronized (bitmap) {
++			gsk_canvas.snapshot = bitmap.getSnapshot();
++			return gsk_canvas;
++		}
++	}
++
+ 	public int save() {
+ 		synchronized (bitmap) {
+ 			gsk_canvas.snapshot = bitmap.getSnapshot();
+@@ -270,6 +287,7 @@ public class Canvas {
+ 	 * @param paint  The paint used to draw the bitmap (may be null)
+ 	 */
+ 	public void drawBitmap(Bitmap bitmap, float left, float top, Paint paint) {
++		throwIfCannotDraw(bitmap);
+ 		Rect dst = new Rect((int)left, (int)top, (int)left + bitmap.getWidth(), (int)top + bitmap.getHeight());
+ 		drawBitmap(bitmap, null, dst, paint);
+ 	}
+@@ -297,6 +315,9 @@ public class Canvas {
+ 	 * @param paint  May be null. The paint used to draw the bitmap
+ 	 */
+ 	public void drawBitmap(Bitmap bitmap, Rect src, RectF dst, Paint paint) {
++		if (dst == null)
++			throw new NullPointerException();
++		throwIfCannotDraw(bitmap);
+ 		drawBitmap(bitmap, src, new Rect((int)dst.left, (int)dst.top, (int)dst.right, (int)dst.bottom), paint);
+ 	}
+ 
+@@ -323,6 +344,9 @@ public class Canvas {
+ 	 * @param paint  May be null. The paint used to draw the bitmap
+ 	 */
+ 	public void drawBitmap(Bitmap bitmap, Rect src, Rect dst, Paint paint) {
++		if (dst == null)
++			throw new NullPointerException();
++		throwIfCannotDraw(bitmap);
+ 		synchronized (bitmap) {
+ 			gsk_canvas.snapshot = this.bitmap.getSnapshot();
+ 			gsk_canvas.drawBitmap(bitmap, src, dst, paint);
+@@ -350,30 +374,36 @@ public class Canvas {
+ 	 */
+ 	public void drawBitmap(int[] colors, int offset, int stride, float x, float y,
+ 	                       int width, int height, boolean hasAlpha, Paint paint) {
+-		Log.w("Canvas", "STUB: drawBitmap(colors, offset, ...)");
+-		/*        // check for valid input
+-			if (width < 0) {
+-			    throw new IllegalArgumentException("width must be >= 0");
+-			}
+-			if (height < 0) {
+-			    throw new IllegalArgumentException("height must be >= 0");
+-			}
+-			if (Math.abs(stride) < width) {
+-			    throw new IllegalArgumentException("abs(stride) must be >= width");
+-			}
+-			int lastScanline = offset + (height - 1) * stride;
+-			int length = colors.length;
+-			if (offset < 0 || (offset + width > length) || lastScanline < 0
+-				|| (lastScanline + width > length)) {
+-			    throw new ArrayIndexOutOfBoundsException();
+-			}
+-			// quick escape if there's nothing to draw
+-			if (width == 0 || height == 0) {
+-			    return;
+-			}
+-			// punch down to native for the actual draw
+-			native_drawBitmap(mNativeCanvas, colors, offset, stride, x, y, width, height, hasAlpha,
+-				paint != null ? paint.mNativePaint : 0);*/
++		// check for valid input (as AOSP)
++		if (width < 0) {
++			throw new IllegalArgumentException("width must be >= 0");
++		}
++		if (height < 0) {
++			throw new IllegalArgumentException("height must be >= 0");
++		}
++		if (Math.abs(stride) < width) {
++			throw new IllegalArgumentException("abs(stride) must be >= width");
++		}
++		int lastScanline = offset + (height - 1) * stride;
++		int length = colors.length;
++		if (offset < 0 || (offset + width > length) || lastScanline < 0
++		    || (lastScanline + width > length)) {
++			throw new ArrayIndexOutOfBoundsException();
++		}
++		// quick escape if there's nothing to draw
++		if (width == 0 || height == 0) {
++			return;
++		}
++		Bitmap bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
++		int[] row = new int[width];
++		for (int j = 0; j < height; j++) {
++			System.arraycopy(colors, offset + j * stride, row, 0, width);
++			if (!hasAlpha)
++				for (int i = 0; i < width; i++)
++					row[i] |= 0xff000000;
++			bmp.setPixels(row, 0, width, 0, j, width, 1);
++		}
++		drawBitmap(bmp, x, y, paint);
+ 	}
+ 
+ 	/**
+@@ -394,11 +424,64 @@ public class Canvas {
+ 	 * @param paint  May be null. The paint used to draw the bitmap
+ 	 */
+ 	public void drawBitmap(Bitmap bitmap, Matrix matrix, Paint paint) {
++		throwIfCannotDraw(bitmap);
++		if (matrix != null && bitmap != null && atlDrawPerspective(bitmap, matrix, paint))
++			return;
+ 		save();
+ 		concat(matrix);
+ 		drawBitmap(bitmap, 0, 0, paint);
+ 		restore();
+ 	}
++
++	/* A perspective matrix (setPolyToPoly with 4 points: cover flows, card tilts) has no 2D transform. GSK takes it as
++	 * a 3D one, which the cairo renderer (the CPU path, and Bitmaps drawn off the main thread) paints as solid pink.
++	 * The bitmap is drawn in 24 strips across the direction the depth changes, each with the affine map of its own
++	 * corners: the same picture to within a pixel or two, on every renderer. */
++	private boolean atlDrawPerspective(Bitmap bitmap, Matrix matrix, Paint paint) {
++		float[] v = new float[9];
++		matrix.getValues(v);
++		if (v[Matrix.MPERSP_0] == 0 && v[Matrix.MPERSP_1] == 0 && v[Matrix.MPERSP_2] == 1)
++			return false;
++		int w = bitmap.getWidth(), h = bitmap.getHeight();
++		if (w <= 0 || h <= 0)
++			return true;
++		boolean vertical = Math.abs(v[Matrix.MPERSP_0]) * w >= Math.abs(v[Matrix.MPERSP_1]) * h; /* strips across x */
++		int n = Math.min(24, vertical ? w : h);
++		float[] q = new float[8];
++		Matrix strip = new Matrix();
++		for (int i = 0; i < n; i++) {
++			int a0 = (vertical ? w : h) * i / n, a1 = (vertical ? w : h) * (i + 1) / n;
++			if (a1 <= a0)
++				continue;
++			float x0 = vertical ? a0 : 0, x1 = vertical ? a1 : w, y0 = vertical ? 0 : a0, y1 = vertical ? h : a1;
++			float[] src = {x0, y0, x1, y0, x0, y1, x1, y1};
++			boolean behind = false;
++			for (int k = 0; k < 4; k++) {
++				float x = src[2 * k], y = src[2 * k + 1];
++				float z = v[Matrix.MPERSP_0] * x + v[Matrix.MPERSP_1] * y + v[Matrix.MPERSP_2];
++				if (z <= 1e-6f) {
++					behind = true;
++					break;
++				}
++				q[2 * k] = (v[Matrix.MSCALE_X] * x + v[Matrix.MSKEW_X] * y + v[Matrix.MTRANS_X]) / z;
++				q[2 * k + 1] = (v[Matrix.MSKEW_Y] * x + v[Matrix.MSCALE_Y] * y + v[Matrix.MTRANS_Y]) / z;
++			}
++			if (behind)
++				continue;
++			/* affine map of the strip: the averages of its opposite edges, centred on the mean of its corners */
++			float sx = (x1 - x0), sy = (y1 - y0);
++			float ux = ((q[2] - q[0]) + (q[6] - q[4])) / 2 / sx, uy = ((q[3] - q[1]) + (q[7] - q[5])) / 2 / sx;
++			float vx = ((q[4] - q[0]) + (q[6] - q[2])) / 2 / sy, vy = ((q[5] - q[1]) + (q[7] - q[3])) / 2 / sy;
++			float cx = (q[0] + q[2] + q[4] + q[6]) / 4, cy = (q[1] + q[3] + q[5] + q[7]) / 4;
++			float mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
++			strip.setValues(new float[] {ux, vx, cx - ux * mx - vx * my, uy, vy, cy - uy * mx - vy * my, 0, 0, 1});
++			save();
++			concat(strip);
++			drawBitmap(bitmap, new Rect((int)x0, (int)y0, (int)x1, (int)y1), new RectF(x0, y0, x1, y1), paint);
++			restore();
++		}
++		return true;
++	}
+ 	// ---
+ 	/**
+ 	 * Draw a line segment with the specified start and stop x,y coordinates,
+@@ -434,6 +517,8 @@ public class Canvas {
+ 		if (bitmap != null && !bitmap.isMutable()) {
+ 			throw new IllegalStateException("Bitmap must be mutable");
+ 		}
++		if (bitmap != null)
++			throwIfCannotDraw(bitmap);
+ 		this.bitmap = bitmap;
+ 		gsk_canvas.snapshot = bitmap == null ? 0 : bitmap.getSnapshot();
+ 	}
+@@ -455,8 +540,25 @@ public class Canvas {
+ 	public void drawRoundRect(float left, float top, float right, float bottom, float rx, float ry, Paint paint) {
+ 		synchronized (bitmap) {
+ 			if (paint.getShader() instanceof BitmapShader) {
++				/* the old code drew the bitmap at (0,0)
++				 * at natural size, ignoring both the rounded rect and the
++				 * shader's local matrix. Clip to the rect and apply the
++				 * matrix, like the on-screen path in GskCanvas. */
+ 				BitmapShader shader = (BitmapShader)paint.getShader();
+-				drawBitmap(shader.bitmap, 0, 0, paint);
++				if (shader.getBitmap() != null) {
++					int saveCount = save();
++					Path clip = new Path();
++					clip.addRoundRect(new RectF(left, top, right, bottom), rx, ry, Path.Direction.CW);
++					clipPath(clip);
++					Matrix matrix = shader.getLocalMatrix();
++					if (matrix != null)
++						concat(matrix);
++					drawBitmap(shader.getBitmap(), 0, 0, paint);
++					restoreToCount(saveCount);
++				} else {
++					gsk_canvas.snapshot = bitmap.getSnapshot();
++					gsk_canvas.drawRoundRect(left, top, right, bottom, rx, ry, paint);
++				}
+ 			} else if (paint.getXfermode() instanceof PorterDuffXfermode && ((PorterDuffXfermode)paint.getXfermode()).porterDuffMode == PorterDuff.Mode.CLEAR.nativeInt) {
+ 				int oldSaveCount = gsk_canvas.getSaveCount();
+ 				gsk_canvas.restoreToCount(1);
+@@ -548,7 +650,7 @@ public class Canvas {
+ 	}
+ 
+ 	public void drawARGB(int a, int r, int g, int b) {
+-		Log.w("Canvas", "STUB: drawARGB(" + a + ", " + r + ", " + g + ", " + b + ")");
++		drawColor(Color.argb(a, r, g, b));
+ 	}
+ 
+ 	public int saveLayer(RectF bounds, Paint paint, int flags) {
+@@ -563,6 +665,27 @@ public class Canvas {
+ 		return save();
+ 	}
+ 
++	/* layers are not composited separately; like the saveLayer variants above these keep save/restore balanced */
++	public int saveLayer(float left, float top, float right, float bottom, Paint paint, int saveFlags) {
++		return save();
++	}
++
++	public int saveLayerAlpha(RectF bounds, int alpha, int saveFlags) {
++		return save();
++	}
++
++	public int saveLayerAlpha(RectF bounds, int alpha) {
++		return save();
++	}
++
++	public int saveLayerAlpha(float left, float top, float right, float bottom, int alpha, int saveFlags) {
++		return save();
++	}
++
++	public int saveLayerAlpha(float left, float top, float right, float bottom, int alpha) {
++		return save();
++	}
++
+ 	public void drawOval(RectF oval, Paint paint) {
+ 		drawRoundRect(oval, oval.width() / 2, oval.height() / 2, paint);
+ 	}
+@@ -587,6 +710,8 @@ public class Canvas {
+ 	}
+ 
+ 	public boolean clipRect(Rect rect, Region.Op op) {
++		if (op == Region.Op.DIFFERENCE)
++			return clipOutRect(rect);
+ 		return clipRect((float)rect.left, rect.top, rect.right, rect.bottom);
+ 	}
+ 
+@@ -598,22 +723,180 @@ public class Canvas {
+ 	}
+ 
+ 	public boolean clipPath(Path path, Region.Op op) {
++		if (op == Region.Op.DIFFERENCE)
++			return clipOutPath(path);
+ 		return clipPath(path);
+ 	}
+ 
++	/* clipOutPath/clipOutRect were missing (StubGen no-ops) and clipPath(DIFFERENCE) clipped to the
++	 * path instead of out of it. The React Native BorderDrawable draws each border side as a large quadrilateral and
++	 * clips out the inner (rounded) rect, so every bordered RN button was painted as white wedges. */
++	public boolean clipOutPath(Path path) {
++		synchronized (bitmap) {
++			gsk_canvas.snapshot = bitmap.getSnapshot();
++			return gsk_canvas.clipOutPath(path);
++		}
++	}
++
++	public boolean clipOutRect(float left, float top, float right, float bottom) {
++		Path path = new Path();
++		path.addRect(left, top, right, bottom, Path.Direction.CW);
++		return clipOutPath(path);
++	}
++
++	public boolean clipOutRect(int left, int top, int right, int bottom) {
++		return clipOutRect((float)left, top, right, bottom);
++	}
++
++	public boolean clipOutRect(Rect rect) {
++		return clipOutRect((float)rect.left, rect.top, rect.right, rect.bottom);
++	}
++
++	public boolean clipOutRect(RectF rect) {
++		return clipOutRect(rect.left, rect.top, rect.right, rect.bottom);
++	}
++
+ 	public boolean isHardwareAccelerated() {
+ 		return false;
+ 	}
+ 
++	/* StubGen returned 0, so apps that size their backing bitmap to fit it drew nothing (Simon
++	 * Tatham's Puzzles: empty black game area). AOSP software canvas limit: 32766 px. */
++	public int getMaximumBitmapWidth() {
++		return 32766;
++	}
++
++	/* AOSP Canvas.throwIfCannotDraw: a recycled bitmap cannot be drawn (CTS CanvasTests expect the exception) */
++	private static void throwIfCannotDraw(Bitmap bitmap) {
++		if (bitmap != null && bitmap.isRecycled())
++			throw new RuntimeException("Canvas: trying to use a recycled bitmap " + bitmap);
++	}
++
++	private static void checkRange(int length, int offset, int count) {
++		if ((offset | count) < 0 || offset + count > length) {
++			throw new ArrayIndexOutOfBoundsException();
++		}
++	}
++
++	public enum VertexMode {
++		TRIANGLES(0), TRIANGLE_STRIP(1), TRIANGLE_FAN(2);
++		public final int nativeInt;
++		VertexMode(int nativeInt) {
++			this.nativeInt = nativeInt;
++		}
++	}
++
++	/* meshes are not drawn (no GSK equivalent); the arguments are checked as in AOSP */
++	public void drawBitmapMesh(Bitmap bitmap, int meshWidth, int meshHeight, float[] verts, int vertOffset, int[] colors, int colorOffset, Paint paint) {
++		if ((meshWidth | meshHeight | vertOffset | colorOffset) < 0) {
++			throw new ArrayIndexOutOfBoundsException();
++		}
++		if (meshWidth == 0 || meshHeight == 0) {
++			return;
++		}
++		int count = (meshWidth + 1) * (meshHeight + 1);
++		// we mul by 2 since we need two floats per vertex
++		checkRange(verts.length, vertOffset, count * 2);
++		if (colors != null) {
++			// no mul by 2, since we need only 1 color per vertex
++			checkRange(colors.length, colorOffset, count);
++		}
++		Log.w("Canvas", "STUB: drawBitmapMesh");
++	}
++
++	public void drawVertices(VertexMode mode, int vertexCount, float[] verts, int vertOffset, float[] texs, int texOffset, int[] colors, int colorOffset,
++	                         short[] indices, int indexOffset, int indexCount, Paint paint) {
++		checkRange(verts.length, vertOffset, vertexCount);
++		if (isHardwareAccelerated()) {
++			return;
++		}
++		if (texs != null) {
++			checkRange(texs.length, texOffset, vertexCount);
++		}
++		if (colors != null) {
++			checkRange(colors.length, colorOffset, vertexCount / 2);
++		}
++		if (indices != null) {
++			checkRange(indices.length, indexOffset, indexCount);
++		}
++		Log.w("Canvas", "STUB: drawVertices");
++	}
++
++	public void drawPosText(char[] text, int index, int count, float[] pos, Paint paint) {
++		if (index < 0 || index + count > text.length || count * 2 > pos.length) {
++			throw new IndexOutOfBoundsException();
++		}
++		for (int i = 0; i < count; i++) {
++			drawText(new String(text, index + i, 1), pos[i * 2], pos[i * 2 + 1], paint);
++		}
++	}
++
++	public void drawPosText(String text, float[] pos, Paint paint) {
++		drawPosText(text.toCharArray(), 0, text.length(), pos, paint);
++	}
++
++	public void drawTextOnPath(char[] text, int index, int count, Path path, float hOffset, float vOffset, Paint paint) {
++		if (index < 0 || index + count > text.length) {
++			throw new ArrayIndexOutOfBoundsException();
++		}
++		drawTextOnPath(new String(text, index, count), path, hOffset, vOffset, paint);
++	}
++
++	/* the context and the direction are not used for the layout: the run is drawn as plain text */
++	public void drawTextRun(char[] text, int index, int count, int contextIndex, int contextCount, float x, float y, boolean isRtl, Paint paint) {
++		if (text == null) {
++			throw new NullPointerException("text is null");
++		}
++		if (paint == null) {
++			throw new NullPointerException("paint is null");
++		}
++		if ((index | count | contextIndex | contextCount) < 0 || index < contextIndex
++		    || (index + count) > (contextIndex + contextCount)
++		    || (contextIndex + contextCount) > text.length) {
++			throw new IndexOutOfBoundsException();
++		}
++		drawText(new String(text, index, count), x, y, paint);
++	}
++
++	public void drawTextRun(CharSequence text, int start, int end, int contextStart, int contextEnd, float x, float y, boolean isRtl, Paint paint) {
++		if (text == null) {
++			throw new NullPointerException("text is null");
++		}
++		if (paint == null) {
++			throw new NullPointerException("paint is null");
++		}
++		if ((start | end | contextStart | contextEnd | start - contextStart | end - start | contextEnd - end | text.length() - contextEnd) < 0) {
++			throw new IndexOutOfBoundsException();
++		}
++		drawText(text.toString().substring(start, end), x, y, paint);
++	}
++
++	public int getMaximumBitmapHeight() {
++		return 32766;
++	}
++
++	public void drawRenderNode(RenderNode node) {
++		if (bitmap == null)
++			return;
++		synchronized (bitmap) {
++			gsk_canvas.snapshot = bitmap.getSnapshot();
++			gsk_canvas.drawRenderNode(node);
++		}
++	}
++
+ 	public boolean clipRect(RectF rect) {
+ 		return clipRect(rect.left, rect.top, rect.right, rect.bottom);
+ 	}
+ 
+ 	public boolean clipRect(float left, float top, float right, float bottom, Region.Op op) {
++		if (op == Region.Op.DIFFERENCE)
++			return clipOutRect(left, top, right, bottom);
+ 		return clipRect(left, top, right, bottom);
+ 	}
+ 
+ 	public boolean clipRect(RectF rect, Region.Op op) {
++		if (op == Region.Op.DIFFERENCE)
++			return clipOutRect(rect);
+ 		return clipRect(rect.left, rect.top, rect.right, rect.bottom);
+ 	}
+ 
+@@ -633,11 +916,39 @@ public class Canvas {
+ 	public void drawPaint(Paint paint) {
+ 		// GskColorNode needs a fixed size. Draw a large rectangle to fill the whole viewport.
+ 		// Values should not be near MAXINT to avoid overflow in the renderer.
++		// drawPaint fills the clip whatever the paint style (AOSP); drawRect now honours STROKE
++		if (paint != null && paint.getStyle() != Paint.Style.FILL) {
++			paint = new Paint(paint);
++			paint.setStyle(Paint.Style.FILL);
++		}
+ 		drawRect(-100000, -100000, 100000, 100000, paint);
+ 	}
+ 
+ 	public void drawPicture(Picture picture) {
+-		Log.w("Canvas", "STUB: drawPicture");
++		picture.endRecording();
++		int restoreCount = save();
++		picture.draw(this);
++		restoreToCount(restoreCount);
++	}
++
++	public void drawPicture(Picture picture, RectF dst) {
++		save();
++		translate(dst.left, dst.top);
++		if (picture.getWidth() > 0 && picture.getHeight() > 0) {
++			scale(dst.width() / picture.getWidth(), dst.height() / picture.getHeight());
++		}
++		drawPicture(picture);
++		restore();
++	}
++
++	public void drawPicture(Picture picture, Rect dst) {
++		save();
++		translate(dst.left, dst.top);
++		if (picture.getWidth() > 0 && picture.getHeight() > 0) {
++			scale((float)dst.width() / picture.getWidth(), (float)dst.height() / picture.getHeight());
++		}
++		drawPicture(picture);
++		restore();
+ 	}
+ 
+ 	public void drawPoint(float x, float y, Paint paint) {
+diff --git a/src/api-impl/android/graphics/ColorMatrixColorFilter.java b/src/api-impl/android/graphics/ColorMatrixColorFilter.java
+index 784a160b5c421c1792720ec3732f8ac854a31054..6e53b6a771a01224dd720584b8de8097735dfc2b 100644
+--- a/src/api-impl/android/graphics/ColorMatrixColorFilter.java
++++ b/src/api-impl/android/graphics/ColorMatrixColorFilter.java
+@@ -1,11 +1,22 @@
+ package android.graphics;
+ 
+ public class ColorMatrixColorFilter extends ColorFilter {
++	private float[] mArray;
++
+ 	public ColorMatrixColorFilter(ColorMatrix matrix) {
+ 		super();
++		if (matrix != null)
++			mArray = matrix.getArray().clone();
+ 	}
+ 
+ 	public ColorMatrixColorFilter(float[] array) {
+ 		super();
++		if (array != null && array.length >= 20)
++			mArray = array.clone();
++	}
++
++	/* ATL: the 4x5 matrix (offsets 0..255), for SkiaPaint */
++	float[] atlGetArray() {
++		return mArray;
+ 	}
+ }
+diff --git a/src/api-impl/android/graphics/FontFamily.java b/src/api-impl/android/graphics/FontFamily.java
+index f992d6fad015957aaf1e0ef2b999c2ab4d68300c..944646dfc7b2461719a4ba0e7adb0147c422342c 100644
+--- a/src/api-impl/android/graphics/FontFamily.java
++++ b/src/api-impl/android/graphics/FontFamily.java
+@@ -3,10 +3,23 @@ package android.graphics;
+ import android.content.res.AssetManager;
+ import android.graphics.fonts.FontVariationAxis;
+ import java.nio.ByteBuffer;
++import java.util.List;
+ 
+ public class FontFamily {
+ 
+-	public void addFontWeightStyle(String dummy, int dummy2, boolean dummy3) {}
++	/*
++	 * androidx's TypefaceCompat picks an implementation by reflecting into this class. On API 24-25 it
++	 * resolves addFontWeightStyle(ByteBuffer, int, List, int, boolean) and bails out (NoSuchMethodException,
++	 * falling back to a path that could not load the font) when it is absent. The invoke result is cast to
++	 * Boolean, so every addFontWeightStyle overload must return a boolean rather than void.
++	 */
++	public boolean addFontWeightStyle(ByteBuffer font, int ttcIndex, List<FontVariationAxis> axes, int weight, boolean isItalic) {
++		return true;
++	}
++
++	public boolean addFontWeightStyle(String dummy, int dummy2, boolean dummy3) {
++		return true;
++	}
+ 
+ 	public boolean addFontFromAssetManager(AssetManager dummy, String dummy2, int dummy3, boolean dummy4, int dummy5, int dummy6, int dummy7, FontVariationAxis[] dummy8) {
+ 		return true;
+diff --git a/src/api-impl/android/graphics/ImageFormat.java b/src/api-impl/android/graphics/ImageFormat.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..663b101d6d94f8dc88885e88a85fd35ba7ab1c1e
+--- /dev/null
++++ b/src/api-impl/android/graphics/ImageFormat.java
+@@ -0,0 +1,76 @@
++package android.graphics;
++
++/* AOSP's image format ids and getBitsPerPixel() (a generated stub returned 0: buffer size computations
++ * w * h * bits / 8 gave 0-byte buffers, and divisions by it threw ArithmeticException). The remaining constants come
++ * from the generated stubs (android.jar values). */
++public class ImageFormat {
++	public static final int UNKNOWN = 0;
++	public static final int RGB_565 = 4;
++	public static final int YV12 = 0x32315659;
++	public static final int Y8 = 0x20203859;
++	public static final int Y16 = 0x20363159;
++	public static final int YCBCR_P010 = 0x36;
++	public static final int NV16 = 0x10;
++	public static final int NV21 = 0x11;
++	public static final int YUY2 = 0x14;
++	public static final int JPEG = 0x100;
++	public static final int DEPTH_JPEG = 0x69656963;
++	public static final int YUV_420_888 = 0x23;
++	public static final int YUV_422_888 = 0x27;
++	public static final int YUV_444_888 = 0x28;
++	public static final int FLEX_RGB_888 = 0x29;
++	public static final int FLEX_RGBA_8888 = 0x2A;
++	public static final int RAW_SENSOR = 0x20;
++	public static final int RAW_PRIVATE = 0x24;
++	public static final int RAW10 = 0x25;
++	public static final int RAW12 = 0x26;
++	public static final int DEPTH16 = 0x44363159;
++	public static final int DEPTH_POINT_CLOUD = 0x101;
++	public static final int RAW_DEPTH = 0x1002;
++	public static final int RAW_DEPTH10 = 0x1003;
++	public static final int PRIVATE = 0x22;
++	public static final int HEIC = 0x48454946;
++
++	public ImageFormat() {}
++
++	public static int getBitsPerPixel(int format) {
++		switch (format) {
++			case RGB_565:
++				return 16;
++			case NV16:
++				return 16;
++			case YUY2:
++				return 16;
++			case YV12:
++				return 12;
++			case Y8:
++				return 8;
++			case Y16:
++			case DEPTH16:
++				return 16;
++			case NV21:
++				return 12;
++			case YUV_420_888:
++				return 12;
++			case YUV_422_888:
++				return 16;
++			case YUV_444_888:
++				return 24;
++			case FLEX_RGB_888:
++				return 24;
++			case FLEX_RGBA_8888:
++				return 32;
++			case RAW_DEPTH:
++			case RAW_SENSOR:
++				return 16;
++			case YCBCR_P010:
++				return 24;
++			case RAW_DEPTH10:
++			case RAW10:
++				return 10;
++			case RAW12:
++				return 12;
++		}
++		return -1;
++	}
++}
+diff --git a/src/api-impl/android/graphics/LightingColorFilter.java b/src/api-impl/android/graphics/LightingColorFilter.java
+index 82bb249498e5a50a8c60a4a9e3b399ab8ffa6189..e64c5f59754bd281741670e255ca7dc57288de2e 100644
+--- a/src/api-impl/android/graphics/LightingColorFilter.java
++++ b/src/api-impl/android/graphics/LightingColorFilter.java
+@@ -2,5 +2,26 @@ package android.graphics;
+ 
+ public class LightingColorFilter extends ColorFilter {
+ 
+-	public LightingColorFilter(int lightColor, int shadowColor) {}
++	private final int mMul, mAdd;
++
++	public LightingColorFilter(int lightColor, int shadowColor) {
++		mMul = lightColor;
++		mAdd = shadowColor;
++	}
++
++	public int getColorMultiply() {
++		return mMul;
++	}
++
++	public int getColorAdd() {
++		return mAdd;
++	}
++
++	int atlGetColorMultiply() {
++		return mMul;
++	}
++
++	int atlGetColorAdd() {
++		return mAdd;
++	}
+ }
+diff --git a/src/api-impl/android/graphics/LinearGradient.java b/src/api-impl/android/graphics/LinearGradient.java
+index ae614a96d5bea4a33426ac95cbc8689e4b46de33..94ada9b9fe317b838466e6168c6cf89b30f03d90 100644
+--- a/src/api-impl/android/graphics/LinearGradient.java
++++ b/src/api-impl/android/graphics/LinearGradient.java
+@@ -2,7 +2,39 @@ package android.graphics;
+ 
+ public class LinearGradient extends Shader {
+ 
+-	public LinearGradient(float x0, float y0, float x1, float y1, int[] colors, float[] positions, TileMode mode) {}
+-	public LinearGradient(float x0, float y0, float x1, float y1, long[] colors, float[] positions, TileMode tile) {}
+-	public LinearGradient(float x0, float y0, float x1, float y1, int color0, int color1, TileMode tile) {}
++	// gradient geometry + colors. ATL previously stored nothing here, so
++	// Paint.setShader had nothing to hand to native code and every gradient
++	// fill painted the fallback Color.BLACK (906 note card/editor solid black).
++	public final float x0;
++	public final float y0;
++	public final float x1;
++	public final float y1;
++	public final int[] colors;
++	public final float[] positions;
++	public final TileMode tileMode;
++
++	public LinearGradient(float x0, float y0, float x1, float y1, int[] colors, float[] positions, TileMode mode) {
++		this.x0 = x0;
++		this.y0 = y0;
++		this.x1 = x1;
++		this.y1 = y1;
++		this.colors = colors == null ? null : colors.clone();
++		this.positions = positions == null ? null : positions.clone();
++		this.tileMode = mode;
++	}
++	public LinearGradient(float x0, float y0, float x1, float y1, long[] colors, float[] positions, TileMode tile) {
++		this(x0, y0, x1, y1, toArgbArray(colors), positions, tile);
++	}
++	public LinearGradient(float x0, float y0, float x1, float y1, int color0, int color1, TileMode tile) {
++		this(x0, y0, x1, y1, new int[] {color0, color1}, null, tile);
++	}
++
++	private static int[] toArgbArray(long[] colors) {
++		if (colors == null)
++			return null;
++		int[] out = new int[colors.length];
++		for (int i = 0; i < colors.length; i++)
++			out[i] = Shader.colorLongToArgb(colors[i]);
++		return out;
++	}
+ }
+diff --git a/src/api-impl/android/graphics/Paint.java b/src/api-impl/android/graphics/Paint.java
+index de70c82a9e61e39ec81d6b4c13b36218add00172..5250048205b4dcd7907c23ae668306d48ece2d57 100644
+--- a/src/api-impl/android/graphics/Paint.java
++++ b/src/api-impl/android/graphics/Paint.java
+@@ -20,7 +20,7 @@ public class Paint {
+ 	public long paint; // native paint
+ 	private Xfermode xfermode;
+ 	private Shader shader;
+-	private Align align = Align.CENTER;
++	private Align align = Align.LEFT; /* AOSP's default; the native paint starts left too (the field said CENTER) */
+ 	private ColorFilter color_filter;
+ 
+ 	public Paint() {
+@@ -34,12 +34,57 @@ public class Paint {
+ 
+ 	public Paint(Paint paint) {
+ 		this.paint = native_clone(paint.paint);
++		this.textLocales = paint.textLocales;
++		atlCopyJavaState(paint);
++	}
++
++	/* the parts of a Paint that live in Java (a copy keeps its shader, blend mode, color filter and text alignment) */
++	private void atlCopyJavaState(Paint src) {
++		this.xfermode = src.xfermode;
++		this.shader = src.shader;
++		this.align = src.align;
++		this.color_filter = src.color_filter;
+ 	}
+ 
+ 	public void setColor(int color) {
+ 		native_set_color(paint, color);
+ 	}
+ 
++	/* a ColorLong (android.graphics.Color): sRGB (color space id 0) has the ARGB int in the high 32 bits; other
++	 * spaces have half-float R, G, B, a 10-bit alpha and a 6-bit id. Those are clamped to 8 bits as if they were
++	 * sRGB (no color space conversion) */
++	public void setColor(long color) {
++		if ((color & 0x3f) == 0) {
++			setColor((int)(color >>> 32));
++			return;
++		}
++		int r = unitTo8(halfToFloat((int)(color >>> 48) & 0xffff));
++		int g = unitTo8(halfToFloat((int)(color >>> 32) & 0xffff));
++		int b = unitTo8(halfToFloat((int)(color >>> 16) & 0xffff));
++		int a = Math.round(((color >>> 6) & 0x3ff) * 255 / 1023.0f);
++		setColor(Color.argb(a, r, g, b));
++	}
++
++	public long getColorLong() {
++		return ((long)getColor()) << 32;
++	}
++
++	private static int unitTo8(float v) {
++		return Math.round(Math.max(0f, Math.min(1f, v)) * 255);
++	}
++
++	private static float halfToFloat(int h) {
++		int sign = (h >>> 15) & 1, exp = (h >>> 10) & 0x1f, mant = h & 0x3ff;
++		float v;
++		if (exp == 0)
++			v = mant / 1024f / 16384f; // subnormal: mant * 2^-24
++		else if (exp == 31)
++			v = mant == 0 ? Float.POSITIVE_INFINITY : Float.NaN;
++		else
++			v = (1 + mant / 1024f) * (float)Math.pow(2, exp - 15);
++		return sign != 0 ? -v : v;
++	}
++
+ 	public void setARGB(int a, int r, int g, int b) {
+ 		setColor(Color.argb(a, r, g, b));
+ 	}
+@@ -133,6 +178,20 @@ public class Paint {
+ 
+ 	public Shader setShader(Shader shader) {
+ 		this.shader = shader;
++		// hand linear/radial gradients to the native paint so the GSK
++		// renderer can paint them. Previously the shader was Java-only and the
++		// native side filled with the paint color (Color.BLACK for gradient
++		// drawables, 906). Other shader types keep the old solid-color
++		// fallback; only CLAMP is rendered (MIRROR/REPEAT fall back to it).
++		if (shader instanceof LinearGradient) {
++			LinearGradient g = (LinearGradient) shader;
++			native_set_shader_linear(paint, g.x0, g.y0, g.x1, g.y1, g.colors, g.positions);
++		} else if (shader instanceof RadialGradient) {
++			RadialGradient g = (RadialGradient) shader;
++			native_set_shader_radial(paint, g.x, g.y, g.radius, g.colors, g.positions);
++		} else {
++			native_clear_shader(paint);
++		}
+ 		return shader;
+ 	}
+ 
+@@ -358,6 +417,8 @@ public class Paint {
+ 	public void set(Paint paint) {
+ 		native_recycle(this.paint);
+ 		this.paint = native_clone(paint.paint);
++		this.textLocales = paint.textLocales;
++		atlCopyJavaState(paint);
+ 	}
+ 
+ 	public boolean isFilterBitmap() { return false; }
+@@ -370,7 +431,30 @@ public class Paint {
+ 		return Join.values[native_get_stroke_join(paint)];
+ 	}
+ 
+-	public Locale getTextLocale() { return Locale.getDefault(); }
++	/* getTextLocales/setTextLocales were StubGen (null); Compose AndroidParagraphIntrinsics calls
++	 * textPaint.getTextLocales().size() (Mihon). Only stored: text shaping does not use it. */
++	private android.os.LocaleList textLocales;
++
++	public android.os.LocaleList getTextLocales() {
++		return textLocales != null ? textLocales : android.os.LocaleList.getDefault();
++	}
++
++	public void setTextLocales(android.os.LocaleList locales) {
++		if (locales == null || locales.isEmpty())
++			throw new IllegalArgumentException("locales cannot be null or empty");
++		textLocales = locales;
++	}
++
++	public void setTextLocale(Locale locale) {
++		if (locale == null)
++			throw new IllegalArgumentException("locale cannot be null");
++		textLocales = new android.os.LocaleList(locale);
++	}
++
++	public Locale getTextLocale() {
++		Locale l = getTextLocales().get(0);
++		return l != null ? l : Locale.getDefault();
++	}
+ 
+ 	public float getLetterSpacing() { return 1.0f; }
+ 
+@@ -401,7 +485,7 @@ public class Paint {
+ 		paint = native_create();
+ 		xfermode = null;
+ 		shader = null;
+-		align = Align.CENTER;
++		align = Align.LEFT;
+ 		color_filter = null;
+ 	}
+ 
+@@ -423,6 +507,9 @@ public class Paint {
+ 	private static native void native_set_text_size(long paint, float size);
+ 	private static native float native_get_text_size(long paint);
+ 	private static native void native_set_color_filter(long paint, int mode, int color);
++	private static native void native_set_shader_linear(long paint, float x0, float y0, float x1, float y1, int[] colors, float[] positions);
++	private static native void native_set_shader_radial(long paint, float cx, float cy, float radius, int[] colors, float[] positions);
++	private static native void native_clear_shader(long paint);
+ 	private static native void native_get_text_bounds(long paint, String text, Rect bounds);
+ 	private static native void native_set_text_align(long paint, int align);
+ 	private static native float native_get_font_metrics(long paint, FontMetrics metrics);
+diff --git a/src/api-impl/android/graphics/Path.java b/src/api-impl/android/graphics/Path.java
+index 81ea0738d29c2d9590aaf12fa576eb0c72978782..576679a2cb67645ccfcbf421ad2192f2e2f2d1d0 100644
+--- a/src/api-impl/android/graphics/Path.java
++++ b/src/api-impl/android/graphics/Path.java
+@@ -147,12 +147,26 @@ public class Path {
+ 		addRect(rect.left, rect.top, rect.right, rect.bottom, direction);
+ 	}
+ 
++	/* GSK adds rects and rounded rects clockwise. A counter-clockwise one (Direction.CCW) is added reversed: with the
++	 * winding fill rule a CCW contour inside a CW one is a hole, and it was filled. */
+ 	public void addRect(float left, float top, float right, float bottom, Path.Direction dir) {
++		if (dir == Direction.CCW) {
++			Path shape = new Path();
++			native_add_rect(shape.getBuilder(), left, top, right, bottom);
++			native_add_reverse_path(getBuilder(), shape.getGskPath());
++			return;
++		}
+ 		native_add_rect(getBuilder(), left, top, right, bottom);
+ 	}
+ 
+ 	public void addRoundRect(float left, float top, float right, float bottom,
+ 	                         float[] radii, Direction direction) {
++		if (direction == Direction.CCW) {
++			Path shape = new Path();
++			native_add_round_rect(shape.getBuilder(), left, top, right, bottom, radii);
++			native_add_reverse_path(getBuilder(), shape.getGskPath());
++			return;
++		}
+ 		native_add_round_rect(getBuilder(), left, top, right, bottom, radii);
+ 	}
+ 
+@@ -179,8 +193,10 @@ public class Path {
+ 		addOval(rect.left, rect.top, rect.right, rect.bottom, direction);
+ 	}
+ 
++	/* was a stub that added nothing: image views that round with an overlay colour (Fresco's RoundedCornersDrawable:
++	 * the drawable's rect and a circle, filled even-odd, leave the circle open) covered the whole image */
+ 	public void addCircle(float x, float y, float radius, Direction direction) {
+-		Log.w("Path", "STUB: addCircle");
++		addOval(x - radius, y - radius, x + radius, y + radius, direction);
+ 	}
+ 
+ 	public void transform(Matrix matrix) {
+@@ -200,13 +216,47 @@ public class Path {
+ 	}
+ 
+ 	public boolean op(Path path, Op op) {
+-		Log.w("Path", "STUB: op");
+-		return false;
++		return op(this, path, op);
+ 	}
+ 
+-	public boolean op(Path path, Path dst, Op op) {
+-		Log.w("Path", "STUB: op");
+-		return false;
++	private static boolean op_warned;
++
++	/* this = path1 op path2. GSK has no path boolean operations, so this is an approximation that is exact in the
++	 * common cases (disjoint shapes, one shape inside the other): UNION/XOR = both outlines, INTERSECT = the smaller
++	 * one (empty if the bounds do not meet), DIFFERENCE = path1, REVERSE_DIFFERENCE = path2. Returning false made
++	 * Compose's Path.combine() throw in every draw (Aerial TV) */
++	public boolean op(Path path1, Path path2, Op op) {
++		if (!op_warned) {
++			op_warned = true;
++			Log.w("Path", "op: approximated (no path boolean operations in GSK)");
++		}
++		Path a = path1.isEmpty() ? null : new Path(path1);
++		Path b = path2.isEmpty() ? null : new Path(path2);
++		reset();
++		switch (op) {
++			case UNION:
++			case XOR:
++				if (a != null) addPath(a);
++				if (b != null) addPath(b);
++				break;
++			case INTERSECT:
++				if (a == null || b == null)
++					break;
++				RectF ra = new RectF(), rb = new RectF();
++				a.computeBounds(ra, true);
++				b.computeBounds(rb, true);
++				if (!RectF.intersects(ra, rb))
++					break;
++				addPath(ra.width() * ra.height() <= rb.width() * rb.height() ? a : b);
++				break;
++			case DIFFERENCE:
++				if (a != null) addPath(a);
++				break;
++			case REVERSE_DIFFERENCE:
++				if (b != null) addPath(b);
++				break;
++		}
++		return true;
+ 	}
+ 
+ 	public boolean isEmpty() {
+@@ -235,7 +285,23 @@ public class Path {
+ 		Log.w("Path", "STUB: setLastPoint");
+ 	}
+ 
+-	public void toggleInverseFillType() {}
++	public void toggleInverseFillType() {
++		switch (fillType) {
++		case WINDING: fillType = FillType.INVERSE_WINDING; break;
++		case EVEN_ODD: fillType = FillType.INVERSE_EVEN_ODD; break;
++		case INVERSE_WINDING: fillType = FillType.WINDING; break;
++		case INVERSE_EVEN_ODD: fillType = FillType.EVEN_ODD; break;
++		}
++	}
++
++	public boolean isInverseFillType() {
++		return fillType == FillType.INVERSE_WINDING || fillType == FillType.INVERSE_EVEN_ODD;
++	}
++
++	/* the GSK fill rule: 0 winding, 1 even-odd (the inverse types use the same rule for the shape) */
++	public int atlFillRule() {
++		return fillType == FillType.EVEN_ODD || fillType == FillType.INVERSE_EVEN_ODD ? 1 : 0;
++	}
+ 
+ 	@SuppressWarnings("deprecation")
+ 	@Override
+@@ -265,6 +331,7 @@ public class Path {
+ 	private static native void native_add_path(long builder, long path, long matrix);
+ 	private static native void native_add_rect(long builder, float left, float top, float right, float bottom);
+ 	private static native void native_add_round_rect(long builder, float left, float top, float right, float bottom, float[] radii);
++	private static native void native_add_reverse_path(long builder, long path);
+ 	private static native void native_get_bounds(long path, RectF rect);
+ 	private static native long native_transform(long path, long matrix);
+ }
+diff --git a/src/api-impl/android/graphics/PathMeasure.java b/src/api-impl/android/graphics/PathMeasure.java
+index 97c7fe29088c6f3ef785e7753115dbe1713c2f4c..d7b47026fb430289fdb7323605726ab0e74b861b 100644
+--- a/src/api-impl/android/graphics/PathMeasure.java
++++ b/src/api-impl/android/graphics/PathMeasure.java
+@@ -1,27 +1,79 @@
+ package android.graphics;
+ 
++/*
++ * PathMeasure on GskPathMeasure. GSK measures the whole path, so all contours count as one: nextContour() returns
++ * false and getLength() is the length of the whole path. forceClosed is ignored.
++ */
+ public class PathMeasure {
+ 
++	private long measure; // GskPathMeasure *
++
+ 	public PathMeasure() {}
+ 
+-	public PathMeasure(Path path, boolean dummy) {
++	public PathMeasure(Path path, boolean forceClosed) {
++		setPath(path, forceClosed);
+ 	}
+ 
+-	public void setPath(Path path, boolean forceClosed) {}
++	public void setPath(Path path, boolean forceClosed) {
++		if (measure != 0) {
++			native_destroy(measure);
++			measure = 0;
++		}
++		if (path != null)
++			measure = native_create(path.getGskPath());
++	}
+ 
+ 	public float getLength() {
+-		return 100;
++		return measure != 0 ? native_get_length(measure) : 0;
+ 	}
+ 
+-	public boolean getSegment(float start, float end, Path dst, boolean forceClosed) {
+-		return false;
++	public boolean getSegment(float startD, float stopD, Path dst, boolean startWithMoveTo) {
++		float length = getLength();
++		if (dst == null || length <= 0)
++			return false;
++		if (startD < 0)
++			startD = 0;
++		if (stopD > length)
++			stopD = length;
++		if (startD >= stopD)
++			return false;
++		return native_get_segment(measure, startD, stopD, dst);
+ 	}
+ 
+ 	public boolean getPosTan(float distance, float[] pos, float[] tan) {
+-		return false;
++		float length = getLength();
++		if (length <= 0)
++			return false;
++		if (distance < 0)
++			distance = 0;
++		else if (distance > length)
++			distance = length;
++		return native_get_pos_tan(measure, distance, pos, tan);
++	}
++
++	public boolean isClosed() {
++		return measure != 0 && native_is_closed(measure);
+ 	}
+ 
+ 	public boolean nextContour() {
+ 		return false;
+ 	}
++
++	@Override
++	protected void finalize() throws Throwable {
++		try {
++			if (measure != 0)
++				native_destroy(measure);
++			measure = 0;
++		} finally {
++			super.finalize();
++		}
++	}
++
++	private static native long native_create(long path);
++	private static native void native_destroy(long measure);
++	private static native float native_get_length(long measure);
++	private static native boolean native_get_pos_tan(long measure, float distance, float[] pos, float[] tan);
++	private static native boolean native_get_segment(long measure, float start, float end, Path dst);
++	private static native boolean native_is_closed(long measure);
+ }
+diff --git a/src/api-impl/android/graphics/Picture.java b/src/api-impl/android/graphics/Picture.java
+index 209f5615963511e84837201675cb088ebcb29788..3f8d60598d6669f56fc951cbd7bf4c73b470eaba 100644
+--- a/src/api-impl/android/graphics/Picture.java
++++ b/src/api-impl/android/graphics/Picture.java
+@@ -1,10 +1,103 @@
+ package android.graphics;
+ 
++/**
++ * A Picture records drawing calls and replays them on a Canvas. ATL records into a RenderNode (a GtkSnapshot) and draws
++ * that node: Canvas.drawPicture used to draw nothing and beginRecording() gave a Canvas of a throwaway Bitmap, so
++ * everything an app recorded (and every Compose/WebView/SVG library that records pictures) was lost.
++ */
+ public class Picture {
++	private RenderNode node;
++	private RecordingCanvas recording;
++	/* with ATL_SKIA=1: recorded by Skia (blend modes and layers replay exactly); skRecording is the canvas, skPicture the result */
++	private android.atl.SkiaCanvas skRecording;
++	private long skPicture;
++	private int width;
++	private int height;
++
++	public Picture() {}
++
++	public Picture(Picture src) {
++		if (src != null) {
++			src.endRecording();
++			node = src.node;
++			width = src.width;
++			height = src.height;
++			skPicture = src.skPicture;
++			if (skPicture != 0)
++				android.atl.SkiaCanvas.atlPicRef(skPicture);
++		}
++	}
++
++	@Override
++	protected void finalize() throws Throwable {
++		try {
++			releaseSkia();
++		} finally {
++			super.finalize();
++		}
++	}
++
++	private void releaseSkia() {
++		if (skPicture != 0) {
++			android.atl.SkiaCanvas.atlPicUnref(skPicture);
++			skPicture = 0;
++		}
++	}
+ 
+ 	public Canvas beginRecording(int width, int height) {
+-		return new Canvas(Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888));
++		if (width < 0 || height < 0)
++			throw new IllegalArgumentException("width and height must be >= 0");
++		if (recording != null || skRecording != null)
++			throw new IllegalStateException("Picture already recording, must call #endRecording()");
++		this.width = width;
++		this.height = height;
++		releaseSkia();
++		skRecording = android.atl.SkiaCanvas.createRecorder(width, height);
++		if (skRecording != null) {
++			node = null;
++			return skRecording;
++		}
++		node = new RenderNode("Picture");
++		node.setPosition(0, 0, width, height);
++		recording = node.beginRecording(width, height);
++		return recording;
++	}
++
++	public void endRecording() {
++		if (skRecording != null) {
++			skPicture = skRecording.atlFinishRecording();
++			skRecording = null;
++		}
++		if (recording != null) {
++			recording = null;
++			node.endRecording();
++		}
++	}
++
++	public int getWidth() {
++		return width;
++	}
++
++	public int getHeight() {
++		return height;
++	}
++
++	public boolean requiresHardwareAcceleration() {
++		return false;
+ 	}
+ 
+-	public void endRecording() {}
++	public void draw(Canvas canvas) {
++		endRecording();
++		if (skPicture != 0) {
++			if (canvas instanceof android.atl.SkiaCanvas) {
++				((android.atl.SkiaCanvas)canvas).atlDrawPicture(skPicture);
++			} else if (width > 0 && height > 0) {
++				/* a Bitmap's Canvas (GSK): the picture rasterized by Skia is drawn as an image */
++				long texture = android.atl.SkiaCanvas.atlPictureTexture(skPicture, width, height);
++				if (texture != 0)
++					canvas.drawBitmap(new Bitmap(texture), 0, 0, null);
++			}
++		} else if (node != null && node.hasDisplayList())
++			canvas.drawRenderNode(node);
++	}
+ }
+diff --git a/src/api-impl/android/graphics/PorterDuffXfermode.java b/src/api-impl/android/graphics/PorterDuffXfermode.java
+index f5a7009739472b18c34877363009d82a8927eb3c..8bbe5990eae4378163aafdd92cbff720d9d511c0 100644
+--- a/src/api-impl/android/graphics/PorterDuffXfermode.java
++++ b/src/api-impl/android/graphics/PorterDuffXfermode.java
+@@ -31,6 +31,8 @@ public class PorterDuffXfermode extends Xfermode {
+ 	 */
+ 	static final int DEFAULT = PorterDuff.Mode.SRC_OVER.nativeInt;
+ 	int porterDuffMode = DEFAULT;
++	/* ATL: porterDuffMode is Skia's SkBlendMode index (a BlendMode) and not a PorterDuff.Mode.nativeInt */
++	boolean atlSkiaNumbering = false;
+ 	PorterDuffXfermode() {}
+ 	public PorterDuffXfermode(PorterDuff.Mode mode) {
+ 		porterDuffMode = mode.nativeInt;
+diff --git a/src/api-impl/android/graphics/RadialGradient.java b/src/api-impl/android/graphics/RadialGradient.java
+index d5ff7f477203574df937511b052ee86c0d7130cb..47ced1e69b535b85ba1cd5a7960b320baabda368 100644
+--- a/src/api-impl/android/graphics/RadialGradient.java
++++ b/src/api-impl/android/graphics/RadialGradient.java
+@@ -2,5 +2,39 @@ package android.graphics;
+ 
+ public class RadialGradient extends Shader {
+ 
+-	public RadialGradient(float x, float y, float radius, int[] colors, float[] positions, android.graphics.Shader.TileMode tileMode) {}
++	// gradient geometry + colors (see LinearGradient).
++	public final float x;
++	public final float y;
++	public final float radius;
++	public final int[] colors;
++	public final float[] positions;
++	public final TileMode tileMode;
++
++	public RadialGradient(float x, float y, float radius, int[] colors, float[] positions, android.graphics.Shader.TileMode tileMode) {
++		this.x = x;
++		this.y = y;
++		this.radius = radius;
++		this.colors = colors == null ? null : colors.clone();
++		this.positions = positions == null ? null : positions.clone();
++		this.tileMode = tileMode;
++	}
++	/* the other AOSP constructors were ATLSTUBs (625 app 767 OpenNow: RadialGradient(FFF[J[F TileMode)) */
++	public RadialGradient(float x, float y, float radius, long[] colors, float[] positions, android.graphics.Shader.TileMode tileMode) {
++		this(x, y, radius, toArgbArray(colors), positions, tileMode);
++	}
++	public RadialGradient(float x, float y, float radius, int centerColor, int edgeColor, android.graphics.Shader.TileMode tileMode) {
++		this(x, y, radius, new int[] {centerColor, edgeColor}, null, tileMode);
++	}
++	public RadialGradient(float x, float y, float radius, long centerColor, long edgeColor, android.graphics.Shader.TileMode tileMode) {
++		this(x, y, radius, new int[] {Shader.colorLongToArgb(centerColor), Shader.colorLongToArgb(edgeColor)}, null, tileMode);
++	}
++
++	private static int[] toArgbArray(long[] colors) {
++		if (colors == null)
++			return null;
++		int[] out = new int[colors.length];
++		for (int i = 0; i < colors.length; i++)
++			out[i] = Shader.colorLongToArgb(colors[i]);
++		return out;
++	}
+ }
+diff --git a/src/api-impl/android/graphics/RecordingCanvas.java b/src/api-impl/android/graphics/RecordingCanvas.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..61b32ffcb325ae46ccc80459cc9ab1e705b9e8d1
+--- /dev/null
++++ b/src/api-impl/android/graphics/RecordingCanvas.java
+@@ -0,0 +1,14 @@
++package android.graphics;
++
++import android.atl.GskCanvas;
++
++/**
++ * Canvas returned by android.graphics.RenderNode.beginRecording() (API 29).
++ * It records into a GtkSnapshot like the canvas of android.view.RenderNode.start().
++ */
++public class RecordingCanvas extends GskCanvas {
++
++	public RecordingCanvas(long snapshot) {
++		super(snapshot);
++	}
++}
+diff --git a/src/api-impl/android/graphics/Region.java b/src/api-impl/android/graphics/Region.java
+index aedd0a598118ef387ef736ce18b92b312294dcfd..ce2e73115bd71b132bd88150ceb75e7531d25919 100644
+--- a/src/api-impl/android/graphics/Region.java
++++ b/src/api-impl/android/graphics/Region.java
+@@ -19,13 +19,11 @@ import android.util.Log;
+ 
+ // import android.util.Pools.SynchronizedPool;
+ public class Region {
+-	private static final int MAX_POOL_SIZE = 10;
+-	/*    private static final SynchronizedPool<Region> sPool =
+-		    new SynchronizedPool<Region>(MAX_POOL_SIZE);*/
+ 	/**
+ 	 * @hide
++	 * ATL: there is no Skia region; the region is a list of disjoint rectangles kept in Java.
+ 	 */
+-	public final int mNativeRegion;
++	public final int mNativeRegion = -1;
+ 	// the native values for these must match up with the enum in SkRegion.h
+ 	public enum Op {
+ 		DIFFERENCE(0),
+@@ -42,317 +40,263 @@ public class Region {
+ 		 */
+ 		public final int nativeInt;
+ 	}
+-	/**
+-	 * Create an empty region
+-	 */
++
++	// disjoint, non-empty rectangles: {left, top, right, bottom}
++	private java.util.ArrayList<int[]> rects = new java.util.ArrayList<int[]>();
++
+ 	public Region() {
+-		this(nativeConstructor());
+ 	}
+-	/**
+-	 * Return a copy of the specified region
+-	 */
+ 	public Region(Region region) {
+-		this(nativeConstructor());
+-		nativeSetRegion(mNativeRegion, region.mNativeRegion);
++		set(region);
+ 	}
+-	/**
+-	 * Return a region set to the specified rectangle
+-	 */
+ 	public Region(Rect r) {
+-		mNativeRegion = nativeConstructor();
+-		nativeSetRect(mNativeRegion, r.left, r.top, r.right, r.bottom);
++		set(r.left, r.top, r.right, r.bottom);
+ 	}
+-	/**
+-	 * Return a region set to the specified rectangle
+-	 */
+ 	public Region(int left, int top, int right, int bottom) {
+-		mNativeRegion = nativeConstructor();
+-		nativeSetRect(mNativeRegion, left, top, right, bottom);
++		set(left, top, right, bottom);
+ 	}
+-	/**
+-	 * Set the region to the empty region
+-	 */
++
+ 	public void setEmpty() {
+-		Log.w("graphics/Region", "TODO: nativeSetRect(mNativeRegion, 0, 0, 0, 0);");
++		rects = new java.util.ArrayList<int[]>();
+ 	}
+-	/**
+-	 * Set the region to the specified region.
+-	 */
+ 	public boolean set(Region region) {
+-		nativeSetRegion(mNativeRegion, region.mNativeRegion);
+-		return true;
++		rects = copy(region.rects);
++		return !rects.isEmpty();
+ 	}
+-	/**
+-	 * Set the region to the specified rectangle
+-	 */
+ 	public boolean set(Rect r) {
+-		// return nativeSetRect(mNativeRegion, r.left, r.top, r.right, r.bottom);
+-		return false;
++		return set(r.left, r.top, r.right, r.bottom);
+ 	}
+-
+-	/**
+-	 * Set the region to the specified rectangle
+-	 */
+ 	public boolean set(int left, int top, int right, int bottom) {
+-		// return nativeSetRect(mNativeRegion, left, top, right, bottom);
+-		return false;
++		rects = new java.util.ArrayList<int[]>();
++		if (left < right && top < bottom)
++			rects.add(new int[] {left, top, right, bottom});
++		return !rects.isEmpty();
+ 	}
+-	/**
+-	 * Set the region to the area described by the path and clip.
+-	 * Return true if the resulting region is non-empty. This produces a region
+-	 * that is identical to the pixels that would be drawn by the path
+-	 * (with no antialiasing).
+-	 */
++	/* no antialiasing: the region is the path's bounds, clipped */
+ 	public boolean setPath(Path path, Region clip) {
+-		return nativeSetPath(mNativeRegion, path.getGskPath(), clip.mNativeRegion);
++		RectF b = new RectF();
++		path.computeBounds(b, true);
++		Region p = new Region((int)Math.floor(b.left), (int)Math.floor(b.top), (int)Math.ceil(b.right), (int)Math.ceil(b.bottom));
++		if (clip != null)
++			p.op(clip, Op.INTERSECT);
++		rects = p.rects;
++		return !rects.isEmpty();
+ 	}
+-	/**
+-	 * Return true if this region is empty
+-	 */
+-	public /*native*/ boolean isEmpty() {
+-		return false;
++	public boolean isEmpty() {
++		return rects.isEmpty();
++	}
++	public boolean isRect() {
++		return rects.size() == 1;
++	}
++	public boolean isComplex() {
++		return rects.size() > 1;
+ 	}
+-
+-	/**
+-	 * Return true if the region contains a single rectangle
+-	 */
+-	public native boolean isRect();
+-
+-	/**
+-	 * Return true if the region contains more than one rectangle
+-	 */
+-	public native boolean isComplex();
+-	/**
+-	 * Return a new Rect set to the bounds of the region. If the region is
+-	 * empty, the Rect will be set to [0, 0, 0, 0]
+-	 */
+ 	public Rect getBounds() {
+ 		Rect r = new Rect();
+-		// nativeGetBounds(mNativeRegion, r);
++		getBounds(r);
+ 		return r;
+ 	}
+-
+-	/**
+-	 * Set the Rect to the bounds of the region. If the region is empty, the
+-	 * Rect will be set to [0, 0, 0, 0]
+-	 */
+ 	public boolean getBounds(Rect r) {
+ 		if (r == null) {
+ 			throw new NullPointerException();
+ 		}
+-		return nativeGetBounds(mNativeRegion, r);
++		if (rects.isEmpty()) {
++			r.set(0, 0, 0, 0);
++			return false;
++		}
++		int l = Integer.MAX_VALUE, t = Integer.MAX_VALUE, rt = Integer.MIN_VALUE, b = Integer.MIN_VALUE;
++		for (int[] a : rects) {
++			l = Math.min(l, a[0]);
++			t = Math.min(t, a[1]);
++			rt = Math.max(rt, a[2]);
++			b = Math.max(b, a[3]);
++		}
++		r.set(l, t, rt, b);
++		return true;
+ 	}
+-	/**
+-	 * Return the boundary of the region as a new Path. If the region is empty,
+-	 * the path will also be empty.
+-	 */
+ 	public Path getBoundaryPath() {
+ 		Path path = new Path();
+-		nativeGetBoundaryPath(mNativeRegion, path.getGskPath());
++		getBoundaryPath(path);
+ 		return path;
+ 	}
+-	/**
+-	 * Set the path to the boundary of the region. If the region is empty, the
+-	 * path will also be empty.
+-	 */
+ 	public boolean getBoundaryPath(Path path) {
+-		return nativeGetBoundaryPath(mNativeRegion, path.getGskPath());
++		path.reset();
++		for (int[] a : rects)
++			path.addRect(a[0], a[1], a[2], a[3], Path.Direction.CW);
++		return !rects.isEmpty();
++	}
++	public boolean contains(int x, int y) {
++		for (int[] a : rects)
++			if (x >= a[0] && x < a[2] && y >= a[1] && y < a[3])
++				return true;
++		return false;
+ 	}
+-
+-	/**
+-	 * Return true if the region contains the specified point
+-	 */
+-	public native boolean contains(int x, int y);
+-	/**
+-	 * Return true if the region is a single rectangle (not complex) and it
+-	 * contains the specified rectangle. Returning false is not a guarantee
+-	 * that the rectangle is not contained by this region, but return true is a
+-	 * guarantee that the rectangle is contained by this region.
+-	 */
+ 	public boolean quickContains(Rect r) {
+ 		return quickContains(r.left, r.top, r.right, r.bottom);
+ 	}
+-	/**
+-	 * Return true if the region is a single rectangle (not complex) and it
+-	 * contains the specified rectangle. Returning false is not a guarantee
+-	 * that the rectangle is not contained by this region, but return true is a
+-	 * guarantee that the rectangle is contained by this region.
+-	 */
+-	public native boolean quickContains(int left, int top, int right,
+-	                                    int bottom);
+-	/**
+-	 * Return true if the region is empty, or if the specified rectangle does
+-	 * not intersect the region. Returning false is not a guarantee that they
+-	 * intersect, but returning true is a guarantee that they do not.
+-	 */
++	public boolean quickContains(int left, int top, int right, int bottom) {
++		if (rects.size() != 1 || left >= right || top >= bottom)
++			return false;
++		int[] a = rects.get(0);
++		return left >= a[0] && top >= a[1] && right <= a[2] && bottom <= a[3];
++	}
+ 	public boolean quickReject(Rect r) {
+ 		return quickReject(r.left, r.top, r.right, r.bottom);
+ 	}
+-	/**
+-	 * Return true if the region is empty, or if the specified rectangle does
+-	 * not intersect the region. Returning false is not a guarantee that they
+-	 * intersect, but returning true is a guarantee that they do not.
+-	 */
+-	public native boolean quickReject(int left, int top, int right, int bottom);
+-	/**
+-	 * Return true if the region is empty, or if the specified region does not
+-	 * intersect the region. Returning false is not a guarantee that they
+-	 * intersect, but returning true is a guarantee that they do not.
+-	 */
+-	public native boolean quickReject(Region rgn);
+-	/**
+-	 * Translate the region by [dx, dy]. If the region is empty, do nothing.
+-	 */
++	public boolean quickReject(int left, int top, int right, int bottom) {
++		if (rects.isEmpty() || left >= right || top >= bottom)
++			return true;
++		Rect b = getBounds();
++		return !(left < b.right && b.left < right && top < b.bottom && b.top < bottom);
++	}
++	public boolean quickReject(Region rgn) {
++		if (rgn.rects.isEmpty())
++			return true;
++		Rect b = rgn.getBounds();
++		return quickReject(b.left, b.top, b.right, b.bottom);
++	}
+ 	public void translate(int dx, int dy) {
+ 		translate(dx, dy, null);
+ 	}
+-	/**
+-	 * Set the dst region to the result of translating this region by [dx, dy].
+-	 * If this region is empty, then dst will be set to empty.
+-	 */
+-	public native void translate(int dx, int dy, Region dst);
+-	/**
+-	 * Scale the region by the given scale amount. This re-constructs new region by
+-	 * scaling the rects that this region consists of. New rectis are computed by scaling
+-	 * coordinates by float, then rounded by roundf() function to integers. This may results
+-	 * in less internal rects if 0 < scale < 1. Zero and Negative scale result in
+-	 * an empty region. If this region is empty, do nothing.
+-	 *
+-	 * @hide
+-	 */
++	public void translate(int dx, int dy, Region dst) {
++		java.util.ArrayList<int[]> out = new java.util.ArrayList<int[]>();
++		for (int[] a : rects)
++			out.add(new int[] {a[0] + dx, a[1] + dy, a[2] + dx, a[3] + dy});
++		if (dst == null)
++			rects = out;
++		else
++			dst.rects = out;
++	}
++	/** @hide */
+ 	public void scale(float scale) {
+ 		scale(scale, null);
+ 	}
+-	/**
+-	 * Set the dst region to the result of scaling this region by the given scale amount.
+-	 * If this region is empty, then dst will be set to empty.
+-	 * @hide
+-	 */
+-	public native void scale(float scale, Region dst);
++	/** @hide */
++	public void scale(float scale, Region dst) {
++		java.util.ArrayList<int[]> out = new java.util.ArrayList<int[]>();
++		if (scale > 0) {
++			for (int[] a : rects) {
++				int[] s = new int[] {Math.round(a[0] * scale), Math.round(a[1] * scale), Math.round(a[2] * scale), Math.round(a[3] * scale)};
++				if (s[0] < s[2] && s[1] < s[3])
++					out.add(s);
++			}
++		}
++		if (dst == null)
++			rects = out;
++		else
++			dst.rects = out;
++	}
+ 	public final boolean union(Rect r) {
+ 		return op(r, Op.UNION);
+ 	}
+-	/**
+-	 * Perform the specified Op on this region and the specified rect. Return
+-	 * true if the result of the op is not empty.
+-	 */
+ 	public boolean op(Rect r, Op op) {
+-		Log.w("graphics/Region", "TODO: return nativeOp(mNativeRegion, r.left, r.top, r.right, r.bottom, op.nativeInt);");
+-		return true;
++		return op(r.left, r.top, r.right, r.bottom, op);
+ 	}
+-	/**
+-	 * Perform the specified Op on this region and the specified rect. Return
+-	 * true if the result of the op is not empty.
+-	 */
+ 	public boolean op(int left, int top, int right, int bottom, Op op) {
+-		return nativeOp(mNativeRegion, left, top, right, bottom,
+-		                op.nativeInt);
++		return op(this, new Region(left, top, right, bottom), op);
+ 	}
+-	/**
+-	 * Perform the specified Op on this region and the specified region. Return
+-	 * true if the result of the op is not empty.
+-	 */
+ 	public boolean op(Region region, Op op) {
+ 		return op(this, region, op);
+ 	}
+-	/**
+-	 * Set this region to the result of performing the Op on the specified rect
+-	 * and region. Return true if the result is not empty.
+-	 */
+ 	public boolean op(Rect rect, Region region, Op op) {
+-		return nativeOp(mNativeRegion, rect, region.mNativeRegion,
+-		                op.nativeInt);
++		return op(new Region(rect), region, op);
+ 	}
+-	/**
+-	 * Set this region to the result of performing the Op on the specified
+-	 * regions. Return true if the result is not empty.
+-	 */
+ 	public boolean op(Region region1, Region region2, Op op) {
+-		// return nativeOp(mNativeRegion, region1.mNativeRegion,
+-		// 		region2.mNativeRegion, op.nativeInt);
+-		return false;
++		java.util.ArrayList<int[]> a = region1.rects, b = region2.rects, out;
++		switch (op) {
++			case DIFFERENCE:
++				out = subtract(a, b);
++				break;
++			case INTERSECT:
++				out = new java.util.ArrayList<int[]>();
++				for (int[] x : a)
++					for (int[] y : b) {
++						int l = Math.max(x[0], y[0]), t = Math.max(x[1], y[1]), r = Math.min(x[2], y[2]), bt = Math.min(x[3], y[3]);
++						if (l < r && t < bt)
++							out.add(new int[] {l, t, r, bt});
++					}
++				break;
++			case UNION:
++				out = copy(a);
++				out.addAll(subtract(b, a));
++				break;
++			case XOR:
++				out = subtract(a, b);
++				out.addAll(subtract(b, a));
++				break;
++			case REVERSE_DIFFERENCE:
++				out = subtract(b, a);
++				break;
++			case REPLACE:
++			default:
++				out = copy(b);
++				break;
++		}
++		rects = out;
++		return !rects.isEmpty();
+ 	}
++
++	private static java.util.ArrayList<int[]> copy(java.util.ArrayList<int[]> src) {
++		java.util.ArrayList<int[]> out = new java.util.ArrayList<int[]>();
++		for (int[] x : src)
++			out.add(x.clone());
++		return out;
++	}
++	/* a minus b, as disjoint rectangles */
++	private static java.util.ArrayList<int[]> subtract(java.util.ArrayList<int[]> a, java.util.ArrayList<int[]> b) {
++		java.util.ArrayList<int[]> cur = copy(a);
++		for (int[] y : b) {
++			java.util.ArrayList<int[]> next = new java.util.ArrayList<int[]>();
++			for (int[] x : cur) {
++				if (y[0] >= x[2] || y[2] <= x[0] || y[1] >= x[3] || y[3] <= x[1]) {
++					next.add(x);
++					continue;
++				}
++				if (y[1] > x[1])
++					next.add(new int[] {x[0], x[1], x[2], y[1]});
++				if (y[3] < x[3])
++					next.add(new int[] {x[0], y[3], x[2], x[3]});
++				int t = Math.max(x[1], y[1]), bt = Math.min(x[3], y[3]);
++				if (y[0] > x[0])
++					next.add(new int[] {x[0], t, y[0], bt});
++				if (y[2] < x[2])
++					next.add(new int[] {y[2], t, x[2], bt});
++			}
++			cur = next;
++		}
++		return cur;
++	}
++
+ 	public String toString() {
+-		return nativeToString(mNativeRegion);
++		Rect b = getBounds();
++		return "SkRegion((" + b.left + "," + b.top + "," + b.right + "," + b.bottom + ") rects=" + rects.size() + ")";
+ 	}
+-	/**
+-	 * @return An instance from a pool if such or a new one.
+-	 *
+-	 * @hide
+-	 */
++	/** @hide */
+ 	public static Region obtain() {
+-		// Region region = sPool.acquire();
+-		return /*(region != null) ? region : */ new Region();
++		return new Region();
+ 	}
+-	/**
+-	 * @return An instance from a pool if such or a new one.
+-	 *
+-	 * @param other Region to copy values from for initialization.
+-	 *
+-	 * @hide
+-	 */
++	/** @hide */
+ 	public static Region obtain(Region other) {
+ 		Region region = obtain();
+ 		region.set(other);
+ 		return region;
+ 	}
+-	/**
+-	 * Recycles an instance.
+-	 *
+-	 * @hide
+-	 */
++	/** @hide */
+ 	public void recycle() {
+ 		setEmpty();
+-		//        sPool.release(this);
+ 	}
+-	//////////////////////////////////////////////////////////////////////////
+ 
+ 	@Override
+ 	public boolean equals(Object obj) {
+ 		if (obj == null || !(obj instanceof Region)) {
+ 			return false;
+ 		}
+-		Region peer = (Region)obj;
+-		return nativeEquals(mNativeRegion, peer.mNativeRegion);
+-	}
+-	protected void finalize() throws Throwable {
+-		try {
+-			// nativeDestructor(mNativeRegion);
+-		} finally {
+-			super.finalize();
+-		}
++		Region x = new Region();
++		x.op(this, (Region)obj, Op.XOR);
++		return x.isEmpty();
++	}
++	@Override
++	public int hashCode() {
++		return getBounds().hashCode();
+ 	}
+-
+-	Region(int ni) {
+-		if (ni == 0) {
+-			throw new RuntimeException();
+-		}
+-		mNativeRegion = ni;
+-	}
+-	/* add dummy parameter so constructor can be called from jni without
+-	   triggering 'not cloneable' exception */
+-	private Region(int ni, int dummy) {
+-		this(ni);
+-	}
+-	final int ni() {
+-		return mNativeRegion;
+-	}
+-	private static native boolean nativeEquals(int native_r1, int native_r2);
+-	private static int nativeConstructor() { return -1; }
+-	private static native void nativeDestructor(int native_region);
+-	private static native void nativeSetRegion(int native_dst, int native_src);
+-	private static native boolean nativeSetRect(int native_dst, int left,
+-	                                            int top, int right, int bottom);
+-	private static native boolean nativeSetPath(int native_dst, long native_path,
+-	                                            int native_clip);
+-	private static native boolean nativeGetBounds(int native_region, Rect rect);
+-	private static native boolean nativeGetBoundaryPath(int native_region,
+-	                                                    long native_path);
+-	private static native boolean nativeOp(int native_dst, int left, int top,
+-	                                       int right, int bottom, int op);
+-	private static native boolean nativeOp(int native_dst, Rect rect,
+-	                                       int native_region, int op);
+-	private static native boolean nativeOp(int native_dst, int native_region1,
+-	                                       int native_region2, int op);
+-	private static native String nativeToString(int native_region);
+ }
+diff --git a/src/api-impl/android/graphics/RenderNode.java b/src/api-impl/android/graphics/RenderNode.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..77f2cea4862840ffdf5b78608280c4d0a636646d
+--- /dev/null
++++ b/src/api-impl/android/graphics/RenderNode.java
+@@ -0,0 +1,511 @@
++package android.graphics;
++
++/**
++ * android.graphics.RenderNode (API 29), used by Jetpack Compose (GraphicsLayerV29, RenderNodeApi29) when SDK_INT >= 29.
++ * Backed by ATL's android.view.RenderNode (GskRenderNode display list); position and translation are kept apart here
++ * because android.view.RenderNode stores the position in its translation.
++ */
++public final class RenderNode implements android.atl.SkiaCanvas.NodeOwner {
++
++	private static long next_id = 1;
++
++	private final android.view.RenderNode node = new android.view.RenderNode();
++	private final long unique_id;
++	private RecordingCanvas recording_canvas = null;
++
++	/* ATL_SKIA=1: the node records with Skia (android.atl.SkiaCanvas) into a native drawable (sk_node); its properties are
++	 * applied by Skia when it is drawn, and pushed to it (SkiaCanvas.atlFlushNodes) before any Skia node is drawn */
++	private long sk_node = 0;
++	private android.atl.SkiaCanvas sk_recording = null;
++	private boolean sk_dirty = false;
++	private static int skia_mode = -1; /* -1 not decided, 0 GSK, 1 Skia */
++	private final float[] sk_fp = new float[24];
++	private final int[] sk_ip = new int[3];
++	private boolean has_display_list = false;
++
++	private int left = 0;
++	private int top = 0;
++	private int right = 0;
++	private int bottom = 0;
++	private float translationX = 0.0f;
++	private float translationY = 0.0f;
++	private float translationZ = 0.0f;
++	private boolean pivot_explicit = false;
++	private boolean clipToBounds = true;
++	private boolean clipToOutline = false;
++	private Rect clip_rect = null;
++	private Outline outline = null;
++	private boolean useCompositingLayer = false;
++	private boolean hasOverlappingRendering = true;
++	private boolean projectBackwards = false;
++	private boolean projectionReceiver = false;
++	private boolean forceDarkAllowed = true;
++	private int ambientShadowColor = 0xff000000;
++	private int spotShadowColor = 0xff000000;
++
++	public RenderNode(String name) {
++		synchronized (RenderNode.class) {
++			unique_id = next_id++;
++		}
++	}
++
++	/** ATL: the android.view.RenderNode drawn by GskCanvas.drawRenderNode(android.graphics.RenderNode) */
++	public android.view.RenderNode getViewRenderNode() {
++		return node;
++	}
++
++	public RecordingCanvas beginRecording(int width, int height) {
++		if (recording_canvas != null)
++			throw new IllegalStateException("Recording currently in progress - missing #endRecording() call?");
++		if (skia_mode < 0)
++			skia_mode = android.atl.SkiaCanvas.picturesWithSkia() ? 1 : 0;
++		if (skia_mode == 1) {
++			android.atl.SkiaCanvas c = android.atl.SkiaCanvas.createRecorder(Math.max(width, 0), Math.max(height, 0));
++			if (c != null) {
++				if (sk_node == 0)
++					sk_node = android.atl.SkiaCanvas.atlNodeCreate();
++				sk_recording = c;
++				recording_canvas = c;
++				skDirty(true);
++				return c;
++			}
++		}
++		RecordingCanvas canvas = (RecordingCanvas)node.start(width, height);
++		recording_canvas = canvas;
++		Rect clip = null;
++		if (clip_rect != null) {
++			clip = new Rect(clip_rect);
++		} else if (clipToOutline && outline != null) {
++			clip = new Rect();
++			if (!outline.getRect(clip))
++				clip.set(0, 0, getWidth(), getHeight());
++		} else if (clipToBounds && getWidth() > 0 && getHeight() > 0) {
++			clip = new Rect(0, 0, getWidth(), getHeight());
++		}
++		canvas.save();
++		if (clip != null)
++			canvas.clipRect(clip.left, clip.top, clip.right, clip.bottom);
++		return canvas;
++	}
++
++	public RecordingCanvas beginRecording() {
++		return beginRecording(getWidth(), getHeight());
++	}
++
++	public void endRecording() {
++		if (recording_canvas == null)
++			throw new IllegalStateException("No recording in progress, forgot to call #beginRecording()?");
++		RecordingCanvas canvas = recording_canvas;
++		recording_canvas = null;
++		if (sk_recording != null) {
++			sk_recording.atlFinishNode(sk_node);
++			sk_recording = null;
++			has_display_list = true;
++			return;
++		}
++		if (canvas.getSaveCount() > 1)
++			canvas.restoreToCount(1);
++		node.end(canvas);
++		has_display_list = true;
++	}
++
++	public void discardDisplayList() {
++		if (sk_node != 0)
++			android.atl.SkiaCanvas.atlNodeDiscard(sk_node);
++		node.discardDisplayList();
++		has_display_list = false;
++	}
++
++	public boolean hasDisplayList() {
++		return has_display_list;
++	}
++
++	public boolean hasIdentityMatrix() {
++		return translationX == 0 && translationY == 0 && getScaleX() == 1 && getScaleY() == 1 && getRotationZ() == 0 && getRotationX() == 0 && getRotationY() == 0;
++	}
++
++	public void getMatrix(Matrix matrix) {
++		float pivotX = getPivotX();
++		float pivotY = getPivotY();
++		matrix.reset();
++		matrix.setTranslate(translationX, translationY);
++		matrix.preRotate(getRotationZ(), pivotX, pivotY);
++		matrix.preScale(getScaleX(), getScaleY(), pivotX, pivotY);
++	}
++
++	public void getInverseMatrix(Matrix matrix) {
++		Matrix m = new Matrix();
++		getMatrix(m);
++		if (!m.invert(matrix))
++			matrix.reset();
++	}
++
++	public boolean setUseCompositingLayer(boolean forceToLayer, Paint paint) {
++		boolean changed = useCompositingLayer != forceToLayer;
++		useCompositingLayer = forceToLayer;
++		return skDirty(changed);
++	}
++
++	public boolean getUseCompositingLayer() {
++		return useCompositingLayer;
++	}
++
++	public boolean setClipRect(Rect rect) {
++		clip_rect = rect != null ? new Rect(rect) : null;
++		return skDirty(true);
++	}
++
++	public boolean setClipToBounds(boolean clipToBounds) {
++		boolean changed = this.clipToBounds != clipToBounds;
++		this.clipToBounds = clipToBounds;
++		return skDirty(changed);
++	}
++
++	public boolean getClipToBounds() {
++		return clipToBounds;
++	}
++
++	public boolean setProjectBackwards(boolean shouldProject) {
++		boolean changed = projectBackwards != shouldProject;
++		projectBackwards = shouldProject;
++		return skDirty(changed);
++	}
++
++	public boolean setProjectionReceiver(boolean shouldReceive) {
++		boolean changed = projectionReceiver != shouldReceive;
++		projectionReceiver = shouldReceive;
++		return skDirty(changed);
++	}
++
++	public boolean setOutline(Outline outline) {
++		this.outline = outline;
++		return skDirty(true);
++	}
++
++	public boolean hasShadow() {
++		return false;
++	}
++
++	public boolean setSpotShadowColor(int color) {
++		boolean changed = spotShadowColor != color;
++		spotShadowColor = color;
++		return skDirty(changed);
++	}
++
++	public int getSpotShadowColor() {
++		return spotShadowColor;
++	}
++
++	public boolean setAmbientShadowColor(int color) {
++		boolean changed = ambientShadowColor != color;
++		ambientShadowColor = color;
++		return skDirty(changed);
++	}
++
++	public int getAmbientShadowColor() {
++		return ambientShadowColor;
++	}
++
++	public boolean setClipToOutline(boolean clipToOutline) {
++		boolean changed = this.clipToOutline != clipToOutline;
++		this.clipToOutline = clipToOutline;
++		return skDirty(changed);
++	}
++
++	public boolean getClipToOutline() {
++		return clipToOutline;
++	}
++
++	public boolean setAlpha(float alpha) {
++		return skDirty(node.setAlpha(alpha));
++	}
++
++	public float getAlpha() {
++		return node.getAlpha();
++	}
++
++	public boolean setHasOverlappingRendering(boolean hasOverlappingRendering) {
++		boolean changed = this.hasOverlappingRendering != hasOverlappingRendering;
++		this.hasOverlappingRendering = hasOverlappingRendering;
++		return skDirty(changed);
++	}
++
++	public boolean hasOverlappingRendering() {
++		return hasOverlappingRendering;
++	}
++
++	public boolean setElevation(float lift) {
++		return skDirty(node.setElevation(lift));
++	}
++
++	public float getElevation() {
++		return node.getElevation();
++	}
++
++	public boolean setTranslationX(float translationX) {
++		boolean changed = this.translationX != translationX;
++		this.translationX = translationX;
++		node.setTranslationX(left + translationX);
++		return skDirty(changed);
++	}
++
++	public float getTranslationX() {
++		return translationX;
++	}
++
++	public boolean setTranslationY(float translationY) {
++		boolean changed = this.translationY != translationY;
++		this.translationY = translationY;
++		node.setTranslationY(top + translationY);
++		return skDirty(changed);
++	}
++
++	public float getTranslationY() {
++		return translationY;
++	}
++
++	public boolean setTranslationZ(float translationZ) {
++		boolean changed = this.translationZ != translationZ;
++		this.translationZ = translationZ;
++		return skDirty(changed);
++	}
++
++	public float getTranslationZ() {
++		return translationZ;
++	}
++
++	public boolean setRotationZ(float rotation) {
++		return skDirty(node.setRotation(rotation));
++	}
++
++	public float getRotationZ() {
++		return node.getRotation();
++	}
++
++	public boolean setRotationX(float rotationX) {
++		return skDirty(node.setRotationX(rotationX));
++	}
++
++	public float getRotationX() {
++		return node.getRotationX();
++	}
++
++	public boolean setRotationY(float rotationY) {
++		return skDirty(node.setRotationY(rotationY));
++	}
++
++	public float getRotationY() {
++		return node.getRotationY();
++	}
++
++	public boolean setScaleX(float scaleX) {
++		return skDirty(node.setScaleX(scaleX));
++	}
++
++	public float getScaleX() {
++		return node.getScaleX();
++	}
++
++	public boolean setScaleY(float scaleY) {
++		return skDirty(node.setScaleY(scaleY));
++	}
++
++	public float getScaleY() {
++		return node.getScaleY();
++	}
++
++	public boolean setPivotX(float pivotX) {
++		pivot_explicit = true;
++		return skDirty(node.setPivotX(pivotX));
++	}
++
++	public float getPivotX() {
++		return node.getPivotX();
++	}
++
++	public boolean setPivotY(float pivotY) {
++		pivot_explicit = true;
++		return skDirty(node.setPivotY(pivotY));
++	}
++
++	public float getPivotY() {
++		return node.getPivotY();
++	}
++
++	public boolean isPivotExplicitlySet() {
++		return pivot_explicit;
++	}
++
++	public boolean resetPivot() {
++		pivot_explicit = false;
++		return skDirty(updateDefaultPivot());
++	}
++
++	private boolean updateDefaultPivot() {
++		if (pivot_explicit)
++			return false;
++		boolean changed = node.setPivotX(getWidth() / 2.0f);
++		changed |= node.setPivotY(getHeight() / 2.0f);
++		return skDirty(changed);
++	}
++
++	public boolean setCameraDistance(float distance) {
++		return skDirty(node.setCameraDistance(distance));
++	}
++
++	public float getCameraDistance() {
++		return node.getCameraDistance();
++	}
++
++	public int getLeft() {
++		return left;
++	}
++
++	public int getTop() {
++		return top;
++	}
++
++	public int getRight() {
++		return right;
++	}
++
++	public int getBottom() {
++		return bottom;
++	}
++
++	public int getWidth() {
++		return right - left;
++	}
++
++	public int getHeight() {
++		return bottom - top;
++	}
++
++	public boolean setPosition(int left, int top, int right, int bottom) {
++		boolean changed = this.left != left || this.top != top || this.right != right || this.bottom != bottom;
++		this.left = left;
++		this.top = top;
++		this.right = right;
++		this.bottom = bottom;
++		node.setTranslationX(left + translationX);
++		node.setTranslationY(top + translationY);
++		updateDefaultPivot();
++		return skDirty(changed);
++	}
++
++	public boolean setPosition(Rect position) {
++		return setPosition(position.left, position.top, position.right, position.bottom);
++	}
++
++	public boolean offsetLeftAndRight(int offset) {
++		return setPosition(left + offset, top, right + offset, bottom);
++	}
++
++	public boolean offsetTopAndBottom(int offset) {
++		return setPosition(left, top + offset, right, bottom + offset);
++	}
++
++	public long computeApproximateMemoryUsage() {
++		return 0;
++	}
++
++	public boolean setForceDarkAllowed(boolean allow) {
++		boolean changed = forceDarkAllowed != allow;
++		forceDarkAllowed = allow;
++		return skDirty(changed);
++	}
++
++	public boolean isForceDarkAllowed() {
++		return forceDarkAllowed;
++	}
++
++	public long getUniqueId() {
++		return unique_id;
++	}
++
++	/* ---- ATL_SKIA=1 ---- */
++
++	/** the native Skia node (android.atl.SkiaCanvas draws it), 0 when this node records with GSK */
++	public long atlSkiaNode() {
++		return sk_node != 0 && has_display_list ? sk_node : 0;
++	}
++
++	@Override
++	protected void finalize() throws Throwable {
++		try {
++			if (sk_node != 0)
++				android.atl.SkiaCanvas.atlNodeUnref(sk_node);
++			sk_node = 0;
++		} finally {
++			super.finalize();
++		}
++	}
++
++	private boolean skDirty(boolean changed) {
++		if (sk_node != 0 && !sk_dirty) {
++			sk_dirty = true;
++			android.atl.SkiaCanvas.atlNodeDirty(this);
++		}
++		return changed;
++	}
++
++	@Override
++	public void atlPushSkiaProps() {
++		sk_dirty = false;
++		if (sk_node == 0)
++			return;
++		float[] f = sk_fp;
++		f[0] = left;
++		f[1] = top;
++		f[2] = getWidth();
++		f[3] = getHeight();
++		f[4] = translationX;
++		f[5] = translationY;
++		f[6] = getScaleX();
++		f[7] = getScaleY();
++		f[8] = getRotationZ();
++		f[9] = getPivotX();
++		f[10] = getPivotY();
++		f[11] = getAlpha();
++		f[12] = getElevation() + translationZ;
++		boolean clip = clip_rect != null || clipToBounds;
++		if (clip_rect != null) {
++			f[14] = clip_rect.left;
++			f[15] = clip_rect.top;
++			f[16] = clip_rect.right;
++			f[17] = clip_rect.bottom;
++		} else {
++			f[14] = 0;
++			f[15] = 0;
++			f[16] = getWidth();
++			f[17] = getHeight();
++		}
++		android.atl.SkiaCanvas.atlPushNode(sk_node, f, sk_ip, clip, outline, clipToOutline, ambientShadowColor, spotShadowColor);
++	}
++
++	/** a Skia node drawn by a GSK canvas (a Bitmap's Canvas, a GSK-recorded node): its content as an image */
++	public void atlDrawWithGsk(Canvas canvas) {
++		Matrix m = new Matrix();
++		getMatrix(m);
++		m.postTranslate(left, top);
++		atlDrawSkiaNodeWithGsk(canvas, sk_node, getWidth(), getHeight(), m, getAlpha());
++	}
++
++	/** a Skia node's content (w x h) drawn by a GSK canvas as an image, under the node's matrix m and alpha */
++	public static void atlDrawSkiaNodeWithGsk(Canvas canvas, long sk, int w, int h, Matrix m, float alpha) {
++		if (sk == 0 || w <= 0 || h <= 0 || !(alpha > 0))
++			return;
++		long tex = android.atl.SkiaCanvas.atlNodeTexture(sk, w, h);
++		if (tex == 0)
++			return;
++		Paint p = null;
++		if (alpha < 1) {
++			p = new Paint();
++			p.setAlpha(Math.round(alpha * 255));
++		}
++		canvas.save();
++		canvas.concat(m);
++		canvas.drawBitmap(new Bitmap(tex), 0, 0, p);
++		canvas.restore();
++	}
++}
+diff --git a/src/api-impl/android/graphics/Shader.java b/src/api-impl/android/graphics/Shader.java
+index 37526c6a1f802f611ec5baa11ba83b4c46bf60cc..63fc60387ba9e5aef20f1143736056c284cb4d05 100644
+--- a/src/api-impl/android/graphics/Shader.java
++++ b/src/api-impl/android/graphics/Shader.java
+@@ -11,6 +11,37 @@ public class Shader {
+ 	protected void init(long ni) {
+ 	}
+ 
++	/* ColorLong (android.graphics.Color) to ARGB int. sRGB (space id 0)
++	 * has the ARGB int in the high 32 bits; other spaces carry half-float R,
++	 * G, B, a 10-bit alpha and a 6-bit id, clamped to 8 bits as if sRGB (same
++	 * decoding as Paint.setColor(long), 0905). */
++	public static int colorLongToArgb(long color) {
++		if ((color & 0x3f) == 0) {
++			return (int)(color >>> 32);
++		}
++		int r = unitTo8(halfToFloat((int)(color >>> 48) & 0xffff));
++		int g = unitTo8(halfToFloat((int)(color >>> 32) & 0xffff));
++		int b = unitTo8(halfToFloat((int)(color >>> 16) & 0xffff));
++		int a = Math.round(((color >>> 6) & 0x3ff) * 255 / 1023.0f);
++		return (a << 24) | (r << 16) | (g << 8) | b;
++	}
++
++	private static int unitTo8(float v) {
++		return Math.round(Math.max(0f, Math.min(1f, v)) * 255);
++	}
++
++	private static float halfToFloat(int h) {
++		int sign = (h >>> 15) & 1, exp = (h >>> 10) & 0x1f, mant = h & 0x3ff;
++		float v;
++		if (exp == 0)
++			v = mant / 1024f / 16384f; // subnormal: mant * 2^-24
++		else if (exp == 31)
++			v = mant == 0 ? Float.POSITIVE_INFINITY : Float.NaN;
++		else
++			v = (1 + mant / 1024f) * (float)Math.pow(2, exp - 15);
++		return sign != 0 ? -v : v;
++	}
++
+ 	public void setLocalMatrix(Matrix matrix) {}
+ 
+ 	protected void copyLocalMatrix(Shader dest) {}
+diff --git a/src/api-impl/android/graphics/SkiaPaint.java b/src/api-impl/android/graphics/SkiaPaint.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..aebe4db9ff5e75af3ca9b68c56e5324aaec8c696
+--- /dev/null
++++ b/src/api-impl/android/graphics/SkiaPaint.java
+@@ -0,0 +1,173 @@
++package android.graphics;
++
++import java.util.Arrays;
++
++/**
++ * ATL: the state of a Paint in the flat arrays libatlskia.so reads (see android.atl.SkiaCanvas, native/atlskia/atlskia.cpp;
++ * the layout is shared with the FP_* and IP_* enums there). It lives in android.graphics for the package-private
++ * parts of the Paint classes.
++ */
++public final class SkiaPaint {
++	public static final int FP_LEN = 76;
++	public static final int IP_LEN = 40;
++
++	private static final int FP_STYLE = 0, FP_STROKE_W = 1, FP_MITER = 2, FP_CAP = 3, FP_JOIN = 4, FP_TEXT_SIZE = 5, FP_AA = 6,
++	    FP_TEXT_ALIGN = 7, FP_SH0 = 8, FP_TILE_X = 12, FP_TILE_Y = 13, FP_HAS_LOCAL = 14, FP_LOCAL = 15, FP_CMATRIX = 24,
++	    FP_POS = 44;
++	private static final int IP_COLOR = 0, IP_BLEND = 1, IP_CF_TYPE = 2, IP_CF_COLOR = 3, IP_CF_BLEND = 4, IP_SHADER = 5,
++	    IP_NSTOPS = 6, IP_HAS_POS = 7, IP_COLORS = 8;
++	private static final int MAX_STOPS = 32;
++
++	/* SkBlendMode index of PorterDuff.Mode.nativeInt (BlendMode's numbering is Skia's own) */
++	private static final int[] PD_TO_SK = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16 /*DARKEN*/, 17 /*LIGHTEN*/,
++	    13 /*MULTIPLY: Android's PorterDuff multiply is Skia's modulate*/, 14 /*SCREEN*/, 12 /*ADD = plus*/, 15 /*OVERLAY*/};
++	public static final int SK_SRC_OVER = 3;
++
++	private SkiaPaint() {}
++
++	/** SkBlendMode index for a Xfermode (null: source over) */
++	public static int blendIndex(Xfermode x) {
++		if (!(x instanceof PorterDuffXfermode))
++			return SK_SRC_OVER;
++		PorterDuffXfermode pd = (PorterDuffXfermode)x;
++		if (pd.atlSkiaNumbering)
++			return pd.porterDuffMode;
++		int m = pd.porterDuffMode;
++		return m >= 0 && m < PD_TO_SK.length ? PD_TO_SK[m] : SK_SRC_OVER;
++	}
++
++	public static int blendIndex(BlendMode mode) {
++		return mode == null ? SK_SRC_OVER : mode.getXfermode().porterDuffMode;
++	}
++
++	public static int blendIndex(PorterDuff.Mode mode) {
++		if (mode == null)
++			return SK_SRC_OVER;
++		int m = mode.nativeInt;
++		return m >= 0 && m < PD_TO_SK.length ? PD_TO_SK[m] : SK_SRC_OVER;
++	}
++
++	/**
++	 * Fills fp and ip from the paint (null: Android's default paint). Returns the GdkTexture of a BitmapShader's bitmap, or 0.
++	 */
++	public static long pack(Paint p, float[] fp, int[] ip) {
++		Arrays.fill(fp, 0f);
++		Arrays.fill(ip, 0);
++		fp[FP_MITER] = 4f;
++		fp[FP_TEXT_SIZE] = 14f;
++		ip[IP_BLEND] = SK_SRC_OVER;
++		if (p == null) {
++			ip[IP_COLOR] = 0xff000000;
++			fp[FP_AA] = 1f;
++			return 0;
++		}
++		ip[IP_COLOR] = p.getColor();
++		fp[FP_AA] = p.isAntiAlias() ? 1f : 0f;
++		fp[FP_STYLE] = p.getStyle().ordinal();
++		fp[FP_STROKE_W] = p.getStrokeWidth();
++		float miter = p.getStrokeMiter();
++		fp[FP_MITER] = miter > 0 ? miter : 4f;
++		fp[FP_CAP] = p.getStrokeCap().ordinal();
++		fp[FP_JOIN] = p.getStrokeJoin().ordinal();
++		fp[FP_TEXT_SIZE] = p.getTextSize();
++		Paint.Align align = p.getTextAlign();
++		fp[FP_TEXT_ALIGN] = align == null ? 0 : align.ordinal();
++		ip[IP_BLEND] = blendIndex(p.getXfermode());
++		packColorFilter(p.getColorFilter(), fp, ip);
++		return packShader(p.getShader(), fp, ip);
++	}
++
++	private static void packColorFilter(ColorFilter cf, float[] fp, int[] ip) {
++		if (cf instanceof ColorMatrixColorFilter) {
++			float[] m = ((ColorMatrixColorFilter)cf).atlGetArray();
++			if (m != null && m.length >= 20) {
++				ip[IP_CF_TYPE] = 1;
++				System.arraycopy(m, 0, fp, FP_CMATRIX, 20);
++			}
++		} else if (cf instanceof LightingColorFilter) {
++			LightingColorFilter l = (LightingColorFilter)cf;
++			int mul = l.atlGetColorMultiply(), add = l.atlGetColorAdd();
++			ip[IP_CF_TYPE] = 1;
++			fp[FP_CMATRIX + 0] = ((mul >> 16) & 0xff) / 255f;
++			fp[FP_CMATRIX + 4] = (add >> 16) & 0xff;
++			fp[FP_CMATRIX + 6] = ((mul >> 8) & 0xff) / 255f;
++			fp[FP_CMATRIX + 9] = (add >> 8) & 0xff;
++			fp[FP_CMATRIX + 12] = (mul & 0xff) / 255f;
++			fp[FP_CMATRIX + 14] = add & 0xff;
++			fp[FP_CMATRIX + 18] = 1f;
++		} else if (cf instanceof PorterDuffColorFilter) {
++			PorterDuffColorFilter f = (PorterDuffColorFilter)cf;
++			ip[IP_CF_TYPE] = 2;
++			ip[IP_CF_COLOR] = f.getColor();
++			ip[IP_CF_BLEND] = blendIndex(f.getMode());
++		} else if (cf instanceof BlendModeColorFilter) {
++			BlendModeColorFilter f = (BlendModeColorFilter)cf;
++			ip[IP_CF_TYPE] = 2;
++			ip[IP_CF_COLOR] = f.getColor();
++			ip[IP_CF_BLEND] = blendIndex(f.getMode());
++		}
++	}
++
++	private static int tile(Shader.TileMode t) {
++		return t == null ? 0 : t.ordinal(); /* CLAMP, MIRROR, REPEAT */
++	}
++
++	private static boolean stops(int[] colors, float[] positions, float[] fp, int[] ip) {
++		if (colors == null || colors.length < 2 || colors.length > MAX_STOPS)
++			return false;
++		ip[IP_NSTOPS] = colors.length;
++		System.arraycopy(colors, 0, ip, IP_COLORS, colors.length);
++		if (positions != null && positions.length == colors.length) {
++			ip[IP_HAS_POS] = 1;
++			System.arraycopy(positions, 0, fp, FP_POS, positions.length);
++		}
++		return true;
++	}
++
++	private static long packShader(Shader s, float[] fp, int[] ip) {
++		if (s instanceof LinearGradient) {
++			LinearGradient g = (LinearGradient)s;
++			if (!stops(g.colors, g.positions, fp, ip))
++				return 0;
++			ip[IP_SHADER] = 1;
++			fp[FP_SH0] = g.x0;
++			fp[FP_SH0 + 1] = g.y0;
++			fp[FP_SH0 + 2] = g.x1;
++			fp[FP_SH0 + 3] = g.y1;
++			fp[FP_TILE_X] = tile(g.tileMode);
++		} else if (s instanceof RadialGradient) {
++			RadialGradient g = (RadialGradient)s;
++			if (!stops(g.colors, g.positions, fp, ip) || g.radius <= 0)
++				return 0;
++			ip[IP_SHADER] = 2;
++			fp[FP_SH0] = g.x;
++			fp[FP_SH0 + 1] = g.y;
++			fp[FP_SH0 + 2] = g.radius;
++			fp[FP_TILE_X] = tile(g.tileMode);
++		} else if (s instanceof SweepGradient) {
++			SweepGradient g = (SweepGradient)s;
++			if (!stops(g.atlColors(), g.atlPositions(), fp, ip))
++				return 0;
++			ip[IP_SHADER] = 3;
++			fp[FP_SH0] = g.atlCx();
++			fp[FP_SH0 + 1] = g.atlCy();
++		} else if (s instanceof BitmapShader) {
++			BitmapShader b = (BitmapShader)s;
++			Bitmap bm = b.getBitmap();
++			if (bm == null)
++				return 0;
++			ip[IP_SHADER] = 4;
++			fp[FP_TILE_X] = tile(b.getTileX());
++			fp[FP_TILE_Y] = tile(b.getTileY());
++			Matrix lm = b.getLocalMatrix();
++			if (lm != null) {
++				fp[FP_HAS_LOCAL] = 1f;
++				float[] v = new float[9];
++				lm.getValues(v);
++				System.arraycopy(v, 0, fp, FP_LOCAL, 9);
++			}
++			return bm.getTexture();
++		}
++		return 0;
++	}
++}
+diff --git a/src/api-impl/android/graphics/SurfaceTexture.java b/src/api-impl/android/graphics/SurfaceTexture.java
+index 1be3b7806395854e08c733804a78754af96a4864..9a2fbf0ee5cb86c853c0dcea11cfbd10085a6f12 100644
+--- a/src/api-impl/android/graphics/SurfaceTexture.java
++++ b/src/api-impl/android/graphics/SurfaceTexture.java
+@@ -1,12 +1,135 @@
+ package android.graphics;
+ 
++import android.os.Handler;
++import android.os.Looper;
++
++/* ATL has no GL consumer queue. A SurfaceTexture handed out by a TextureView carries that view's native
++ * widget (`widget`), so `new Surface(surfaceTexture)` draws into the view like a SurfaceView's Surface.
++ * one the app creates for its own GL texture (Flutter's TextureRegistry, GL video renderers) is now a
++ * real consumer for software-decoded video: MediaCodec writes each rendered frame as RGBA into `nativePtr` and calls
++ * frameAvailable(); the OnFrameAvailableListener runs on its Handler (or the creating thread's Looper, as AOSP);
++ * updateTexImage() uploads the latest frame into the GL_TEXTURE_EXTERNAL_OES texture given to the constructor or
++ * attachToGLContext(), through an EGLImage of a 2D texture, in the caller's current GL context. */
+ public class SurfaceTexture {
+ 
+-	public static interface OnFrameAvailableListener {}
++	/* ATL: GtkGraphicsOffload of the owning TextureView (see android.view.Surface.widget), 0 if none */
++	public long widget;
++	/* ATL: native frame slot (android_graphics_SurfaceTexture.c), written by MediaCodec */
++	public long nativePtr;
++
++	private OnFrameAvailableListener onFrameAvailableListener;
++	private Handler handler;
++	private boolean released;
++	private int texName;
++	private boolean attached;
++	private boolean glFrames; /* a frame was uploaded: transform is the AOSP y-flip */
++	private long timestamp;
++
++	public static interface OnFrameAvailableListener {
++		void onFrameAvailable(SurfaceTexture surfaceTexture);
++	}
++
++	public SurfaceTexture(int texName) {
++		this(texName, false);
++	}
++
++	public SurfaceTexture(int texName, boolean singleBufferMode) {
++		this.texName = texName;
++		attached = true;
++		nativePtr = native_init();
++	}
++
++	public SurfaceTexture(boolean singleBufferMode) {
++		nativePtr = native_init();
++	}
++
++	public void setOnFrameAvailableListener(OnFrameAvailableListener listener) {
++		setOnFrameAvailableListener(listener, null);
++	}
++
++	public void setOnFrameAvailableListener(OnFrameAvailableListener listener, Handler handler) {
++		onFrameAvailableListener = listener;
++		if (handler == null && listener != null) {
++			Looper looper = Looper.myLooper();
++			handler = new Handler(looper != null ? looper : Looper.getMainLooper());
++		}
++		this.handler = handler;
++	}
++
++	/* called by MediaCodec (codec thread) after a new frame went into nativePtr */
++	private void frameAvailable() {
++		final OnFrameAvailableListener listener = onFrameAvailableListener;
++		Handler h = handler;
++		if (listener == null || h == null || released)
++			return;
++		h.post(new Runnable() {
++			@Override
++			public void run() {
++				if (!released)
++					listener.onFrameAvailable(SurfaceTexture.this);
++			}
++		});
++	}
++
++	public void setDefaultBufferSize(int width, int height) {}
++
++	public void updateTexImage() {
++		if (released)
++			throw new IllegalStateException("SurfaceTexture released");
++		if (!attached || nativePtr == 0)
++			return;
++		long ts = native_update(nativePtr, texName);
++		if (ts >= 0) {
++			timestamp = ts;
++			glFrames = true;
++		}
++	}
++
++	public void releaseTexImage() {}
++
++	public void attachToGLContext(int texName) {
++		this.texName = texName;
++		attached = true;
++		if (nativePtr != 0)
++			native_attach(nativePtr);
++	}
++
++	public void detachFromGLContext() {
++		attached = false;
++		if (nativePtr != 0)
++			native_detach(nativePtr);
++	}
++
++	/* identity for TextureView frames (no GL); the AOSP y-flip once frames come through updateTexImage (row 0 of the
++	 * uploaded frame is the image top, at t=0) */
++	public void getTransformMatrix(float[] mtx) {
++		if (mtx.length != 16)
++			throw new IllegalArgumentException();
++		for (int i = 0; i < 16; i++)
++			mtx[i] = (i % 5 == 0) ? 1f : 0f;
++		if (glFrames) {
++			mtx[5] = -1f;
++			mtx[13] = 1f;
++		}
++	}
++
++	public long getTimestamp() {
++		return timestamp;
++	}
+ 
+-	public SurfaceTexture(int texName) {}
++	public void release() {
++		released = true;
++		if (nativePtr != 0)
++			native_release(nativePtr);
++	}
+ 
+-	public void setOnFrameAvailableListener(OnFrameAvailableListener listener) {}
++	public boolean isReleased() {
++		return released;
++	}
+ 
+-	public void release() {}
++	private static native long native_init();
++	private static native long native_update(long ptr, int texName);
++	private static native void native_attach(long ptr);
++	private static native void native_detach(long ptr);
++	private static native void native_release(long ptr);
+ }
+diff --git a/src/api-impl/android/graphics/SweepGradient.java b/src/api-impl/android/graphics/SweepGradient.java
+index b84fd254d69c49aabd3539c02f3d3b473aab2244..ac632f6fbf613c687db3dc36ed5770807d5078eb 100644
+--- a/src/api-impl/android/graphics/SweepGradient.java
++++ b/src/api-impl/android/graphics/SweepGradient.java
+@@ -85,6 +85,23 @@ public class SweepGradient extends Shader {
+ 	/**
+ 	 * @hide
+ 	 */
++	/* ATL: for SkiaPaint */
++	float atlCx() {
++		return mCx;
++	}
++
++	float atlCy() {
++		return mCy;
++	}
++
++	int[] atlColors() {
++		return mType == TYPE_COLORS_AND_POSITIONS ? mColors : new int[] {mColor0, mColor1};
++	}
++
++	float[] atlPositions() {
++		return mType == TYPE_COLORS_AND_POSITIONS ? mPositions : null;
++	}
++
+ 	//@Override
+ 	protected Shader copy() {
+ 		final SweepGradient copy;
+diff --git a/src/api-impl/android/graphics/Typeface.java b/src/api-impl/android/graphics/Typeface.java
+index 567f9a40db3c02d83ac05b5263a9da7332978e80..63e34ef811007fb7934daf84cdafe33c10aa6f0c 100644
+--- a/src/api-impl/android/graphics/Typeface.java
++++ b/src/api-impl/android/graphics/Typeface.java
+@@ -1,7 +1,9 @@
+ package android.graphics;
+ 
+ import android.content.res.AssetManager;
++import android.util.ArrayMap;
+ import java.io.File;
++import java.util.Map;
+ 
+ public class Typeface {
+ 
+@@ -28,6 +30,10 @@ public class Typeface {
+ 	 */
+ 	public static final Typeface MONOSPACE = create((String)null, 0);
+ 
++	/* Hidden AOSP field that apps read by reflection: the system font map.
++	 * ATL resolves fonts through fontconfig, so it starts empty; readers may add to it. */
++	private static final Map<String, Typeface> sSystemFontMap = new ArrayMap<String, Typeface>();
++
+ 	// Style
+ 	public static final int NORMAL = 0;
+ 	public static final int BOLD = 1;
+@@ -49,6 +55,11 @@ public class Typeface {
+ 		return typeface != null ? typeface : DEFAULT;
+ 	}
+ 
++	/* API 28: family with a weight (1..1000) and italic flag. Was a StubGen null (Compose TypefaceHelperMethodsApi28) */
++	public static Typeface create(Typeface family, int weight, boolean italic) {
++		return family != null ? family : DEFAULT;
++	}
++
+ 	public static Typeface createFromFile(String path) {
+ 		return DEFAULT;
+ 	}
+@@ -73,6 +84,31 @@ public class Typeface {
+ 		return createFromFamiliesWithDefault(families);
+ 	}
+ 
++	/* Typeface for android.graphics.fonts families (androidx TypefaceCompatApi29Impl); text uses the system font */
++	public static final class CustomFallbackBuilder {
++		public CustomFallbackBuilder(android.graphics.fonts.FontFamily family) {}
++
++		public CustomFallbackBuilder setStyle(android.graphics.fonts.FontStyle style) {
++			return this;
++		}
++
++		public CustomFallbackBuilder setSystemFallback(String familyName) {
++			return this;
++		}
++
++		public CustomFallbackBuilder addCustomFallback(android.graphics.fonts.FontFamily family) {
++			return this;
++		}
++
++		public static int getMaxCustomFallbackCount() {
++			return 64;
++		}
++
++		public Typeface build() {
++			return DEFAULT;
++		}
++	}
++
+ 	public static class Builder {
+ 		public Builder(AssetManager mgr, String path) {}
+ 
+diff --git a/src/api-impl/android/graphics/fonts/Font.java b/src/api-impl/android/graphics/fonts/Font.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..cfd6a824ca4d105f63274cf528a3bc4e59b49d36
+--- /dev/null
++++ b/src/api-impl/android/graphics/fonts/Font.java
+@@ -0,0 +1,75 @@
++package android.graphics.fonts;
++
++import android.content.res.AssetManager;
++import android.content.res.Resources;
++import android.os.ParcelFileDescriptor;
++import java.io.File;
++import java.nio.ByteBuffer;
++
++/*
++ * ATL draws text with the system fonts (Typeface is a placeholder), so a Font only keeps its style. This lets
++ * androidx TypefaceCompatApi29Impl (ResourcesCompat.getFont for res/font files) get a Typeface instead of null.
++ */
++public final class Font {
++	private final FontStyle style;
++	private final int ttcIndex;
++	private final File file;
++	private final ByteBuffer buffer;
++
++	private Font(FontStyle style, int ttcIndex, File file, ByteBuffer buffer) {
++		this.style = style;
++		this.ttcIndex = ttcIndex;
++		this.file = file;
++		this.buffer = buffer;
++	}
++
++	public FontStyle getStyle() { return style; }
++	public int getTtcIndex() { return ttcIndex; }
++	public FontVariationAxis[] getAxes() { return null; }
++	public File getFile() { return file; }
++	public ByteBuffer getBuffer() { return buffer; }
++
++	public static final class Builder {
++		private int weight = FontStyle.FONT_WEIGHT_NORMAL;
++		private int slant = FontStyle.FONT_SLANT_UPRIGHT;
++		private int ttcIndex;
++		private File file;
++		private ByteBuffer buffer;
++
++		public Builder(ByteBuffer buffer) { this.buffer = buffer; }
++		public Builder(File file) { this.file = file; }
++		public Builder(ParcelFileDescriptor fd) {}
++		public Builder(ParcelFileDescriptor fd, long offset, long size) {}
++		public Builder(AssetManager am, String path) {}
++		public Builder(Resources res, int resId) {}
++		public Builder(Font font) {
++			weight = font.style.getWeight();
++			slant = font.style.getSlant();
++			ttcIndex = font.ttcIndex;
++			file = font.file;
++			buffer = font.buffer;
++		}
++
++		public Builder setWeight(int weight) {
++			this.weight = weight;
++			return this;
++		}
++
++		public Builder setSlant(int slant) {
++			this.slant = slant;
++			return this;
++		}
++
++		public Builder setTtcIndex(int ttcIndex) {
++			this.ttcIndex = ttcIndex;
++			return this;
++		}
++
++		public Builder setFontVariationSettings(String settings) { return this; }
++		public Builder setFontVariationSettings(FontVariationAxis[] axes) { return this; }
++
++		public Font build() {
++			return new Font(new FontStyle(weight, slant), ttcIndex, file, buffer);
++		}
++	}
++}
+diff --git a/src/api-impl/android/graphics/fonts/FontFamily.java b/src/api-impl/android/graphics/fonts/FontFamily.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d14d0e6cdd9ccc88c26b37b6bb0d859ce802ea23
+--- /dev/null
++++ b/src/api-impl/android/graphics/fonts/FontFamily.java
+@@ -0,0 +1,31 @@
++package android.graphics.fonts;
++
++import java.util.ArrayList;
++
++public final class FontFamily {
++	private final ArrayList<Font> fonts;
++
++	private FontFamily(ArrayList<Font> fonts) {
++		this.fonts = fonts;
++	}
++
++	public Font getFont(int index) { return fonts.get(index); }
++	public int getSize() { return fonts.size(); }
++
++	public static final class Builder {
++		private final ArrayList<Font> fonts = new ArrayList<Font>();
++
++		public Builder(Font font) {
++			fonts.add(font);
++		}
++
++		public Builder addFont(Font font) {
++			fonts.add(font);
++			return this;
++		}
++
++		public FontFamily build() {
++			return new FontFamily(fonts);
++		}
++	}
++}
+diff --git a/src/api-impl/android/renderscript/RenderScript.java b/src/api-impl/android/renderscript/RenderScript.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a56ada6fdb6e71b1c192e1071abb439f27ba32e
+--- /dev/null
++++ b/src/api-impl/android/renderscript/RenderScript.java
+@@ -0,0 +1,34 @@
++package android.renderscript;
++
++import android.content.Context;
++
++/**
++ * minimal RenderScript. ATL has no real
++ * RenderScript runtime; the generated stub returned a null application
++ * context, which NPEs apps that call getApplicationContext(). This keeps the
++ * creating Context and hands back its application context.
++ */
++public class RenderScript {
++	private final Context mContext;
++
++	private RenderScript(Context context) {
++		mContext = context;
++	}
++
++	public static RenderScript create(Context context) {
++		return new RenderScript(context);
++	}
++
++	public static RenderScript create(Context context, int sdkVersion) {
++		return new RenderScript(context);
++	}
++
++	public Context getApplicationContext() {
++		if (mContext == null) return null;
++		Context app = mContext.getApplicationContext();
++		return app != null ? app : mContext;
++	}
++
++	public void destroy() {
++	}
++}

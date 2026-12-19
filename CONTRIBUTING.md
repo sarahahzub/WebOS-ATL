@@ -33,10 +33,12 @@ ordinary code changes in this repository.
    git -C ~/atl-tree format-patch -1 -o runtime-build/patchset/atl/
    ```
 
-   Patches apply in sorted file-name order, so rename the file to sort after the last one, e.g.
-   `zzz93537-<short-topic>.patch` (look at `ls runtime-build/patchset/atl | tail`). Keep the `From:`, `Subject:` and
-   message git wrote.
-4. Check that the whole set still applies: `sh runtime-build/patch-tree.sh atl /tmp/check` must finish.
+   Choose a four-digit number after the last patch, for example `1200-view-navigation.patch`.
+   Keep the original author, subject and explanation. The build applies filenames in byte order.
+   The [runtime patch guide](runtime-build/patchset/atl/README.md) lists the areas covered by each range.
+4. Run `sh runtime-build/patch-tree.sh atl /tmp/check` in a fresh destination. Inspect the resulting
+   working tree and run the relevant tests. For a patch reorganization, compare its source tree ID
+   with the one printed by the previous checkout. They must match if no source files changed.
 
 For quick Java-only experiments you can also build `api-impl.jar` locally, but a change is only tested once it runs
 in a runtime image on a TV.

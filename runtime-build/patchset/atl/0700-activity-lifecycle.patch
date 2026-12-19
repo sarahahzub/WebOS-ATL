@@ -1,0 +1,1590 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Activity lifecycle
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 7ece77bff3ce25b427cfd28fedd798000856c452..be9a693b2baf7a40000f74de66e8ab1566f109ab 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -1,12 +1,14 @@
+ package android.app;
+ 
+ import android.app.ActionBar;
++import android.atl.ATLDocumentsProvider;
+ import android.atl.ATLLoadedApp;
+ import android.content.BroadcastReceiver;
+ import android.content.ComponentName;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.content.SharedPreferences;
++import android.content.pm.ActivityInfo;
+ import android.content.pm.PackageParser;
+ import android.content.res.Configuration;
+ import android.content.res.Resources;
+@@ -15,6 +17,7 @@ import android.os.Build;
+ import android.os.Bundle;
+ import android.os.Handler;
+ import android.os.Looper;
++import android.provider.DocumentsContract;
+ import android.util.AttributeSet;
+ import android.util.Slog;
+ import android.view.ContextThemeWrapper;
+@@ -24,6 +27,7 @@ import android.view.LayoutInflater;
+ import android.view.Menu;
+ import android.view.MenuInflater;
+ import android.view.MenuItem;
++import android.view.MotionEvent;
+ import android.view.View;
+ import android.view.ViewGroup;
+ import android.view.Window;
+@@ -50,9 +54,35 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	private Activity resultActivity;
+ 	private int resultRequestCode;
+ 	private boolean paused = false;
++	public boolean atlPaused() { return paused; } /* View.requestFocus of a background activity */
++	/* onStop ran and onStart did not yet (a translucent/floating activity on top only pauses) */
++	private boolean stopped = true;
+ 	private CharSequence title = null;
+ 	List<Fragment> fragments = new ArrayList<>();
++	/* <fragment> tags inflated during onCreate get onActivityCreated after onCreate returns (AOSP performCreate ->
++	 * mFragments.dispatchActivityCreated()), see FragmentManager.onCreateView */
++	boolean atlCreateDone;
++	/* 99964 - onPostCreate must run after onStart (AOSP order), but ATL
++	 * called it in activity_start before onStart; activities that init in onStart and use it
++	 * in onPostCreate (STB Emu drawerToggle) crash. Set by activity_start after onCreate,
++	 * consumed by activity_focus after onStart. */
++	boolean atl_on_post_create_pending = false;
++	final List<Fragment> atlPendingActivityCreated = new ArrayList<>();
++
++	final void atlDispatchFragmentsActivityCreated() {
++		atlCreateDone = true;
++		while (!atlPendingActivityCreated.isEmpty()) {
++			Fragment fragment = atlPendingActivityCreated.remove(0);
++			fragment.onActivityCreated(null);
++			fragment.onViewStateRestored(null);
++		}
++	}
+ 	boolean destroyed = false;
++	/* how far the fragments were brought (FragmentTransaction brings a fragment added later up to this) */
++	static final int FRAGMENTS_CREATED = 1, FRAGMENTS_STARTED = 2, FRAGMENTS_RESUMED = 3;
++	int fragmentState = 0;
++	/* FragmentTransaction commits waiting for their container views ({transaction, ops}) */
++	final List<Object[]> pendingFragmentTransactions = new ArrayList<>();
+ 	private boolean finishing = false;
+ 
+ 	public static Activity internalCreateActivity(String className, long native_window, Intent intent) throws ReflectiveOperationException {
+@@ -61,6 +91,92 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		return activity;
+ 	}
+ 
++	/**
++	 * manifest launchMode for an activity
++	 * class, or LAUNCH_MULTIPLE if the class is not in this app's manifest.
++	 */
++	public static int getLaunchMode(String className) {
++		try {
++			for (PackageParser.Activity a : ATLLoadedApp.getPrimaryApplication().pkg.activities) {
++				if (a.className.equals(className))
++					return a.info.launchMode;
++			}
++		} catch (Exception e) {
++			// fall through to the default below
++		}
++		return ActivityInfo.LAUNCH_MULTIPLE;
++	}
++
++	/**
++	 * true when starting
++	 * this activity must resume an already-running instance (onNewIntent)
++	 * instead of creating a new one: launchMode singleTask / singleInstance,
++	 * FLAG_ACTIVITY_CLEAR_TOP, or FLAG_ACTIVITY_SINGLE_TOP when the target
++	 * is already on top (nativeIsActivityOnTop) or has been created but not
++	 * yet started (pendingActivities). SINGLE_TOP resumes only the top
++	 * instance; a running-but-buried instance gets a new one, as on AOSP.
++	 * Without the SINGLE_TOP case a singleTop target started twice in a row
++	 * (Filmzie PlayerActivity: first start carries the manifest URL, second
++	 * start carries only EXTRA_NEXT_MOVIE_IMG with FLAG_ACTIVITY_SINGLE_TOP)
++	 * gets a second instance whose onCreate reads a null EXTRA_MANIFEST_URL
++	 * and NPEs at Uri.parse.
++	 */
++	public static boolean shouldResumeExisting(String className, Intent intent) {
++		int launchMode = getLaunchMode(className);
++		if (launchMode == ActivityInfo.LAUNCH_SINGLE_TASK
++		    || launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE
++		    || (intent.getFlags() & Intent.FLAG_ACTIVITY_CLEAR_TOP) != 0)
++			return true;
++		if ((intent.getFlags() & Intent.FLAG_ACTIVITY_SINGLE_TOP) != 0) {
++			// check the pending (pure-Java) case
++			// FIRST, before the native on-top check, so a native failure
++			// cannot mask a created-but-not-started instance.
++			if (peekPending(className) != null)
++				return true;
++			try {
++				Class<? extends Activity> cls = ATLLoadedApp.getPrimaryApplication()
++				    .loadClass(className).asSubclass(Activity.class);
++				return nativeIsActivityOnTop(cls);
++			} catch (Exception e) {
++				Slog.w(TAG, "shouldResumeExisting SINGLE_TOP native check failed for " + className, e);
++				return false;
++			}
++		}
++		return false;
++	}
++
++	/* activities created but not yet
++	 * started (nativeStartActivity not yet run — e.g. posted via
++	 * runOnUiThread from an ActivityResultLauncher start). A SINGLE_TOP
++	 * start that arrives before the first instance starts must not create a
++	 * second instance; instead the new intent's extras are merged into the
++	 * pending one (absorbIntoPending) and it starts with the full extras. */
++	private static final java.util.Map<String, Activity> pendingActivities =
++	    new java.util.concurrent.ConcurrentHashMap<>();
++
++	public static void registerPending(String className, Activity activity) {
++		pendingActivities.put(className, activity);
++	}
++
++	public static Activity peekPending(String className) {
++		return pendingActivities.get(className);
++	}
++
++	/** Merge a SINGLE_TOP intent into a pending instance (if one exists) and
++	 * return true — the caller must not create a new instance. */
++	public static boolean absorbIntoPending(String className, Intent intent) {
++		Activity pending = peekPending(className);
++		if (pending == null)
++			return false;
++		if (intent.getExtras() != null)
++			pending.getIntent().putExtras(intent.getExtras());
++		return true;
++	}
++
++	private void unregisterPending() {
++		pendingActivities.remove(this.getClass().getName(), this);
++	}
++
+ 	/**
+ 	 * Helper function to be called from native code to construct main activity
+ 	 *
+@@ -104,6 +220,30 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		} else if (className.indexOf('/') >= 0) {
+ 			className = className.replace('/', '.');
+ 		}
++		/* no LAUNCHER activity (e.g. 405 Nebula, a DreamService with only an exported settings
++		 * activity): start the first enabled activity with a MAIN action, else the first exported one, instead of
++		 * exiting with "Failed to find main Activity" */
++		if (className == null && uri == null) {
++			PackageParser.Activity exported = null;
++			for (PackageParser.Activity activity : ATLLoadedApp.getPrimaryApplication().pkg.activities) {
++				if (!activity.info.enabled)
++					continue;
++				for (PackageParser.IntentInfo intent : activity.intents) {
++					if (intent.hasAction("android.intent.action.MAIN")) {
++						className = activity.info.targetActivity != null ? activity.info.targetActivity : activity.className;
++						break;
++					}
++				}
++				if (className != null)
++					break;
++				if (exported == null && activity.info.exported)
++					exported = activity;
++			}
++			if (className == null && exported != null)
++				className = exported.info.targetActivity != null ? exported.info.targetActivity : exported.className;
++			if (className != null)
++				Slog.w(TAG, "no LAUNCHER activity, starting " + className);
++		}
+ 		if (className == null) {
+ 			if (uri != null)
+ 				System.err.println("Failed to find Activity to launch URI: " + uri);
+@@ -111,7 +251,18 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 				System.err.println("Failed to find main Activity");
+ 			System.exit(1);
+ 		}
+-		return internalCreateActivity(className, native_window, uri != null ? new Intent("android.intent.action.VIEW", uri) : new Intent());
++		/* the launcher intent has action MAIN and the (LEANBACK_)LAUNCHER category, as on Android
++		 * (029 FlixFling: getIntent().getAction().equalsIgnoreCase(...) NPE on an empty Intent) */
++		Intent launch;
++		if (uri != null) {
++			launch = new Intent("android.intent.action.VIEW", uri);
++		} else {
++			launch = new Intent("android.intent.action.MAIN");
++			launch.addCategory(android.atl.ATLTv.TV ? "android.intent.category.LEANBACK_LAUNCHER" : "android.intent.category.LAUNCHER");
++			launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++		}
++		launch.setClassName(ATLLoadedApp.getPrimaryApplication().pkg.packageName, className);
++		return internalCreateActivity(className, native_window, launch);
+ 	}
+ 
+ 	public Activity() {
+@@ -124,8 +275,13 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		return (Application)getApplicationContext();
+ 	}
+ 
++	private WindowManager windowManager;
++
++	/* one per Activity, as on Android: Tauri/wry finds its activity by equals() on this object */
+ 	public WindowManager getWindowManager() {
+-		return new WindowManagerImpl();
++		if (windowManager == null)
++			windowManager = new WindowManagerImpl();
++		return windowManager;
+ 	}
+ 
+ 	public String getCallingPackage() {
+@@ -160,10 +316,21 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 
+ 	protected void onCreate(Bundle savedInstanceState) {
+ 		Slog.i(TAG, "- onCreate - yay!");
++		// no longer pending once onCreate runs
++		unregisterPending();
+ 
+-		for (Fragment fragment : fragments) {
+-			fragment.onCreate(savedInstanceState);
++		for (Fragment fragment : new ArrayList<>(fragments)) {
++			if (!fragment.mCreated) {
++				fragment.mCreated = true;
++				fragment.onCreate(savedInstanceState);
++			}
+ 		}
++		fragmentState = FRAGMENTS_CREATED;
++
++		Application app = lifecycleApplication();
++		if (app != null)
++			app.dispatchActivityCreated(this, savedInstanceState);
++		dispatchOwnLifecycle(LC_CREATE, savedInstanceState);
+ 
+ 		return;
+ 	}
+@@ -177,10 +344,19 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		Slog.i(TAG, "- onStart - yay!");
+ 		window.setTitle(title);
+ 
+-		for (Fragment fragment : fragments) {
+-			fragment.onStart();
+-		}
+-
++		/* AOSP order: Activity.onStart() dispatches onActivityStarted, the fragments start later (performStart ->
++		 * mFragments.dispatchStart()). androidx ReportFragment moves the lifecycle to STARTED in its onStart, and
++		 * callbacks that register activity-result launchers in onActivityStarted need it still CREATED */
++		Application app = lifecycleApplication();
++		if (app != null)
++			app.dispatchActivityStarted(this);
++		dispatchOwnLifecycle(LC_START, null);
++
++		atlDispatchFragmentsActivityCreated(); // in case onCreate was not run through activity_start
++		FragmentTransaction.runPendingTransactions(this);
++		/* the platform fragments (androidx ReportFragment on API < 29) start after onStart() returned, in
++		 * atlDispatchLifecycle(LC_START, post), as AOSP performStart -> mFragments.dispatchStart(): FragmentActivity
++		 * creates its fragment views after super.onStart(), and they may register activity-result launchers */
+ 		return;
+ 	}
+ 
+@@ -192,15 +368,170 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 
+ 	protected void onResume() {
+ 		Slog.i(TAG, "- onResume - yay!");
++		atlScheduleViewDumps();
+ 
+-		for (Fragment fragment : fragments) {
++		paused = false;
++		/* AOSP order, as in onStart: onActivityResumed first, then the fragments (performResume) */
++		Application app = lifecycleApplication();
++		if (app != null)
++			app.dispatchActivityResumed(this);
++		dispatchOwnLifecycle(LC_RESUME, null);
++
++		for (Fragment fragment : new ArrayList<>(fragments)) {
+ 			fragment.onResume();
+ 		}
+-
+-		paused = false;
++		fragmentState = FRAGMENTS_RESUMED;
++		/* AOSP: a window that is not in touch mode (a TV) gets its first focus at its first layout */
++		if (getWindow() != null)
++			android.atl.DpadFocus.windowShown(getWindow().getDecorView(), null);
+ 		return;
+ 	}
+ 
++	/*
++	 * Diagnostics: ATL_VIEW_DUMP_AT=<seconds>[,<seconds>...] (an ENV_ line in the app's settings.conf) writes the
++	 * view tree of the resumed Activity to the log at those times after its first resume: class, id, position, size,
++	 * visibility, alpha, translation, scroll, background, what the GTK side shows of it (global visible rect) and,
++	 * for text, only the length. For screens that stay empty on the TV while the app draws them on a phone.
++	 */
++	private static boolean atlViewDumpsScheduled;
++
++	private void atlScheduleViewDumps() {
++		String at = System.getenv("ATL_VIEW_DUMP_AT");
++		if (at == null || atlViewDumpsScheduled)
++			return;
++		atlViewDumpsScheduled = true;
++		android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
++		for (String s : at.split(",")) {
++			try {
++				final int sec = Integer.parseInt(s.trim());
++				h.postDelayed(new Runnable() {
++					public void run() { atlDumpViews("after " + sec + " s"); }
++				}, sec * 1000L);
++			} catch (NumberFormatException e) {
++			}
++		}
++	}
++
++	private int atlDumpLines;
++
++	private void atlDumpViews(String when) {
++		View decor = getWindow() != null ? getWindow().getDecorView() : null;
++		System.out.println("ATL view dump of " + getClass().getName() + " " + when + ":");
++		atlDumpLines = 0;
++		if (decor != null)
++			atlDumpView(decor, 0);
++		System.out.println("ATL view dump end (" + atlDumpLines + " views)");
++	}
++
++	private void atlDumpView(View v, int depth) {
++		if (atlDumpLines++ > 4000)
++			return;
++		StringBuilder b = new StringBuilder("VD ");
++		for (int i = 0; i < depth && i < 60; i++)
++			b.append(' ');
++		b.append(v.getClass().getName());
++		if (v.getId() != View.NO_ID)
++			b.append(" #").append(Integer.toHexString(v.getId()));
++		b.append(" ").append(v.getLeft()).append(',').append(v.getTop()).append(' ').append(v.getWidth()).append('x').append(v.getHeight());
++		int vis = v.getVisibility();
++		if (vis != View.VISIBLE)
++			b.append(vis == View.INVISIBLE ? " INVISIBLE" : " GONE");
++		if (v.getAlpha() != 1f)
++			b.append(" alpha=").append(v.getAlpha());
++		if (v.getTranslationX() != 0 || v.getTranslationY() != 0)
++			b.append(" tr=").append(v.getTranslationX()).append(',').append(v.getTranslationY());
++		if (v.getScrollX() != 0 || v.getScrollY() != 0)
++			b.append(" scroll=").append(v.getScrollX()).append(',').append(v.getScrollY());
++		b.append(" sized=").append(v.atl_size_changes);
++		if (v instanceof android.widget.ScrollView || v instanceof android.widget.HorizontalScrollView) {
++			/* React Native scroll views keep their clipping rect in an obfuscated Rect field */
++			for (Class<?> c = v.getClass(); c != null && c != android.view.View.class; c = c.getSuperclass())
++				for (java.lang.reflect.Field f : c.getDeclaredFields())
++					if (f.getType() == android.graphics.Rect.class && !java.lang.reflect.Modifier.isStatic(f.getModifiers())) {
++						try {
++							f.setAccessible(true);
++							b.append(' ').append(f.getName()).append('=').append(f.get(v));
++						} catch (Throwable t) {
++						}
++					}
++		}
++		try {
++			android.graphics.drawable.Drawable bg = v.getBackground();
++			if (bg instanceof android.graphics.drawable.ColorDrawable)
++				b.append(" bg=#").append(Integer.toHexString(((android.graphics.drawable.ColorDrawable)bg).getColor()));
++			else if (bg != null)
++				b.append(" bg=").append(bg.getClass().getSimpleName());
++			if (v instanceof android.widget.TextView) {
++				CharSequence t = ((android.widget.TextView)v).getText();
++				b.append(" text=").append(t != null ? t.length() : -1).append(" chars color=#")
++				    .append(Integer.toHexString(((android.widget.TextView)v).getCurrentTextColor()));
++			}
++			if (v instanceof android.widget.ImageView) {
++				android.graphics.drawable.Drawable d = ((android.widget.ImageView)v).getDrawable();
++				b.append(" img=").append(d != null ? d.getClass().getSimpleName() : "none");
++			}
++			android.graphics.Rect r = new android.graphics.Rect();
++			boolean shown = v.getGlobalVisibleRect(r);
++			b.append(shown ? " shown=" + r.left + "," + r.top + " " + r.width() + "x" + r.height() : " not shown");
++		} catch (Throwable t) {
++			b.append(" (").append(t.getClass().getSimpleName()).append(')');
++		}
++		System.out.println(b);
++		if (v instanceof android.view.ViewGroup) {
++			android.view.ViewGroup g = (android.view.ViewGroup)v;
++			atlDumpClipped(g, depth);
++			for (int i = 0; i < g.getChildCount(); i++)
++				atlDumpView(g.getChildAt(i), depth + 1);
++		}
++	}
++
++	/* React Native view groups that clip children away (removeClippedSubviews) keep them in their own fields
++	 * (allChildren, allChildrenCount, clippingRect: names R8 keeps): the children not in the tree, with bounds */
++	private static java.lang.reflect.Field atlField(Class<?> c, String name) {
++		for (; c != null && c != Object.class; c = c.getSuperclass()) {
++			try {
++				java.lang.reflect.Field f = c.getDeclaredField(name);
++				f.setAccessible(true);
++				return f;
++			} catch (NoSuchFieldException e) {
++			}
++		}
++		return null;
++	}
++
++	private void atlDumpClipped(android.view.ViewGroup g, int depth) {
++		try {
++			java.lang.reflect.Field fc = atlField(g.getClass(), "allChildrenCount");
++			if (fc == null)
++				return;
++			java.lang.reflect.Field fa = atlField(g.getClass(), "allChildren");
++			java.lang.reflect.Field fr = atlField(g.getClass(), "clippingRect");
++			java.lang.reflect.Field fk = atlField(g.getClass(), "_removeClippedSubviews");
++			int n = fc.getInt(g);
++			Object rect = fr != null ? fr.get(g) : null;
++			StringBuilder b = new StringBuilder("VD ");
++			for (int i = 0; i <= depth && i < 60; i++)
++				b.append(' ');
++			b.append("[rn: ").append(n).append(" children, ").append(g.getChildCount()).append(" in the tree, clip=")
++			    .append(fk != null ? String.valueOf(fk.getBoolean(g)) : "?").append(" rect=").append(rect).append(']');
++			System.out.println(b);
++			Object[] all = fa != null ? (Object[])fa.get(g) : null;
++			for (int i = 0; all != null && i < n && i < all.length && i < 40; i++) {
++				View c = (View)all[i];
++				if (c == null || c.getParent() != null)
++					continue;
++				StringBuilder d = new StringBuilder("VD ");
++				for (int j = 0; j <= depth && j < 60; j++)
++					d.append(' ');
++				d.append("[clipped ").append(i).append(": ").append(c.getClass().getName()).append(' ').append(c.getLeft()).append(',')
++				    .append(c.getTop()).append(' ').append(c.getWidth()).append('x').append(c.getHeight()).append(']');
++				System.out.println(d);
++			}
++		} catch (Throwable t) {
++			System.out.println("VD [rn fields: " + t + "]");
++		}
++	}
++
+ 	protected void onPostResume() {
+ 		Slog.i(TAG, "- onPostResume - yay!");
+ 		return;
+@@ -209,32 +540,86 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	protected void onPause() {
+ 		Slog.i(TAG, "- onPause - yay!");
+ 
+-		for (Fragment fragment : fragments) {
++		fragmentState = FRAGMENTS_STARTED;
++		for (Fragment fragment : new ArrayList<>(fragments)) {
+ 			fragment.onPause();
+ 		}
+ 
+ 		paused = true;
++		Application app = lifecycleApplication();
++		if (app != null)
++			app.dispatchActivityPaused(this);
++		dispatchOwnLifecycle(LC_PAUSE, null);
+ 		return;
+ 	}
+ 
+ 	protected void onStop() {
+ 		Slog.i(TAG, "- onStop - yay!");
+ 
+-		for (Fragment fragment : fragments) {
++		fragmentState = FRAGMENTS_CREATED;
++		for (Fragment fragment : new ArrayList<>(fragments)) {
+ 			fragment.onStop();
+ 		}
+ 
++		Application app = lifecycleApplication();
++		if (app != null)
++			app.dispatchActivityStopped(this);
++		dispatchOwnLifecycle(LC_STOP, null);
++
+ 		return;
+ 	}
+ 
++	/* managedQuery / startManagingCursor / stopManagingCursor were ATLSTUBs returning null
++	 * (api census: 5 apps; 864 jwtc chess puzzles got a null cursor and an empty board). As in AOSP, managedQuery
++	 * queries the ContentResolver and the Activity keeps the cursor (AOSP's deactivate/requery on stop/restart and close after onDestroy are not done) */
++	private final java.util.ArrayList<android.database.Cursor> atlManagedCursors = new java.util.ArrayList<>();
++
++	@Deprecated
++	public final android.database.Cursor managedQuery(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
++		android.database.Cursor c = getContentResolver().query(uri, projection, selection, selectionArgs, sortOrder);
++		if (c != null)
++			startManagingCursor(c);
++		return c;
++	}
++
++	@Deprecated
++	public void startManagingCursor(android.database.Cursor c) {
++		synchronized (atlManagedCursors) {
++			atlManagedCursors.add(c);
++		}
++	}
++
++	@Deprecated
++	public void stopManagingCursor(android.database.Cursor c) {
++		synchronized (atlManagedCursors) {
++			atlManagedCursors.remove(c);
++		}
++	}
++
++	/* android_app_Activity.c, before onDestroy: the window's SurfaceViews lose their surfaces first, as on Android */
++	void atlDestroySurfaces() {
++		try {
++			if (getWindow() != null && getWindow().peekDecorView() != null)
++				android.view.SurfaceView.atlDestroySurfacesOf(getWindow().peekDecorView());
++		} catch (RuntimeException e) {
++			e.printStackTrace();
++		}
++	}
++
+ 	protected void onDestroy() {
+ 		Slog.i(TAG, "- onDestroy - yay!");
++		// never pending once destroyed
++		unregisterPending();
+ 
+ 		for (Fragment fragment : fragments) {
+ 			fragment.onDestroy();
+ 		}
+ 
+ 		destroyed = true;
++		Application app = lifecycleApplication();
++		if (app != null)
++			app.dispatchActivityDestroyed(this);
++		dispatchOwnLifecycle(LC_DESTROY, null);
+ 		return;
+ 	}
+ 
+@@ -245,11 +630,23 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	}
+ 
+ 	protected void onSaveInstanceState(Bundle outState) {
++		Application app = lifecycleApplication();
++		if (app != null)
++			app.dispatchActivitySaveInstanceState(this, outState);
++		dispatchOwnLifecycle(LC_SAVE, outState);
++	}
++
++	private Application lifecycleApplication() {
++		Context ctx = getApplicationContext();
++		return (ctx instanceof Application) ? (Application)ctx : null;
+ 	}
+ 
+ 	public void onConfigurationChanged(Configuration newConfig) {
+ 	}
+ 
++	/* ComponentCallbacks2: the activity's trim callback (ATLMemory delivers it); a generated stub logged ATLSTUB */
++	public void onTrimMemory(int level) {}
++
+ 	public void onLowMemory() {
+ 	}
+ 
+@@ -258,12 +655,35 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	public void setContentView(int layoutResID) throws Exception {
+ 		Slog.i(TAG, "- setContentView - yay!");
+ 
+-		root_view = getLayoutInflater().inflate(layoutResID, null, false);
++		if (layoutIsMerge(layoutResID)) {
++			// Android inflates into the content FrameLayout with attachToRoot=true, which <merge> needs
++			android.widget.FrameLayout content = new android.widget.FrameLayout(this);
++			getLayoutInflater().inflate(layoutResID, content, true);
++			root_view = content;
++		} else {
++			root_view = getLayoutInflater().inflate(layoutResID, null, false);
++		}
+ 
+ 		window.setContentView(root_view);
+ 		onContentChanged();
+ 	}
+ 
++	private boolean layoutIsMerge(int layoutResID) {
++		android.content.res.XmlResourceParser parser = null;
++		try {
++			parser = getResources().getLayout(layoutResID);
++			int type;
++			while ((type = parser.next()) != org.xmlpull.v1.XmlPullParser.START_TAG && type != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
++			}
++			return type == org.xmlpull.v1.XmlPullParser.START_TAG && "merge".equals(parser.getName());
++		} catch (Exception e) {
++			return false;
++		} finally {
++			if (parser != null)
++				parser.close();
++		}
++	}
++
+ 	public void setContentView(View view, ViewGroup.LayoutParams layoutParams) {
+ 		setContentView(view);
+ 	}
+@@ -292,7 +712,10 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	}
+ 
+ 	public final void runOnUiThread(Runnable action) {
+-		if (Looper.myLooper() == Looper.getMainLooper()) {
++		/* as on AOSP, where mUiThread is only set in attach(), an action queued from the activity's
++		 * constructor is posted and runs once the activity has its base context (RN SplashScreen.show builds a
++		 * Dialog from ReactActivity.<init>: NPE in ContextWrapper.getResources, 751). */
++		if (Looper.myLooper() == Looper.getMainLooper() && getBaseContext() != null) {
+ 			action.run();
+ 		} else {
+ 			new Handler(Looper.getMainLooper()).post(action);
+@@ -310,14 +733,77 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 
+ 	// callback from native code
+ 	protected void fileChooserResultCallback(int requestCode, int resultCode, int action, String uri) {
+-		onActivityResult(requestCode, resultCode, new Intent(FILE_CHOOSER_ACTIONS.get(action), uri != null ? Uri.parse(uri) : null));
++		/* the GTK dialog returns a file:// URI, but SAF callers expect a
++		 * content:// document/tree URI they can use with DocumentFile and ContentResolver
++		 * (a file:// tree URI makes DocumentsContract.getTreeDocumentId throw). Convert
++		 * here; the provider backs it with the real file. */
++		String resultUri = uri;
++		if (uri != null) {
++			Uri picked = Uri.parse(uri);
++			if ("file".equals(picked.getScheme()) && picked.getPath() != null) {
++				String path = picked.getPath();
++				if (action == 2 /* GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER */) {
++					resultUri = DocumentsContract.buildTreeDocumentUri(
++							ATLDocumentsProvider.AUTHORITY, path).toString();
++				} else {
++					resultUri = DocumentsContract.buildDocumentUri(
++							ATLDocumentsProvider.AUTHORITY, path).toString();
++				}
++			}
++		}
++		onActivityResult(requestCode, resultCode, new Intent(FILE_CHOOSER_ACTIONS.get(action), resultUri != null ? Uri.parse(resultUri) : null));
+ 	}
+ 
+ 	public void startActivityForResult(Intent intent, int requestCode, Bundle options) {
+ 		Slog.i(TAG, "startActivityForResult(" + intent + ", " + requestCode + "," + options + ") called");
++		/* another installed app's activity runs in that app (no result comes back) */
++		if (android.atl.ATLExternalLaunch.tryLaunch(intent))
++			return;
+ 		if (intent.getComponent() != null) {
++			/* z98740 - an explicit component naming an <activity-alias> is not a class;
++			 * resolve it to its android:targetActivity first, or the shouldResumeExisting loadClass below
++			 * dies with ClassNotFoundException (637 XPlayer: PlayerActivity$WebDelegate). */
++			String className = ContextImpl.resolveAliasTarget(ATLLoadedApp.getPrimaryApplication().pkg, intent.getComponent().getClassName());
++			// create the activity on the main
++			// thread. startActivityForResult used to create it synchronously
++			// on the caller thread; a WebView JS-bridge start runs on a
++			// background thread with no Looper, so AppCompatActivity.<init>
++			// throws (factory + fallback), the activity is never created,
++			// and a later SINGLE_TOP start makes a broken second instance
++			// (023 Filmzie PlayerActivity NPE). Re-dispatch to the main
++			// looper and create there; the re-invoked call is already on
++			// the main thread so it proceeds inline.
++			if (Looper.myLooper() != Looper.getMainLooper()) {
++				final Intent intentF = intent;
++				final int requestCodeF = requestCode;
++				final Bundle optionsF = options;
++				new Handler(Looper.getMainLooper()).post(new Runnable() {
++					@Override
++					public void run() {
++						startActivityForResult(intentF, requestCodeF, optionsF);
++					}
++				});
++				return;
++			}
+ 			try {
+-				final Activity activity = internalCreateActivity(intent.getComponent().getClassName(), getWindow().native_window, intent);
++				// a singleTask/singleInstance target
++				// that is already running gets the intent via onNewIntent
++				// instead of a new instance (a singleTask activity that
++				// fires a VIEW intent resolving to itself loops forever).
++				if (shouldResumeExisting(className, intent)) {
++					boolean found = nativeResumeActivity(
++					    ATLLoadedApp.getPrimaryApplication().loadClass(className)
++					        .asSubclass(Activity.class),
++					    intent);
++					if (found)
++						return;
++					// SINGLE_TOP target created
++					// but not yet started — absorb into the pending instance.
++					if ((intent.getFlags() & Intent.FLAG_ACTIVITY_SINGLE_TOP) != 0
++					    && absorbIntoPending(className, intent))
++						return;
++				}
++				final Activity activity = internalCreateActivity(className, getWindow().native_window, intent);
+ 				activity.resultRequestCode = requestCode;
+ 				activity.resultActivity = this;
+ 				runOnUiThread(new Runnable() {
+@@ -346,6 +832,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 				e.printStackTrace();
+ 				onActivityResult(requestCode, 0 /*RESULT_CANCELED*/, new Intent());
+ 			}
++		} else if (ContextImpl.resolveOwnActivity(ATLLoadedApp.getPrimaryApplication().pkg, intent) != null) {
++			// an implicit intent for one of the app's own activities (action, and data scheme if any)
++			Intent explicit = new Intent(intent);
++			explicit.setComponent(new ComponentName(getPackageName(), ContextImpl.resolveOwnActivity(ATLLoadedApp.getPrimaryApplication().pkg, intent)));
++			startActivityForResult(explicit, requestCode, options);
+ 		} else {
+ 			Slog.i(TAG, "startActivityForResult: intent was not handled. Calling onActivityResult(RESULT_CANCELED).");
+ 			onActivityResult(requestCode, 0 /*RESULT_CANCELED*/, new Intent());
+@@ -355,9 +846,43 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		startActivityForResult(intent, requestCode, null);
+ 	}
+ 
++	/* was a StubGen stub returning false. AOSP returns true when it started the activity (ATL runs no other
++	 * activity that could be "already running instead"). AnkiDroid's IntentHandler launches the DeckPicker with it
++	 * and finishes, so with false the app exited with nothing on screen (625 app 454). */
++	public boolean startActivityIfNeeded(Intent intent, int requestCode, Bundle options) {
++		startActivityForResult(intent, requestCode, options);
++		return true;
++	}
++
++	public boolean startActivityIfNeeded(Intent intent, int requestCode) {
++		return startActivityIfNeeded(intent, requestCode, null);
++	}
++
++	/* as in AOSP, setResult only stores the result; the caller's onActivityResult runs on the main thread
++	 * when this activity finishes (before the caller resumes). It ran at once on the calling thread: 728 CPU-Z's
++	 * OGLActivity calls setResult from GLSurfaceView's onSurfaceCreated, so MainActivity.onActivityResult ran on the GL
++	 * thread before the activity had finished and its result data was complete (NullPointerException, exit rc 10). */
++	private boolean atlResultSet;
++	private int atlResultCode;
++	private Intent atlResultData;
++
+ 	public void setResult(int resultCode, Intent data) {
+-		if (resultActivity != null) {
+-			resultActivity.onActivityResult(resultRequestCode, resultCode, data);
++		/* on AOSP finish() hands the current result to the system at once, so a setResult
++		 * after finish() is lost. ATL delivers on a posted runnable, so a later setResult overwrote it: Wynk
++		 * PrivacySettingScreenActivity.onCreate calls setResult(348)+finish(), then setResult(349) (its default
++		 * left-without-accepting result); the launcher got 349 and finished, the app exited. */
++		if (finishing)
++			return;
++		atlResultSet = true;
++		atlResultCode = resultCode;
++		atlResultData = data;
++	}
++
++	private void atlDeliverResult() {
++		if (resultActivity != null && atlResultSet) {
++			Activity to = resultActivity;
++			atlResultSet = false;
++			to.onActivityResult(resultRequestCode, atlResultCode, atlResultData);
+ 		}
+ 	}
+ 
+@@ -404,6 +929,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		new Handler(Looper.getMainLooper()).post(new Runnable() {
+ 			@Override
+ 			public void run() {
++				atlDeliverResult();
+ 				if (window != null && window.native_window != 0) {
+ 					nativeFinish(getWindow().native_window);
+ 					window.native_window = 0;
+@@ -420,6 +946,14 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		return new FragmentManager(this);
+ 	}
+ 
++	private LoaderManager loaderManager;
++
++	public LoaderManager getLoaderManager() {
++		if (loaderManager == null)
++			loaderManager = new LoaderManager(this);
++		return loaderManager;
++	}
++
+ 	public LayoutInflater getLayoutInflater() {
+ 		return (LayoutInflater)getSystemService("layout_inflater");
+ 	}
+@@ -495,6 +1029,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		this.title = title;
+ 	}
+ 
++	/* the manifest label, set before onCreate (Android's Activity.attach), bypassing setTitle overrides */
++	public final void atl_attach_title(CharSequence title) {
++		this.title = title;
++	}
++
+ 	public void setTitle(int titleId) {
+ 		this.title = getText(titleId);
+ 	}
+@@ -522,11 +1061,25 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		return false;
+ 	}
+ 
++	/* read once by activity_start (native) for onCreate/onPostCreate, set by recreate() */
++	public Bundle atl_saved_instance_state;
++
+ 	public void recreate() {
+ 		finishing = true;
+ 		try {
+ 			/* TODO: check if this is a toplevel activity */
+ 			Activity activity = internalCreateActivity(this.getClass().getName(), getWindow().native_window, intent);
++			// AOSP passes the old instance's onSaveInstanceState to the new one's onCreate/onPostCreate; apps
++			// that keep e.g. their applied theme there recreate() forever otherwise (567 Dune: theme changed
++			// from null, applying... -> recreate, weak global reference table overflow)
++			Bundle saved = new Bundle();
++			try {
++				onSaveInstanceState(saved);
++			} catch (Exception e) {
++				Slog.w(TAG, "Activity.recreate: onSaveInstanceState threw " + e);
++				saved = null;
++			}
++			activity.atl_saved_instance_state = saved;
+ 			new Handler().post(new Runnable() {
+ 				@Override
+ 				public void run() {
+@@ -589,11 +1142,34 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	private native void nativeFinish(long native_window);
+ 	public static native void nativeStartActivity(Activity activity);
+ 	public static native boolean nativeResumeActivity(Class<? extends Activity> activityClass, Intent intent);
++	public static native boolean nativeIsActivityOnTop(Class<? extends Activity> activityClass);
+ 	public static native void nativeOpenURI(String uri);
+ 	public native void nativeFileChooser(int action, String type, String title, int requestCode);
+ 	public void reportFullyDrawn() {}
+ 	public void setVisible(boolean visible) {}
+-	public Uri getReferrer() { return null; }
++	/* as AOSP: EXTRA_REFERRER / EXTRA_REFERRER_NAME, else the package that started the activity (the TV
++	 * launcher for the task root, else this app). Was null: AirConsole called getReferrer().getHost() in onCreate (NPE). */
++	public Uri getReferrer() {
++		Intent i = getIntent();
++		if (i != null) {
++			try {
++				Object u = i.getParcelableExtra("android.intent.extra.REFERRER");
++				if (u instanceof Uri)
++					return (Uri)u;
++				String s = i.getStringExtra("android.intent.extra.REFERRER_NAME");
++				if (s != null)
++					return Uri.parse(s);
++			} catch (RuntimeException e) {
++			}
++		}
++		boolean root;
++		try {
++			root = isTaskRoot();
++		} catch (RuntimeException | UnsatisfiedLinkError e) {
++			root = true;
++		}
++		return Uri.parse("android-app://" + (root ? "com.google.android.tvlauncher" : getPackageName()));
++	}
+ 	public void setDefaultKeyMode(int flag) {}
+ 	public void registerForContextMenu(View view) {}
+ 	public native boolean isInMultiWindowMode();
+@@ -601,7 +1177,111 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	// we never put an activity into picture-in-picture, so this is always false
+ 	public boolean isInPictureInPictureMode() { return false; }
+ 
+-	public void registerActivityLifecycleCallbacks(Application.ActivityLifecycleCallbacks callback) {}
++	/* API 29 activity-level lifecycle callbacks. androidx lifecycle registers here from SDK 29 on (ReportFragment's
++	 * LifecycleCallbacks, ProcessLifecycleOwner): without them an activity's Lifecycle never left INITIALIZED */
++	private final ArrayList<Application.ActivityLifecycleCallbacks> ownLifecycleCallbacks = new ArrayList<>();
++	static final int LC_CREATE = 0, LC_START = 1, LC_RESUME = 2, LC_PAUSE = 3, LC_STOP = 4, LC_SAVE = 5, LC_DESTROY = 6;
++
++	public void registerActivityLifecycleCallbacks(Application.ActivityLifecycleCallbacks callback) {
++		synchronized (ownLifecycleCallbacks) {
++			ownLifecycleCallbacks.add(callback);
++		}
++	}
++
++	public void unregisterActivityLifecycleCallbacks(Application.ActivityLifecycleCallbacks callback) {
++		synchronized (ownLifecycleCallbacks) {
++			ownLifecycleCallbacks.remove(callback);
++		}
++	}
++
++	private Application.ActivityLifecycleCallbacks[] collectOwnLifecycleCallbacks() {
++		synchronized (ownLifecycleCallbacks) {
++			return ownLifecycleCallbacks.toArray(new Application.ActivityLifecycleCallbacks[0]);
++		}
++	}
++
++	/* the onActivity<Event> calls of the activity's own callbacks, after the application's (as AOSP) */
++	private void dispatchOwnLifecycle(int event, Bundle bundle) {
++		for (Application.ActivityLifecycleCallbacks c : collectOwnLifecycleCallbacks()) {
++			switch (event) {
++				case LC_CREATE: c.onActivityCreated(this, bundle); break;
++				case LC_START: c.onActivityStarted(this); break;
++				case LC_RESUME: c.onActivityResumed(this); break;
++				case LC_PAUSE: c.onActivityPaused(this); break;
++				case LC_STOP: c.onActivityStopped(this); break;
++				case LC_SAVE: c.onActivitySaveInstanceState(this, bundle); break;
++				case LC_DESTROY: c.onActivityDestroyed(this); break;
++			}
++		}
++	}
++
++	/* AOSP performCreate: after onCreate, mFragments.dispatchActivityCreated(). androidx ReportFragment (SDK < 29)
++	 * moves the Lifecycle to CREATED in onActivityCreated; without it ON_CREATE reached observers only inside
++	 * ReportFragment.onStart, when the state was already STARTED, and registerForActivityResult from an observer's
++	 * onCreate threw "attempting to register while current state is STARTED". Fragments with a view got
++	 * onActivityCreated when their view was made (layout <fragment>, FragmentTransaction into a container). */
++	private final java.util.Set<Fragment> activityCreatedFragments = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<Fragment, Boolean>());
++	private void dispatchFragmentsActivityCreated() {
++		for (Fragment fragment : new ArrayList<>(fragments)) {
++			if (fragment.mView != null || !activityCreatedFragments.add(fragment))
++				continue;
++			fragment.onActivityCreated(null);
++		}
++	}
++
++	private void dispatchPrePost(Application.ActivityLifecycleCallbacks[] callbacks, int event, boolean post) {
++		for (Application.ActivityLifecycleCallbacks c : callbacks) {
++			switch (event) {
++				case LC_CREATE: if (post) c.onActivityPostCreated(this, null); else c.onActivityPreCreated(this, null); break;
++				case LC_START: if (post) c.onActivityPostStarted(this); else c.onActivityPreStarted(this); break;
++				case LC_RESUME: if (post) c.onActivityPostResumed(this); else c.onActivityPreResumed(this); break;
++				case LC_PAUSE: if (post) c.onActivityPostPaused(this); else c.onActivityPrePaused(this); break;
++				case LC_STOP: if (post) c.onActivityPostStopped(this); else c.onActivityPreStopped(this); break;
++				case LC_DESTROY: if (post) c.onActivityPostDestroyed(this); else c.onActivityPreDestroyed(this); break;
++			}
++		}
++	}
++
++	/* called from C (android_app_Activity.c) before and after onCreate/onStart/onResume/onPause/onStop/onDestroy, as
++	 * AOSP's performCreate/performStart/...: pre events go to the application's callbacks first, post events to the
++	 * activity's own first */
++	final void atlDispatchLifecycle(int event, boolean post) {
++		if (event == LC_CREATE && post) {
++			atlDispatchFragmentsActivityCreated(); // layout <fragment>s inflated in onCreate (8224)
++			dispatchFragmentsActivityCreated(); // headless fragments (8465)
++		}
++		Application app = lifecycleApplication();
++		Application.ActivityLifecycleCallbacks[] appCallbacks = app != null ? app.collectActivityLifecycleCallbacks() : new Application.ActivityLifecycleCallbacks[0];
++		Application.ActivityLifecycleCallbacks[] own = collectOwnLifecycleCallbacks();
++		if (post) {
++			if (event == LC_START) {
++				for (Fragment fragment : new ArrayList<>(fragments)) {
++					fragment.onStart();
++				}
++				fragmentState = FRAGMENTS_STARTED;
++			}
++			dispatchPrePost(own, event, true);
++			dispatchPrePost(appCallbacks, event, true);
++		} else {
++			dispatchPrePost(appCallbacks, event, false);
++			dispatchPrePost(own, event, false);
++		}
++	}
++
++	/* called from C when this activity is started on top of another: as AOSP, an activity whose theme is
++	 * windowIsTranslucent or windowIsFloating (consent/notice dialogs such as Didomi's TVNoticeDialogActivity) only
++	 * pauses the one below; stopping it made its FragmentManager refuse later commits ("Can not perform this action
++	 * after onSaveInstanceState", 148 ORF TVthek) */
++	final boolean atlIsTranslucent() {
++		try {
++			android.content.res.TypedArray a = getTheme().obtainStyledAttributes(new int[] {android.R.attr.windowIsFloating, android.R.attr.windowIsTranslucent});
++			boolean r = a.getBoolean(0, false) || a.getBoolean(1, false);
++			a.recycle();
++			return r;
++		} catch (Exception e) {
++			return false;
++		}
++	}
+ 
+ 	public void setDisablePreviewScreenshots(boolean disable) {}
+ 	public final View requireViewById(int id) {
+@@ -614,7 +1294,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	public View onCreateView(View parent, String name, Context context, AttributeSet attrs) {
+ 		if (!"fragment".equals(name))
+ 			return onCreateView(name, context, attrs);
+-		return null;
++		return getFragmentManager().onCreateView(parent, context, attrs);
+ 	}
+ 
+ 	public View onCreateView(String name, Context context, AttributeSet attrs) {
+@@ -626,7 +1306,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	}
+ 
+ 	public View getCurrentFocus() {
+-		return null;
++		View root = getWindow() == null ? null : getWindow().peekDecorView();
++		View v = android.atl.DpadFocus.current;
++		if (root == null) return null;
++		if (v != null && android.atl.DpadFocus.within(v, root)) return v;
++		return root.findFocus();
+ 	}
+ 
+ 	public void setProgressBarIndeterminateVisibility(boolean indeterminate) {}
+@@ -640,11 +1324,19 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		return System.identityHashCode(this.getApplicationContext());
+ 	}
+ 
+-	boolean moveTaskToBack(boolean nonroot) {
++	/* public as in the SDK: package-private, it was inaccessible to apps (IllegalAccessError) */
++	public boolean moveTaskToBack(boolean nonroot) {
+ 		return true;
+ 	}
+ 
+-	void setFinishOnTouchOutside(boolean finish) {
++	/* API 21, called by players when the video ends or the user stops it: with no such method in ATL the call threw
++	 * NoSuchMethodError and the activity stayed open. ATL runs a single task, so this finishes the activity, as AOSP
++	 * does for an activity that is not the root of its task; finishing the root activity closes the app as before. */
++	public void finishAndRemoveTask() {
++		finish();
++	}
++
++	public void setFinishOnTouchOutside(boolean finish) {
+ 	}
+ 
+ 	public void closeOptionsMenu() {
+@@ -663,9 +1355,81 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 	 * through GTK (WrapperWidget controllers), so this only sees keys no view consumed. */
+ 	public boolean dispatchKeyEvent(KeyEvent event) {
+ 		onUserInteraction();
+-		if (android.atl.DpadFocus.dispatchToFocused(event)) /* the D-pad focused view first, as Window.superDispatchKeyEvent */
++		boolean activityHadIt = false; /* the Activity declined it already: not again at the end */
++		if (getWindow() != null && android.atl.DpadFocus.confirmToActivityFirst(event, getWindow().getDecorView())) {
++			android.view.View d = getWindow().getDecorView();
++			if (event.dispatch(this, d != null ? d.getKeyDispatcherState() : null, this))
++				return true;
++			activityHadIt = true;
++		}
++		if (getWindow() != null && android.atl.DpadFocus.dispatchToFocused(event, getWindow().getDecorView())) /* the D-pad focused view first, as Window.superDispatchKeyEvent — scoped to this window, so a focus left over from a previous Activity cannot eat the key (Gramophone: OK on Add re-opened Select) */
++			return true;
++		if (getWindow() == null && android.atl.DpadFocus.dispatchToFocused(event))
++			return true;
++		/* AOSP: event.dispatch(this, decor.getKeyDispatcherState(), this). Without the state, event.startTracking() in
++		 * onKeyDown did nothing: the key-up never had isTracking() and onKeyLongPress never ran (Klangbild, issue #15:
++		 * OK acts on a tracked key-up and a long press opens the settings; neither happened) */
++		if (activityHadIt)
++			return false;
++		android.view.View decor = getWindow() != null ? getWindow().getDecorView() : null;
++		return event.dispatch(this, decor != null ? decor.getKeyDispatcherState() : null, this) ||
++				android.media.session.MediaSession.atlMediaKey(event);
++	}
++
++	/* AOSP Activity.dispatchTouchEvent — Window -> view hierarchy ->
++	 * Activity.onTouchEvent. In ATL the window views already had the event through GTK
++	 * propagation before the window touch controller consults the Activity
++	 * (android_view_View.c: on_window_pointer_event), so this must NOT re-offer it to the decor
++	 * view: that would deliver the same touch to the views twice. The views-first half of the
++	 * AOSP order already happened; this is the Activity half. Apps that override onTouchEvent
++	 * (VLC's VideoPlayerActivity -> VideoTouchDelegate: tap = overlay, double tap at the sides =
++	 * seek, hold = 2x) get the touch here when no view consumed it. */
++	public boolean dispatchTouchEvent(MotionEvent event) {
++		onUserInteraction();
++		boolean handled = onTouchEvent(event);
++		if (System.getenv("ATL_TOUCH_DEBUG") != null)
++			Slog.i(TAG, "Activity.dispatchTouchEvent " + getClass().getName() + " action=" + event.getAction() + " -> " + handled);
++		return handled;
++	}
++
++	public boolean onTouchEvent(MotionEvent event) {
++		return false;
++	}
++
++	public boolean dispatchGenericMotionEvent(MotionEvent event) { return onGenericMotionEvent(event); }
++	public boolean onGenericMotionEvent(MotionEvent event) { return false; }
++
++	private BackCallbacks atlBack;
++	public android.window.OnBackInvokedDispatcher getOnBackInvokedDispatcher() {
++		if (atlBack == null) atlBack = new BackCallbacks();
++		return atlBack;
++	}
++
++	/* Last registration wins at equal priority. A callback can unregister itself. */
++	public static final class BackCallbacks implements android.window.OnBackInvokedDispatcher {
++		private final java.util.ArrayList<android.window.OnBackInvokedCallback> callbacks = new java.util.ArrayList<>();
++		private final java.util.ArrayList<Integer> priorities = new java.util.ArrayList<>();
++		public void registerOnBackInvokedCallback(int priority, android.window.OnBackInvokedCallback callback) {
++			if (callback == null) throw new NullPointerException();
++			unregisterOnBackInvokedCallback(callback);
++			int i = priorities.size();
++			while (i > 0 && priorities.get(i - 1) > priority) i--;
++			priorities.add(i, priority);
++			callbacks.add(i, callback);
++		}
++		public void unregisterOnBackInvokedCallback(android.window.OnBackInvokedCallback callback) {
++			for (int i = 0; i < callbacks.size(); i++) {
++				if (callbacks.get(i) != callback) continue;
++				callbacks.remove(i);
++				priorities.remove(i);
++				return;
++			}
++		}
++		boolean invoke() {
++			if (callbacks.isEmpty()) return false;
++			callbacks.get(callbacks.size() - 1).onBackInvoked();
+ 			return true;
+-		return event.dispatch(this, null, this);
++		}
+ 	}
+ 
+ 	public void onUserInteraction() {}
+@@ -680,6 +1444,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 
+ 	public boolean onKeyUp(int keyCode, KeyEvent event) {
+ 		if (keyCode == KeyEvent.KEYCODE_BACK && !event.isCanceled()) {
++			if (atlBack != null && atlBack.invoke()) return true;
+ 			onBackPressed();
+ 			return true;
+ 		}
+@@ -717,8 +1482,25 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 		return true;
+ 	}
+ 
++	private ActionBar atlActionBar;
++	private boolean atlActionBarChecked;
++
++	/* as PhoneWindow on AOSP, a theme with android:windowActionBar and without android:windowNoTitle
++	 * gets an action bar (state only, nothing is drawn); other themes keep null (621). */
+ 	public ActionBar getActionBar() {
+-		return null;
++		if (!atlActionBarChecked && getBaseContext() != null) {
++			atlActionBarChecked = true;
++			try {
++				android.util.TypedValue tv = new android.util.TypedValue();
++				boolean noTitle = getTheme().resolveAttribute(android.R.attr.windowNoTitle, tv, true) && tv.data != 0;
++				boolean bar = getTheme().resolveAttribute(android.R.attr.windowActionBar, tv, true) && tv.data != 0;
++				if (bar && !noTitle)
++					atlActionBar = new ActionBar(this);
++			} catch (RuntimeException e) {
++				Slog.w(TAG, "getActionBar: " + e);
++			}
++		}
++		return atlActionBar;
+ 	}
+ 
+ 	@Override
+diff --git a/src/api-impl/android/app/ActivityManager.java b/src/api-impl/android/app/ActivityManager.java
+index 4fe0d85cbc4ce53bba11c7c0c8981673edd1c4b5..644a951176a8e71745da55531604e093a3adeae8 100644
+--- a/src/api-impl/android/app/ActivityManager.java
++++ b/src/api-impl/android/app/ActivityManager.java
+@@ -17,20 +17,46 @@ import java.util.Map;
+ 
+ public class ActivityManager {
+ 
++	/* the app is the only process and is in the foreground (Firebase, WorkManager and analytics SDKs check
++	 * importance == IMPORTANCE_FOREGROUND for this process before they start work) */
+ 	public static class RunningAppProcessInfo {
+-		public int importance;
++		public static final int IMPORTANCE_FOREGROUND = 100;
++		public static final int IMPORTANCE_FOREGROUND_SERVICE = 125;
++		public static final int IMPORTANCE_VISIBLE = 200;
++		public static final int IMPORTANCE_PERCEPTIBLE = 230;
++		public static final int IMPORTANCE_CANT_SAVE_STATE = 350;
++		public static final int IMPORTANCE_SERVICE = 300;
++		public static final int IMPORTANCE_CACHED = 400;
++		public static final int IMPORTANCE_BACKGROUND = 400;
++		public static final int IMPORTANCE_EMPTY = 500;
++		public static final int IMPORTANCE_GONE = 1000;
++		public static final int REASON_UNKNOWN = 0;
++
++		public int importance = IMPORTANCE_FOREGROUND;
+ 		public int pid;
+ 		public int uid;
+ 		public String processName;
++		public String[] pkgList;
++		public int lru;
++		public int lastTrimLevel;
++		public int importanceReasonCode = REASON_UNKNOWN;
++		public int importanceReasonPid;
++		public android.content.ComponentName importanceReasonComponent;
++
++		public RunningAppProcessInfo() {
++		}
+ 
+ 		public RunningAppProcessInfo(String processName, int pid, String[] pkgList) {
+ 			this.processName = processName;
+ 			this.pid = pid;
++			this.pkgList = pkgList;
+ 		}
+ 
+ 		private RunningAppProcessInfo(int pid, String processName) {
+ 			this.pid = pid;
+ 			this.processName = processName;
++			this.uid = Process.myUid();
++			this.pkgList = new String[] {processName};
+ 		}
+ 	}
+ 
+@@ -44,6 +70,14 @@ public class ActivityManager {
+ 		                                               ATLLoadedApp.getPrimaryApplication().pkg.packageName));
+ 	}
+ 
++	public static String getProcessName() {
++		// Not an AOSP ActivityManager method, but apps reflect getProcessName
++		// up on this class too (n-920 AccuBattery: NoSuchMethodException
++		// getProcessName). Same value as Application.getProcessName():
++		// the runtime runs one process per app, so it is the package name.
++		return Application.getProcessName();
++	}
++
+ 	public boolean isLowRamDevice() { return false; }
+ 
+ 	public static class MemoryInfo implements Parcelable {
+@@ -87,18 +121,66 @@ public class ActivityManager {
+ 		};
+ 	}
+ 
++	/* real numbers from /proc/meminfo (this assigned a new object to the parameter, so callers kept availMem
++	 * and totalMem = 10000 bytes) */
+ 	public void getMemoryInfo(MemoryInfo outInfo) {
+-		outInfo = new MemoryInfo();
++		android.atl.ATLMemory.fill(outInfo);
++	}
++
++	/* was a StubGen null; New Relic's Sampler.sampleMemory reads [0].getTotalPss() and its caller NPEs on null */
++	public android.os.Debug.MemoryInfo[] getProcessMemoryInfo(int[] pids) {
++		int n = pids != null ? pids.length : 0;
++		android.os.Debug.MemoryInfo[] ret = new android.os.Debug.MemoryInfo[n];
++		for (int i = 0; i < n; i++) {
++			ret[i] = new android.os.Debug.MemoryInfo();
++			android.os.Debug.getMemoryInfo(ret[i]);
++		}
++		return ret;
+ 	}
+ 
+ 	public ConfigurationInfo getDeviceConfigurationInfo() {
+ 		return new ConfigurationInfo();
+ 	}
+ 
+-	public int getMemoryClass() { return 20; }      // suggested heap size in MB
+-	public int getLargeMemoryClass() { return 60; } // value chosen arbitrarily
++	/* Android reports a "memory class": the heap size in MB the device was built for. Image libraries size their
++	 * caches from it, and the 20 reported here before was a placeholder: Fresco (every React Native app) picks its
++	 * smallest bitmap cache, 4 MB, for anything under 32, and 4 MB cannot hold even one full-screen picture, so big
++	 * artwork was decoded again on every pass over it and never kept (a catalogue of 1920x1080 posters,
++	 * 8.3 MB each). Glide and Coil, which shrink a picture to the view before decoding it, never noticed. Report a
++	 * share of the TV's RAM instead: room for a few 1080p pictures and no more. Decoded pictures live on the GPU on
++	 * this runtime (Bitmap: uploaded to GL textures), so such a cache costs GPU memory, not the Java heap.
++	 * ATL_MEMORY_CLASS=<MB> reports that number instead. */
++	private static final int MEMORY_CLASS = memoryClass();
++
++	private static int memoryClass() {
++		String env = System.getenv("ATL_MEMORY_CLASS");
++		if (env != null) {
++			try {
++				int mb = Integer.parseInt(env.trim());
++				if (mb > 0)
++					return mb;
++			} catch (NumberFormatException ignored) {
++				/* not a number: fall through to the TV's RAM */
++			}
++		}
++		long total = android.atl.ATLMemory.totalRam();
++		if (total <= 0)
++			return 48;
++		return (int)Math.max(32, Math.min(96, (total / 16) >> 20));
++	}
+ 
+-	public static void getMyMemoryState(RunningAppProcessInfo outInfo) {}
++	public int getMemoryClass() { return MEMORY_CLASS; }
++	public int getLargeMemoryClass() { return Math.min(192, MEMORY_CLASS * 2); }
++
++	public static void getMyMemoryState(RunningAppProcessInfo outInfo) {
++		String name = ATLLoadedApp.getPrimaryApplication().pkg.packageName;
++		outInfo.pid = Process.myPid();
++		outInfo.uid = Process.myUid();
++		outInfo.processName = name;
++		outInfo.pkgList = new String[] {name};
++		outInfo.importance = RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
++		outInfo.lastTrimLevel = 0;
++	}
+ 
+ 	public boolean clearApplicationUserData() { return false; }
+ 
+diff --git a/src/api-impl/android/app/ActivityThread.java b/src/api-impl/android/app/ActivityThread.java
+index 5d91af82531a01440b8200901f43af26b7698b28..5be3f1b1e6bf78b39840ec97958ed3fec48c48f6 100644
+--- a/src/api-impl/android/app/ActivityThread.java
++++ b/src/api-impl/android/app/ActivityThread.java
+@@ -4,10 +4,19 @@ import android.app.Application;
+ import android.atl.ATLLoadedApp;
+ import android.content.Context;
+ import android.content.pm.ConfigurationInfo;
++import android.content.pm.IPackageManager;
+ import android.content.res.Configuration;
+ import java.util.List;
+ 
+ public class ActivityThread {
++	/* Hidden AOSP fields that apps read by reflection. ATL keeps no
++	 * ActivityThread singleton (currentActivityThread() builds one on demand),
++	 * so sCurrentActivityThread is one such instance. There is no package-manager
++	 * binder service, so sPackageManager stays null; use getApplication() for the
++	 * live Application instead of mInitialApplication. */
++	private static ActivityThread sCurrentActivityThread = new ActivityThread();
++	private Application mInitialApplication;
++	private static IPackageManager sPackageManager;
+ 	public static ActivityThread currentActivityThread() {
+ 		return new ActivityThread();
+ 	}
+@@ -17,6 +26,14 @@ public class ActivityThread {
+ 	public static String currentProcessName() {
+ 		return Application.getProcessName();
+ 	}
++	public String getProcessName() {
++		// AOSP ActivityThread.getProcessName(). Apps reflect it up
++		// (n-920 AccuBattery: NoSuchMethodException getProcessName);
++		// Application.getProcessName() already exists in ATL, but the
++		// ActivityThread instance method did not. The runtime runs one
++		// process per app, so the process name is the package name.
++		return Application.getProcessName();
++	}
+ 	public static Application currentApplication() {
+ 		return ATLLoadedApp.getPrimaryApplication().getApplication();
+ 	}
+@@ -27,4 +44,16 @@ public class ActivityThread {
+ 	public Configuration getConfiguration() {
+ 		return Context.sys_config;
+ 	}
++
++	/* AOSP field that apps read by reflection (token -> ActivityClientRecord) to find their activities.
++	 * ATL keeps the activity stack natively, so it is empty, like during Application.onCreate on Android. */
++	final android.util.ArrayMap<android.os.IBinder, ActivityClientRecord> mActivities = new android.util.ArrayMap<>();
++
++	public static final class ActivityClientRecord {
++		android.os.IBinder token;
++		android.content.Intent intent;
++		Activity activity;
++		boolean paused;
++		boolean stopped;
++	}
+ }
+diff --git a/src/api-impl/android/app/Application.java b/src/api-impl/android/app/Application.java
+index c88eb7dee732f2978ee941fa7ab9e891b0de7470..18e8f6f1a4b8cdff9566f7820535645c22928ada 100644
+--- a/src/api-impl/android/app/Application.java
++++ b/src/api-impl/android/app/Application.java
+@@ -11,6 +11,21 @@ import android.os.Bundle;
+ public class Application extends ContextWrapper {
+ 	public long native_window;
+ 
++	/* AOSP Application.mLoadedApk (a hidden public field). Apps read it by reflection: the common WebView proxy helper
++	 * (Application.mLoadedApk -> LoadedApk.mReceivers) threw NoSuchFieldException, a React Native app rejected the
++	 * call and its JavaScript showed an error screen instead of its UI. */
++	public LoadedApk mLoadedApk;
++
++	@Override
++	public void atl_attach_base_context(Context baseContext) {
++		super.atl_attach_base_context(baseContext);
++		if (baseContext instanceof ContextImpl) {
++			mLoadedApk = ((ContextImpl)baseContext).atl_loaded_apk();
++			if (mLoadedApk != null)
++				mLoadedApk.setApplication(this);
++		}
++	}
++
+ 	private String get_app_icon_path() {
+ 		String icon_path = null;
+ 		try {
+@@ -59,6 +74,21 @@ public class Application extends ContextWrapper {
+ 		void onActivityStopped(Activity activity);
+ 		void onActivitySaveInstanceState(Activity activity, Bundle outState);
+ 		void onActivityDestroyed(Activity activity);
++		/* API 29 pre/post events (androidx lifecycle uses them from SDK 29 on), called by Activity.atlDispatchLifecycle */
++		default void onActivityPreCreated(Activity activity, Bundle savedInstanceState) {}
++		default void onActivityPostCreated(Activity activity, Bundle savedInstanceState) {}
++		default void onActivityPreStarted(Activity activity) {}
++		default void onActivityPostStarted(Activity activity) {}
++		default void onActivityPreResumed(Activity activity) {}
++		default void onActivityPostResumed(Activity activity) {}
++		default void onActivityPrePaused(Activity activity) {}
++		default void onActivityPostPaused(Activity activity) {}
++		default void onActivityPreStopped(Activity activity) {}
++		default void onActivityPostStopped(Activity activity) {}
++		default void onActivityPreSaveInstanceState(Activity activity, Bundle outState) {}
++		default void onActivityPostSaveInstanceState(Activity activity, Bundle outState) {}
++		default void onActivityPreDestroyed(Activity activity) {}
++		default void onActivityPostDestroyed(Activity activity) {}
+ 	}
+ 	/**
+ 	 * Callback interface for use with {@link Application#registerOnProvideAssistDataListener}
+@@ -107,9 +137,53 @@ public class Application extends ContextWrapper {
+ 	}
+ 	public void unregisterComponentCallbacks(ComponentCallbacks callback) {
+ 	}*/
++	private final java.util.ArrayList<ActivityLifecycleCallbacks> activityLifecycleCallbacks = new java.util.ArrayList<ActivityLifecycleCallbacks>();
++
+ 	public void registerActivityLifecycleCallbacks(ActivityLifecycleCallbacks callback) {
++		synchronized (activityLifecycleCallbacks) {
++			activityLifecycleCallbacks.add(callback);
++		}
+ 	}
+ 	public void unregisterActivityLifecycleCallbacks(ActivityLifecycleCallbacks callback) {
++		synchronized (activityLifecycleCallbacks) {
++			activityLifecycleCallbacks.remove(callback);
++		}
++	}
++
++	ActivityLifecycleCallbacks[] collectActivityLifecycleCallbacks() {
++		synchronized (activityLifecycleCallbacks) {
++			return activityLifecycleCallbacks.toArray(new ActivityLifecycleCallbacks[0]);
++		}
++	}
++
++	/* called by Activity's lifecycle methods, as in AOSP */
++	void dispatchActivityCreated(Activity activity, Bundle savedInstanceState) {
++		for (ActivityLifecycleCallbacks c : collectActivityLifecycleCallbacks())
++			c.onActivityCreated(activity, savedInstanceState);
++	}
++	void dispatchActivityStarted(Activity activity) {
++		for (ActivityLifecycleCallbacks c : collectActivityLifecycleCallbacks())
++			c.onActivityStarted(activity);
++	}
++	void dispatchActivityResumed(Activity activity) {
++		for (ActivityLifecycleCallbacks c : collectActivityLifecycleCallbacks())
++			c.onActivityResumed(activity);
++	}
++	void dispatchActivityPaused(Activity activity) {
++		for (ActivityLifecycleCallbacks c : collectActivityLifecycleCallbacks())
++			c.onActivityPaused(activity);
++	}
++	void dispatchActivityStopped(Activity activity) {
++		for (ActivityLifecycleCallbacks c : collectActivityLifecycleCallbacks())
++			c.onActivityStopped(activity);
++	}
++	void dispatchActivitySaveInstanceState(Activity activity, Bundle outState) {
++		for (ActivityLifecycleCallbacks c : collectActivityLifecycleCallbacks())
++			c.onActivitySaveInstanceState(activity, outState);
++	}
++	void dispatchActivityDestroyed(Activity activity) {
++		for (ActivityLifecycleCallbacks c : collectActivityLifecycleCallbacks())
++			c.onActivityDestroyed(activity);
+ 	}
+ 	public void registerOnProvideAssistDataListener(OnProvideAssistDataListener callback) {
+ 	}
+diff --git a/src/api-impl/android/app/Instrumentation.java b/src/api-impl/android/app/Instrumentation.java
+index 0f56d07e2384daf58f80c40cf48a95d6b744f4e0..8d4193dd86fcf18db8ace4b9426b083d2f3c4851 100644
+--- a/src/api-impl/android/app/Instrumentation.java
++++ b/src/api-impl/android/app/Instrumentation.java
+@@ -1,6 +1,7 @@
+ package android.app;
+ 
+ import android.atl.ATLLoadedApp;
++import android.content.ComponentName;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.content.pm.ActivityInfo;
+@@ -34,6 +35,7 @@ public class Instrumentation {
+ 		Thread.setUncaughtExceptionPreHandler(new ExceptionHandler());
+ 		try {
+ 			String target_package = null;
++			String own_package = ATLLoadedApp.getPrimaryApplication().pkg.packageName;
+ 			for (PackageParser.Instrumentation instrumentation : ATLLoadedApp.getPrimaryApplication().pkg.instrumentation) {
+ 				if (className.equals(instrumentation.className)) {
+ 					target_package = instrumentation.info.targetPackage;
+@@ -43,7 +45,9 @@ public class Instrumentation {
+ 
+ 			System.out.println("targetPackage: " + target_package);
+ 
+-			if (target_package != null) {
++			/* a test APK that instruments itself (every CTS module, most androidx.test suites) is already loaded:
++			 * there is no separate target APK in _installed_apks_ to add */
++			if (target_package != null && !target_package.equals(own_package)) {
+ 				String target_path = android.os.Environment.getExternalStorageDirectory() + "/../_installed_apks_/" + target_package + ".apk";
+ 
+ 				ATLLoadedApp.getPrimaryApplication().default_resources.getAssets().addAssetPath(target_path);
+@@ -56,7 +60,10 @@ public class Instrumentation {
+ 			                                           .asSubclass(Instrumentation.class);
+ 			Constructor<? extends Instrumentation> constructor = cls.getConstructor();
+ 			Instrumentation i = constructor.newInstance();
+-			i.onCreate(arguments != null ? arguments.getExtras() : null);
++			i.componentName = new ComponentName(own_package, className);
++			/* am instrument always passes a Bundle (empty without -e): AndroidJUnitRunner copies it with new Bundle(args) */
++			Bundle extras = arguments != null ? arguments.getExtras() : null;
++			i.onCreate(extras != null ? extras : new Bundle());
+ 
+ 			return i;
+ 		} catch (Exception e) {
+@@ -66,9 +73,17 @@ public class Instrumentation {
+ 		return null; // we will never get here
+ 	}
+ 
++	private ComponentName componentName;
++
+ 	public Instrumentation() {
+ 	}
+ 
++	/* the instrumentation's own component (package + class), as on Android: AndroidJUnitRunner looks up its
++	 * <instrumentation> meta-data with it (RunnerArgs.fromManifest) */
++	public ComponentName getComponentName() {
++		return componentName;
++	}
++
+ 	public void start() {
+ 		Thread t = new Thread(new Runnable() {
+ 			public void run() {
+@@ -382,4 +397,19 @@ public class Instrumentation {
+ 		// replace
+ 		setFieldObject(pathList.getClass(), pathList, "dexElements", DexElements_new);
+ 	}
++
++	private static UiAutomation ui_automation;
++
++	/* test APKs (androidx.test, CTS) adopt shell permissions and run shell commands through it */
++	public UiAutomation getUiAutomation() {
++		return getUiAutomation(0);
++	}
++
++	public UiAutomation getUiAutomation(int flags) {
++		synchronized (Instrumentation.class) {
++			if (ui_automation == null)
++				ui_automation = new UiAutomation();
++			return ui_automation;
++		}
++	}
+ }
+diff --git a/src/api-impl/android/app/LoadedApk.java b/src/api-impl/android/app/LoadedApk.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..500a9fc4ae809ecc04f00e3060bbf7d2d1a1b823
+--- /dev/null
++++ b/src/api-impl/android/app/LoadedApk.java
+@@ -0,0 +1,79 @@
++package android.app;
++
++import android.atl.ATLLoadedApp;
++import android.content.pm.ApplicationInfo;
++import android.content.res.AssetManager;
++import android.content.res.Resources;
++
++/**
++ * Minimal AOSP-shaped LoadedApk: the per-package data ContextImpl holds in
++ * {@code mPackageInfo} (AOSP android.app.ContextImpl). ATL previously had no
++ * such class or field, so anything reflecting on ContextImpl.mPackageInfo
++ * (PairIP/DexGuard KeyImportApplication.attachKeyImportClassLoader, TOD)
++ * died with NoSuchFieldException: mPackageInfo -> IllegalStateException:
++ * "Failed to attach custom ClassLoader" -> runtime abort. Only the surface
++ * other code plausibly touches is present: the app ClassLoader (swappable --
++ * PairIP installs its custom ClassLoader here), ApplicationInfo, package
++ * name, Resources, and the Application once attached (null during
++ * attachBaseContext, exactly as on AOSP).
++ */
++public final class LoadedApk {
++	/** The app ClassLoader; intentionally non-final so a custom loader can be installed. */
++	ClassLoader mClassLoader;
++	ApplicationInfo mApplicationInfo;
++	String mPackageName;
++	Application mApplication;
++	Resources mResources;
++	String mAppDir;
++	String mResDir;
++	/* AOSP: the receivers registered through each Context (ArrayMap<Context, ArrayMap<BroadcastReceiver,
++	 * ReceiverDispatcher>>). ATL keeps receivers elsewhere; this stays empty, for code that reflects on it (the
++	 * common WebView proxy helper walks it looking for the WebView's proxy-change receiver). */
++	final android.util.ArrayMap<android.content.Context, android.util.ArrayMap<android.content.BroadcastReceiver, Object>> mReceivers = new android.util.ArrayMap<>();
++
++	LoadedApk(ATLLoadedApp app, Resources res) {
++		this.mClassLoader = app.class_loader;
++		this.mApplicationInfo = app.pkg.applicationInfo;
++		this.mPackageName = app.pkg.packageName;
++		this.mResources = res;
++		this.mAppDir = app.pkg.applicationInfo.sourceDir;
++		this.mResDir = app.pkg.applicationInfo.publicSourceDir;
++	}
++
++	public ClassLoader getClassLoader() {
++		return mClassLoader;
++	}
++
++	public ApplicationInfo getApplicationInfo() {
++		return mApplicationInfo;
++	}
++
++	public String getPackageName() {
++		return mPackageName;
++	}
++
++	public Application getApplication() {
++		return mApplication;
++	}
++
++	/** Set once the Application is attached (AOSP sets it only after attach). */
++	public void setApplication(Application app) {
++		this.mApplication = app;
++	}
++
++	public Resources getResources() {
++		return mResources;
++	}
++
++	public AssetManager getAssets() {
++		return mResources.getAssets();
++	}
++
++	public String getAppDir() {
++		return mAppDir;
++	}
++
++	public String getResDir() {
++		return mResDir;
++	}
++}

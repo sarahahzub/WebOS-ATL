@@ -1,0 +1,667 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Android audio
+
+diff --git a/src/api-impl/android/media/AudioManager.java b/src/api-impl/android/media/AudioManager.java
+index 146938539350314960f634cde61a55620c289dce..74816b23924201be93d733a1ca04380f888fa8a1 100644
+--- a/src/api-impl/android/media/AudioManager.java
++++ b/src/api-impl/android/media/AudioManager.java
+@@ -143,4 +143,12 @@ public class AudioManager {
+ 	public void unregisterAudioDeviceCallback(AudioDeviceCallback callback) {}
+ 
+ 	public void playSoundEffect(int effectType) {}
++	// Samsung One UI (sem*) API: present on Samsung firmware, called unguarded by Samsung apps (e.g. TV Plus)
++	public int semGetCurrentDeviceType() { return 0; }
++	public void semSetFineVolume(int stream, int index, int flags) {}
++	public int semGetFineVolume(int stream) { return 0; }
++	public boolean semIsSafeMediaVolumeDeviceOn() { return false; }
++	public int semGetEarProtectLimit() { return 15; }
++	public int semGetDeviceOut(int stream) { return 2; }
++
+ }
+diff --git a/src/api-impl/android/media/AudioTimestamp.java b/src/api-impl/android/media/AudioTimestamp.java
+index b968bc441cad6da73e667af6e3f551a36169477e..c00e538f8f427eb6b3368e3eb41e35f32b23b7b8 100644
+--- a/src/api-impl/android/media/AudioTimestamp.java
++++ b/src/api-impl/android/media/AudioTimestamp.java
+@@ -1,4 +1,11 @@
+ package android.media;
+ 
+ public class AudioTimestamp {
++	/* Hidden AOSP field: the frame position corresponding to nanoTime.
++	 * 0 until audio actually plays; the field existing is what apps need. */
++	public long framePosition;
++	// Apple TV Luna native mediaRegisterVideoForPlayer
++	// does GetFieldID(nanoTime, J); without it MainActivity.onCreate dies with
++	// NoSuchFieldError. AOSP declares it public long.
++	public long nanoTime;
+ }
+diff --git a/src/api-impl/android/media/AudioTrack.java b/src/api-impl/android/media/AudioTrack.java
+index 615e65ea23ff878db6595bbbf0d9ea0caa87adca..a0c060272bc9e7c6f72d04c89cd591b61cdac2fa 100644
+--- a/src/api-impl/android/media/AudioTrack.java
++++ b/src/api-impl/android/media/AudioTrack.java
+@@ -9,6 +9,23 @@ public class AudioTrack {
+ 	}
+ 
+ 	public static final int ERROR_BAD_VALUE = -2; // basically EINVAL
++	public static final int ERROR_INVALID_OPERATION = -3;
++	/* AudioFormat values (ATL's AudioFormat class does not declare them) */
++	private static final int ENCODING_PCM_8BIT = 0x3;
++	private static final int ENCODING_PCM_FLOAT = 0x4;
++	private static final int CHANNEL_OUT_DEFAULT = 0x1;
++	private static final int CHANNEL_OUT_MONO = 0x4;
++	private static final int CHANNEL_OUT_STEREO = 0xc;
++	private static final int CHANNEL_OUT_FRONT_LEFT = 0x4;
++	private static final int CHANNEL_OUT_FRONT_RIGHT = 0x8;
++	private static final int CHANNEL_OUT_FRONT_CENTER = 0x10;
++	private static final int CHANNEL_OUT_LOW_FREQUENCY = 0x20;
++	private static final int CHANNEL_OUT_BACK_LEFT = 0x40;
++	private static final int CHANNEL_OUT_BACK_RIGHT = 0x80;
++	private static final int CHANNEL_OUT_FRONT_LEFT_OF_CENTER = 0x100;
++	private static final int CHANNEL_OUT_FRONT_RIGHT_OF_CENTER = 0x200;
++	private static final int CHANNEL_OUT_SIDE_LEFT = 0x800;
++	private static final int CHANNEL_OUT_SIDE_RIGHT = 0x1000;
+ 
+ 	public static final int PLAYSTATE_STOPPED = 1;
+ 	public static final int PLAYSTATE_PAUSED = 2;
+@@ -27,12 +44,16 @@ public class AudioTrack {
+ 
+ 	// for native code's use
+ 	long pcm_handle;
++	long avb; // tv32 Mode B: the track's audio goes into the hardware video's pipeline (atl_avb.c), no pcm_handle then
+ 	long params;
+ 	int channels;
+ 	int period_time;
+ 	// mostly
+ 	static int frames;
+ 	OnPlaybackPositionUpdateListener periodic_update_listener;
++	int async_handler_added; // native_play adds the ALSA period callback once per track
++	int write_nonblocking; // native_write takes only what fits now (WRITE_NON_BLOCKING), read by the native side
++	private AtlEncodedTrack enc; // AC-3 / E-AC-3 passthrough (AtlEncodedTrack): no native track of its own
+ 
+ 	native void native_constructor(int streamType, int sampleRateInHz, int num_channels, int audioFormat, int bufferSizeInBytes, int mode);
+ 	public AudioTrack(int streamType, int sampleRateInHz, int channelConfig, int audioFormat, int bufferSizeInBytes, int mode) {
+@@ -44,7 +65,138 @@ public class AudioTrack {
+ 		this.mode = mode;
+ 
+ 		System.out.println("\n\n\nAudioTrack(" + streamType + ", " + sampleRateInHz + ", " + channelConfig + ", " + audioFormat + ", " + bufferSizeInBytes + ", " + mode + "); called\n\n\n\n");
+-		native_constructor(streamType, sampleRateInHz, channelConfig, audioFormat, bufferSizeInBytes, mode);
++		if (audioFormat == AtlEncodedTrack.ENCODING_AC3 || audioFormat == AtlEncodedTrack.ENCODING_E_AC3) {
++			inChannels = channelCount(channelConfig);
++			enc = new AtlEncodedTrack(sampleRateInHz, inChannels, audioFormat, bufferSizeInBytes);
++			return;
++		}
++		/* ALSA is opened for 16-bit mono or stereo only. Float samples (ENCODING_PCM_FLOAT) and 5.1/7.1 channel masks
++		 * are converted here: the track is opened as 16-bit stereo and the writes are downmixed. Before, a float track
++		 * wrote nothing (write(float[]) was a stub) and a 5.1 mask opened a mono track, so players that send float 5.1
++		 * on a TV, as Android TVs accept, had no sound and their audio clock never moved (no video either). */
++		inChannels = channelCount(channelConfig);
++		convert = audioFormat == ENCODING_PCM_FLOAT || inChannels > 2;
++		int nativeConfig = channelConfig, nativeBytes = bufferSizeInBytes;
++		if (convert) {
++			int out = Math.min(inChannels, 2);
++			nativeConfig = out == 1 ? CHANNEL_OUT_MONO : CHANNEL_OUT_STEREO;
++			nativeBytes = bufferSizeInBytes / (inChannels * bytesPerSample(audioFormat)) * out * 2;
++			gains = downmixGains(channelConfig, inChannels);
++		}
++		native_constructor(streamType, sampleRateInHz, nativeConfig, audioFormat, nativeBytes, mode);
++	}
++
++	private int inChannels;
++	private boolean convert;
++	private float[][] gains;
++
++	/* the number of channels of an AudioFormat channel mask (or of the old CHANNEL_CONFIGURATION_* values) */
++	static int channelCount(int mask) {
++		switch (mask) {
++			case 0: case CHANNEL_OUT_DEFAULT: case 3 /* CHANNEL_CONFIGURATION_STEREO */:
++			case CHANNEL_OUT_STEREO:
++				return 2;
++			case 2 /* CHANNEL_CONFIGURATION_MONO */: case CHANNEL_OUT_MONO:
++				return 1;
++		}
++		return Math.max(1, Integer.bitCount(mask & ~3));
++	}
++
++	private static int bytesPerSample(int format) {
++		return format == ENCODING_PCM_FLOAT ? 4 : format == ENCODING_PCM_8BIT ? 1 : 2;
++	}
++
++	/* left/right gain of each channel, in the sample order of the mask: centre and surround at -3 dB, LFE dropped,
++	 * scaled so that a full-scale signal on every channel does not clip */
++	private static float[][] downmixGains(int mask, int n) {
++		float[][] g = new float[n][2];
++		if (n <= 2 || Integer.bitCount(mask & ~3) != n) {
++			for (int i = 0; i < n; i++)
++				g[i][i % 2] = 1;
++			return g;
++		}
++		final float c = 0.7071f;
++		int i = 0;
++		for (int bit = CHANNEL_OUT_FRONT_LEFT; bit != 0 && i < n; bit <<= 1) {
++			if ((mask & bit) == 0)
++				continue;
++			float l, r;
++			switch (bit) {
++				case CHANNEL_OUT_FRONT_LEFT: case CHANNEL_OUT_FRONT_LEFT_OF_CENTER:
++					l = 1; r = 0; break;
++				case CHANNEL_OUT_FRONT_RIGHT: case CHANNEL_OUT_FRONT_RIGHT_OF_CENTER:
++					l = 0; r = 1; break;
++				case CHANNEL_OUT_FRONT_CENTER:
++					l = c; r = c; break;
++				case CHANNEL_OUT_LOW_FREQUENCY:
++					l = 0; r = 0; break;
++				case CHANNEL_OUT_BACK_LEFT: case CHANNEL_OUT_SIDE_LEFT:
++					l = c; r = 0; break;
++				case CHANNEL_OUT_BACK_RIGHT: case CHANNEL_OUT_SIDE_RIGHT:
++					l = 0; r = c; break;
++				default:
++					l = 0.5f; r = 0.5f;
++			}
++			g[i][0] = l;
++			g[i][1] = r;
++			i++;
++		}
++		float sl = 0, sr = 0;
++		for (float[] x : g) {
++			sl += x[0];
++			sr += x[1];
++		}
++		float norm = Math.max(1f, Math.max(sl, sr));
++		for (float[] x : g) {
++			x[0] /= norm;
++			x[1] /= norm;
++		}
++		return g;
++	}
++
++	private static short toPcm16(float v) {
++		int x = Math.round(v * 32767f);
++		return (short)(x > 32767 ? 32767 : x < -32768 ? -32768 : x);
++	}
++
++	/* frames of interleaved samples (float, or 16-bit when f is null) to what the native track takes */
++	private short[] convertFrames(float[] f, short[] s, int off, int frames) {
++		int out = Math.min(inChannels, 2);
++		short[] o = new short[frames * out];
++		for (int fr = 0; fr < frames; fr++) {
++			int b = off + fr * inChannels;
++			if (inChannels <= 2) {
++				for (int ch = 0; ch < out; ch++)
++					o[fr * out + ch] = f != null ? toPcm16(f[b + ch]) : s[b + ch];
++				continue;
++			}
++			float l = 0, r = 0;
++			for (int ch = 0; ch < inChannels; ch++) {
++				float v = f != null ? f[b + ch] : s[b + ch] / 32768f;
++				l += v * gains[ch][0];
++				r += v * gains[ch][1];
++			}
++			o[fr * 2] = toPcm16(l);
++			o[fr * 2 + 1] = toPcm16(r);
++		}
++		return o;
++	}
++
++	public int write(float[] audioData, int offsetInFloats, int sizeInFloats, int writeMode) {
++		if (audioData == null || offsetInFloats < 0 || sizeInFloats < 0 || offsetInFloats + sizeInFloats < 0
++		    || offsetInFloats + sizeInFloats > audioData.length)
++			return ERROR_BAD_VALUE;
++		if (audioFormat != ENCODING_PCM_FLOAT)
++			return ERROR_INVALID_OPERATION;
++		int frames = sizeInFloats / inChannels;
++		short[] o = convertFrames(audioData, null, offsetInFloats, frames);
++		write_nonblocking = writeMode == WRITE_NON_BLOCKING ? 1 : 0;
++		try {
++			int ret = writeNative(o, o.length);
++			return ret < 0 ? ret : ret / Math.min(inChannels, 2) * inChannels;
++		} finally {
++			write_nonblocking = 0;
++		}
+ 	}
+ 
+ 	public AudioTrack(int streamType, int sampleRateInHz, int channelConfig, int audioFormat, int bufferSizeInBytes, int mode, int sessionId) {
+@@ -58,6 +210,12 @@ public class AudioTrack {
+ 
+ 	public static native int getMinBufferSize(int sampleRateInHz, int channelConfig, int audioFormat);
+ 
++	/* API 29: AC-3 and E-AC-3 when they go into the TV's pipeline as they are (AtlEncodedTrack.offered); ExoPlayer and
++	 * Media3 ask this on a TV to choose passthrough */
++	public static boolean isDirectPlaybackSupported(AudioFormat format, AudioAttributes attributes) {
++		return format != null && AtlEncodedTrack.offered(format.encoding);
++	}
++
+ 	public void setPlaybackPositionUpdateListener(OnPlaybackPositionUpdateListener listener) {
+ 		this.periodic_update_listener = listener;
+ 	}
+@@ -71,23 +229,90 @@ public class AudioTrack {
+ 		return this.frames;
+ 	}
+ 
++	/* stop() while playing: the queued audio plays out (AOSP's STOPPING state) */
++	private boolean stopping;
++
+ 	public void play() {
+ 		System.out.println("calling AudioTrack.play()\n");
++		/* AOSP: a track started again after stop() starts its playback head from 0 once the audio queued before the stop
++		 * has played; while it still plays, play() just cancels the stop */
++		if (stopping) {
++			stopping = false;
++			if (enc == null && native_getPlaybackHeadPosition() <= 0) {
++				playbackHeadPosition = 0;
++				lastHeadPosition = 0;
++			}
++		}
+ 		playbackState = PLAYSTATE_PLAYING;
++		if (enc != null) {
++			enc.play();
++			return;
++		}
+ 		native_play();
+ 	}
+ 
++	/* As on Android (it only set the state): a playing track plays the audio already written, then stays silent, and its
++	 * head counts up to the frames written (ExoPlayer waits for that at the end of a stream); a paused one drops it. */
+ 	public void stop() {
+-		System.out.println("STUB: AudioTrack.stop()\n");
++		System.out.println("calling AudioTrack.stop()\n");
++		if (playbackState == PLAYSTATE_PAUSED) {
++			playbackState = PLAYSTATE_STOPPED;
++			stopping = false;
++			flush();
++			return;
++		}
++		if (playbackState == PLAYSTATE_PLAYING)
++			stopping = true;
+ 		playbackState = PLAYSTATE_STOPPED;
+ 	}
+ 
++	/* AOSP: the timestamp is for tracks with a hardware A/V sync id (tunneled playback), which ATL does not make; for
++	 * the others it is the plain write (it was a stub that wrote nothing, so a player that used it never got its
++	 * audio out and waited forever) */
++	public int write(ByteBuffer audioData, int sizeInBytes, int writeMode, long timestamp) {
++		return write(audioData, sizeInBytes, writeMode);
++	}
++
++	/* Normal speed only. Another speed is refused as Android refuses one the device cannot play
++	 * (IllegalArgumentException), so a player keeps its own speed change (ExoPlayer's Sonic); before, the call did
++	 * nothing and getPlaybackParams() was a StubGen null (ExoPlayer read the speed from it: NullPointerException). */
++	public void setPlaybackParams(PlaybackParams params) {
++		if (params == null)
++			throw new IllegalArgumentException("params is null");
++		if (params.getSpeed() != 1.0f || params.getPitch() != 1.0f)
++			throw new IllegalArgumentException("ATL plays an AudioTrack at normal speed and pitch only");
++	}
++
++	public PlaybackParams getPlaybackParams() {
++		return new PlaybackParams();
++	}
++
++	/* As on Android: when the track is not playing, queued audio is dropped and the playback head goes back to 0.
++	 * It was a stub, so after pause() + flush() + play() the head kept counting from before the pause and apps that
++	 * time their audio by it (Sendspin players such as Klangbild, ExoPlayer after a seek) wrote into a clock far
++	 * ahead of their stream: no sound until the app was restarted (issue #13). */
+ 	public void flush() {
+-		System.out.println("STUB: AudioTrack.flush()\n");
++		if (playbackState == PLAYSTATE_PLAYING)
++			return;
++		if (enc != null)
++			enc.flush();
++		else
++			native_flush();
++		playbackHeadPosition = 0;
++		lastHeadPosition = 0;
++	}
++
++	/* ALSA does not count underruns per track: none reported (it was an ATL stub that logged every call) */
++	public int getUnderrunCount() {
++		return 0;
+ 	}
+ 
+ 	public void release() {
+ 		System.out.println("calling AudioTrack.release()\n");
++		if (enc != null) {
++			enc.release();
++			return;
++		}
+ 		native_release();
+ 	}
+ 
+@@ -104,17 +329,77 @@ public class AudioTrack {
+ 			return ERROR_BAD_VALUE;
+ 		}
+ 
++		if (enc != null)
++			return enc.write(audioData, offsetInBytes, sizeInBytes, write_nonblocking != 0);
++		if (convert) {
++			if (audioFormat == ENCODING_PCM_FLOAT) {
++				int floats = sizeInBytes / 4;
++				float[] f = new float[floats];
++				ByteBuffer.wrap(audioData, offsetInBytes, floats * 4).order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer().get(f);
++				/* the caller's write mode goes on (it was always blocking here: float audio in a byte buffer, ExoPlayer's
++				 * float output, still stalled the player's thread) */
++				int ret = write(f, 0, floats, write_nonblocking != 0 ? WRITE_NON_BLOCKING : WRITE_BLOCKING);
++				return ret < 0 ? ret : ret * 4;
++			}
++			int shorts = sizeInBytes / 2;
++			short[] s = new short[shorts];
++			ByteBuffer.wrap(audioData, offsetInBytes, shorts * 2).order(java.nio.ByteOrder.nativeOrder()).asShortBuffer().get(s);
++			int ret = write(s, 0, shorts);
++			return ret < 0 ? ret : ret * 2;
++		}
+ 		int framesToWrite = sizeInBytes / channels / 2; // 2 means PCM16
+ 		int ret = native_write(audioData, offsetInBytes, framesToWrite, volume);
+ 		if (ret > 0) {
+ 			playbackHeadPosition += ret;
+ 		}
+-		return ret * channels * 2; // 2 means PCM16
++		return ret < 0 ? ret : ret * channels * 2; // 2 means PCM16
++	}
++
++	/* 16-bit samples as the native track takes them; returns the samples written */
++	private int writeNative(short[] o, int size) {
++		int ret = native_write(o, 0, size / channels, volume);
++		if (ret > 0)
++			playbackHeadPosition += ret;
++		return ret < 0 ? ret : ret * channels;
++	}
++
++	/* API 21/23 overloads with a write mode. WRITE_NON_BLOCKING writes only what fits in the output now and returns at
++	 * once, as on Android. Every write used to block until all of it fit: with the output buffer nearly full that is up
++	 * to a period (250 ms), and players that drive audio and video from one thread (ExoPlayer/Media3) released no video
++	 * frames meanwhile, then dropped them as late (40% of a 60 fps stream) and the picture stuttered. */
++	public static final int WRITE_BLOCKING = 0;
++	public static final int WRITE_NON_BLOCKING = 1;
++
++	public int write(byte[] audioData, int offsetInBytes, int sizeInBytes, int writeMode) {
++		write_nonblocking = writeMode == WRITE_NON_BLOCKING ? 1 : 0;
++		try {
++			return write(audioData, offsetInBytes, sizeInBytes);
++		} finally {
++			write_nonblocking = 0;
++		}
++	}
++
++	public int write(short[] audioData, int offsetInShorts, int sizeInShorts, int writeMode) {
++		write_nonblocking = writeMode == WRITE_NON_BLOCKING ? 1 : 0;
++		try {
++			return write(audioData, offsetInShorts, sizeInShorts);
++		} finally {
++			write_nonblocking = 0;
++		}
+ 	}
+ 
+ 	public int write(ByteBuffer audioData, int sizeInBytes, int writeMode) {
+-		int ret = write(audioData.array(), audioData.arrayOffset() + audioData.position(), sizeInBytes);
+-		audioData.position(audioData.position() + ret);
++		if (!audioData.hasArray()) { /* a direct buffer has no array(): copy the bytes out */
++			byte[] b = new byte[sizeInBytes];
++			audioData.duplicate().get(b);
++			int ret = write(b, 0, sizeInBytes, writeMode);
++			if (ret > 0)
++				audioData.position(audioData.position() + ret);
++			return ret;
++		}
++		int ret = write(audioData.array(), audioData.arrayOffset() + audioData.position(), sizeInBytes, writeMode);
++		if (ret > 0)
++			audioData.position(audioData.position() + ret);
+ 		return ret;
+ 	}
+ 
+@@ -127,12 +412,18 @@ public class AudioTrack {
+ 			return ERROR_BAD_VALUE;
+ 		}
+ 
++		if (convert) {
++			int frames = sizeInShorts / inChannels;
++			short[] o = convertFrames(null, audioData, offsetInShorts, frames);
++			int ret = writeNative(o, o.length);
++			return ret < 0 ? ret : ret / Math.min(inChannels, 2) * inChannels;
++		}
+ 		int framesToWrite = sizeInShorts / channels;
+ 		int ret = native_write(audioData, offsetInShorts, framesToWrite, volume);
+ 		if (ret > 0) {
+ 			playbackHeadPosition += ret;
+ 		}
+-		return ret * channels;
++		return ret < 0 ? ret : ret * channels;
+ 	}
+ 
+ 	public int getAudioSessionId() {
+@@ -145,6 +436,8 @@ public class AudioTrack {
+ 
+ 	public int setStereoVolume(float leftVolume, float rightVolume) {
+ 		this.volume = (leftVolume + rightVolume) / 2;
++		if (enc != null)
++			enc.setVolume(volume);
+ 		return 0;
+ 	}
+ 
+@@ -155,31 +448,77 @@ public class AudioTrack {
+ 	public void pause() {
+ 		System.out.println("calling AudioTrack.pause()\n");
+ 		playbackState = PLAYSTATE_PAUSED;
+-		native_pause();
++		if (enc != null)
++			enc.pause();
++		else
++			native_pause();
+ 	}
+ 
++	/* AOSP's head position never goes backwards between flushes. written - delay jittered by a few
++	 * frames (and went negative before the first period), and ExoPlayer/Media3 read every decrease of the unsigned
++	 * 32-bit value as a wrap (+2^32 frames): the audio clock jumped hours ahead, the video renderer dropped every
++	 * frame as late ("skipping WxH frame!") and the picture froze on the first frame. */
++	private int lastHeadPosition = 0;
++
+ 	public int getPlaybackHeadPosition() {
+-		return playbackHeadPosition - native_getPlaybackHeadPosition();
++		int pos = enc != null ? (int)enc.position() : playbackHeadPosition - native_getPlaybackHeadPosition();
++		if (pos < lastHeadPosition)
++			pos = lastHeadPosition;
++		lastHeadPosition = pos;
++		return pos;
++	}
++
++	/* hidden API that players read through JNI (mpv's audio output needs it to start): the audio queued in ALSA in ms */
++	public int getLatency() {
++		int queued = playbackHeadPosition - getPlaybackHeadPosition();
++		return queued > 0 && sampleRateInHz > 0 ? (int)(queued * 1000L / sampleRateInHz) : 0;
++	}
++
++	public int getBufferSizeInFrames() {
++		if (enc != null)
++			return sampleRateInHz; /* 1 s, as the Mode B track's buffer */
++		int frameBytes = (inChannels > 0 ? inChannels : 1) * bytesPerSample(audioFormat);
++		return bufferSizeInBytes / frameBytes;
+ 	}
+ 
+ 	public int setVolume(float volume) {
+ 		this.volume = volume;
++		if (enc != null)
++			enc.setVolume(volume);
+ 		return 0;
+ 	}
+ 
+ 	public boolean getTimestamp(AudioTimestamp timestamp) {
+-		return false;
++		// fill the timestamp instead of
++		// always returning false; the Cobalt media layer reads nanoTime.
++		// framePosition is the frame presented at nanoTime (AOSP), i.e. the head position, not the
++		// queued-frame count (snd_pcm_delay) it used to return: ExoPlayer/Media3 logged "Spurious audio timestamp
++		// (frame position mismatch)" for every poll and the playback clock stalled.
++		long now = System.nanoTime();
++		try {
++			timestamp.framePosition = getPlaybackHeadPosition() & 0xFFFFFFFFL;
++		} catch (Throwable t) {
++			timestamp.framePosition = 0;
++		}
++		timestamp.nanoTime = now;
++		return true;
+ 	}
+ 
+ 	private native int native_getPlaybackHeadPosition();
+ 	public native void native_play();
+ 	public native void native_pause();
++	private native void native_flush();
+ 	private native int native_write(byte[] audioData, int offsetInBytes, int framesToWrite, float volume);
+ 	private native int native_write(short[] audioData, int offsetInShorts, int framesToWrite, float volume);
+ 	public native void native_release();
+ 
+ 	public static int getNativeOutputSampleRate(int i) {
+-		return -1;
++		/* was -1. Players take this as the stream rate with no validity
++		 * check (libvlc StartPCM overwrites fmt.i_rate with it): rate -1 poisons the AudioTrack
++		 * ctor and the circular-buffer size (NewByteArray(-4) ART abort). ATL's native side opens
++		 * ALSA at 44100 by default (native_constructor clamps rate <= 0 to 44100; getMinBufferSize
++		 * defaults to 44100), so 44100 is ATL's real native output rate. */
++		return 44100;
+ 	}
+ 
+ 	// nested classes
+diff --git a/src/api-impl/android/media/SoundPool.java b/src/api-impl/android/media/SoundPool.java
+index 65e48d749a8ffcda848f2f7d0014d8acf7dec652..d249971f17132d71e260bb69711105dcf075eb05 100644
+--- a/src/api-impl/android/media/SoundPool.java
++++ b/src/api-impl/android/media/SoundPool.java
+@@ -26,6 +26,11 @@ public class SoundPool {
+ 		nativePool = native_constructor();
+ 	}
+ 
++	/* was an ATLSTUB returning 0 (625 app 312 Just Another Workout Timer loads its sounds by path) */
++	public int load(String path, int priority) {
++		return nativeLoad(nativePool, path);
++	}
++
+ 	public int load(AssetFileDescriptor afd, int priority) throws IOException {
+ 		String packageCodePath = ATLLoadedApp.getPrimaryApplication().pkg.applicationInfo.sourceDir;
+ 		AssetManager.extractFromAPK(packageCodePath, afd.fileName, afd.fileName);
+@@ -61,7 +66,10 @@ public class SoundPool {
+ 		System.out.println("WARNING: SoundPool.setVolume not implemented yet");
+ 	}
+ 
+-	public class Builder {
++	/* static as in AOSP; as an inner class its constructor took the outer SoundPool, so apps' new
++	 * SoundPool.Builder() hit an ATLSTUB <init>()V and got an unusable builder (625 apps 755 Shattered Pixel
++	 * Dungeon, 758 Unciv, 790 libGDX/ConsoleLauncher). */
++	public static class Builder {
+ 		public Builder setAudioAttributes(AudioAttributes attributes) {
+ 			return this;
+ 		}
+diff --git a/src/api-impl/android/media/audiofx/AudioEffect.java b/src/api-impl/android/media/audiofx/AudioEffect.java
+index df1cfa10bb7c4545b58aa8decffa9dbd31574d6a..5458a88f75dc6d317034417f54669cfe55991900 100644
+--- a/src/api-impl/android/media/audiofx/AudioEffect.java
++++ b/src/api-impl/android/media/audiofx/AudioEffect.java
+@@ -3,13 +3,112 @@ package android.media.audiofx;
+ public class AudioEffect {
+ 	public static final int SUCCESS = 0;
+ 
+-	public static class Descriptor {}
++	/* the effect type/implementation UUIDs of AOSP. Were missing (StubGen null): Kotlin apps check
++	 * EFFECT_TYPE_EQUALIZER for null ("EFFECT_TYPE_EQUALIZER must not be null", PCRADIO). */
++	public static final java.util.UUID EFFECT_TYPE_ENV_REVERB = java.util.UUID.fromString("c2e5d5f0-94bd-4763-9cac-4e234d06839e");
++	public static final java.util.UUID EFFECT_TYPE_PRESET_REVERB = java.util.UUID.fromString("47382d60-ddd8-11db-bf3a-0002a5d5c51b");
++	public static final java.util.UUID EFFECT_TYPE_BASS_BOOST = java.util.UUID.fromString("0634f220-ddd4-11db-a0fc-0002a5d5c51b");
++	public static final java.util.UUID EFFECT_TYPE_EQUALIZER = java.util.UUID.fromString("0bed4300-ddd6-11db-8f34-0002a5d5c51b");
++	public static final java.util.UUID EFFECT_TYPE_VIRTUALIZER = java.util.UUID.fromString("37cc2c00-dddd-11db-8577-0002a5d5c51b");
++	public static final java.util.UUID EFFECT_TYPE_AGC = java.util.UUID.fromString("0a8abfe0-654c-11e0-ba26-0002a5d5c51b");
++	public static final java.util.UUID EFFECT_TYPE_AEC = java.util.UUID.fromString("7b491460-8d4d-11e0-bd61-0002a5d5c51b");
++	public static final java.util.UUID EFFECT_TYPE_NS = java.util.UUID.fromString("58b4b260-8e06-11e0-aa8e-0002a5d5c51b");
++	public static final java.util.UUID EFFECT_TYPE_LOUDNESS_ENHANCER = java.util.UUID.fromString("fe3199be-aed0-413f-87bb-11260eb63cf1");
++	public static final java.util.UUID EFFECT_TYPE_DYNAMICS_PROCESSING = java.util.UUID.fromString("7261676f-6d75-7369-6364-28e2fd3ac39e");
++	public static final java.util.UUID EFFECT_TYPE_NULL = java.util.UUID.fromString("ec7178ec-e5e1-4432-a3f4-4657e6795210");
++	public static final String EFFECT_INSERT = "Insert";
++	public static final String EFFECT_AUXILIARY = "Auxiliary";
++	public static final String EFFECT_PRE_PROCESSING = "Pre Processing";
++	public static final String EFFECT_POST_PROCESSING = "Post Processing";
++	public static final int ERROR = -1;
++	public static final int ALREADY_EXISTS = -2;
++	public static final int ERROR_NO_INIT = -3;
++	public static final int ERROR_BAD_VALUE = -4;
++	public static final int ERROR_INVALID_OPERATION = -5;
++	public static final int ERROR_NO_MEMORY = -6;
++	public static final int ERROR_DEAD_OBJECT = -7;
++	public static final String ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION = "android.media.action.OPEN_AUDIO_EFFECT_CONTROL_SESSION";
++	public static final String ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION = "android.media.action.CLOSE_AUDIO_EFFECT_CONTROL_SESSION";
++	public static final String ACTION_DISPLAY_AUDIO_EFFECT_CONTROL_PANEL = "android.media.action.DISPLAY_AUDIO_EFFECT_CONTROL_PANEL";
++	public static final String EXTRA_AUDIO_SESSION = "android.media.extra.AUDIO_SESSION";
++	public static final String EXTRA_PACKAGE_NAME = "android.media.extra.PACKAGE_NAME";
++	public static final String EXTRA_CONTENT_TYPE = "android.media.extra.CONTENT_TYPE";
++	public static final int CONTENT_TYPE_MUSIC = 0;
++	public static final int CONTENT_TYPE_MOVIE = 1;
++	public static final int CONTENT_TYPE_GAME = 2;
++	public static final int CONTENT_TYPE_VOICE = 3;
++
++	public static class Descriptor {
++		public java.util.UUID type;
++		public java.util.UUID uuid;
++		public String connectMode;
++		public String name;
++		public String implementor;
++
++		public Descriptor() {}
++
++		public Descriptor(String type, String uuid, String connectMode, String name, String implementor) {
++			this.type = java.util.UUID.fromString(type);
++			this.uuid = java.util.UUID.fromString(uuid);
++			this.connectMode = connectMode;
++			this.name = name;
++			this.implementor = implementor;
++		}
++	}
+ 
+ 	public static Descriptor[] queryEffects() {
+ 		return new Descriptor[0];
+ 	}
+ 
+-	public boolean getEnabled() { return false; }
++	public AudioEffect() {}
++
++	/* AOSP's (hidden) constructor. Poweramp's libpowerampcore looks it up with GetMethodID and
++	 * asserts (SIGILL via liblog's abort) when it is missing. ATL has no effect engine: the effect exists but does
++	 * nothing; queries report ERROR_INVALID_OPERATION. */
++	private java.util.UUID mType;
++	private java.util.UUID mUuid;
++	private boolean mEnabled;
++
++	public AudioEffect(java.util.UUID type, java.util.UUID uuid, int priority, int audioSession) {
++		mType = type;
++		mUuid = uuid;
++	}
++
++	public Descriptor getDescriptor() {
++		Descriptor d = new Descriptor();
++		d.type = mType;
++		d.uuid = mUuid;
++		d.connectMode = EFFECT_INSERT;
++		d.name = "";
++		d.implementor = "";
++		return d;
++	}
++
++	public int getId() { return 0; }
++
++	public boolean hasControl() { return true; }
++
++	public void release() {}
++
++	public boolean getEnabled() { return mEnabled; }
++
++	public int setEnabled(boolean enable) { mEnabled = enable; return SUCCESS; }
++
++	public int command(int cmdCode, byte[] command, byte[] reply) { return ERROR_INVALID_OPERATION; }
++
++	public int setParameter(byte[] param, byte[] value) { return SUCCESS; }
++	public int setParameter(int param, int value) { return SUCCESS; }
++	public int setParameter(int param, short value) { return SUCCESS; }
++	public int setParameter(int param, byte[] value) { return SUCCESS; }
++	public int setParameter(int[] param, int[] value) { return SUCCESS; }
++	public int setParameter(int[] param, short[] value) { return SUCCESS; }
++	public int setParameter(int[] param, byte[] value) { return SUCCESS; }
+ 
+-	public int setEnabled(boolean enable) { return SUCCESS; }
++	public int getParameter(byte[] param, byte[] value) { return ERROR_INVALID_OPERATION; }
++	public int getParameter(int param, byte[] value) { return ERROR_INVALID_OPERATION; }
++	public int getParameter(int param, int[] value) { return ERROR_INVALID_OPERATION; }
++	public int getParameter(int param, short[] value) { return ERROR_INVALID_OPERATION; }
++	public int getParameter(int[] param, int[] value) { return ERROR_INVALID_OPERATION; }
++	public int getParameter(int[] param, short[] value) { return ERROR_INVALID_OPERATION; }
++	public int getParameter(int[] param, byte[] value) { return ERROR_INVALID_OPERATION; }
+ }

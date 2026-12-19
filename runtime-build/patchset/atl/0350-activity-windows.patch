@@ -1,0 +1,1427 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Activity windows
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 14f19ae97ffdf9e262d9dbb2b2c57d744a4836c0..43ef7db62ec11456aeffb76846f95787e7076d6f 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -3,12 +3,18 @@
+ 
+ #include <jni.h>
+ #include <string.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include <stdio.h>
++#include <stdlib.h>
+ 
+ #include "../defines.h"
+ #include "../util.h"
+ #include "../generated_headers/android_app_Activity.h"
+ #include "../../main-executable/back_button.h"
+ #include "android_app_Activity.h"
++#include "../widgets/WrapperWidget.h"
+ 
+ extern GtkWindow *window;
+ 
+@@ -28,39 +34,79 @@ static GtkWidget *get_decor_view(JNIEnv *env, jobject activity)
+ 	return gtk_widget_get_parent(decor_view);
+ }
+ 
++/* API 29 pre/post lifecycle callbacks (Activity.atlDispatchLifecycle); event numbers as Activity.LC_* */
++enum { LC_CREATE = 0, LC_START = 1, LC_RESUME = 2, LC_PAUSE = 3, LC_STOP = 4, LC_DESTROY = 6 };
++static void lifecycle_pre_post(JNIEnv *env, jobject activity, int event, jboolean post)
++{
++	if ((*env)->ExceptionCheck(env))
++		return;
++	(*env)->CallVoidMethod(env, activity, handle_cache.activity.atlDispatchLifecycle, event, post);
++	if ((*env)->ExceptionCheck(env))
++		atl_describe_exception(env, post ? "lifecycle post-callback" : "lifecycle pre-callback");
++}
++
+ static void activity_close(JNIEnv *env, jobject activity)
+ {
+ 	// in case some exception was left unhandled in native code, print it here so we don't confuse it with an exception thrown by onDestroy
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		fprintf(stderr, "activity.onDestroy: seems there was a pending exception... :");
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	}
+ 
+ 	GtkWidget *decor_view = get_decor_view(env, activity);
+ 	GtkStack *stack = atl_main_stack();
+ 	gtk_stack_remove(stack, decor_view);
+ 
++	/* SurfaceViews lose their surfaces before onDestroy (Activity.atlDestroySurfaces) */
++	{
++		jmethodID m = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, activity), "atlDestroySurfaces", "()V");
++		if (m)
++			(*env)->CallVoidMethod(env, activity, m);
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_and_clear_exception(env, "atlDestroySurfaces");
++	}
+ 	/* -- run the activity's onDestroy -- */
++	lifecycle_pre_post(env, activity, LC_DESTROY, JNI_FALSE);
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onDestroy);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		/* 99969 - an onDestroy throw (e.g. the app's own deliberate
++		 * OutOfMemoryError from an anti-tamper check) must be logged and CLEARED here, not
++		 * left pending: it would otherwise survive nativeFinish into the Looper dispatch
++		 * and ART aborts the whole process ("No pending exception expected") instead of
++		 * letting the activity close and the app exit cleanly. Clearing also lets the
++		 * LC_DESTROY post-callback below run. */
++		atl_describe_and_clear_exception(env, __func__);
++	lifecycle_pre_post(env, activity, LC_DESTROY, JNI_TRUE);
+ }
+ 
+-static void activity_unfocus(JNIEnv *env, jobject activity)
++/* stop = FALSE when a translucent/floating activity is started on top (AOSP only pauses then) */
++static void activity_unfocus_full(JNIEnv *env, jobject activity, gboolean stop)
+ {
+ 	if (!_GET_BOOL_FIELD(activity, "paused")) {
++		lifecycle_pre_post(env, activity, LC_PAUSE, JNI_FALSE);
+ 		(*env)->CallVoidMethod(env, activity, handle_cache.activity.onPause);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
++		lifecycle_pre_post(env, activity, LC_PAUSE, JNI_TRUE);
+ 	}
+ 
+-	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onStop);
+-	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++	if (stop && !_GET_BOOL_FIELD(activity, "stopped")) {
++		lifecycle_pre_post(env, activity, LC_STOP, JNI_FALSE);
++		(*env)->CallVoidMethod(env, activity, handle_cache.activity.onStop);
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_exception(env, __func__);
++		lifecycle_pre_post(env, activity, LC_STOP, JNI_TRUE);
++		_SET_BOOL_FIELD(activity, "stopped", JNI_TRUE);
++	}
+ 
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onWindowFocusChanged, false);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
++}
++
++static void activity_unfocus(JNIEnv *env, jobject activity)
++{
++	activity_unfocus_full(env, activity, TRUE);
+ }
+ 
+ static void activity_focus(JNIEnv *env, jobject activity)
+@@ -68,31 +114,57 @@ static void activity_focus(JNIEnv *env, jobject activity)
+ 	if (_GET_BOOL_FIELD(activity, "finishing"))
+ 		return;
+ 
+-	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onStart);
+-	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
+-	if (_GET_BOOL_FIELD(activity, "finishing"))
+-		return;
++	if (_GET_BOOL_FIELD(activity, "stopped")) {
++		lifecycle_pre_post(env, activity, LC_START, JNI_FALSE);
++		(*env)->CallVoidMethod(env, activity, handle_cache.activity.onStart);
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_exception(env, __func__);
++		lifecycle_pre_post(env, activity, LC_START, JNI_TRUE);
++		_SET_BOOL_FIELD(activity, "stopped", JNI_FALSE);
++		if (_GET_BOOL_FIELD(activity, "finishing"))
++			return;
++	}
++
++	/* 99964 - onPostCreate runs here, after onStart and before onResume
++	 * (AOSP order). Only once per activity creation: the flag is consumed below, and the
++	 * saved state is cleared here so a later restart does not re-deliver it. */
++	if (_GET_BOOL_FIELD(activity, "atl_on_post_create_pending")) {
++		_SET_BOOL_FIELD(activity, "atl_on_post_create_pending", JNI_FALSE);
++		jobject saved_state = _GET_OBJ_FIELD(activity, "atl_saved_instance_state", "Landroid/os/Bundle;");
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionClear(env);
++			saved_state = NULL;
++		}
++		if (saved_state)
++			_SET_OBJ_FIELD(activity, "atl_saved_instance_state", "Landroid/os/Bundle;", NULL);
++		(*env)->CallVoidMethod(env, activity, handle_cache.activity.onPostCreate, saved_state);
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_exception(env, "activity_focus: onPostCreate");
++		if (_GET_BOOL_FIELD(activity, "finishing"))
++			return;
++	}
+ 
+ 	GtkWidget *decor_view = get_decor_view(env, activity);
+ 	GtkStack *stack = atl_main_stack();
+ 	gtk_stack_set_visible_child(stack, decor_view);
+ 
++	lifecycle_pre_post(env, activity, LC_RESUME, JNI_FALSE);
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onResume);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
++	lifecycle_pre_post(env, activity, LC_RESUME, JNI_TRUE);
+ 	if (_GET_BOOL_FIELD(activity, "finishing"))
+ 		return;
+ 
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onPostResume);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	if (_GET_BOOL_FIELD(activity, "finishing"))
+ 		return;
+ 
+ 	(*env)->CallVoidMethod(env, activity, handle_cache.activity.onWindowFocusChanged, true);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ static void activity_update_current(JNIEnv *env)
+@@ -108,6 +180,14 @@ static void activity_update_current(JNIEnv *env)
+ 			activity_focus(env, activity_new);
+ 		if (activity_new && _GET_BOOL_FIELD(activity_new, "finishing"))
+ 			return;
++		/* activity_focus runs onResume, and an app that
++		 * starts (or finishes) an activity from onResume re-enters here through activity_start /
++		 * nativeFinish, which already made the new backlog head current. Assigning the stale
++		 * activity_new afterwards pointed activity_current at the activity UNDER the one on screen:
++		 * keys went to the hidden activity (700: OnBoardingActivity shown, D-pad delivered to
++		 * FcFileBrowserWithDrawer, focusSearch NPE). */
++		if ((activity_backlog ? g_list_first(activity_backlog)->data : NULL) != activity_new)
++			return;
+ 
+ 		activity_current = activity_new;
+ 	}
+@@ -116,7 +196,7 @@ static void activity_update_current(JNIEnv *env)
+ 		jclass current_activity_class = (*env)->GetObjectClass(env, activity_current);
+ 		jmethodID current_activity_on_back_pressed_method_id = (*env)->GetMethodID(env, current_activity_class, "onBackPressed", "()V");
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 
+ 		if (g_list_length(activity_backlog) > 1 || handle_cache.activity.onBackPressed != current_activity_on_back_pressed_method_id) {
+ 			back_button_set_sensitive(true);
+@@ -133,7 +213,7 @@ void activity_window_ready(void)
+ 	for (GList *l = activity_backlog; l != NULL; l = l->next) {
+ 		(*env)->CallVoidMethod(env, l->data, handle_cache.activity.onWindowFocusChanged, true);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 	}
+ }
+ 
+@@ -144,13 +224,13 @@ void current_activity_back_pressed(void)
+ 	jclass current_activity_class = (*env)->GetObjectClass(env, activity_current);
+ 	jmethodID current_activity_on_back_pressed_method_id = (*env)->GetMethodID(env, current_activity_class, "onBackPressed", "()V");
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 
+ 	// Either a new activity was added to the backlog or the current activity's onBackPressed method was changed
+ 	if (g_list_length(activity_backlog) > 1 || handle_cache.activity.onBackPressed != current_activity_on_back_pressed_method_id) {
+ 		(*env)->CallVoidMethod(env, activity_current, handle_cache.activity.onBackPressed);
+ 		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++			atl_describe_exception(env, __func__);
+ 	} else {
+ 		back_button_set_sensitive(false);
+ 	}
+@@ -182,21 +262,47 @@ static gboolean delayed_close_window(gpointer window)
+ 
+ void activity_start(JNIEnv *env, jobject activity_object)
+ {
+-	if (activity_current)
+-		activity_unfocus(env, activity_current);
++	if (activity_current) {
++		jboolean translucent = JNI_FALSE;
++		jmethodID is_translucent = (*env)->GetMethodID(env, handle_cache.activity.class, "atlIsTranslucent", "()Z");
++		if (is_translucent)
++			translucent = (*env)->CallBooleanMethod(env, activity_object, is_translucent);
++		if ((*env)->ExceptionCheck(env))
++			atl_describe_exception(env, __func__);
++		activity_unfocus_full(env, activity_current, !translucent);
++	}
+ 	activity_current = NULL;
+ 	/* -- run the activity's onCreate -- */
+-	(*env)->CallVoidMethod(env, activity_object, handle_cache.activity.onCreate, NULL);
++	lifecycle_pre_post(env, activity_object, LC_CREATE, JNI_FALSE);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		return;
++	/* saved state from recreate() (AOSP: the old instance's onSaveInstanceState) */
++	jobject saved_state = _GET_OBJ_FIELD(activity_object, "atl_saved_instance_state", "Landroid/os/Bundle;");
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		saved_state = NULL;
++	}
++	/* 99964 - atl_saved_instance_state is deliberately NOT cleared
++	 * here anymore: activity_focus needs it for the deferred onPostCreate below. */
++	(*env)->CallVoidMethod(env, activity_object, handle_cache.activity.onCreate, saved_state);
++	if ((*env)->ExceptionCheck(env)) {
++		/* the next JNI call would abort (CheckJNI) and lose the cause: return with it pending, so that a Java
++		 * caller (startActivity -> nativeStartActivity) gets it as Java exception */
++		atl_describe_exception(env, "activity_start: onCreate");
++		return;
++	}
++	lifecycle_pre_post(env, activity_object, LC_CREATE, JNI_TRUE);
++	if ((*env)->ExceptionCheck(env))
++		return;
+ 
+ 	if (_GET_BOOL_FIELD(activity_object, "finishing")) { // finish() was called before the activity was created
+ 		return;
+ 	}
+ 
+-	(*env)->CallVoidMethod(env, activity_object, handle_cache.activity.onPostCreate, NULL);
+-	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++	/* 99964 - do NOT call onPostCreate here: AOSP order is onCreate ->
++	 * onStart -> onPostCreate -> onResume, and ATL runs onStart later in activity_focus.
++	 * Defer it via the pending flag; activity_focus runs it after onStart. */
++	_SET_BOOL_FIELD(activity_object, "atl_on_post_create_pending", JNI_TRUE);
+ 
+ 	activity_backlog = g_list_prepend(activity_backlog, _REF(activity_object));
+ 
+@@ -249,12 +355,19 @@ JNIEXPORT jboolean JNICALL Java_android_app_Activity_nativeResumeActivity(JNIEnv
+ 			/* -- run the activity's onNewIntent -- */
+ 			(*env)->CallVoidMethod(env, l->data, handle_cache.activity.onNewIntent, intent);
+ 			if ((*env)->ExceptionCheck(env))
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 			found = JNI_TRUE;
+ 			break;
+ 		}
+ 	}
+-	activity_update_current(env);
++	/* no match means the backlog is unchanged, so there is nothing
++	 * to refocus. Calling activity_update_current here anyway re-enters activity_focus when
++	 * the caller is itself inside onResume (activity_current is still NULL until the
++	 * outer activity_focus returns): onResume -> startActivityForResult (CLEAR_TOP /
++	 * singleTask path, 99881) -> nativeResumeActivity -> onResume ... StackOverflowError,
++	 * and the started activity is never created. */
++	if (found)
++		activity_update_current(env);
+ 
+ 	for (l = activities_to_close; l != NULL; l = l->next) {
+ 		activity_close(env, l->data);
+@@ -265,11 +378,29 @@ JNIEXPORT jboolean JNICALL Java_android_app_Activity_nativeResumeActivity(JNIEnv
+ 	return found;
+ }
+ 
++/* FLAG_ACTIVITY_SINGLE_TOP resumes
++ * only when the target activity is already on top. activity_backlog is
++ * prepended on start, so its head is the top (most recently started)
++ * activity. Returns true iff the head is an instance of the given class. */
++JNIEXPORT jboolean JNICALL Java_android_app_Activity_nativeIsActivityOnTop(JNIEnv *env, jclass class, jclass activity_class)
++{
++	if (activity_backlog == NULL)
++		return JNI_FALSE;
++	return (*env)->IsSameObject(env, activity_class, _CLASS(activity_backlog->data)) ? JNI_TRUE : JNI_FALSE;
++}
++
+ JNIEXPORT void JNICALL Java_android_app_Activity_nativeOpenURI(JNIEnv *env, jclass class, jstring uriString)
+ {
+ 	static XdpPortal *portal = NULL;
+ 	if (!portal) {
+-		portal = xdp_portal_new();
++		/* xdp_portal_new() aborts when there is no session bus (TV: no machine-id) */
++		GError *error = NULL;
++		portal = xdp_portal_initable_new(&error);
++		if (!portal) {
++			fprintf(stderr, "ATL: nativeOpenURI: no XDG portal (%s), URI not opened\n", error ? error->message : "unknown error");
++			g_clear_error(&error);
++			return;
++		}
+ 	}
+ 
+ 	const char *uri = (*env)->GetStringUTFChars(env, uriString, NULL);
+@@ -283,75 +414,261 @@ struct filechooser_callback_data {
+ 	jobject activity;
+ 	jint request_code;
+ 	jint action;
++	GtkWidget *chooser; /* GtkFileChooserWidget embedded in the dialog */
+ };
+ 
+ #define RESULT_OK       -1
+ #define RESULT_CANCELED 0
+ 
+-static void file_dialog_callback(GObject *source_object, GAsyncResult *res, gpointer data)
++static GtkWidget *atl_filechooser_dialog = NULL; /* the open picker, if any (its keys arrive at the main window) */
++static GtkWidget *atl_filechooser_widget = NULL; /* the embedded chooser list (keys are forwarded straight to it) */
++
++static void file_dialog_response(GtkDialog *dialog, gint response_id, gpointer data)
+ {
+ 	struct filechooser_callback_data *d = data;
+-	GtkFileDialog *dialog = GTK_FILE_DIALOG(source_object);
+-	GFile *(*const finish_functions[])(GtkFileDialog *, GAsyncResult *, GError **) = {
+-		gtk_file_dialog_open_finish,
+-		gtk_file_dialog_save_finish,
+-		gtk_file_dialog_select_folder_finish,
+-	};
+-
+-	GFile *file = finish_functions[d->action](dialog, res, NULL);
+ 	JNIEnv *env = get_jni_env();
+ 	jmethodID fileChooserResultCallback = _METHOD(handle_cache.activity.class, "fileChooserResultCallback", "(IIILjava/lang/String;)V");
+ 
+-	if (file) {
+-		char *uri = g_file_get_uri(file);
+-
+-		(*env)->CallVoidMethod(env, d->activity, fileChooserResultCallback, d->request_code, RESULT_OK, d->action, _JSTRING(uri));
+-		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
++	if (response_id == GTK_RESPONSE_ACCEPT) {
++		GFile *file = gtk_file_chooser_get_file(GTK_FILE_CHOOSER(d->chooser));
++		/* a folder picker returns a folder, not a file:
++		 * if a file is selected, fall back to the current folder (the user
++		 * picked the folder by being in it). */
++		if (file && d->action == 2 /* SELECT_FOLDER */) {
++			GFileType type = g_file_query_file_type(file, G_FILE_QUERY_INFO_NONE, NULL);
++			if (type != G_FILE_TYPE_DIRECTORY) {
++				g_object_unref(file);
++				file = gtk_file_chooser_get_current_folder(GTK_FILE_CHOOSER(d->chooser));
++			}
++		}
++		/* get_file() can return NULL for a folder picker
++		 * with no selection; fall back to the folder the user is in. */
++		if (!file && d->action == 2 /* SELECT_FOLDER */)
++			file = gtk_file_chooser_get_current_folder(GTK_FILE_CHOOSER(d->chooser));
++		if (file) {
++			char *uri = g_file_get_uri(file);
++
++			(*env)->CallVoidMethod(env, d->activity, fileChooserResultCallback, d->request_code, RESULT_OK, d->action, _JSTRING(uri));
++			if ((*env)->ExceptionCheck(env))
++				atl_describe_exception(env, __func__);
+ 
+-		g_free(uri);
+-		g_object_unref(file);
++			g_free(uri);
++			g_object_unref(file);
++		} else {
++			(*env)->CallVoidMethod(env, d->activity, fileChooserResultCallback, d->request_code, RESULT_CANCELED, d->action, NULL);
++		}
+ 	} else {
+ 		(*env)->CallVoidMethod(env, d->activity, fileChooserResultCallback, d->request_code, RESULT_CANCELED, d->action, NULL);
+ 	}
++	atl_filechooser_dialog = NULL;
++	atl_filechooser_widget = NULL;
++	gtk_window_destroy(GTK_WINDOW(dialog));
+ 	free(d);
+ }
+ 
++int atl_map_key_code(guint keyval, guint keycode); /* forward: the merged dialog handler below needs it; the keys-section prototype further down is the same declaration */
++
++/* Enter/KP_Enter on the dialog accepts the focused item,
++ * as the stock chooser does. GTK 4 removed the GtkFileChooserWidget
++ * "file-activated" signal, so double-click/Enter on a file otherwise has no
++ * handler at all. A focused folder is left to the widget itself (it
++ * navigates into it on Enter); a file -- or, for a folder picker, no
++ * selection at all (accept the current folder) -- accepts. */
++/* one dialog key handler. BACK/Escape
++ * cancels the picker; Return/KP_Enter accepts per 90440/90444; any
++ * other key is forwarded straight to the chooser widget (the modal
++ * dialog eats keys before the main window's controller sees them, and
++ * forwarding to the dialog toplevel dies with no focused child). Keeps
++ * 90440's callback_data (chooser + action) so the Enter logic is unchanged. */
++static gboolean filechooser_dialog_key_pressed(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer data)
++{
++	struct filechooser_callback_data *d = data;
++	if (atl_map_key_code(keyval, keycode) == 4 /* KEYCODE_BACK */ || keyval == GDK_KEY_Escape || keyval == GDK_KEY_Back)
++	{
++		gtk_dialog_response(GTK_DIALOG(atl_filechooser_dialog), GTK_RESPONSE_CANCEL);
++		return TRUE;
++	}
++	if (keyval != GDK_KEY_Return && keyval != GDK_KEY_KP_Enter && keyval != GDK_KEY_ISO_Enter) {
++		/* this handler also sits on the chooser itself (90443's capture
++		 * controller), and gtk_event_controller_key_forward runs the target's capture
++		 * controllers too, so forwarding to the chooser re-entered this handler, which
++		 * forwarded again, until the main thread's stack overflowed (SIGSEGV in libgobject
++		 * on the first arrow key in any picker: 403 Podcini OPEN_DOCUMENT_TREE). While a
++		 * forward is running, let the chooser handle the key itself. */
++		static gboolean forwarding;
++		if (forwarding)
++			return FALSE;
++		if (atl_filechooser_widget) {
++			forwarding = TRUE;
++			gtk_event_controller_key_forward(c, atl_filechooser_widget);
++			forwarding = FALSE;
++		}
++		return TRUE;
++	}
++	GListModel *sel = gtk_file_chooser_get_files(GTK_FILE_CHOOSER(d->chooser));
++	GFile *file = g_list_model_get_n_items(sel) ? G_FILE(g_list_model_get_item(sel, 0)) : NULL;
++	g_object_unref(sel);
++	if (file) {
++		GFileType type = g_file_query_file_type(file, G_FILE_QUERY_INFO_NONE, NULL);
++		if (type == G_FILE_TYPE_DIRECTORY) {
++			/* the chooser keeps the folder you just
++			 * entered as the selection, so Enter on a file inside it
++			 * still reports that directory. Navigating into it again
++			 * is a no-op (we are already there) and the dialog would
++			 * never close, so accept it instead. A different directory
++			 * is left to the widget (it navigates into it). */
++			GFile *cur = gtk_file_chooser_get_current_folder(GTK_FILE_CHOOSER(d->chooser));
++			gboolean same = cur && g_file_equal(file, cur);
++			if (cur)
++				g_object_unref(cur);
++			g_object_unref(file);
++			if (!same)
++				return FALSE;
++		} else {
++			g_object_unref(file);
++		}
++	} else if (d->action != 2 /* SELECT_FOLDER */) {
++		return FALSE; /* nothing to accept */
++	}
++	gtk_dialog_response(GTK_DIALOG(atl_filechooser_dialog), GTK_RESPONSE_ACCEPT);
++	return TRUE;
++}
++
++/* key releases go straight to the chooser widget too. */
++static gboolean filechooser_dialog_key_released(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
++{
++	if (atl_filechooser_widget)
++		gtk_event_controller_key_forward(c, atl_filechooser_widget);
++	return TRUE;
++}
++
++static gboolean filechooser_capture_key_pressed(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d);
++
++/* GTK 4 has no global tooltip switch, so kill
++ * tooltips widget-by-widget on the file-chooser dialog. Hovering a row
++ * for ~500 ms makes GTK create an xdg_popup tooltip; the Wayland proxy
++ * hides popups and never sends them a configure, so GTK blocks waiting
++ * for it and all input freezes. New rows are created when the folder
++ * changes, so re-walk on current-folder-changed too. */
++static void filechooser_disable_tooltips(GtkWidget *w)
++{
++	gtk_widget_set_has_tooltip(w, FALSE);
++	for (GtkWidget *c = gtk_widget_get_first_child(w); c; c = gtk_widget_get_next_sibling(c))
++		filechooser_disable_tooltips(c);
++}
++static void filechooser_folder_changed(GtkFileChooser *chooser, gpointer data)
++{
++	filechooser_disable_tooltips(GTK_WIDGET(data));
++}
++/* the one-shot walk after present runs BEFORE the list
++ * views create their row widgets (they are built when the dialog maps),
++ * so sidebar/file rows kept tooltips and the hover popup still wedged
++ * the loop. Re-walk every 200 ms while the dialog is open; any row
++ * created later gets its tooltip killed within one interval, before the
++ * 500 ms tooltip delay can fire. Stops itself when the dialog closes. */
++static gboolean filechooser_tooltip_watchdog(gpointer data)
++{
++	if (atl_filechooser_dialog != data)
++		return FALSE;
++	filechooser_disable_tooltips(GTK_WIDGET(data));
++	return TRUE;
++}
++
+ JNIEXPORT void JNICALL Java_android_app_Activity_nativeFileChooser(JNIEnv *env, jobject this, jint action, jstring type_jstring, jstring filename_jstring, jint request_code)
+ {
+ 	const char *chooser_title = ((char *[]){"Open File", "Save File", "Select Folder"})[action];
+-	GtkFileDialog *dialog = gtk_file_dialog_new();
+-	gtk_file_dialog_set_title(GTK_FILE_DIALOG(dialog), chooser_title);
++	const char *accept_label = ((char *[]){"_Open", "_Save", "_Select"})[action];
++	const GtkFileChooserAction chooser_action = ((GtkFileChooserAction[]){GTK_FILE_CHOOSER_ACTION_OPEN, GTK_FILE_CHOOSER_ACTION_SAVE, GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER})[action];
++	/* GtkFileDialog puts its buttons in the header bar, which webOS never
++	 * draws (server-side decorations and then none), so the stock picker has
++	 * no way to confirm or dismiss it. Build the picker by hand: a plain
++	 * GtkDialog whose buttons (gtk_dialog_add_button) land in the action
++	 * area -- ordinary dialog content, which renders -- with a
++	 * GtkFileChooserWidget embedded in the content area. Also open on $HOME
++	 * so the list starts on a populated folder instead of Recent. */
++	GtkWidget *dialog = gtk_dialog_new();
++	gtk_window_set_title(GTK_WINDOW(dialog), chooser_title);
++	if (window && GTK_IS_WINDOW(window))
++		gtk_window_set_transient_for(GTK_WINDOW(dialog), window);
++	gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
++	GtkWidget *chooser = gtk_file_chooser_widget_new(chooser_action);
++	gtk_widget_set_size_request(chooser, 1100, 650);
++	gtk_box_append(GTK_BOX(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), chooser);
++	gtk_dialog_add_button(GTK_DIALOG(dialog), "_Cancel", GTK_RESPONSE_CANCEL);
++	gtk_dialog_add_button(GTK_DIALOG(dialog), accept_label, GTK_RESPONSE_ACCEPT);
+ 
+ 	const char *type = type_jstring ? (*env)->GetStringUTFChars(env, type_jstring, NULL) : NULL;
+ 	if (type && !strchr(type, '*')) {
+ 		GtkFileFilter *filter = gtk_file_filter_new();
+ 		gtk_file_filter_add_mime_type(filter, type);
+ 		gtk_file_filter_set_name(filter, type);
+-		gtk_file_dialog_set_default_filter(GTK_FILE_DIALOG(dialog), filter);
++		gtk_file_chooser_set_filter(GTK_FILE_CHOOSER(chooser), filter);
+ 		(*env)->ReleaseStringUTFChars(env, type_jstring, type);
+ 	}
+ 	const char *filename = filename_jstring ? (*env)->GetStringUTFChars(env, filename_jstring, NULL) : NULL;
+ 	if (filename) {
+-		gtk_file_dialog_set_initial_name(GTK_FILE_DIALOG(dialog), filename);
++		gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(chooser), filename);
+ 		(*env)->ReleaseStringUTFChars(env, filename_jstring, filename);
+ 	}
++	{
++		GFile *home = g_file_new_for_path(g_get_home_dir());
++		gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(chooser), home, NULL);
++		g_object_unref(home);
++	}
+ 
+ 	struct filechooser_callback_data *callback_data = malloc(sizeof(struct filechooser_callback_data));
+ 	callback_data->activity = _REF(this);
+ 	callback_data->request_code = request_code;
+ 	callback_data->action = action;
+-	void (*const file_dialog_functions[])(GtkFileDialog *, GtkWindow *, GCancellable *, GAsyncReadyCallback, gpointer) = {
+-		gtk_file_dialog_open,
+-		gtk_file_dialog_save,
+-		gtk_file_dialog_select_folder,
+-	};
+-	file_dialog_functions[action](dialog, window, NULL, file_dialog_callback, callback_data);
++	callback_data->chooser = chooser;
++	g_signal_connect(dialog, "response", G_CALLBACK(file_dialog_response), callback_data);
++	GtkEventController *key = gtk_event_controller_key_new();
++	/* CAPTURE phase -- the list widget consumes Return
++	 * in bubble phase (its file-activation is a no-op in GTK 4), so a
++	 * bubble-phase handler on the dialog never sees it. */
++	gtk_event_controller_set_propagation_phase(key, GTK_PHASE_CAPTURE);
++	g_signal_connect(key, "key-pressed", G_CALLBACK(filechooser_dialog_key_pressed), callback_data);
++	g_signal_connect(key, "key-released", G_CALLBACK(filechooser_dialog_key_released), callback_data);
++	gtk_widget_add_controller(dialog, key);
++	/* second net -- the same CAPTURE handler on the
++	 * chooser itself, in case the dialog-level controller is bypassed. */
++	{
++		GtkEventController *key2 = gtk_event_controller_key_new();
++		gtk_event_controller_set_propagation_phase(key2, GTK_PHASE_CAPTURE);
++		g_signal_connect(key2, "key-pressed", G_CALLBACK(filechooser_dialog_key_pressed), callback_data);
++		gtk_widget_add_controller(chooser, key2);
++	}
++	/* capture-phase keys on the chooser itself. The chooser widget
++	 * consumes arrows/Enter for its own navigation, so a bubble-phase
++	 * handler on the dialog never sees BACK (and there is no Tab key on a
++	 * TV remote to reach the Select button). Intercept BACK here to
++	 * cancel, and MENU (the remote's settings key, keycode 82) to accept
++	 * the current folder; every other key falls through to the widget. */
++	{
++		GtkEventController *kc = gtk_event_controller_key_new();
++		gtk_event_controller_set_propagation_phase(kc, GTK_PHASE_CAPTURE);
++		g_signal_connect(kc, "key-pressed", G_CALLBACK(filechooser_capture_key_pressed), dialog);
++		gtk_widget_add_controller(chooser, kc);
++	}
++	g_signal_connect(chooser, "current-folder-changed", G_CALLBACK(filechooser_folder_changed), dialog);
++	gtk_window_present(GTK_WINDOW(dialog));
++	/* Enter must accept, not cancel -- make ACCEPT the
++	 * dialog default, and put keyboard focus on the chooser list (not on
++	 * a button) so the list, not Cancel, takes the keys. */
++	gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
++	gtk_widget_grab_focus(chooser);
++	filechooser_disable_tooltips(dialog);
++	atl_filechooser_dialog = dialog;
++	atl_filechooser_widget = chooser;
++	g_timeout_add(200, filechooser_tooltip_watchdog, dialog);
+ }
+ 
+ JNIEXPORT jboolean JNICALL Java_android_app_Activity_isInMultiWindowMode(JNIEnv *env, jobject this)
+ {
+-	return !gtk_window_is_maximized(window);
++	/* no window yet, or a fullscreen toplevel (webOS: xdgshim never sends maximized), is not multi-window */
++	if (!window || !GTK_IS_WINDOW(window))
++		return JNI_FALSE;
++	return !gtk_window_is_maximized(window) && !gtk_window_is_fullscreen(window);
+ }
+ 
+ JNIEXPORT jboolean JNICALL Java_android_app_Activity_isTaskRoot(JNIEnv *env, jobject this)
+@@ -365,11 +682,51 @@ JNIEXPORT jboolean JNICALL Java_android_app_Activity_isTaskRoot(JNIEnv *env, job
+ /* ---- keys no widget consumed go to the current Activity (Android: PhoneWindow -> Activity.dispatchKeyEvent) ---- */
+ int atl_map_key_code(guint keyval, guint keycode);
+ jobject atl_inline_dialog_top(void);
++jobject atl_inline_popup_top(void); /* a focusable popup shown inside the window (android_widget_PopupWindow.c) */
++jobject atl_inline_window_top(void); /* a focusable window added inline with WindowManager.addView (Compose Popup) */
+ int atl_map_meta_state(GdkModifierType state);
++void atl_key_event_set_hw(JNIEnv *env, jobject key_event, guint keycode);
+ 
+ 
+ static GtkWidget *atl_key_window; /* the window whose key controller is running */
+ 
++/* KeyTrace (android.atl.DpadFocus.traceKey): where a key went; bounded on the Java side (ATL_KEY_TRACE) */
++void atl_key_trace(JNIEnv *env, const char *where, jobject target, jobject key_event, gboolean handled, GtkWidget *gtk_focus)
++{
++	static jclass cls;
++	static jmethodID m;
++	static gboolean off;
++	if (off || !key_event)
++		return;
++	if (!m) {
++		const char *e = getenv("ATL_KEY_TRACE");
++		jclass c;
++		if (!e || !*e || !strcmp(e, "0") || !(c = (*env)->FindClass(env, "android/atl/DpadFocus"))) {
++			(*env)->ExceptionClear(env);
++			off = TRUE;
++			return;
++		}
++		cls = _REF(c);
++		m = (*env)->GetStaticMethodID(env, cls, "traceKey", "(Ljava/lang/String;Ljava/lang/Object;Landroid/view/KeyEvent;ZLjava/lang/Object;)V");
++		if (!m) {
++			(*env)->ExceptionClear(env);
++			off = TRUE;
++			return;
++		}
++	}
++	jobject focus_view = NULL; /* the view of the GTK-focused widget (its WrapperWidget), else NULL */
++	for (GtkWidget *w = gtk_focus; w; w = gtk_widget_get_parent(w))
++		if (WRAPPER_IS_WIDGET(w)) {
++			focus_view = WRAPPER_WIDGET(w)->jobj;
++			break;
++		}
++	jstring jwhere = (*env)->NewStringUTF(env, where);
++	(*env)->CallStaticVoidMethod(env, cls, m, jwhere, target, key_event, handled, focus_view);
++	if ((*env)->ExceptionCheck(env))
++		(*env)->ExceptionClear(env);
++	(*env)->DeleteLocalRef(env, jwhere);
++}
++
+ /* arrows / OK that no view and no Activity consumed -> android.atl.DpadFocus (Android: ViewRootImpl focus navigation) */
+ static gboolean atl_dpad_unhandled(JNIEnv *env, jobject target, jobject key_event)
+ {
+@@ -390,63 +747,610 @@ static gboolean atl_dpad_unhandled(JNIEnv *env, jobject target, jobject key_even
+ 	}
+ 	gboolean r = (*env)->CallStaticBooleanMethod(env, cls, m, target, key_event);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 		(*env)->ExceptionClear(env);
+ 		r = FALSE;
+ 	}
+ 	return r;
+ }
+ 
+-static gboolean activity_key(guint keyval, guint keycode, GdkModifierType state, int action)
++/* whether DpadFocus has a *usable* current focus (YourTV : current is the
++ * full-screen SurfaceView — searchFrom can never leave it, so the focus is stuck there). Mirrors the
++ * old dpad_has_current (removed: no caller left); fails safe to TRUE = old behaviour (no recovery).
++ * The Java hasCurrent() stays for compatibility. */
++static gboolean dpad_has_usable_current(JNIEnv *env)
+ {
++	static jclass cls;
++	static jmethodID m;
++	if (!m) {
++		jclass c = (*env)->FindClass(env, "android/atl/DpadFocus");
++		if (!c) {
++			(*env)->ExceptionClear(env);
++			return TRUE; /* unknown: keep the old behaviour (no recovery) */
++		}
++		cls = _REF(c);
++		m = (*env)->GetStaticMethodID(env, cls, "hasUsableCurrent", "()Z");
++		if (!m) {
++			(*env)->ExceptionClear(env);
++			return TRUE;
++		}
++	}
++	gboolean r = (*env)->CallStaticBooleanMethod(env, cls, m);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		return TRUE;
++	}
++	return r;
++}
++
++/* a GTK-focused widget left the key alone (a leanback grid or a ViewGroup that requested the focus has its own
++ * key controller, but ATL does not pass keys on to a focused child). GTK's own arrow navigation runs after the window
++ * controller; when it did not move the GTK focus either, DpadFocus gets the key (it never did, so such a screen
++ * ignored every key: 625-run leanback apps 025 339 341 and w10's group 3). */
++struct dpad_later {
++	GtkWidget *window, *focus;
++	jobject target, key_event;
++	int code;
++};
++
++static gboolean dpad_later_enabled(void) /* ATL_DPAD_LATER=0: off */
++{
++	const char *e = getenv("ATL_DPAD_LATER");
++	return !e || strcmp(e, "0") != 0;
++}
++
++static gboolean dpad_later_cb(gpointer data)
++{
++	struct dpad_later *l = data;
++	JNIEnv *env = get_jni_env();
++	GtkWidget *now = gtk_root_get_focus(GTK_ROOT(l->window));
++	/* an arrow DpadFocus used moves the focus away from the GTK widget, so the next keys take the DpadFocus path */
++	if (now == l->focus && activity_current && atl_dpad_unhandled(env, l->target, l->key_event)
++	    && l->code >= 19 /* KEYCODE_DPAD_UP */ && l->code <= 22 /* KEYCODE_DPAD_RIGHT */ && now)
++		gtk_root_set_focus(GTK_ROOT(l->window), NULL);
++	(*env)->DeleteGlobalRef(env, l->target);
++	(*env)->DeleteGlobalRef(env, l->key_event);
++	if (l->focus)
++		g_object_unref(l->focus);
++	g_object_unref(l->window);
++	g_free(l);
++	return G_SOURCE_REMOVE;
++}
++
++/* a GTK focus on a plain GtkButton (ATL's Button), GtkScrolledWindow (ScrollView) or GtkViewport has no
++ * key handling of its own: GTK's arrow navigation then only moved that GTK focus between such widgets, invisibly, and
++ * DpadFocus never got the arrow (452 Usagi: 77 keys 'window+later' on a GtkButton; 701 FX: the license dialog's
++ * GtkScrolledWindow kept the arrows, Accept was never reached). Views with their own key controller (WrapperWidget:
++ * leanback grids), GtkText (EditText cursor) and WebKit keep the arrows as before. */
++static gboolean gtk_focus_takes_arrows(GtkWidget *gf)
++{
++	/* nor does a view while the D-pad focus is on a view inside it: its key controller leaves the key to the window's
++	 * dispatch (WrapperWidget.c dpad_focus_inside). The arrow went to GTK's navigation, which moved the GTK focus to
++	 * the next view, and was lost: NewPipe's requestFocus() on its page container after the video page closed gave
++	 * the container the GTK focus and the first DOWN did nothing. */
++	if (atl_wrapper_dpad_focus_inside(gf))
++		return FALSE;
++	return !(GTK_IS_BUTTON(gf) || GTK_IS_SCROLLED_WINDOW(gf) || GTK_IS_VIEWPORT(gf));
++}
++
++/* One physical GTK event can traverse capture, a custom widget and bubble.
++ * Keep a reference, not a time-based dedupe window. A new tap always has a new event.
++ * State is local to a GtkRoot, and code 0 never shares a held slot. */
++struct atl_press { gint64 start, last, seen; int count; };
++struct atl_input {
++	GdkEvent *event;
++	jobject key;
++	gboolean offered, consumed, blocked, red_pending;
++	guint captured;
++	struct atl_press press[256];
++	struct { guint scan; gint64 start; } unknown[8];
++};
++
++static void atl_input_free(gpointer data)
++{
++	struct atl_input *in = data;
++	if (in->event) gdk_event_unref(in->event);
++	if (in->key) {
++		JNIEnv *env = get_jni_env();
++		if (env) (*env)->DeleteGlobalRef(env, in->key);
++	}
++	g_free(in);
++}
++
++static struct atl_input *atl_input_for(GtkEventControllerKey *c)
++{
++	GtkWidget *widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
++	GtkRoot *root = gtk_widget_get_root(widget);
++	GObject *owner = G_OBJECT(root ? GTK_WIDGET(root) : widget);
++	struct atl_input *in = g_object_get_data(owner, "atl-key-route");
++	if (!in) {
++		in = g_new0(struct atl_input, 1);
++		g_object_set_data_full(owner, "atl-key-route", in, atl_input_free);
++	}
++	GdkEvent *e = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(c));
++	if (e != in->event) {
++		if (in->event) gdk_event_unref(in->event);
++		in->event = e ? gdk_event_ref(e) : NULL;
++		if (in->key) {
++			JNIEnv *env = get_jni_env();
++			(*env)->DeleteGlobalRef(env, in->key);
++			in->key = NULL;
++		}
++		in->offered = in->consumed = in->blocked = FALSE;
++	}
++	return in;
++}
++
++jobject atl_route_key(JNIEnv *env, GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, int action)
++{
++	struct atl_input *in = atl_input_for(c);
++	if (in->blocked || in->consumed || in->offered) return NULL;
++	if (in->key) return (*env)->NewLocalRef(env, in->key);
++	int code = atl_map_key_code(keyval, keycode);
++	jlong now = g_get_monotonic_time() / 1000, down = now;
++	int repeat = 0;
++	if (!code && keycode) {
++		/* Preserve downTime for unknown buttons without merging distinct scans. */
++		int empty = -1;
++		for (int i = 0; i < 8; ++i) {
++			if (!in->unknown[i].scan) empty = i;
++			if (in->unknown[i].scan != keycode) continue;
++			down = in->unknown[i].start;
++			if (action == 1) in->unknown[i].scan = 0;
++			empty = -1;
++			break;
++		}
++		if (action == 0 && empty >= 0) {
++			in->unknown[empty].scan = keycode;
++			in->unknown[empty].start = now;
++		}
++	}
++	if (code > 0 && code < 256) {
++		struct atl_press *p = &in->press[code];
++		if (action == 0) {
++			if (!p->start || now - p->seen > 1200) {
++				*p = (struct atl_press){now, now, now, 0};
++			} else {
++				p->seen = now;
++				/* No catch-up bursts after a blocked UI thread. Only pace held
++				 * arrows, never two distinct DOWN/UP pairs. */
++				if (code >= 19 && code <= 22 &&
++				    (now - p->start < 390 || now - p->last < 85 || now - p->start > 12000)) {
++					in->blocked = TRUE;
++					return NULL;
++				}
++				p->last = now;
++				repeat = ++p->count;
++			}
++			down = p->start;
++		} else {
++			if (p->start) down = p->start;
++			*p = (struct atl_press){0};
++		}
++	}
++	jobject key = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor,
++	                               down, now, action, code, repeat, atl_map_meta_state(state));
++	if (!key) return NULL;
++	_SET_INT_FIELD(key, "unicodeValue", gdk_keyval_to_unicode(keyval));
++	if (repeat == 1 && now - down >= 390) _SET_INT_FIELD(key, "mFlags", _GET_INT_FIELD(key, "mFlags") | 0x80);
++	atl_key_event_set_hw(env, key, keycode);
++	in->key = (*env)->NewGlobalRef(env, key);
++	return key;
++}
++
++void atl_route_taken(GtkEventControllerKey *c)
++{
++	atl_input_for(c)->consumed = TRUE;
++}
++
++/* Nonblocking replies to the launcher's existing input FIFO. Only an
++ * unhandled key may trigger a fallback, and RED needs both edges. */
++void atl_remote_reply(const char *msg)
++{
++	const char *path = getenv("ATL_INPUT_FIFO");
++	if (!path || !*path) return;
++	int fd = open(path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
++	if (fd < 0) return;
++	struct stat st;
++	if (!fstat(fd, &st) && S_ISFIFO(st.st_mode)) {
++		ssize_t sent = write(fd, msg, strlen(msg));
++		(void)sent;
++	}
++	close(fd);
++}
++
++static gboolean activity_key(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, int action)
++{
++	if (getenv("ATL_DPAD_DEBUG") && !strcmp(getenv("ATL_DPAD_DEBUG"), "1")) /* diagnostics */
++		fprintf(stderr, "DPADKEY keyval=%u action=%d activity=%p inline_dialog=%p gtkfocus=%s\n", keyval, action, activity_current, atl_inline_dialog_top(),
++		        atl_key_window && gtk_root_get_focus(GTK_ROOT(atl_key_window)) ? G_OBJECT_TYPE_NAME(gtk_root_get_focus(GTK_ROOT(atl_key_window))) : "-");
+ 	if (!activity_current)
+ 		return FALSE;
+ 	JNIEnv *env = get_jni_env();
+-	static jlong down_time;
+-	jlong now = g_get_monotonic_time() / 1000;
+-	if (action == 0)
+-		down_time = now;
+ 	int code = atl_map_key_code(keyval, keycode);
+-	if (!code)
+-		return FALSE;
+-	jobject key_event = (*env)->NewObject(env, handle_cache.key_event.class, handle_cache.key_event.constructor, down_time, now, action, code, 0, atl_map_meta_state(state));
+-	_SET_INT_FIELD(key_event, "unicodeValue", gdk_keyval_to_unicode(keyval));
+-	jobject target = atl_inline_dialog_top(); /* a dialog shown inside the window gets keys first (BACK cancels it) */
++	if ((*env)->ExceptionCheck(env))
++		atl_describe_and_clear_exception(env, "activity_key");
++	jobject key_event = atl_route_key(env, c, keyval, keycode, state, action);
++	if (!key_event) return TRUE;
++	atl_input_for(c)->offered = TRUE;
++	jobject target = atl_inline_popup_top(); /* a popup (menu, spinner list) over everything gets keys first */
++	gboolean in_key_window = FALSE;
++	if (!target && (target = atl_inline_window_top())) /* a focusable WindowManager window (Compose Popup) */
++		in_key_window = TRUE;
++	if (!target)
++		target = atl_inline_dialog_top(); /* a dialog shown inside the window gets keys first (BACK cancels it) */
++	gboolean vertical_activity = !target && action == 0 && (code == 19 || code == 20);
+ 	if (!target)
+ 		target = activity_current;
+-	jmethodID dispatch = _METHOD(_CLASS(target), "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
+-	gboolean ret = (*env)->CallBooleanMethod(env, target, dispatch, key_event);
++	/* a local reference: BACK on an inline popup dismisses it during dispatchKeyEvent, which deletes the
++	 * popup's global reference that target came from (DSub: 'JNI ERROR: accessed deleted Global' in the trace below) */
++	target = (*env)->NewLocalRef(env, target);
++	gboolean recovered = FALSE;
++	gboolean ret;
++	if (in_key_window) { /* its D-pad focused view first (android.atl.DpadFocus.dispatchInWindow), then its root */
++		static jclass dcls;
++		static jmethodID dm;
++		if (!dm) {
++			jclass c = (*env)->FindClass(env, "android/atl/DpadFocus");
++			if (c) {
++				dcls = _REF(c);
++				dm = (*env)->GetStaticMethodID(env, dcls, "dispatchInWindow", "(Landroid/view/View;Landroid/view/KeyEvent;)Z");
++			}
++			if ((*env)->ExceptionCheck(env))
++				(*env)->ExceptionClear(env);
++		}
++		ret = dm ? (*env)->CallStaticBooleanMethod(env, dcls, dm, target, key_event) : FALSE;
++	} else if (vertical_activity) {
++		static jclass focus;
++		static jmethodID vertical;
++		if (!vertical) {
++			jclass cls = (*env)->FindClass(env, "android/atl/DpadFocus");
++			if (cls) {
++				focus = _REF(cls);
++				vertical = (*env)->GetStaticMethodID(env, focus, "dispatchVertical", "(Landroid/app/Activity;Landroid/view/KeyEvent;)I");
++			}
++		}
++		jint result = vertical ? (*env)->CallStaticIntMethod(env, focus, vertical, target, key_event) : 0;
++		recovered = result == 2;
++		ret = result != 0;
++	} else {
++		jmethodID dispatch = _METHOD(_CLASS(target), "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
++		ret = (*env)->CallBooleanMethod(env, target, dispatch, key_event);
++	}
+ 	if ((*env)->ExceptionCheck(env)) { /* ART keeps it pending after Describe: the next JNI call would abort */
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 		(*env)->ExceptionClear(env);
+ 		ret = FALSE; /* not consumed: the key bubbles on (window -> Activity: BACK -> onBackPressed) */
+ 	}
++	if (code == 183) {
++		struct atl_input *route = atl_input_for(c);
++		if (action == 0 && !_GET_INT_FIELD(key_event, "mRepeatCount")) route->red_pending = !ret;
++		if (ret) route->red_pending = FALSE;
++		if (action == 1 && route->red_pending) {
++			route->red_pending = FALSE;
++			atl_remote_reply("fallback red\n");
++			ret = TRUE;
++		}
++	}
++	if (!ret && action == 0 && (code == 166 || code == 167 || code == 92 || code == 93) && getenv("ATL_INPUT_FIFO")) {
++		atl_remote_reply(code == 166 || code == 92 ? "fallback up\n" : "fallback down\n");
++		ret = TRUE;
++	}
+ 	/* a GTK widget with focus (a view that requested focus and has its own key handling): GTK's own arrow navigation
+ 	 * runs after this controller and must keep working (SmartTube's grid), so DpadFocus only acts without one */
+ 	GtkWidget *gf = atl_key_window ? gtk_root_get_focus(GTK_ROOT(atl_key_window)) : NULL;
+-	if (!ret && !(gf && gf != atl_key_window && gtk_widget_get_focusable(gf)))
++	const char *trace_where = ret ? "window" : "window+none";
++	if (recovered) {
++		/* A rejected request still moved GTK focus. Do not let it take the next OK. */
++		if (gf && gf != atl_key_window)
++			gtk_root_set_focus(GTK_ROOT(atl_key_window), NULL);
++		gf = NULL;
++		trace_where = "window+redirect";
++	}
++	if (!ret && !(gf && gf != atl_key_window && gtk_widget_get_focusable(gf) && gtk_focus_takes_arrows(gf))) {
+ 		ret = atl_dpad_unhandled(env, target, key_event);
++		trace_where = "window+dpad";
++		/* DpadFocus moved its focus: a GTK focus left on a button would take the next OK (wrong button) */
++		if (ret && gf && gf != atl_key_window && action == 0 && code >= 19 /* KEYCODE_DPAD_UP */ && code <= 22 /* KEYCODE_DPAD_RIGHT */)
++			gtk_root_set_focus(GTK_ROOT(atl_key_window), NULL);
++	} else if (!ret && dpad_later_enabled()) {
++		trace_where = "window+later";
++		struct dpad_later *l = g_new0(struct dpad_later, 1);
++		l->code = code;
++		l->window = g_object_ref(atl_key_window);
++		l->focus = gf ? g_object_ref(gf) : NULL;
++		l->target = (*env)->NewGlobalRef(env, target);
++		l->key_event = (*env)->NewGlobalRef(env, key_event);
++		g_idle_add_full(G_PRIORITY_DEFAULT, dpad_later_cb, l, NULL);
++	}
++	/* DpadFocus has no *usable* current focus and the window dispatch consumed a
++	 * direction key-down (YourTV : once focus is null — or parked on the full-screen SurfaceView — the
++	 * Activity/RecyclerView swallows every arrow, so focusFirst never runs and the D-pad is dead). Give
++	 * DpadFocus the key anyway so it can re-acquire a real target; the key stays consumed either way.
++	 * Skipped while a GTK widget that takes arrows owns the keys (a plain GtkButton does not — w4 B), or
++	 * inside a focused WindowManager window (keys never leave it). */
++	if (ret && action == 0 && code >= 19 /* KEYCODE_DPAD_UP */ && code <= 22 /* KEYCODE_DPAD_RIGHT */
++	    && !in_key_window && !(gf && gf != atl_key_window && gtk_focus_takes_arrows(gf)) && !dpad_has_usable_current(env)) {
++		atl_dpad_unhandled(env, target, key_event);
++		trace_where = "window+dpad-null";
++	}
++	/* keys never leave a focused window (Android): GTK's own arrow navigation would move the GTK focus to the screen
++	 * behind the popup (WuPlay: RIGHT inside "Update Available" focused the main AndroidComposeView) */
++	if (in_key_window && !ret && ((code >= 19 && code <= 23) || code == 66 /* KEYCODE_ENTER */)) {
++		trace_where = "window+kept";
++		ret = TRUE;
++	}
++	if (action == 0 && (code == 23 || code == 66) && _GET_BOOL_FIELD(key_event, "atlClickOwner"))
++		atl_input_for(c)->consumed = TRUE;
++	atl_key_trace(env, trace_where, target, key_event, ret, gf);
+ 	(*env)->DeleteLocalRef(env, key_event);
++	(*env)->DeleteLocalRef(env, target);
++	return ret;
++}
++
++/* capture-phase handler on the chooser widget
++ * itself (see the attach site in nativeFileChooser). */
++static gboolean filechooser_capture_key_pressed(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
++{
++	if (atl_map_key_code(keyval, keycode) == 4 /* KEYCODE_BACK */ || keyval == GDK_KEY_Escape || keyval == GDK_KEY_Back)
++	{
++		gtk_dialog_response(GTK_DIALOG(d), GTK_RESPONSE_CANCEL);
++		return TRUE;
++	}
++	if (atl_map_key_code(keyval, keycode) == 82 /* KEYCODE_MENU */)
++	{
++		gtk_dialog_response(GTK_DIALOG(d), GTK_RESPONSE_ACCEPT);
++		return TRUE;
++	}
++	return FALSE;
++}
++
++/* while a file chooser dialog is open, the D-pad
++ * keys land on the main window, not the dialog (see above). Forward them to
++ * the dialog so the picker can be driven from the remote; BACK cancels it
++ * (the twin sends BACK as a private keyval GTK would not treat as Escape). */
++static gboolean filechooser_key(GtkEventControllerKey *c, guint keyval, guint keycode, int action)
++{
++	/* BACK may arrive as Escape without ATL_IS_TELEVISION set, so
++	 * check the keysyms too; forward to the chooser widget itself, not
++	 * the dialog toplevel (with no focused child the dialog drops keys). */
++	if (atl_map_key_code(keyval, keycode) == 4 /* KEYCODE_BACK */ || keyval == GDK_KEY_Escape || keyval == GDK_KEY_Back) {
++		if (action == 0)
++			gtk_dialog_response(GTK_DIALOG(atl_filechooser_dialog), GTK_RESPONSE_CANCEL);
++		return TRUE;
++	}
++	if (atl_filechooser_widget)
++		gtk_event_controller_key_forward(c, atl_filechooser_widget);
++	return TRUE;
++}
++
++/* ---- touches no view consumed go to the current Activity/Dialog (Android: PhoneWindow ->
++ * Activity.dispatchTouchEvent; mirrors activity_key above, same target order) ---- */
++/* The Activity/Dialog a window-level touch would be offered to, or NULL when a popup /
++ * inline WindowManager window owns the touch (their views already had it through GTK)
++ * or there is no current Activity. Caller owns the returned local reference.
++ * (vlc b3 iter2: factored out of atl_activity_dispatch_touch so the window touch
++ * controller can ask "who would this go to" without dispatching -- it must know whether
++ * the DOWN was offered at all, and to whom, to decide about the rest of the sequence.) */
++jobject atl_activity_touch_target(JNIEnv *env)
++{
++	jobject target = atl_inline_popup_top(); /* a popup (menu, spinner list) over everything gets touches first */
++	if (!target)
++		target = atl_inline_window_top(); /* a focusable WindowManager window (Compose Popup) */
++	if (target)
++		return NULL; /* their own views already had the touch through GTK; nothing further to offer it to */
++	target = atl_inline_dialog_top(); /* a dialog shown inside the window gets the touch */
++	if (!target)
++		target = activity_current;
++	if (!target)
++		return NULL;
++	/* a local reference: dispatching can dismiss the popup/dialog, which deletes
++	 * the global reference that target came from */
++	return (*env)->NewLocalRef(env, target);
++}
++
++gboolean atl_activity_dispatch_touch(JNIEnv *env, jobject motion_event)
++{
++	jobject target = atl_activity_touch_target(env);
++	if (!target)
++		return FALSE;
++	jmethodID dispatch = _METHOD(_CLASS(target), "dispatchTouchEvent", "(Landroid/view/MotionEvent;)Z");
++	gboolean ret = (*env)->CallBooleanMethod(env, target, dispatch, motion_event);
++	if ((*env)->ExceptionCheck(env)) { /* ART keeps it pending after Describe: the next JNI call would abort */
++		atl_describe_exception(env, __func__);
++		(*env)->ExceptionClear(env);
++		ret = FALSE;
++	}
++	(*env)->DeleteLocalRef(env, target);
+ 	return ret;
+ }
+ 
++static void atl_key_active(GtkWindow *w, GParamSpec *spec, gpointer unused)
++{
++	struct atl_input *in = g_object_get_data(G_OBJECT(w), "atl-key-route");
++	if (in && !gtk_window_is_active(w)) {
++		memset(in->press, 0, sizeof in->press);
++		in->red_pending = FALSE;
++		in->captured = 0;
++		memset(in->unknown, 0, sizeof in->unknown);
++	}
++}
++
+ static gboolean on_window_key_pressed(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
+ {
++	if (atl_filechooser_dialog)
++		return filechooser_key(c, keyval, keycode, 0 /* ACTION_DOWN */);
+ 	atl_key_window = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
+-	return activity_key(keyval, keycode, state, 0 /* ACTION_DOWN */);
++	if (atl_input_for(c)->offered)
++		return FALSE; /* capture already offered this key to the Android side */
++	return activity_key(c, keyval, keycode, state, 0 /* ACTION_DOWN */);
+ }
+ 
+ static gboolean on_window_key_released(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
+ {
++	if (atl_filechooser_dialog)
++		return filechooser_key(c, keyval, keycode, 1 /* ACTION_UP */);
+ 	atl_key_window = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
+-	return activity_key(keyval, keycode, state, 1 /* ACTION_UP */);
++	if (atl_input_for(c)->offered)
++		return FALSE; /* capture already offered this key to the Android side */
++	return activity_key(c, keyval, keycode, state, 1 /* ACTION_UP */);
++}
++
++/* the window key controller is bubble phase, so a GTK
++ * focus on a plain GtkButton (ATL's Button/ImageButton), GtkScrolledWindow
++ * (ScrollView) or GtkViewport eats arrows/Return before it ever runs: 912
++ * ColorNote shows zero DPADKEY/KeyTrace for DOWN/OK on 4.0 and 10.3.1, while
++ * BACK (no button handler) bubbles through and works, and 353 with
++ * gtkfocus=- receives every key. Capture runs before any child widget, so
++ * offer D-pad keys to activity_key first when such a widget has focus.
++ * Every other widget (a WrapperWidget with its own key controller, GtkText,
++ * WebKit) and every other key keep the bubble path exactly as before.
++ * The file chooser is exempt: while it is open the bubble handler forwards
++ * keys to filechooser_key, and capture must not steal them.
++ * v3: a confirm key (DPAD_CENTER/ENTER) is offered AND let through (return
++ * FALSE), so the focused GtkButton still sees it and can activate. v2
++ * swallowed press and release, and DpadFocus then clicked the Android-
++ * focused inner view (912's sm.S2.a, no onClick) instead of the button, so
++ * OK never navigated while the old runtime (button eats the press, activates
++ * on the release) did. Arrows still return activity_key's result: GTK must
++ * not see them, or it moves its own focus invisibly between buttons while
++ * the Android focus stays put and the next OK hits the wrong button.
++ * An Android click listener now claims the press explicitly, preventing
++ * GtkButton activation from firing the same click again. */
++gboolean atl_ime_keyboard_enter(guint keycode, gboolean down);
++
++static gboolean on_window_key_capture(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, int action)
++{
++	if (atl_filechooser_dialog)
++		return FALSE;
++	/* the TV keyboard's Enter in a text field: a new line or the field's action, before it can become an OK */
++	if (atl_ime_keyboard_enter(keycode, action == 0))
++		return TRUE;
++	int code = atl_map_key_code(keyval, keycode);
++	if ((code >= 19 && code <= 23) || code == 66) {
++		JNIEnv *env = get_jni_env();
++		jobject edge = atl_route_key(env, c, keyval, keycode, state, action);
++		if (!edge) return TRUE;
++		(*env)->DeleteLocalRef(env, edge);
++	}
++	gboolean confirm = code == 23 /* KEYCODE_DPAD_CENTER */ || code == 66 /* KEYCODE_ENTER */;
++	/* a held OK: the key-downs after the first are repeats. On Android a held OK clicks a button once, on its
++	 * key-up; a GtkButton activates again on every repeat that comes 250 ms after its last activation. In a React Native
++	 * player the TV never sent OK's key-up, GTK repeated the key for 30 s (852 downs, no up) and the
++	 * focused play/pause button toggled 89 times. Tracked whatever has the GTK focus (that button hid itself and
++	 * its twin took the focus mid-repeat); a press more than 1 s after the last down counts as new, so a lost
++	 * key-up does not block the next real press. */
++	struct atl_input *route = atl_input_for(c);
++	gboolean confirm_repeat = FALSE;
++	if (confirm && action == 0 && route->key) {
++		JNIEnv *env = get_jni_env();
++		confirm_repeat = _GET_INT_FIELD(route->key, "mRepeatCount") > 0;
++	}
++	if (!((code >= 19 && code <= 23) || code == 66)) return FALSE;
++	/* A DOWN handled by GtkEventControllerKey in capture also stops the
++	 * corresponding release in GTK. Deliver that UP here even if the DOWN
++	 * moved focus away from the GtkButton, leaving no bubble handler. */
++	guint bit = 1u << (code == 66 ? 5 : code - 19);
++	gboolean paired = action == 1 && (route->captured & bit);
++	if (action == 1 || !route->press[code].count) route->captured &= ~bit;
++	GtkWidget *w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
++	GtkWidget *gf = w ? gtk_root_get_focus(GTK_ROOT(w)) : NULL;
++	if (!paired && (!gf || gf == w || gtk_focus_takes_arrows(gf))) return FALSE;
++	atl_key_window = w;
++	gboolean ret = activity_key(c, keyval, keycode, state, action);
++	if (!action && (confirm ? route->consumed : ret)) route->captured |= bit;
++	if (confirm)
++		return confirm_repeat || (route->key && route->consumed); /* zz95142 v3: let a confirm key reach GTK too, so a
++		 * focused GtkButton can activate on it (see comment above); its repeats
++		 * stop here (the Android side had them above), so the button clicks once. */
++	return ret;
++}
++
++static gboolean on_window_key_pressed_capture(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
++{
++	return on_window_key_capture(c, keyval, keycode, state, 0 /* ACTION_DOWN */);
++}
++
++static gboolean on_window_key_released_capture(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer d)
++{
++	return on_window_key_capture(c, keyval, keycode, state, 1 /* ACTION_UP */);
++}
++
++gboolean hacky_get_cursor_position(GtkWidget *widget, double *x, double *y);
++static gboolean window_scroll(GtkEventControllerScroll *c, double dx, double dy, gpointer unused)
++{
++	if (!activity_current || atl_inline_dialog_top() || atl_inline_popup_top() || atl_inline_window_top()) return FALSE;
++	double x = 0, y = 0;
++	hacky_get_cursor_position(gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c)), &x, &y);
++	if (gtk_event_controller_scroll_get_unit(c) == GDK_SCROLL_UNIT_SURFACE) { dx /= 32; dy /= 32; }
++	JNIEnv *env = get_jni_env();
++	jobject target = (*env)->NewLocalRef(env, activity_current);
++	jobject ev = (*env)->NewObject(env, handle_cache.motion_event.class, handle_cache.motion_event.constructor_scroll,
++	                              0x2002, 8, (jlong)(g_get_monotonic_time() / 1000), x, y, x, y, dx, -dy);
++	jclass cls = _CLASS(target);
++	jmethodID m = _METHOD(cls, "dispatchGenericMotionEvent", "(Landroid/view/MotionEvent;)Z");
++	gboolean handled = (*env)->CallBooleanMethod(env, target, m, ev);
++	if ((*env)->ExceptionCheck(env)) {
++		atl_describe_and_clear_exception(env, "window_scroll");
++		handled = FALSE;
++	}
++	(*env)->DeleteLocalRef(env, cls);
++	(*env)->DeleteLocalRef(env, ev);
++	(*env)->DeleteLocalRef(env, target);
++	return handled;
++}
++
++/* Notify the target before its own dispatch override runs. Hover and wheel
++ * never put a keyboard-driven UI into touch mode. */
++static gboolean input_mode(GtkEventControllerLegacy *ctrl, GdkEvent *event, gpointer data)
++{
++	GdkEventType type = gdk_event_get_event_type(event);
++	gboolean touch = type == GDK_TOUCH_BEGIN || (type == GDK_BUTTON_PRESS && gdk_button_event_get_button(event) == 1);
++	if (!touch) {
++		if (type != GDK_KEY_PRESS) return FALSE;
++		int code = atl_map_key_code(gdk_key_event_get_keyval(event), gdk_key_event_get_keycode(event));
++		if ((code < 19 || code > 23) && code != 66 && code != 61) return FALSE;
++	}
++	if (!activity_current || atl_filechooser_dialog) return FALSE;
++	jobject target = atl_inline_popup_top();
++	if (!target) target = atl_inline_window_top();
++	if (!target) target = atl_inline_dialog_top();
++	if (!target) target = activity_current;
++	JNIEnv *env = get_jni_env();
++	static jclass cls;
++	static jmethodID mode;
++	if (!mode) {
++		jclass k = (*env)->FindClass(env, "android/atl/DpadFocus");
++		if (k) {
++			cls = _REF(k);
++			(*env)->DeleteLocalRef(env, k);
++			mode = (*env)->GetStaticMethodID(env, cls, "inputMode", "(Ljava/lang/Object;Z)V");
++		}
++	}
++	if (mode) (*env)->CallStaticVoidMethod(env, cls, mode, target, touch);
++	if ((*env)->ExceptionCheck(env)) atl_describe_and_clear_exception(env, "inputMode");
++	return FALSE;
+ }
+ 
+ void activity_install_key_controller(GtkWindow *w)
+ {
++	GtkEventController *scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
++	g_signal_connect(scroll, "scroll", G_CALLBACK(window_scroll), NULL);
++	gtk_widget_add_controller(GTK_WIDGET(w), scroll);
++	g_signal_connect(w, "notify::is-active", G_CALLBACK(atl_key_active), NULL);
+ 	GtkEventController *controller = gtk_event_controller_key_new();
+ 	gtk_event_controller_set_propagation_phase(controller, GTK_PHASE_BUBBLE);
+ 	g_signal_connect(controller, "key-pressed", G_CALLBACK(on_window_key_pressed), NULL);
+ 	g_signal_connect(controller, "key-released", G_CALLBACK(on_window_key_released), NULL);
+ 	gtk_widget_add_controller(GTK_WIDGET(w), controller);
++	/* capture-phase twin of the above; see on_window_key_capture */
++	GtkEventController *capture = gtk_event_controller_key_new();
++	gtk_event_controller_set_propagation_phase(capture, GTK_PHASE_CAPTURE);
++	g_signal_connect(capture, "key-pressed", G_CALLBACK(on_window_key_pressed_capture), NULL);
++	g_signal_connect(capture, "key-released", G_CALLBACK(on_window_key_released_capture), NULL);
++	gtk_widget_add_controller(GTK_WIDGET(w), capture);
++	GtkEventController *mode = gtk_event_controller_legacy_new();
++	gtk_event_controller_set_propagation_phase(mode, GTK_PHASE_CAPTURE);
++	g_signal_connect(mode, "event", G_CALLBACK(input_mode), NULL);
++	gtk_widget_add_controller(GTK_WIDGET(w), mode);
+ }
+diff --git a/src/api-impl-jni/app/android_app_Activity.h b/src/api-impl-jni/app/android_app_Activity.h
+index 5667840ddffecf4361587f3046aa5a40301989b1..58711a7c7e6ff6474459e9e60432ac58902bd1a6 100644
+--- a/src/api-impl-jni/app/android_app_Activity.h
++++ b/src/api-impl-jni/app/android_app_Activity.h
+@@ -6,6 +6,7 @@ void activity_close_all(void);
+ void current_activity_back_pressed(void);
+ #include <gtk/gtk.h>
+ void activity_install_key_controller(GtkWindow *w);
++void activity_install_touch_controller(GtkWindow *w);
+ 
+ /* the activity GtkStack (the main window's child is a GtkOverlay holding it) */
+ GtkStack *atl_main_stack(void);
+diff --git a/src/api-impl-jni/app/android_app_AlertDialog.c b/src/api-impl-jni/app/android_app_AlertDialog.c
+index 596c027d92aed531fe9211889c0ccb020abccb95..74c315ef21d238559a05fd04a71bb646b9059e74 100644
+--- a/src/api-impl-jni/app/android_app_AlertDialog.c
++++ b/src/api-impl-jni/app/android_app_AlertDialog.c
+@@ -49,7 +49,9 @@ static gboolean alert_style_enabled(void)
+ 			    DP(8), DP(24), DP(24), DP(12), DP(24), DP(280), DP(4), DP(16),
+ 			    DP(20), DP(12), DP(16), DP(12), DP(16), DP(8), DP(8), DP(4),
+ 			    DP(8), DP(8), DP(12), DP(4), DP(14), DP(1) > 1 ? DP(1) : 1);
+-			char *css2 = g_strdup_printf("%s .atl-alert-buttons button label { margin: %dpx %dpx; }", css, DP(8), DP(12));
++			char *css2 = g_strdup_printf("%s .atl-alert-buttons button label { margin: %dpx %dpx; }"
++			    " .atl-alert-buttonbar { background-color: #2b2e33; margin-top: 0; padding: %dpx %dpx; }",
++			    css, DP(8), DP(12), DP(8), DP(16));
+ 			g_free(css);
+ 			css = css2;
+ #undef DP
+@@ -81,10 +83,12 @@ static void activate_cb(GtkListView *list, guint position, gpointer user_data)
+ 
+ 	jobject this = g_object_get_data(G_OBJECT(list), "this");
+ 	jobject on_click = g_object_get_data(G_OBJECT(list), "on_click");
++	if (!on_click) /* setItems(items, null) is allowed in AOSP; GetObjectClass(NULL) aborted the VM */
++		return;
+ 	jmethodID on_click_method = _METHOD(_CLASS(on_click), "onClick", "(Landroid/content/DialogInterface;I)V");
+ 	(*env)->CallVoidMethod(env, on_click, on_click_method, this, position);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_app_AlertDialog_nativeConstruct(JNIEnv *env, jobject this, jlong ptr, jlong button_positive_ptr, jlong button_negative_ptr, jlong button_neutral_ptr)
+@@ -171,7 +175,13 @@ JNIEXPORT void JNICALL Java_android_app_AlertDialog_nativeSetView(JNIEnv *env, j
+ 		gtk_widget_remove_css_class(gtk_widget_get_parent(list), "atl-alert-card");
+ 		gtk_widget_set_visible(list, TRUE);
+ 	}
+-	if (buttons) {
++	/* AOSP keeps the dialog's button bar under a custom view. The plain layout
++	 * stacked OK/Cancel/... as full-width white GTK bars with tiny text (791 The Arcade "Add apps to
++	 * library"); keep the styled row, spanning the view with its own panel background. */
++	if (buttons && alert_style_enabled()) {
++		gtk_widget_add_css_class(buttons, "atl-alert-buttonbar");
++		gtk_widget_set_halign(buttons, GTK_ALIGN_FILL);
++	} else if (buttons) {
+ 		gtk_widget_remove_css_class(buttons, "atl-alert-buttons");
+ 		gtk_orientable_set_orientation(GTK_ORIENTABLE(buttons), GTK_ORIENTATION_VERTICAL);
+ 		gtk_box_set_spacing(GTK_BOX(buttons), 1);
+@@ -190,8 +200,9 @@ JNIEXPORT void JNICALL Java_android_app_AlertDialog_nativeSetMessage(JNIEnv *env
+ 	GtkLabel *label = g_object_get_data(G_OBJECT(dialog), "label");
+ 	const char *nativeMessage = (*env)->GetStringUTFChars(env, message, NULL);
+ 	gtk_label_set_text(label, nativeMessage);
++	gboolean has_text = nativeMessage && nativeMessage[0]; /* no empty message row */
+ 	(*env)->ReleaseStringUTFChars(env, message, nativeMessage);
+-	gtk_widget_set_visible(GTK_WIDGET(label), TRUE);
++	gtk_widget_set_visible(GTK_WIDGET(label), has_text);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_app_AlertDialog_nativeSetAlertTitle(JNIEnv *env, jobject this, jlong ptr, jstring title)
+diff --git a/src/api-impl-jni/app/android_app_Dialog.c b/src/api-impl-jni/app/android_app_Dialog.c
+index d52ee1382a56740938588e7eaa7f932958cf7fc5..f73f3ef15319e25bb158bcae538d6ec443e707ef 100644
+--- a/src/api-impl-jni/app/android_app_Dialog.c
++++ b/src/api-impl-jni/app/android_app_Dialog.c
+@@ -43,6 +43,32 @@ gboolean atl_inline_dialog_blocks(GtkWidget *w)
+ 	return card && w != card && !gtk_widget_is_ancestor(w, card);
+ }
+ 
++/* while an inline dialog is up, the GTK focus stays in it. GTK moves the focus with the arrow keys across the whole
++ * window, so UP from the top button of a dialog went to a button of the activity under the scrim: the focus vanished
++ * from the dialog, and OK then pressed that hidden button (NewPipe's first-run dialog: UP reached the toolbar). On
++ * Android a dialog is a window of its own that keeps the key focus. Only the topmost dialog's scrim can take the
++ * focus; everything else in the window's overlay (the activity, lower dialogs) cannot until it closes. Widgets that
++ * were not focusable to begin with are left alone. */
++static void inline_update_focus_trap(void)
++{
++	GtkWidget *overlay = g_object_get_data(G_OBJECT(window), "atl-overlay");
++	if (!overlay)
++		return;
++	GtkWidget *top = inline_dialogs ? g_object_get_data(G_OBJECT(inline_dialogs->data), "atl-inline-scrim") : NULL;
++	for (GtkWidget *c = gtk_widget_get_first_child(overlay); c; c = gtk_widget_get_next_sibling(c)) {
++		gboolean trapped = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(c), "atl-focus-trapped"));
++		if (top && c != top) {
++			if (!trapped && gtk_widget_get_can_focus(c)) {
++				gtk_widget_set_can_focus(c, FALSE);
++				g_object_set_data(G_OBJECT(c), "atl-focus-trapped", GINT_TO_POINTER(1));
++			}
++		} else if (trapped) {
++			gtk_widget_set_can_focus(c, TRUE);
++			g_object_set_data(G_OBJECT(c), "atl-focus-trapped", NULL);
++		}
++	}
++}
++
+ static void on_scrim_pressed(GtkGestureClick *g, int n, double x, double y, GtkWindow *dialog)
+ {
+ 	GtkWidget *scrim = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+@@ -93,6 +119,7 @@ static void inline_show(GtkWindow *dialog)
+ 	inline_dialogs = g_list_prepend(inline_dialogs, dialog);
+ 	if (child)
+ 		gtk_widget_child_focus(child, GTK_DIR_TAB_FORWARD);
++	inline_update_focus_trap();
+ }
+ 
+ static gboolean inline_close(GtkWindow *dialog)
+@@ -112,6 +139,7 @@ static gboolean inline_close(GtkWindow *dialog)
+ 	g_object_set_data(G_OBJECT(dialog), "atl-inline-scrim", NULL);
+ 	g_object_set_data(G_OBJECT(dialog), "atl-inline-card", NULL);
+ 	inline_dialogs = g_list_remove(inline_dialogs, dialog);
++	inline_update_focus_trap();
+ 	return TRUE;
+ }
+ 

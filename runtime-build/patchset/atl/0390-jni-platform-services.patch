@@ -1,0 +1,1656 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: JNI platform services
+
+diff --git a/src/api-impl-jni/android_app_NativeActivity.c b/src/api-impl-jni/android_app_NativeActivity.c
+index f81077fc2a06fba6f9b42e7aea0c36ca43ba6e12..eb5a8461eeb7200551427de729d5b7781ded70ae 100644
+--- a/src/api-impl-jni/android_app_NativeActivity.c
++++ b/src/api-impl-jni/android_app_NativeActivity.c
+@@ -116,6 +116,7 @@ struct NativeCode {
+ 	//const char* obbPathObj;
+ 
+ 	ANativeWindow *nativeWindow;
++	jobject surfaceRef; /* last Surface seen by setSurface (global ref) */
+ 	int32_t lastWindowWidth;
+ 	int32_t lastWindowHeight;
+ 
+@@ -132,6 +133,7 @@ struct NativeCode *NativeCode_new(void *_dlhandle, ANativeActivity_createFunc *_
+ 	this->dlhandle = _dlhandle;
+ 	this->createActivityFunc = _createFunc;
+ 	this->nativeWindow = NULL;
++	this->surfaceRef = NULL;
+ 	//this->mainWorkRead = this->mainWorkWrite = -1;
+ 
+ 	return this;
+@@ -144,9 +146,28 @@ struct AssetManager *AAssetManager_fromJava(JNIEnv *env, jobject asset_manager);
+ 
+ void NativeCode_setSurface(struct NativeCode *this, jobject _surface)
+ {
++	JNIEnv *env = this->native_activity.env;
+ 	if (_surface != NULL) {
+-		this->nativeWindow = ANativeWindow_fromSurface(this->native_activity.env, _surface);
++		if (this->surfaceRef != NULL && (*env)->IsSameObject(env, _surface, this->surfaceRef)) {
++			/* same Surface as before (SurfaceView keeps one
++			 * Surface object): keep the existing native window. Minting a
++			 * second window here made surfaceChanged destroy+recreate the
++			 * window right after surfaceCreated created it, which aborts
++			 * RetroArch in epoxy (no current GL context). The caller still
++			 * owns releasing the old window on a real surface change. */
++			return;
++		}
++		if (this->surfaceRef != NULL) {
++			(*env)->DeleteGlobalRef(env, this->surfaceRef);
++			this->surfaceRef = NULL;
++		}
++		this->nativeWindow = ANativeWindow_fromSurface(env, _surface);
++		this->surfaceRef = (*env)->NewGlobalRef(env, _surface);
+ 	} else {
++		if (this->surfaceRef != NULL) {
++			(*env)->DeleteGlobalRef(env, this->surfaceRef);
++			this->surfaceRef = NULL;
++		}
+ 		if (this->nativeWindow) {
+ 			ANativeWindow_release(this->nativeWindow);
+ 			this->nativeWindow = NULL;
+@@ -490,14 +511,24 @@ void Java_android_app_NativeActivity_onWindowFocusChangedNative(JNIEnv *env, job
+ 
+ void Java_android_app_NativeActivity_onSurfaceCreatedNative(JNIEnv *env, jobject clazz, jlong handle, jobject surface)
+ {
+-	printf("STUB - onSurfaceCreated_native\n");
+-	/*	if (handle != 0) {
+-		struct NativeCode* code = (struct NativeCode*)_PTR(handle);
+-		code->setSurface(surface);
+-		if (code->nativeWindow != NULL && code->callbacks.onNativeWindowCreated != NULL) {
+-			code->callbacks.onNativeWindowCreated((ANativeActivity *)code, code->nativeWindow.get());
++	/* was a pure stub - the game never got
++	 * onNativeWindowCreated at surface-creation time, so its EGL render loop
++	 * never started (black screen, zero eglSwapBuffers). Mirror the live
++	 * onSurfaceChangedNative new-window branch. */
++	if (handle != 0) {
++		struct NativeCode *code = (struct NativeCode *)_PTR(handle);
++		ANativeWindow *oldNativeWindow = code->nativeWindow;
++		NativeCode_setSurface(code, surface);
++		if (oldNativeWindow != code->nativeWindow) {
++			if (oldNativeWindow != NULL && code->callbacks.onNativeWindowDestroyed != NULL) {
++				code->callbacks.onNativeWindowDestroyed((ANativeActivity *)code, oldNativeWindow);
++				ANativeWindow_release(oldNativeWindow);
++			}
++			if (code->nativeWindow != NULL && code->callbacks.onNativeWindowCreated != NULL) {
++				code->callbacks.onNativeWindowCreated((ANativeActivity *)code, code->nativeWindow);
++			}
+ 		}
+-	}*/
++	}
+ }
+ 
+ void Java_android_app_NativeActivity_onSurfaceChangedNative(JNIEnv *env, jobject clazz, jlong handle, jobject surface,
+diff --git a/src/api-impl-jni/android_content_res_AssetManager.c b/src/api-impl-jni/android_content_res_AssetManager.c
+index 562a469eda755ca085a291c42f35ed003458f422..5053c3cea6f43e51c9c5f68d8d7e6542be437723 100644
+--- a/src/api-impl-jni/android_content_res_AssetManager.c
++++ b/src/api-impl-jni/android_content_res_AssetManager.c
+@@ -64,6 +64,10 @@ JNIEXPORT jint JNICALL Java_android_content_res_AssetManager_openAssetFd(JNIEnv
+ 	struct Asset *asset = AssetManager_openNonAsset(asset_manager, file_name, mode);
+ 	android_log_printf(ANDROID_LOG_VERBOSE, "[" __FILE__ "]", "AssetManager_openAssetFd(%p, %s, %d, ...)\n", asset_manager, file_name, mode);
+ 
++	/* a missing asset is NULL here; Asset_openFileDescriptor(NULL) was a SIGSEGV at fault addr 0 (pc = its
++	 * entry). A negative return makes openFd_internal throw FileNotFoundException, like Android. */
++	if (!asset)
++		return -1;
+ 	fd = Asset_openFileDescriptor(asset, &offset, &size);
+ 
+ 	(*env)->SetLongArrayRegion(env, _offset, 0, 1, (jlong[]){offset});
+@@ -119,7 +123,12 @@ JNIEXPORT jlong JNICALL Java_android_content_res_AssetManager_seekAsset(JNIEnv *
+ 	AM_SCOPEDLOCK(asset_manager)
+ 
+ 	struct Asset *asset = _PTR(_asset);
+-	return Asset_seek(asset, offset, whence);
++	/* as AOSP's android_content_AssetManager.cpp: the Java side passes 0 = current position, -1 = absolute,
++	 * 1 = from the end (AssetInputStream.mark/reset/skip). Passed through unchanged, mark() was SEEK_SET 0
++	 * (a rewind), skip() an absolute seek, and reset() failed ("W/asset: unexpected whence -1"), so a reader
++	 * that marks and resets (BouncyCastle PEM: "malformed PEM data: found footer where header was expected")
++	 * read the wrong bytes. */
++	return Asset_seek(asset, offset, whence > 0 ? SEEK_END : (whence < 0 ? SEEK_SET : SEEK_CUR));
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_content_res_AssetManager_destroyAsset(JNIEnv *env, jobject this, jlong _asset)
+@@ -607,6 +616,10 @@ JNIEXPORT void JNICALL Java_android_content_res_AssetManager_setConfiguration(
+ 		.sdkVersion = majorVersion
+ 	};
+ 	AssetManager_setConfiguration(asset_manager, &config);
++	const char *tag = locale ? (*env)->GetStringUTFChars(env, locale, NULL) : NULL;
++	AssetManager_setNdkExtras(asset_manager, tag, keyboardHidden, screenLayout);
++	if (tag)
++		(*env)->ReleaseStringUTFChars(env, locale, tag);
+ }
+ 
+ JNIEXPORT jobjectArray JNICALL Java_android_content_res_AssetManager_list(JNIEnv *env, jobject this, jstring path_jstr)
+diff --git a/src/api-impl-jni/android_os_MessageQueue.c b/src/api-impl-jni/android_os_MessageQueue.c
+index ff62da6f1744dc08ea15063d49ab13cc28adc884..b38ebb2b8b0bebe967e556ba1418690e8bece03a 100644
+--- a/src/api-impl-jni/android_os_MessageQueue.c
++++ b/src/api-impl-jni/android_os_MessageQueue.c
+@@ -1,9 +1,15 @@
++// dladdr in the main loop watchdog sampler
++#define _GNU_SOURCE
++
+ #include "defines.h"
+ #include "util.h"
+ 
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
+ 
+ #include <glib.h>
+ 
+@@ -18,6 +24,214 @@ struct native_message_queue {
+ 
+ GThread *main_thread_id;
+ 
++/* webosATL fix64 g3 round 6 (Flutter apps and a079 Parsec: black window; xg17 makes no write after its 2nd swap):
++ * tell a blocked main thread from a starved one. A default-priority timeout and an idle at GTK's redraw priority
++ * (G_PRIORITY_HIGH_IDLE + 20: GTK paint, queue_texture of older builds, SurfaceView created/changed callbacks) each
++ * record when they last ran; a watchdog thread prints a line when either is late by more than 3 s, with the main
++ * thread's current syscall and wchan, and how long the Java Looper source has been running. At most 24 lines. */
++static gint64 wd_default_us, wd_idle_us, wd_java_enter_us;
++static gint wd_idle_pending, wd_java_dispatches;
++
++static gboolean wd_idle_beat(gpointer data)
++{
++	g_atomic_int_set(&wd_idle_pending, 0);
++	__atomic_store_n(&wd_idle_us, g_get_monotonic_time(), __ATOMIC_RELAXED);
++	return G_SOURCE_REMOVE;
++}
++
++static gboolean wd_default_beat(gpointer data)
++{
++	__atomic_store_n(&wd_default_us, g_get_monotonic_time(), __ATOMIC_RELAXED);
++	if (g_atomic_int_compare_and_exchange(&wd_idle_pending, 0, 1))
++		g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, wd_idle_beat, NULL, NULL);
++	return G_SOURCE_CONTINUE;
++}
++
++static void wd_read_proc(const char *name, char *buf, size_t len)
++{
++	char path[64];
++	snprintf(path, sizeof(path), "/proc/self/task/%d/%s", (int)getpid(), name);
++	buf[0] = 0;
++	FILE *f = fopen(path, "r");
++	if (!f)
++		return;
++	if (!fgets(buf, len, f))
++		buf[0] = 0;
++	fclose(f);
++	buf[strcspn(buf, "\n")] = 0;
++}
++
++#ifdef __arm__
++/* a main thread that stays blocked (Runnable, user mode, GC cannot suspend it) gets sampled: a signal
++ * handler on the main thread copies pc/lr/sp and the top of its stack, the watchdog thread prints the
++ * /proc/self/maps entry (and dladdr symbol) of pc, lr and of every stack word that points into an executable
++ * mapping. Diagnostic only. */
++#include <dlfcn.h>
++#include <signal.h>
++#include <sys/syscall.h>
++#include <ucontext.h>
++#define WD_STACK_WORDS 2048
++static volatile int wd_sample_done;
++static uintptr_t wd_pc, wd_lr, wd_sp, wd_stack_end;
++static uintptr_t wd_stack[WD_STACK_WORDS];
++static int wd_stack_n;
++
++static void wd_sample_handler(int sig, siginfo_t *info, void *uc_)
++{
++	ucontext_t *uc = uc_;
++	wd_pc = uc->uc_mcontext.arm_pc;
++	wd_lr = uc->uc_mcontext.arm_lr;
++	wd_sp = uc->uc_mcontext.arm_sp;
++	int n = 0;
++	if (wd_stack_end > wd_sp) {
++		n = (wd_stack_end - wd_sp) / sizeof(uintptr_t);
++		if (n > WD_STACK_WORDS)
++			n = WD_STACK_WORDS;
++		memcpy(wd_stack, (void *)wd_sp, n * sizeof(uintptr_t));
++	}
++	wd_stack_n = n;
++	__atomic_store_n(&wd_sample_done, 1, __ATOMIC_RELEASE);
++}
++
++struct wd_map { uintptr_t start, end, off; char perm[5]; char path[96]; };
++static struct wd_map wd_maps[1024];
++static int wd_nmaps;
++
++static void wd_load_maps(void)
++{
++	FILE *f = fopen("/proc/self/maps", "r");
++	char line[512];
++	wd_nmaps = 0;
++	wd_stack_end = 0;
++	if (!f)
++		return;
++	while (fgets(line, sizeof(line), f) && wd_nmaps < 1024) {
++		struct wd_map *m = &wd_maps[wd_nmaps];
++		unsigned long s, e, o;
++		char perm[8], path[400] = "";
++		if (sscanf(line, "%lx-%lx %7s %lx %*s %*s %399[^\n]", &s, &e, perm, &o, path) < 4)
++			continue;
++		m->start = s; m->end = e; m->off = o;
++		snprintf(m->perm, sizeof(m->perm), "%s", perm);
++		const char *p = strrchr(path, '/');
++		snprintf(m->path, sizeof(m->path), "%s", p ? p + 1 : (path[0] ? path : "[anon]"));
++		if (strstr(path, "[stack]"))
++			wd_stack_end = e;
++		wd_nmaps++;
++	}
++	fclose(f);
++}
++
++static const struct wd_map *wd_find(uintptr_t a)
++{
++	for (int i = 0; i < wd_nmaps; i++)
++		if (a >= wd_maps[i].start && a < wd_maps[i].end)
++			return &wd_maps[i];
++	return NULL;
++}
++
++static void wd_print_addr(const char *what, uintptr_t a)
++{
++	const struct wd_map *m = wd_find(a);
++	Dl_info di = {0};
++	const char *sym = (dladdr((void *)a, &di) && di.dli_sname) ? di.dli_sname : "?";
++	uintptr_t symoff = di.dli_saddr ? a - (uintptr_t)di.dli_saddr : 0;
++	if (m)
++		fprintf(stderr, "main loop watchdog sample:   %s 0x%08lx %s +0x%lx (%s) %s+0x%lx\n", what, (unsigned long)a, m->path,
++		        (unsigned long)(a - m->start + m->off), m->perm, sym, (unsigned long)symoff);
++	else
++		fprintf(stderr, "main loop watchdog sample:   %s 0x%08lx (unmapped)\n", what, (unsigned long)a);
++}
++
++static void wd_sample_main_thread(int k)
++{
++	static int installed;
++	if (!installed) {
++		struct sigaction sa = {0};
++		sa.sa_sigaction = wd_sample_handler;
++		sa.sa_flags = SA_SIGINFO | SA_RESTART;
++		sigemptyset(&sa.sa_mask);
++		sigaction(SIGRTMIN + 11, &sa, NULL);
++		installed = 1;
++	}
++	wd_load_maps();
++	__atomic_store_n(&wd_sample_done, 0, __ATOMIC_RELEASE);
++	syscall(SYS_tgkill, getpid(), getpid(), SIGRTMIN + 11);
++	for (int i = 0; i < 100 && !__atomic_load_n(&wd_sample_done, __ATOMIC_ACQUIRE); i++)
++		g_usleep(10000);
++	if (!wd_sample_done) {
++		fprintf(stderr, "main loop watchdog sample %d: main thread did not take the signal\n", k);
++		return;
++	}
++	fprintf(stderr, "main loop watchdog sample %d of the main thread:\n", k);
++	wd_print_addr("pc", wd_pc);
++	wd_print_addr("lr", wd_lr);
++	int shown = 0;
++	for (int i = 0; i < wd_stack_n && shown < 48; i++) {
++		const struct wd_map *m = wd_find(wd_stack[i]);
++		if (m && m->perm[2] == 'x') {
++			char what[16];
++			snprintf(what, sizeof(what), "sp+%d", i * 4);
++			wd_print_addr(what, wd_stack[i]);
++			shown++;
++		}
++	}
++}
++#endif
++
++static gpointer wd_thread(gpointer data)
++{
++	int lines = 0, state = 0; /* 0 ok, 1 blocked, 2 starved */
++	gint64 since = 0;
++	int samples = 0;
++	while (lines < 24) {
++		g_usleep(1000000);
++		gint64 now = g_get_monotonic_time();
++		gint64 def = __atomic_load_n(&wd_default_us, __ATOMIC_RELAXED);
++		gint64 idle = __atomic_load_n(&wd_idle_us, __ATOMIC_RELAXED);
++		gint64 java = __atomic_load_n(&wd_java_enter_us, __ATOMIC_RELAXED);
++		int new_state = now - def > 3000000 ? 1 : now - idle > 3000000 ? 2 : 0;
++#ifdef __arm__
++		/* samples at 8, 16 and 30 s of one block */
++		if (state == 1 && new_state == 1 && samples < 3 && now - def > (gint64[]){8000000, 16000000, 30000000}[samples]) {
++			char sc[160];
++			wd_read_proc("syscall", sc, sizeof(sc));
++			if (!strncmp(sc, "running", 7)) /* only a thread spinning in user mode: never interrupt a blocked syscall */
++				wd_sample_main_thread(++samples);
++			continue;
++		}
++		if (new_state != 1)
++			samples = samples ? 3 : 0; /* one sampled block per process */
++#endif
++		if (new_state == state)
++			continue;
++		char syscall[160], wchan[64];
++		wd_read_proc("syscall", syscall, sizeof(syscall));
++		wd_read_proc("wchan", wchan, sizeof(wchan));
++		if (new_state == 1)
++			fprintf(stderr, "main loop watchdog: main thread blocked for %.1f s (syscall %s, wchan %s, %s, %d Java Looper dispatches)\n",
++			        (now - def) / 1e6, syscall, wchan, java ? "inside the Java Looper source" : "not in the Java Looper source",
++			        g_atomic_int_get(&wd_java_dispatches));
++		else if (new_state == 2)
++			fprintf(stderr, "main loop watchdog: idle/redraw-priority sources have not run for %.1f s while default-priority sources do (%d Java Looper dispatches)\n",
++			        (now - idle) / 1e6, g_atomic_int_get(&wd_java_dispatches));
++		else
++			fprintf(stderr, "main loop watchdog: main loop running normally again after %.1f s\n", (now - since) / 1e6);
++		since = now;
++		state = new_state;
++		lines++;
++	}
++	return NULL;
++}
++
++static void start_main_loop_watchdog(void)
++{
++	gint64 now = g_get_monotonic_time();
++	wd_default_us = wd_idle_us = now;
++	g_timeout_add_full(G_PRIORITY_DEFAULT, 500, wd_default_beat, NULL, NULL);
++	g_thread_unref(g_thread_new("atl-loop-watchdog", wd_thread, NULL));
++}
++
+ /**
+  * callback to execute java handlers on glib managed thread loops
+  */
+@@ -27,9 +241,17 @@ static gboolean dispatch_func(GSource *source, GSourceFunc callback, gpointer us
+ 	JNIEnv *env;
+ 	(*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6);
+ 	g_source_set_ready_time(source, -1); // clear previous timeout
++	g_atomic_int_inc(&wd_java_dispatches);
++	__atomic_store_n(&wd_java_enter_us, g_get_monotonic_time(), __ATOMIC_RELAXED);
+ 	(*env)->CallStaticVoidMethod(env, handle_cache.looper.class, handle_cache.looper.loop);
++	__atomic_store_n(&wd_java_enter_us, 0, __ATOMIC_RELAXED);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		/* 99969 - an exception escaping the Java Looper (e.g. an
++		 * onDestroy throw that survived nativeFinish) must be logged and CLEARED here:
++		 * dispatch_func is the glib-driven loop entry, and re-entering Looper.loop()
++		 * with a pending exception makes ART abort the whole process ("No pending
++		 * exception expected", thread.cc) instead of continuing the loop. */
++		atl_describe_and_clear_exception(env, __func__);
+ 
+ 	return G_SOURCE_CONTINUE;
+ }
+@@ -44,13 +266,14 @@ void prepare_main_looper(JNIEnv *env)
+ 
+ 	(*env)->CallStaticVoidMethod(env, handle_cache.looper.class, handle_cache.looper.prepareMainLooper);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	source = g_source_new(&source_funcs, sizeof(GSource));
+ 	JavaVM *jvm;
+ 	(*env)->GetJavaVM(env, &jvm);
+ 	g_source_set_callback(source, NULL, jvm, NULL); // func can be NULL, as we handle everything in the dispatch_func
+ 	g_source_set_ready_time(source, 0);             // first call will be immediately
+ 	g_source_attach(source, NULL);
++	start_main_loop_watchdog();
+ }
+ 
+ JNIEXPORT jlong JNICALL Java_android_os_MessageQueue_nativeInit(JNIEnv *env, jclass this)
+@@ -60,6 +283,8 @@ JNIEXPORT jlong JNICALL Java_android_os_MessageQueue_nativeInit(JNIEnv *env, jcl
+ 	message_queue->in_callback = false;
+ 	message_queue->looper = ALooper_prepare(0);
+ 	message_queue->is_main_thread = g_thread_self() == main_thread_id;
++	if (message_queue->is_main_thread)
++		ALooper_atl_set_main_looper(message_queue->looper);
+ 
+ 	return _INTPTR(message_queue);
+ }
+@@ -77,8 +302,16 @@ JNIEXPORT jboolean JNICALL Java_android_os_MessageQueue_nativePollOnce(JNIEnv *e
+ 
+ 	if (message_queue->is_main_thread) { // thread loop is managed by glib
+ 		if (timeout_millis) {
++			/* The wake-up time is now + timeout in microseconds, computed in 64 bits. `timeout_millis * 1000L` was
++			 * a 32-bit multiplication on armv7 (long is 32 bits): a message more than 35.8 minutes ahead (2^31 us)
++			 * gave a negative timeout, the ready time lay in the past, and glib dispatched the Looper source again on
++			 * every main-loop iteration until that message was less than 35.8 minutes away. The main thread then
++			 * spun at 100% of a core while the app was idle (Feeder posts its hourly sync 59 minutes ahead: ~11000
++			 * empty iterations a second). g_get_monotonic_time() instead of the context's cached g_source_get_time():
++			 * that time is from the start of this iteration, before the Java Looper ran its messages, so the source
++			 * woke early whenever the dispatch took long. */
+ 			if (timeout_millis != -1) // -1 means no more messages
+-				g_source_set_ready_time(source, g_source_get_time(source) + timeout_millis * 1000L);
++				g_source_set_ready_time(source, g_get_monotonic_time() + (gint64)timeout_millis * 1000);
+ 			return true; // indicate that java side should return to block in glib managed loop
+ 		} else {
+ 			return false;
+diff --git a/src/api-impl-jni/android_util_Log.c b/src/api-impl-jni/android_util_Log.c
+index f9ce4daceb289041c1d1a3a25462284f0e75f3e1..7d371dd4a4a47c9c62b1049284d3d12e04d28972 100644
+--- a/src/api-impl-jni/android_util_Log.c
++++ b/src/api-impl-jni/android_util_Log.c
+@@ -1,5 +1,7 @@
+ #include <dlfcn.h>
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ #include "defines.h"
+ #include "util.h"
+@@ -53,9 +55,51 @@ JNIEXPORT jint JNICALL Java_android_util_Log_println_1native(JNIEnv *env, jobjec
+ 	return res;
+ }
+ 
++/* As on Android, a tag is loggable from INFO up unless ANDROID_LOG_TAGS ("tag:p *:p", the
++ * variable the log writer itself reads) lowers or raises it. The writer drops anything below,
++ * so answering true for every level only made apps and ATL build their VERBOSE/DEBUG strings
++ * (String.format in findViewById and the inflater, on every view) for nothing. */
++static int letter_to_prio(char c)
++{
++	switch (c) {
++		case 'v': return ANDROID_LOG_VERBOSE;
++		case 'd': return ANDROID_LOG_DEBUG;
++		case 'i': return ANDROID_LOG_INFO;
++		case 'w': return ANDROID_LOG_WARN;
++		case 'e': return ANDROID_LOG_ERROR;
++		case 'f': return ANDROID_LOG_FATAL;
++		case 's': return ANDROID_LOG_SILENT;
++		default: return -1;
++	}
++}
++
+ static int fallback_is_loggable(int prio, const char *tag, int default_prio)
+ {
+-	return default_prio <= prio;
++	const char *tags = getenv("ANDROID_LOG_TAGS");
++	int global = ANDROID_LOG_INFO, own = -1;
++	size_t tag_len = tag ? strlen(tag) : 0;
++	while (tags && *tags) {
++		while (*tags == ' ' || *tags == '\t' || *tags == ',')
++			tags++;
++		const char *start = tags;
++		while (*tags && *tags != ':' && *tags != ' ' && *tags != '\t' && *tags != ',')
++			tags++;
++		size_t len = tags - start;
++		int p = -1;
++		if (*tags == ':') {
++			tags++;
++			p = letter_to_prio(*tags);
++			while (*tags && *tags != ' ' && *tags != '\t' && *tags != ',')
++				tags++;
++		}
++		if (p < 0 || len == 0)
++			continue;
++		if (len == 1 && *start == '*')
++			global = p;
++		else if (tag && len == tag_len && !strncmp(start, tag, len))
++			own = p;
++	}
++	return prio >= (own >= 0 ? own : global);
+ }
+ 
+ JNIEXPORT jboolean JNICALL Java_android_util_Log_native_1is_1loggable(JNIEnv *env, jclass this, jint priority, jstring tag_jstr)
+diff --git a/src/api-impl-jni/atl_pageout.c b/src/api-impl-jni/atl_pageout.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..767a31f46d123ee340fe943002a08faa31ddcaa4
+--- /dev/null
++++ b/src/api-impl-jni/atl_pageout.c
+@@ -0,0 +1,240 @@
++/* Idle app memory to swap when the TV runs short of memory.
++ *
++ * An Android TV with 1-1.5 GB of RAM fits these apps because Android moves the memory a process is not using into
++ * compressed swap (zram) long before it runs out; its kernel reclaims early and lmkd kills background apps. webOS
++ * keeps zram swap too (512 MB on a 1.2 GB TV, almost all free while an app runs), but its kernel starts swapping only
++ * near the minimum free-memory watermark, and webOS restarts the TV when memory runs out (vm.panic_on_oom=1). An ATL
++ * app's ~160 MB of anonymous memory was never swapped (VmSwap 0) while free memory fell to the point where the TV
++ * restarted. Capping the app's memory with a cgroup (root only) moved ~120 MB of it to swap and the app kept working.
++ *
++ * This thread does the same without root: while MemAvailable is below 1/6 of RAM (~200 MB on a 1.2 GB TV) and swap
++ * has room (a player start takes ~50 MB within 1.5 s, too fast to react to, so the room has to be there before), it clears the accessed bits of the process's pages (/proc/self/clear_refs), and on the next check pages
++ * out (MADV_PAGEOUT, Linux 5.4) the private anonymous mappings that were barely touched since then (less than a
++ * quarter of their resident pages referenced). Pages that are used again come back from zram on the next access.
++ * Before a video decoder opens the idle memory goes first. Only the fast swap counts (zram, priority > 0 in
++ * /proc/swaps): webOS also swaps to flash partitions, and paging out to them stalled the whole TV. Paging out all of
++ * the app's memory at once near the close level (an earlier version) made the TV thrash until it restarted.
++ * ATL_PAGEOUT=0 turns it off. */
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <malloc.h>
++#include <sys/mman.h>
++#include <sys/time.h>
++#include <time.h>
++#include <unistd.h>
++
++#ifndef MADV_PAGEOUT
++#define MADV_PAGEOUT 21
++#endif
++
++static void meminfo(long *total, long *avail, long *swap_free)
++{
++	*total = *avail = *swap_free = 0;
++	FILE *f = fopen("/proc/meminfo", "r");
++	if (!f)
++		return;
++	char line[128];
++	long v;
++	while (fgets(line, sizeof(line), f)) {
++		if (sscanf(line, "MemTotal: %ld", &v) == 1)
++			*total = v;
++		else if (sscanf(line, "MemAvailable: %ld", &v) == 1)
++			*avail = v;
++		else if (sscanf(line, "SwapFree: %ld", &v) == 1)
++			*swap_free = v;
++	}
++	fclose(f);
++}
++
++/* kB free on swap devices with a positive priority (zram); webOS's flash swap partitions have negative ones */
++static long fast_swap_free(void)
++{
++	FILE *f = fopen("/proc/swaps", "r");
++	if (!f)
++		return 0;
++	char line[256];
++	long free_kb = 0;
++	while (fgets(line, sizeof(line), f)) {
++		long size, used;
++		int prio;
++		if (sscanf(line, "%*s %*s %ld %ld %d", &size, &used, &prio) == 3 && prio > 0)
++			free_kb += size - used;
++	}
++	fclose(f);
++	return free_kb;
++}
++
++static long vm_swap(void)
++{
++	FILE *f = fopen("/proc/self/status", "r");
++	long v = 0;
++	if (!f)
++		return 0;
++	char line[128];
++	while (fgets(line, sizeof(line), f))
++		if (sscanf(line, "VmSwap: %ld", &v) == 1)
++			break;
++	fclose(f);
++	return v;
++}
++
++static void clear_refs(void)
++{
++	int fd = open("/proc/self/clear_refs", O_WRONLY);
++	if (fd >= 0) {
++		if (write(fd, "1", 1) < 0) {
++		}
++		close(fd);
++	}
++}
++
++/* pages out the private anonymous mappings with less than a quarter of their resident pages referenced (all of them
++ * with `all`); returns kB of resident memory advised, or -1 when the kernel has no MADV_PAGEOUT */
++static long page_out(int all)
++{
++	FILE *f = fopen("/proc/self/smaps", "r");
++	if (!f)
++		return 0;
++	char line[512];
++	unsigned long start = 0, end = 0;
++	int candidate = 0;
++	long rss = 0, total = 0;
++	while (fgets(line, sizeof(line), f)) {
++		unsigned long s, e;
++		char perms[8];
++		if (sscanf(line, "%lx-%lx %7s", &s, &e, perms) == 3) {
++			/* header: address perms offset dev inode [name] */
++			char *name = line;
++			for (int field = 0; field < 5 && name; field++) {
++				name = strchr(name, ' ');
++				while (name && *name == ' ')
++					name++;
++			}
++			static char none[1];
++			if (!name)
++				name = none;
++			else
++				name[strcspn(name, "\n")] = 0;
++			start = s;
++			end = e;
++			/* private writable memory with no file behind it: heap, malloc arenas, Java and JS heaps */
++			candidate = perms[0] == 'r' && perms[1] == 'w' && perms[3] == 'p' && (name[0] == 0 || !strcmp(name, "[heap]") || !strncmp(name, "[anon:", 6));
++			rss = 0;
++			continue;
++		}
++		long v;
++		if (!candidate)
++			continue;
++		if (sscanf(line, "Rss: %ld kB", &v) == 1)
++			rss = v;
++		else if (sscanf(line, "Referenced: %ld kB", &v) == 1) {
++			candidate = 0;
++			if (rss >= 256 && (all || v * 4 < rss)) {
++				if (madvise((void *)start, end - start, MADV_PAGEOUT) == 0)
++					total += rss;
++				else if (errno == EINVAL) {
++					fclose(f);
++					return -1;
++				}
++			}
++		}
++	}
++	fclose(f);
++	return total;
++}
++
++static int pageout_off;
++
++static long now_s(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return ts.tv_sec;
++}
++
++/* a video decoder is about to open: the TV's media pipeline then takes ~50 MB within a second or two, faster than
++ * the thread below reacts, so the app's idle memory goes to swap first (android_media_MediaCodec.c) */
++void atl_pageout_before_video(void)
++{
++	long total, avail, swap_free;
++	if (pageout_off)
++		return;
++	meminfo(&total, &avail, &swap_free);
++	if (!total || avail >= total / 4 || swap_free < 64 * 1024 || fast_swap_free() < 64 * 1024)
++		return;
++	long before = vm_swap();
++	if (page_out(0) < 0)
++		return;
++	meminfo(&total, &avail, &swap_free);
++	fprintf(stderr, "ATLMemory: a video decoder opens: %ld MB of idle app memory moved to swap, %ld MB free\n", (vm_swap() - before) / 1024, avail / 1024);
++}
++
++static void *pageout_thread(void *arg)
++{
++	int armed = 0;
++	long last_log = 0;
++	while (1) {
++		long total, avail, swap_free;
++		meminfo(&total, &avail, &swap_free);
++		long mark = total / 6;
++		if (!total || avail >= mark || swap_free < 64 * 1024 || fast_swap_free() < 64 * 1024) {
++			armed = 0;
++			sleep(1);
++			continue;
++		}
++		if (!armed) {
++			/* start the measuring window: pages touched from now on are "used" */
++			clear_refs();
++			armed = 1;
++			sleep(1);
++			continue;
++		}
++		/* free memory inside the C heap goes back to the system first (rather than to swap); at most every 10 s, as
++		 * malloc_trim holds the heap's lock while it walks it */
++		static long last_trim;
++		if (now_s() - last_trim >= 10) {
++			malloc_trim(0);
++			last_trim = now_s();
++		}
++		long before = vm_swap();
++		long advised = page_out(0);
++		if (advised < 0) {
++			fprintf(stderr, "ATLMemory: the kernel has no MADV_PAGEOUT, idle memory is not moved to swap\n");
++			pageout_off = 1;
++			return NULL;
++		}
++		long after = vm_swap();
++		if (now_s() - last_log >= 10 && advised > 0) {
++			fprintf(stderr, "ATLMemory: %ld MB free: %ld MB of idle app memory moved to swap (%ld MB swapped in all)\n", avail / 1024, (after - before) / 1024, after / 1024);
++			last_log = now_s();
++		}
++		clear_refs();
++		/* close to the guard's close level (20 MB) every quarter second: idle memory goes to swap while a burst (a
++		 * video start) is still under way, instead of the app being closed */
++		if (avail < 64 * 1024)
++			usleep(250000);
++		else
++			sleep(avail < mark / 2 ? 1 : 3);
++	}
++	return NULL;
++}
++
++__attribute__((constructor)) static void pageout_start(void)
++{
++	const char *env = getenv("ATL_PAGEOUT");
++	if (env && !strcmp(env, "0")) {
++		pageout_off = 1;
++		return;
++	}
++	pthread_t thread;
++	pthread_attr_t attr;
++	pthread_attr_init(&attr);
++	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++	pthread_attr_setstacksize(&attr, 64 * 1024);
++	pthread_create(&thread, &attr, pageout_thread, NULL);
++	pthread_attr_destroy(&attr);
++}
+diff --git a/src/api-impl-jni/content/android_content_Context.c b/src/api-impl-jni/content/android_content_Context.c
+index fea21fabeab9f6501b6916cf1ba89a12b934ac98..3e30732feae23bc24d8fa500081c6603e7b0ec88 100644
+--- a/src/api-impl-jni/content/android_content_Context.c
++++ b/src/api-impl-jni/content/android_content_Context.c
+@@ -2,6 +2,7 @@
+ 
+ #include <gtk/gtk.h>
+ #include <libportal/portal.h>
++#include <stdlib.h>
+ #include <string.h>
+ #ifdef XDP_TYPE_INPUT_CAPTURE_SESSION // libportal >= 0.8
+ 	#include <libportal/settings.h>
+@@ -27,8 +28,23 @@ static void monitor_changed_cb(GdkSurface *surface, GdkMonitor *monitor, jobject
+ 	if (!configuration)
+ 		configuration = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "sys_config", "Landroid/content/res/Configuration;");
+ 
+-	_SET_INT_FIELD(configuration, "screenWidthDp", geometry.width);
+-	_SET_INT_FIELD(configuration, "screenHeightDp", geometry.height);
++	/* as in AOSP, Configuration.screen{Width,Height}Dp and smallestScreenWidthDp are in dp
++	 * (pixels * 160 / densityDpi), not pixels. With ATL_DENSITY=320 a 1920x1080 TV is 960x540 dp; reporting
++	 * 1920x1080 "dp" made apps that size their UI from screenWidthDp draw everything twice as large (text and
++	 * buttons pushed off-screen) and picked -w1240dp/-h720dp resources a real 1080p TV never selects. The
++	 * density is the one DisplayMetrics.getDeviceDensity() uses (ATL_DENSITY, 80..640, else 160). */
++	int dpi = 160;
++	const char *atl_density = getenv("ATL_DENSITY");
++	if (atl_density) {
++		int v = atoi(atl_density);
++		if (v >= 80 && v <= 640)
++			dpi = v;
++	}
++	int width_dp = geometry.width * 160 / dpi;
++	int height_dp = geometry.height * 160 / dpi;
++	_SET_INT_FIELD(configuration, "screenWidthDp", width_dp);
++	_SET_INT_FIELD(configuration, "screenHeightDp", height_dp);
++	_SET_INT_FIELD(configuration, "smallestScreenWidthDp", width_dp < height_dp ? width_dp : height_dp);
+ 	if (geometry.width >= 800 && geometry.height >= 800)
+ 		_SET_INT_FIELD(configuration, "screenLayout", /*SCREENLAYOUT_SIZE_LARGE*/ 0x03);
+ 	else
+@@ -226,7 +242,7 @@ static gboolean on_new_endpoint(Connector1 *connector, GDBusMethodInvocation *in
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallVoidMethod(env, context, handle_cache.context.sendBroadcast, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	}
+ 	return TRUE;
+ }
+@@ -251,7 +267,7 @@ static gboolean on_message(Connector1 *connector, GDBusMethodInvocation *invocat
+ 	jobject context = _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;");
+ 	(*env)->CallVoidMethod(env, context, handle_cache.context.sendBroadcast, intent);
+ 	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	}
+ 	return TRUE;
+ }
+diff --git a/src/api-impl-jni/content/android_content_res_XmlBlock.c b/src/api-impl-jni/content/android_content_res_XmlBlock.c
+index 6e654bffb784be156bdb79ec2a3237e08296dc4c..876027b87d7fdef8adaf901fad9a430d3dc9fc27 100644
+--- a/src/api-impl-jni/content/android_content_res_XmlBlock.c
++++ b/src/api-impl-jni/content/android_content_res_XmlBlock.c
+@@ -155,6 +155,35 @@ JNIEXPORT jint JNICALL Java_android_content_res_XmlBlock_nativeGetText(JNIEnv *e
+ 	return _ZNK7android12ResXMLParser9getTextIDEv((const struct ResXMLParser *)_PTR(parser_ptr));
+ }
+ 
++/* webosATL fix64 g3: the other XmlBlock natives that had no implementation (XmlPullParser.getNamespace(),
++ * getAttributeNamespace(int), getIdAttribute()), as in AOSP's android_util_XmlBlock.cpp. libandroidfw's C++
++ * getAttributeNamespaceID takes a size_t, so its mangled name differs between arm64 (m) and 32-bit ARM (j). */
++extern int32_t _ZNK7android12ResXMLParser21getElementNamespaceIDEv(const struct ResXMLParser *parser);
++#if defined(__LP64__)
++extern int32_t _ZNK7android12ResXMLParser23getAttributeNamespaceIDEm(const struct ResXMLParser *parser, size_t idx);
++#define ResXMLParser_getAttributeNamespaceID_cxx _ZNK7android12ResXMLParser23getAttributeNamespaceIDEm
++#else
++extern int32_t _ZNK7android12ResXMLParser23getAttributeNamespaceIDEj(const struct ResXMLParser *parser, size_t idx);
++#define ResXMLParser_getAttributeNamespaceID_cxx _ZNK7android12ResXMLParser23getAttributeNamespaceIDEj
++#endif
++
++JNIEXPORT jint JNICALL Java_android_content_res_XmlBlock_nativeGetNamespace(JNIEnv *env, jclass this, jlong parser_ptr)
++{
++	return _ZNK7android12ResXMLParser21getElementNamespaceIDEv((const struct ResXMLParser *)_PTR(parser_ptr));
++}
++
++JNIEXPORT jint JNICALL Java_android_content_res_XmlBlock_nativeGetAttributeNamespace(JNIEnv *env, jclass this, jlong parser_ptr, jint idx)
++{
++	return ResXMLParser_getAttributeNamespaceID_cxx((const struct ResXMLParser *)_PTR(parser_ptr), idx);
++}
++
++JNIEXPORT jint JNICALL Java_android_content_res_XmlBlock_nativeGetIdAttribute(JNIEnv *env, jclass this, jlong parser_ptr)
++{
++	struct ResXMLParser *parser = (struct ResXMLParser *)_PTR(parser_ptr);
++	ssize_t idx = ResXMLParser_indexOfID(parser);
++	return idx >= 0 ? ResXMLParser_getAttributeValueStringID(parser, idx) : -1;
++}
++
+ JNIEXPORT jint JNICALL Java_android_content_res_XmlBlock_nativeGetStyleAttribute(JNIEnv *env, jobject this, jlong parser_ptr)
+ {
+ 	struct ResXMLParser *parser = (struct ResXMLParser *)_PTR(parser_ptr);
+diff --git a/src/api-impl-jni/handle_cache.c b/src/api-impl-jni/handle_cache.c
+index a9712389256ab05e7214cfbe88b89a770a7c5887..5ea1dfd8486c6c93ed9af2b287dcff013d095069 100644
+--- a/src/api-impl-jni/handle_cache.c
++++ b/src/api-impl-jni/handle_cache.c
+@@ -6,7 +6,7 @@ void set_up_handle_cache(JNIEnv *env)
+ {
+ 	handle_cache.activity.class = _REF((*env)->FindClass(env, "android/app/Activity"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	handle_cache.activity.onCreate = _METHOD(handle_cache.activity.class, "onCreate", "(Landroid/os/Bundle;)V");
+ 	handle_cache.activity.onPostCreate = _METHOD(handle_cache.activity.class, "onPostCreate", "(Landroid/os/Bundle;)V");
+ 	handle_cache.activity.onStart = _METHOD(handle_cache.activity.class, "onStart", "()V");
+@@ -18,10 +18,11 @@ void set_up_handle_cache(JNIEnv *env)
+ 	handle_cache.activity.onPause = _METHOD(handle_cache.activity.class, "onPause", "()V");
+ 	handle_cache.activity.onBackPressed = _METHOD(handle_cache.activity.class, "onBackPressed", "()V");
+ 	handle_cache.activity.onNewIntent = _METHOD(handle_cache.activity.class, "onNewIntent", "(Landroid/content/Intent;)V");
++	handle_cache.activity.atlDispatchLifecycle = _METHOD(handle_cache.activity.class, "atlDispatchLifecycle", "(IZ)V");
+ 
+ 	handle_cache.attribute_set.class = _REF((*env)->FindClass(env, "android/util/AttributeSet"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	handle_cache.attribute_set.getAttributeValue_string = _METHOD(handle_cache.attribute_set.class, "getAttributeValue", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+ 	handle_cache.attribute_set.getAttributeValue_int = _METHOD(handle_cache.attribute_set.class, "getAttributeIntValue", "(Ljava/lang/String;Ljava/lang/String;I)I");
+ 
+@@ -52,13 +53,14 @@ void set_up_handle_cache(JNIEnv *env)
+ 	handle_cache.surface_view.class = _REF((*env)->FindClass(env, "android/view/SurfaceView"));
+ 	handle_cache.surface_view.surfaceCreated = _METHOD(handle_cache.surface_view.class, "surfaceCreated", "()V");
+ 	handle_cache.surface_view.surfaceChanged = _METHOD(handle_cache.surface_view.class, "surfaceChanged", "(III)V");
++	handle_cache.surface_view.surfaceDestroyed = _METHOD(handle_cache.surface_view.class, "surfaceDestroyed", "()V");
+ 
+ 	handle_cache.view.class = _REF((*env)->FindClass(env, "android/view/View"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	handle_cache.view.setLayoutParams = _METHOD(handle_cache.view.class, "setLayoutParams", "(Landroid/view/ViewGroup$LayoutParams;)V");
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	handle_cache.view.onDraw = _METHOD(handle_cache.view.class, "onDraw", "(Landroid/graphics/Canvas;)V");
+ 	handle_cache.view.dispatchDraw = _METHOD(handle_cache.view.class, "dispatchDraw", "(Landroid/graphics/Canvas;)V");
+ 	handle_cache.view.draw = _METHOD(handle_cache.view.class, "draw", "(Landroid/graphics/Canvas;)V");
+@@ -100,10 +102,10 @@ void set_up_handle_cache(JNIEnv *env)
+ 
+ 	handle_cache.context.class = _REF((*env)->FindClass(env, "android/content/Context"));
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	handle_cache.context.get_package_name = _METHOD(handle_cache.context.class, "getPackageName", "()Ljava/lang/String;");
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ 	handle_cache.context.sendBroadcast = _METHOD(handle_cache.context.class, "sendBroadcast", "(Landroid/content/Intent;)V");
+ 	handle_cache.context.startActivity = _METHOD(handle_cache.context.class, "startActivity", "(Landroid/content/Intent;)V");
+ 	handle_cache.context.resolveActivityInternal = _STATIC_METHOD(handle_cache.context.class, "resolveActivityInternal", "(Landroid/content/Intent;)Landroid/app/Activity;");
+@@ -140,6 +142,10 @@ void set_up_handle_cache(JNIEnv *env)
+ 	handle_cache.webview.internalGetAssetManager = _METHOD(handle_cache.webview.class, "internalGetAssetManager", "()Landroid/content/res/AssetManager;");
+ 	handle_cache.webview.internalLoadChanged = _METHOD(handle_cache.webview.class, "internalLoadChanged", "(ILjava/lang/String;)V");
+ 	handle_cache.webview.internalShouldOverrideUrlLoading = _METHOD(handle_cache.webview.class, "internalShouldOverrideUrlLoading", "(Ljava/lang/String;)Z");
++	handle_cache.webview.internalInterceptRequest = _METHOD(handle_cache.webview.class, "internalInterceptRequest", "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;)[Ljava/lang/Object;");
++	handle_cache.webview.internalJavascriptInterfaceCall = _METHOD(handle_cache.webview.class, "internalJavascriptInterfaceCall", "(Ljava/lang/String;)Ljava/lang/String;");
++	handle_cache.webview.internalJavascriptResult = _METHOD(handle_cache.webview.class, "internalJavascriptResult", "(Landroid/webkit/ValueCallback;Ljava/lang/String;)V");
++	handle_cache.webview.internalScriptDialog = _METHOD(handle_cache.webview.class, "internalScriptDialog", "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;");
+ 
+ 	handle_cache.canvas.class = _REF((*env)->FindClass(env, "android/graphics/Canvas"));
+ 	handle_cache.canvas.drawText = _METHOD(handle_cache.canvas.class, "drawText", "(Ljava/lang/CharSequence;IIFFLandroid/graphics/Paint;)V");
+@@ -166,7 +172,7 @@ void set_up_handle_cache(JNIEnv *env)
+ 
+ 	handle_cache.view_tree_observer.class = _REF((*env)->FindClass(env, "android/view/ViewTreeObserver"));
+ 	handle_cache.view_tree_observer.dispatchOnGlobalLayout = _METHOD(handle_cache.view_tree_observer.class, "dispatchOnGlobalLayout", "()V");
+-	handle_cache.view_tree_observer.dispatchOnPreDraw = _METHOD(handle_cache.view_tree_observer.class, "dispatchOnPreDraw", "()Z");
++	handle_cache.view_tree_observer.dispatchOnPreDraw = _METHOD(handle_cache.view_tree_observer.class, "atl_dispatch_frame", "()Z"); /* pre-draw + draw listeners + frame commit callbacks */
+ 
+ 	handle_cache.time_picker.class = _REF((*env)->FindClass(env, "android/widget/TimePicker"));
+ 	handle_cache.time_picker.onTimeChange = _METHOD(handle_cache.time_picker.class, "onTimeChange", "()V");
+diff --git a/src/api-impl-jni/handle_cache.h b/src/api-impl-jni/handle_cache.h
+index bf8fbeabb40c0b3105bee443608a9863c6e888f9..3cb7d5b91baa099a99d1d744fb1c6b8538b94ee8 100644
+--- a/src/api-impl-jni/handle_cache.h
++++ b/src/api-impl-jni/handle_cache.h
+@@ -14,6 +14,7 @@ struct handle_cache {
+ 		jmethodID onPause;
+ 		jmethodID onBackPressed;
+ 		jmethodID onNewIntent;
++		jmethodID atlDispatchLifecycle;
+ 	} activity;
+ 	struct {
+ 		jclass class;
+@@ -54,6 +55,7 @@ struct handle_cache {
+ 		jclass class;
+ 		jmethodID surfaceCreated;
+ 		jmethodID surfaceChanged;
++		jmethodID surfaceDestroyed;
+ 	} surface_view;
+ 	struct {
+ 		jclass class;
+@@ -142,6 +144,10 @@ struct handle_cache {
+ 		jmethodID internalGetAssetManager;
+ 		jmethodID internalLoadChanged;
+ 		jmethodID internalShouldOverrideUrlLoading;
++		jmethodID internalInterceptRequest;
++		jmethodID internalJavascriptInterfaceCall;
++		jmethodID internalJavascriptResult;
++		jmethodID internalScriptDialog;
+ 	} webview;
+ 	struct {
+ 		jclass class;
+diff --git a/src/api-impl-jni/net/android_net_ConnectivityManager.c b/src/api-impl-jni/net/android_net_ConnectivityManager.c
+index 08df4d67ad127d0be0df17bf96417ddd97f91189..449e77916173ef5cb033a33b01e56fe90b269c95 100644
+--- a/src/api-impl-jni/net/android_net_ConnectivityManager.c
++++ b/src/api-impl-jni/net/android_net_ConnectivityManager.c
+@@ -26,7 +26,7 @@ static void on_network_changed(GNetworkMonitor *self, gboolean network_available
+ 	}
+ 	(*env)->CallVoidMethod(env, callback, method, NULL);
+ 	if ((*env)->ExceptionCheck(env))
+-		(*env)->ExceptionDescribe(env);
++		atl_describe_exception(env, __func__);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_net_ConnectivityManager_registerNetworkCallback(JNIEnv *env, jobject this, jobject request, jobject callback)
+diff --git a/src/api-impl-jni/net/android_net_LocalSocket.c b/src/api-impl-jni/net/android_net_LocalSocket.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..a72842692d118b81a42340d6c1f60665f9165455
+--- /dev/null
++++ b/src/api-impl-jni/net/android_net_LocalSocket.c
+@@ -0,0 +1,348 @@
++/*
++ * android.net.LocalSocket / LocalServerSocket: real AF_UNIX sockets.
++ *
++ * LocalSocket was an empty class (every connect() hit the
++ * ATLSTUB path) and LocalServerSocket.accept() always threw. Freebloks' game client
++ * connects to its local server over an ABSTRACT Unix socket; with the stub the
++ * connect was a no-op, getInputStream() returned null, and the app died with a
++ * NullPointerException (exit 10) as soon as a game was started.
++ *
++ * The native side here is deliberately small: socket/connect/bind/listen/accept and
++ * read/write on the fd. The Java streams call straight into read/write, and
++ * getFileDescriptor() wraps the fd the same way MemoryFile does (handle_cache).
++ */
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/types.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++#include "../defines.h"
++#include "../util.h"
++
++#include "../generated_headers/android_net_LocalSocket.h"
++#include "../generated_headers/android_net_LocalServerSocket.h"
++
++/* Namespace ordinals must match LocalSocketAddress.Namespace: ABSTRACT 0,
++ * FILESYSTEM 1, RESERVED 2. */
++#define NS_ABSTRACT 0
++#define NS_FILESYSTEM 1
++#define NS_RESERVED 2
++
++static void throw_io(JNIEnv *env, const char *msg)
++{
++	(*env)->ThrowNew(env, handle_cache.io_exception.class, msg);
++}
++
++static void throw_io_errno(JNIEnv *env, const char *what)
++{
++	char buf[256];
++	snprintf(buf, sizeof(buf), "%s: %s", what, strerror(errno));
++	throw_io(env, buf);
++}
++
++static void throw_timeout(JNIEnv *env)
++{
++	jclass cls = (*env)->FindClass(env, "java/net/SocketTimeoutException");
++	if (cls)
++		(*env)->ThrowNew(env, cls, "Read timed out");
++	else
++		throw_io(env, "Read timed out");
++}
++
++/* Build the sockaddr_un for (name, namespace). Returns the address length, or
++ * -1 with errno set. The name must fit in sun_path. */
++static int make_addr(const char *name, jint namespace, struct sockaddr_un *a)
++{
++	size_t nlen = strlen(name);
++	memset(a, 0, sizeof(*a));
++	a->sun_family = AF_UNIX;
++	if (namespace == NS_ABSTRACT) {
++		if (nlen + 1 >= sizeof(a->sun_path))
++			return -1;
++		a->sun_path[0] = '\0';
++		memcpy(a->sun_path + 1, name, nlen);
++		return offsetof(struct sockaddr_un, sun_path) + 1 + nlen;
++	}
++	if (namespace == NS_RESERVED) {
++		char path[sizeof(a->sun_path)];
++		if (snprintf(path, sizeof(path), "/dev/socket/%s", name) >= (int)sizeof(path))
++			return -1;
++		if (strlen(path) >= sizeof(a->sun_path))
++			return -1;
++		strcpy(a->sun_path, path);
++		return offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1;
++	}
++	/* FILESYSTEM (and anything else: treat as a path) */
++	if (nlen >= sizeof(a->sun_path))
++		return -1;
++	strcpy(a->sun_path, name);
++	return offsetof(struct sockaddr_un, sun_path) + nlen + 1;
++}
++
++static int new_unix_socket(JNIEnv *env)
++{
++	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++	if (fd < 0)
++		throw_io_errno(env, "socket");
++	return fd;
++}
++
++JNIEXPORT jint JNICALL Java_android_net_LocalSocket_nativeConnect(JNIEnv *env, jclass clazz, jstring name, jint namespace, jint timeout)
++{
++	const char *cname = (*env)->GetStringUTFChars(env, name, NULL);
++	if (!cname) {
++		throw_io(env, "name is null");
++		return -1;
++	}
++	struct sockaddr_un a;
++	int alen = make_addr(cname, namespace, &a);
++	if (alen < 0) {
++		(*env)->ReleaseStringUTFChars(env, name, cname);
++		throw_io(env, "socket name too long");
++		return -1;
++	}
++	int fd = new_unix_socket(env);
++	if (fd < 0) {
++		(*env)->ReleaseStringUTFChars(env, name, cname);
++		return -1;
++	}
++	int rc;
++	if (timeout > 0) {
++		/* Non-blocking connect with a poll() deadline, then back to blocking. */
++		int flags = fcntl(fd, F_GETFL, 0);
++		fcntl(fd, F_SETFL, flags | O_NONBLOCK);
++		rc = connect(fd, (struct sockaddr *)&a, alen);
++		if (rc < 0 && errno == EINPROGRESS) {
++			struct pollfd pfd = { .fd = fd, .events = POLLOUT };
++			rc = poll(&pfd, 1, timeout);
++			if (rc == 0) {
++				close(fd);
++				(*env)->ReleaseStringUTFChars(env, name, cname);
++				throw_timeout(env);
++				return -1;
++			}
++			if (rc < 0) {
++				int e = errno;
++				close(fd);
++				(*env)->ReleaseStringUTFChars(env, name, cname);
++				errno = e;
++				throw_io_errno(env, "connect");
++				return -1;
++			}
++			int err = 0;
++			socklen_t errlen = sizeof(err);
++			if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errlen) < 0 || err) {
++				close(fd);
++				(*env)->ReleaseStringUTFChars(env, name, cname);
++				errno = err ? err : ECONNREFUSED;
++				throw_io_errno(env, "connect");
++				return -1;
++			}
++			rc = 0;
++		}
++		fcntl(fd, F_SETFL, flags);
++	} else {
++		rc = connect(fd, (struct sockaddr *)&a, alen);
++	}
++	(*env)->ReleaseStringUTFChars(env, name, cname);
++	if (rc < 0) {
++		int e = errno;
++		close(fd);
++		errno = e;
++		throw_io_errno(env, "connect");
++		return -1;
++	}
++	return fd;
++}
++
++JNIEXPORT jint JNICALL Java_android_net_LocalSocket_nativeRead(JNIEnv *env, jclass clazz, jint fd, jbyteArray buf, jint off, jint len)
++{
++	jbyte *b = (*env)->GetByteArrayElements(env, buf, NULL);
++	if (!b) {
++		throw_io(env, "buffer is null");
++		return -1;
++	}
++	ssize_t n;
++	do {
++		n = read(fd, b + off, len);
++	} while (n < 0 && errno == EINTR);
++	if (n < 0) {
++		int e = errno;
++		(*env)->ReleaseByteArrayElements(env, buf, b, JNI_ABORT);
++		if (e == EAGAIN || e == EWOULDBLOCK) {
++			throw_timeout(env);
++			return -1;
++		}
++		errno = e;
++		throw_io_errno(env, "read");
++		return -1;
++	}
++	(*env)->ReleaseByteArrayElements(env, buf, b, 0);
++	return (jint)n;
++}
++
++JNIEXPORT void JNICALL Java_android_net_LocalSocket_nativeWrite(JNIEnv *env, jclass clazz, jint fd, jbyteArray buf, jint off, jint len)
++{
++	jbyte *b = (*env)->GetByteArrayElements(env, buf, NULL);
++	if (!b) {
++		throw_io(env, "buffer is null");
++		return;
++	}
++	jint done = 0;
++	while (done < len) {
++		ssize_t n = write(fd, b + off + done, len - done);
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			int e = errno;
++			(*env)->ReleaseByteArrayElements(env, buf, b, JNI_ABORT);
++			errno = e;
++			throw_io_errno(env, "write");
++			return;
++		}
++		done += n;
++	}
++	(*env)->ReleaseByteArrayElements(env, buf, b, JNI_ABORT);
++}
++
++JNIEXPORT jint JNICALL Java_android_net_LocalSocket_nativeAvailable(JNIEnv *env, jclass clazz, jint fd)
++{
++	int n = 0;
++	if (ioctl(fd, FIONREAD, &n) < 0) {
++		throw_io_errno(env, "available");
++		return -1;
++	}
++	return n;
++}
++
++JNIEXPORT void JNICALL Java_android_net_LocalSocket_nativeClose(JNIEnv *env, jclass clazz, jint fd)
++{
++	/* A close that fails is not worth failing the app over; the fd is gone
++	 * either way from the Java side. */
++	close(fd);
++}
++
++JNIEXPORT void JNICALL Java_android_net_LocalSocket_nativeShutdown(JNIEnv *env, jclass clazz, jint fd, jint how)
++{
++	if (shutdown(fd, how == 0 ? SHUT_RD : SHUT_WR) < 0)
++		throw_io_errno(env, "shutdown");
++}
++
++JNIEXPORT void JNICALL Java_android_net_LocalSocket_nativeSetSoTimeout(JNIEnv *env, jclass clazz, jint fd, jint timeout)
++{
++	struct timeval tv = { .tv_sec = timeout / 1000, .tv_usec = (timeout % 1000) * 1000 };
++	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0)
++		throw_io_errno(env, "setSoTimeout");
++}
++
++JNIEXPORT void JNICALL Java_android_net_LocalSocket_nativeSetReceiveBufferSize(JNIEnv *env, jclass clazz, jint fd, jint size)
++{
++	if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)) < 0)
++		throw_io_errno(env, "setReceiveBufferSize");
++}
++
++JNIEXPORT jint JNICALL Java_android_net_LocalSocket_nativeGetReceiveBufferSize(JNIEnv *env, jclass clazz, jint fd)
++{
++	int size = 0;
++	socklen_t len = sizeof(size);
++	if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, &len) < 0) {
++		throw_io_errno(env, "getReceiveBufferSize");
++		return -1;
++	}
++	return size;
++}
++
++JNIEXPORT void JNICALL Java_android_net_LocalSocket_nativeSetSendBufferSize(JNIEnv *env, jclass clazz, jint fd, jint size)
++{
++	if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) < 0)
++		throw_io_errno(env, "setSendBufferSize");
++}
++
++JNIEXPORT jint JNICALL Java_android_net_LocalSocket_nativeGetSendBufferSize(JNIEnv *env, jclass clazz, jint fd)
++{
++	int size = 0;
++	socklen_t len = sizeof(size);
++	if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, &len) < 0) {
++		throw_io_errno(env, "getSendBufferSize");
++		return -1;
++	}
++	return size;
++}
++
++static jobject wrap_fd(JNIEnv *env, jint fd)
++{
++	jobject result = (*env)->NewObject(env, handle_cache.file_descriptor.class, handle_cache.file_descriptor.constructor);
++	(*env)->CallVoidMethod(env, result, handle_cache.file_descriptor.setInt, fd);
++	return result;
++}
++
++JNIEXPORT jobject JNICALL Java_android_net_LocalSocket_nativeGetFileDescriptor(JNIEnv *env, jclass clazz, jint fd)
++{
++	return wrap_fd(env, fd);
++}
++
++JNIEXPORT jint JNICALL Java_android_net_LocalServerSocket_nativeBind(JNIEnv *env, jclass clazz, jstring name, jint namespace)
++{
++	const char *cname = (*env)->GetStringUTFChars(env, name, NULL);
++	if (!cname) {
++		throw_io(env, "name is null");
++		return -1;
++	}
++	struct sockaddr_un a;
++	int alen = make_addr(cname, namespace, &a);
++	(*env)->ReleaseStringUTFChars(env, name, cname);
++	if (alen < 0) {
++		throw_io(env, "socket name too long");
++		return -1;
++	}
++	int fd = new_unix_socket(env);
++	if (fd < 0)
++		return -1;
++	if (bind(fd, (struct sockaddr *)&a, alen) < 0) {
++		int e = errno;
++		close(fd);
++		errno = e;
++		throw_io_errno(env, "bind");
++		return -1;
++	}
++	if (listen(fd, 50) < 0) {
++		int e = errno;
++		close(fd);
++		errno = e;
++		throw_io_errno(env, "listen");
++		return -1;
++	}
++	return fd;
++}
++
++JNIEXPORT jint JNICALL Java_android_net_LocalServerSocket_nativeAccept(JNIEnv *env, jclass clazz, jint serverFd)
++{
++	int fd;
++	do {
++		fd = accept(serverFd, NULL, NULL);
++	} while (fd < 0 && errno == EINTR);
++	if (fd < 0) {
++		throw_io_errno(env, "accept");
++		return -1;
++	}
++	return fd;
++}
++
++JNIEXPORT void JNICALL Java_android_net_LocalServerSocket_nativeClose(JNIEnv *env, jclass clazz, jint fd)
++{
++	close(fd);
++}
++
++JNIEXPORT jobject JNICALL Java_android_net_LocalServerSocket_nativeGetFileDescriptor(JNIEnv *env, jclass clazz, jint fd)
++{
++	return wrap_fd(env, fd);
++}
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index 7c6585d877305fa9e6b0d37df82c449912d00504..d57d2d311ab6778e19f9303f3ddbff839ac404b7 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -1,8 +1,10 @@
+ #include <dlfcn.h>
++#include <math.h>
+ #include <pthread.h>
+ #include <stdint.h>
+ 
+ #include <gtk/gtk.h>
++#include <pango/pangocairo.h>
+ 
+ #include "src/api-impl-jni/defines.h"
+ #include "util.h"
+@@ -48,14 +50,14 @@ JNIEnv *_gdb_get_jni_env(void)
+ void _gdb_get_java_stack_trace(void)
+ {
+ 	JNIEnv *env = get_jni_env();
+-	(*env)->ExceptionDescribe(env);
++	atl_describe_exception(env, __func__);
+ }
+ 
+ void _gdb_force_java_stack_trace(void)
+ {
+ 	JNIEnv *env = get_jni_env();
+ 	(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/Exception"), "forced stack trace");
+-	(*env)->ExceptionDescribe(env);
++	atl_describe_exception(env, __func__);
+ 	(*env)->ExceptionClear(env);
+ }
+ 
+@@ -169,6 +171,14 @@ static gboolean queue_set_text(GtkWidget *label, GdkFrameClock *frame_clock, gpo
+ 	return G_SOURCE_REMOVE;
+ }
+ 
++static gboolean queue_set_markup(GtkWidget *label, GdkFrameClock *frame_clock, gpointer str)
++{
++	gtk_label_set_markup(GTK_LABEL(label), str);
++	/* we always call strdup so we always want to free */
++	free(str);
++	return G_SOURCE_REMOVE;
++}
++
+ static gboolean queue_queue_allocate(GtkWidget *widget, GdkFrameClock *frame_clock, gpointer user_data)
+ {
+ 	gtk_widget_queue_allocate(widget);
+@@ -206,6 +216,41 @@ void atl_ensure_widget_snapshotability(GtkWidget *widget)
+ 	}
+ }
+ 
++void atl_pango_layout_set_jstring(JNIEnv *env, PangoLayout *layout, jstring text)
++{
++	const char *str = (*env)->GetStringUTFChars(env, text, NULL);
++	if (g_utf8_validate(str, -1, NULL)) {
++		pango_layout_set_text(layout, str, -1);
++	} else {
++		char *valid = g_utf8_make_valid(str, -1);
++		pango_layout_set_text(layout, valid, -1);
++		g_free(valid);
++	}
++	(*env)->ReleaseStringUTFChars(env, text, str);
++}
++
++jstring atl_jstring_from_utf8(JNIEnv *env, const char *str)
++{
++	if (!str || g_utf8_validate(str, -1, NULL))
++		return (*env)->NewStringUTF(env, str);
++	char *valid = g_utf8_make_valid(str, -1);
++	jstring ret = (*env)->NewStringUTF(env, valid);
++	g_free(valid);
++	return ret;
++}
++
++float atl_normalize_angle(float degrees)
++{
++	if (!isfinite(degrees))
++		return 0.f;
++	float a = fmodf(degrees, 360.f);
++	if (a < 0.f)
++		a += 360.f;
++	if (!(a >= 0.f && a < 360.f)) // a tiny negative angle + 360 rounds to 360
++		a = 0.f;
++	return a;
++}
++
+ void atl_safe_gtk_label_set_text(GtkLabel *label, const char *str)
+ {
+ 	if (!snapshot_in_progress) {
+@@ -216,6 +261,16 @@ void atl_safe_gtk_label_set_text(GtkLabel *label, const char *str)
+ 	}
+ }
+ 
++void atl_safe_gtk_label_set_markup(GtkLabel *label, const char *str)
++{
++	if (!snapshot_in_progress) {
++		gtk_label_set_markup(label, str);
++	} else {
++		/* strdup since the string may not exist by the time the callback runs */
++		gtk_widget_add_tick_callback(GTK_WIDGET(label), queue_set_markup, (gpointer)strdup(str), NULL);
++	}
++}
++
+ void atl_safe_gtk_widget_set_visible(GtkWidget *widget, gboolean visible)
+ {
+ 	gtk_widget_set_visible(widget, visible);
+@@ -342,7 +397,7 @@ jobject intent_deserialize(JNIEnv *env, GVariant *variant)
+ 			jobject class_loader = (*env)->CallObjectMethod(env, _GET_STATIC_OBJ_FIELD(handle_cache.context.class, "this_application", "Landroid/app/Application;"), getClassLoader);
+ 			jobject parcelable = (*env)->CallObjectMethod(env, parcel, handle_cache.parcel.readParcelable, class_loader);
+ 			if ((*env)->ExceptionCheck(env)) {
+-				(*env)->ExceptionDescribe(env);
++				atl_describe_exception(env, __func__);
+ 				(*env)->ExceptionClear(env);
+ 			}
+ 			(*env)->CallObjectMethod(env, intent, handle_cache.intent.putExtraParcelable, _JSTRING(key), parcelable);
+@@ -367,3 +422,115 @@ const char *intent_actionname_from_type(int type)
+ 			return NULL;
+ 	}
+ }
++
++/* Prints the pending Java exception with its Java stack and all causes (Throwable.printStackTrace through
++ * ExceptionDescribe) and one "ATL: root cause" line, then flushes. The exception stays pending, as before,
++ * unless rethrow is 0 (atl_describe_and_clear_exception: the two native-driven boundaries that must never
++ * return to their caller with a Java exception pending).
++ * Without this, CheckJNI aborts at the next JNI call and its dump has neither the Java stack ("Throwable with no
++ * stack trace") nor the target of an InvocationTargetException (getCause(), not the cause field), and its native
++ * backtrace pushes the Java output out of a log tail. */
++static void atl_describe_exception_inner(JNIEnv *env, const char *where, int rethrow)
++{
++	jthrowable t = (*env)->ExceptionOccurred(env);
++	if (!t)
++		return;
++	fprintf(stderr, "ATL: Java exception pending in %s:\n", where);
++	fflush(stderr);
++	(*env)->ExceptionDescribe(env);
++	(*env)->ExceptionClear(env);
++	jclass throwable = (*env)->FindClass(env, "java/lang/Throwable");
++	jmethodID get_cause = throwable ? (*env)->GetMethodID(env, throwable, "getCause", "()Ljava/lang/Throwable;") : NULL;
++	jmethodID to_string = throwable ? (*env)->GetMethodID(env, throwable, "toString", "()Ljava/lang/String;") : NULL;
++	if ((*env)->ExceptionCheck(env) || !get_cause || !to_string) {
++		(*env)->ExceptionClear(env);
++	} else {
++		jthrowable root = t;
++		for (int i = 0; i < 32; i++) {
++			jthrowable c = (*env)->CallObjectMethod(env, root, get_cause);
++			if ((*env)->ExceptionCheck(env)) {
++				(*env)->ExceptionClear(env);
++				break;
++			}
++			if (!c || (*env)->IsSameObject(env, c, root))
++				break;
++			root = c;
++		}
++		jstring s = (*env)->CallObjectMethod(env, root, to_string);
++		if ((*env)->ExceptionCheck(env) || !s) {
++			(*env)->ExceptionClear(env);
++		} else {
++			const char *str = (*env)->GetStringUTFChars(env, s, NULL);
++			fprintf(stderr, "ATL: root cause (in %s): %s\n", where, str ? str : "?");
++			if (str)
++				(*env)->ReleaseStringUTFChars(env, s, str);
++		}
++	}
++	fflush(stderr);
++	if (rethrow)
++		(*env)->Throw(env, t);
++}
++
++void atl_describe_exception(JNIEnv *env, const char *where)
++{
++	atl_describe_exception_inner(env, where, 1);
++}
++
++/* Same logging as atl_describe_exception, but the pending exception is cleared instead of re-thrown.
++ * Use only where native code drives Java and must not hand a pending exception back across the
++ * boundary: activity_close (an onDestroy throw must not survive into the Looper dispatch) and
++ * dispatch_func (the glib loop must never re-enter Looper.loop() with an exception pending --
++ * ART aborts with "No pending exception expected", thread.cc). IMPlayer throws its own
++ * bare OutOfMemoryError from an anti-tamper check in onDestroy; without the clear the whole
++ * ATL process dies on BACK instead of exiting cleanly. */
++void atl_describe_and_clear_exception(JNIEnv *env, const char *where)
++{
++	atl_describe_exception_inner(env, where, 0);
++}
++
++extern GtkWidget *window;
++extern GThread *main_thread_id;
++static double atl_pango_main_resolution = -1;
++static GPrivate atl_pango_thread_context = G_PRIVATE_INIT(g_object_unref);
++/* the main context's font (GTK's font setting), copied for the contexts of other threads */
++static GMutex atl_pango_main_font_lock;
++static PangoFontDescription *atl_pango_main_font;
++
++PangoContext *atl_pango_context(void)
++{
++	if (!main_thread_id || g_thread_self() == main_thread_id) {
++		PangoContext *context = gtk_widget_get_pango_context(window);
++		atl_pango_main_resolution = pango_cairo_context_get_resolution(context);
++		const PangoFontDescription *font = pango_context_get_font_description(context);
++		if (font && (!atl_pango_main_font || !pango_font_description_equal(font, atl_pango_main_font))) {
++			g_mutex_lock(&atl_pango_main_font_lock);
++			if (atl_pango_main_font)
++				pango_font_description_free(atl_pango_main_font);
++			atl_pango_main_font = pango_font_description_copy(font);
++			g_mutex_unlock(&atl_pango_main_font_lock);
++		}
++		return context;
++	}
++	PangoContext *context = g_private_get(&atl_pango_thread_context);
++	if (!context) {
++		context = pango_font_map_create_context(pango_cairo_font_map_get_default());
++		g_private_set(&atl_pango_thread_context, context);
++	}
++	if (atl_pango_main_resolution > 0 && pango_cairo_context_get_resolution(context) != atl_pango_main_resolution)
++		pango_cairo_context_set_resolution(context, atl_pango_main_resolution);
++	/* A new PangoContext's font is "serif 12": text laid out off the main thread (React Native measures and builds
++	 * its layouts on its own thread) came out in a serif font while the same text from the main thread used GTK's
++	 * font. Give these contexts the main context's font; before the main thread made one, GTK's default "Sans 10". */
++	g_mutex_lock(&atl_pango_main_font_lock);
++	const PangoFontDescription *current = pango_context_get_font_description(context);
++	if (atl_pango_main_font) {
++		if (!current || !pango_font_description_equal(current, atl_pango_main_font))
++			pango_context_set_font_description(context, atl_pango_main_font);
++	} else if (!current || g_strcmp0(pango_font_description_get_family(current), "serif") == 0) {
++		PangoFontDescription *fallback = pango_font_description_from_string("Sans 10");
++		pango_context_set_font_description(context, fallback);
++		pango_font_description_free(fallback);
++	}
++	g_mutex_unlock(&atl_pango_main_font_lock);
++	return context;
++}
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index 2a2b64c96bc27917375efff88433c56bf75b3afb..2ec3f3d21b1d156e09b5c8aa736919c35f673ba7 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -47,16 +47,40 @@ int __android_log_buf_write(int bufID, int prio, const char *tag, const char *te
+ /* defined in util.c */
+ int android_log_printf(android_LogPriority prio, const char *tag, const char *fmt, ...);
+ 
++/* print the pending Java exception (stack and causes) and its root cause; it stays pending */
++void atl_describe_exception(JNIEnv *env, const char *where);
++
++/* same logging, but the pending exception is cleared instead of re-thrown; for the native-driven
++ * boundaries (activity_close onDestroy, MessageQueue dispatch_func) that must never return with
++ * a Java exception pending */
++void atl_describe_and_clear_exception(JNIEnv *env, const char *where);
++
+ void *get_nio_buffer(JNIEnv *env, jobject buffer, jarray *array_ref, jbyte **array);
+ void release_nio_buffer(JNIEnv *env, jarray array_ref, jbyte *array);
+ int get_nio_buffer_size(JNIEnv *env, jobject buffer);
+ 
+ void atl_ensure_widget_snapshotability(GtkWidget *widget);
+ void atl_safe_gtk_label_set_text(GtkLabel *label, const char *str);
++void atl_safe_gtk_label_set_markup(GtkLabel *label, const char *str);
+ void atl_safe_gtk_widget_set_visible(GtkWidget *widget, gboolean visible);
+ void atl_safe_gtk_widget_queue_allocate(GtkWidget *widget);
+ void atl_safe_gtk_widget_queue_resize(GtkWidget *widget);
+ 
++/* Pango/GTK need valid UTF-8 and JNI's NewStringUTF needs valid (modified) UTF-8; a Java string with an unpaired
++ * surrogate (e.g. text cut in the middle of an emoji) is neither, and Pango rewrites invalid bytes into sequences
++ * that make CheckJNI abort ("input is not valid Modified UTF-8: illegal start byte 0xf8"). */
++void atl_pango_layout_set_jstring(JNIEnv *env, PangoLayout *layout, jstring text);
++
++/* the PangoContext for text measuring: the main window's on the main thread; on any other thread (Compose measures
++ * text on DefaultDispatcher threads) a context of its own, because GTK's widget context is not thread-safe and
++ * using it there crashed (SIGSEGV after 'pango_context_get_matrix: assertion PANGO_IS_CONTEXT failed') */
++PangoContext *atl_pango_context(void);
++jstring atl_jstring_from_utf8(JNIEnv *env, const char *str);
++
++/* gsk_transform_rotate asserts 0 <= angle < 360 after its own normalization (Gsk:ERROR normalize_angle), which a
++ * NaN/inf angle or float rounding just below 0 fails; this returns the angle in [0, 360), 0 for NaN/inf */
++float atl_normalize_angle(float degrees);
++
+ #define INTENT_G_VARIANT_TYPE_STRING "(sssa{sv}s)" // (action, className, data, extras, sender_dbus_name)
+ GVariant *intent_serialize(JNIEnv *env, jobject intent);
+ jobject intent_deserialize(JNIEnv *env, GVariant *variant);
+diff --git a/src/api-impl-jni/wl_queue_fix.c b/src/api-impl-jni/wl_queue_fix.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..decc2513deafae43c02468247bd2bcf8b4290041
+--- /dev/null
++++ b/src/api-impl-jni/wl_queue_fix.c
+@@ -0,0 +1,71 @@
++/* An event queue destroyed while proxies are still attached to it.
++ *
++ * Some GPU drivers (ARM Mali r17p0 on webOS 8) destroy their private Wayland event queue while proxies they made on it
++ * (wl_callback, mali_buffer_sharing) are still alive, and later create new objects from those proxies. With
++ * libwayland-client up to 1.21 the proxies kept pointing at the freed queue, which the driver never used again. Since
++ * 1.22 the queue unlinks them and sets their queue to NULL ("queue ... destroyed while proxies still attached"), and
++ * the next object created from one of them dereferences that NULL queue: SIGSEGV at address 0xc in wl_list_insert,
++ * on the driver's first draw (glClear). ATL bundles libwayland-client 1.23, so these TVs failed the GPU check and drew
++ * on the CPU.
++ *
++ * This wl_event_queue_destroy runs first (the library is the executable's first dependency): it moves the proxies
++ * still on the queue to the display's default queue and drops their listeners, then calls libwayland's. Objects made
++ * from them later get a valid queue (the default one, or the one the driver sets); events still sent to the old
++ * proxies are discarded when the default queue is dispatched, as they were never dispatched before.
++ *
++ * The struct layouts are those of libwayland-client 1.22-1.24 (wayland-client.c); every proxy is checked against the
++ * queue before it is touched, and nothing is changed when they do not match. */
++#include <dlfcn.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <wayland-client.h>
++
++struct atl_wl_proxy {
++	struct {
++		const struct wl_interface *interface;
++		const void *implementation;
++		uint32_t id;
++	} object;
++	struct wl_display *display;
++	struct wl_event_queue *queue;
++	uint32_t flags;
++	int refcount;
++	void *user_data;
++	void *dispatcher;
++	uint32_t version;
++	const char *const *tag;
++	struct wl_list queue_link;
++};
++
++struct atl_wl_event_queue {
++	struct wl_list event_list;
++	struct wl_list proxy_list;
++	struct wl_display *display;
++	char *name;
++};
++
++__attribute__((visibility("default"))) void wl_event_queue_destroy(struct wl_event_queue *queue)
++{
++	static void (*real_destroy)(struct wl_event_queue *);
++	static int logged;
++	if (!real_destroy)
++		real_destroy = (void (*)(struct wl_event_queue *))dlsym(RTLD_NEXT, "wl_event_queue_destroy");
++	struct atl_wl_event_queue *q = (struct atl_wl_event_queue *)queue;
++	int moved = 0;
++	while (q && q->proxy_list.next && q->proxy_list.next != &q->proxy_list && moved < 100000) {
++		struct atl_wl_proxy *proxy = (struct atl_wl_proxy *)((char *)q->proxy_list.next - offsetof(struct atl_wl_proxy, queue_link));
++		if (proxy->queue != queue || proxy->display != q->display)
++			break; /* not the layout we know: leave it to libwayland */
++		proxy->object.implementation = NULL;
++		proxy->dispatcher = NULL;
++		wl_proxy_set_queue((struct wl_proxy *)proxy, NULL);
++		moved++;
++	}
++	if (moved && logged < 5) {
++		logged++;
++		fprintf(stderr, "ATL: an event queue was destroyed with %d proxies still attached; they were moved to the default queue\n", moved);
++	}
++	if (real_destroy)
++		real_destroy(queue);
++}

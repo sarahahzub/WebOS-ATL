@@ -1,0 +1,1240 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Text and spans
+
+diff --git a/src/api-impl/android/text/Editable.java b/src/api-impl/android/text/Editable.java
+index a0eb4ac41864592152a7d2161a61a370fe9c0df7..cc2592c85bcc55a8727fe49a7457581baa466c44 100644
+--- a/src/api-impl/android/text/Editable.java
++++ b/src/api-impl/android/text/Editable.java
+@@ -1,6 +1,10 @@
+ package android.text;
+ 
+-public interface Editable extends CharSequence {
++/* AOSP: Editable extends CharSequence, GetChars, Spannable, Appendable. ATL declared only CharSequence, so code
++ * calling a Spanned method through an Editable (getSpanFlags, getSpanStart, setSpan ...) found no such interface
++ * method: React Native's ReactEditText.manageSpans died with NoSuchMethodError getSpanFlags(Object) after the
++ * first typed text (NetMirrorTV, issue #12). SpannableStringBuilder, the one implementation, has them all. */
++public interface Editable extends CharSequence, GetChars, Spannable, Appendable {
+ 
+ 	public class Factory {
+ 		public static Factory getInstance() {
+@@ -24,6 +28,23 @@ public interface Editable extends CharSequence {
+ 
+ 	public Editable insert(int where, CharSequence text);
+ 
++	/* AOSP Editable also declares append and the
++	 * 4-arg insert. Without these declarations javac generates no bridges
++	 * for them in SpannableStringBuilder, and the shipped dex instead
++	 * carries ATLStub.hit stubs (return null, do nothing) for
++	 * append(C)/append(CharSequence)/append(CharSequence,I,I) and
++	 * insert(I,CharSequence,I,I) returning Editable - so the standard
++	 * custom-keyboard pattern editText.getText().append(c) silently no-ops
++	 * (Alder ). Declaring them here makes javac emit real delegating
++	 * bridges, as it already does for Appendable. */
++	public Editable append(CharSequence text);
++
++	public Editable append(CharSequence text, int start, int end);
++
++	public Editable append(char text);
++
++	public Editable insert(int where, CharSequence text, int start, int end);
++
+ 	public void clear();
+ 
+ 	public <T> T[] getSpans(int queryStart, int queryEnd, Class<T> kind);
+diff --git a/src/api-impl/android/text/Html.java b/src/api-impl/android/text/Html.java
+index 1745539f543717afa763e7084da886f0d02fb67b..138f2ad5f1d9d47b5f6a4b0deeefa324defb3dab 100644
+--- a/src/api-impl/android/text/Html.java
++++ b/src/api-impl/android/text/Html.java
+@@ -1,10 +1,25 @@
+ package android.text;
+ 
+ import android.graphics.drawable.Drawable;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.Locale;
+ import org.xml.sax.XMLReader;
+ 
+ public class Html {
+ 
++	public static final int TO_HTML_PARAGRAPH_LINES_CONSECUTIVE = 0x00000000;
++	public static final int TO_HTML_PARAGRAPH_LINES_INDIVIDUAL = 0x00000001;
++	public static final int FROM_HTML_SEPARATOR_LINE_BREAK_PARAGRAPH = 0x00000001;
++	public static final int FROM_HTML_SEPARATOR_LINE_BREAK_HEADING = 0x00000002;
++	public static final int FROM_HTML_SEPARATOR_LINE_BREAK_LIST_ITEM = 0x00000004;
++	public static final int FROM_HTML_SEPARATOR_LINE_BREAK_LIST = 0x00000008;
++	public static final int FROM_HTML_SEPARATOR_LINE_BREAK_DIV = 0x00000010;
++	public static final int FROM_HTML_SEPARATOR_LINE_BREAK_BLOCKQUOTE = 0x00000020;
++	public static final int FROM_HTML_OPTION_USE_CSS_COLORS = 0x00000100;
++	public static final int FROM_HTML_MODE_LEGACY = 0x00000000;
++	public static final int FROM_HTML_MODE_COMPACT = 0x0000003f;
++
+ 	public static interface ImageGetter {
+ 		public Drawable getDrawable(String source);
+ 	}
+@@ -13,11 +28,39 @@ public class Html {
+ 		return Html.fromHtml(source, 0);
+ 	}
+ 
++	/* ATL's TextView shows a Spanned as Pango markup (native_set_markup), so fromHtml
++	 * converts the HTML into Pango markup instead of passing it through: tags Pango does not know (<h1>, <p>,
++	 * <li>, <a>, <font>, ...) made the whole markup fail to parse and the label showed the raw HTML source
++	 * (671 Ghost Commander About/Help). Text is entity-decoded and re-escaped, whitespace is collapsed and
++	 * block elements get the same newlines as AOSP's Html (legacy: 2, the FROM_HTML_SEPARATOR_* flags: 1);
++	 * unknown tags are dropped and every open tag is closed, so the result is always well-formed markup. */
+ 	public static Spanned fromHtml(String source, int flags) {
+-		return new SpannableString(source.replace("<br/>", "\n")
+-		                               .replace("<br>", "\n")
+-		                               .replace("&nbsp;", " "));
+-		// TODO when JTidy is in use: s/<br \/>//g
++		/* null is an empty text here (Kiwix TabsAdapter binds Html.fromHtml(webView.getTitle()),
++		 * and ATL's WebView title is null before a page loaded) */
++		if (source == null)
++			return new SpannableString("");
++		try {
++			PangoConverter c = new PangoConverter(source, flags);
++			String markup = c.convert();
++			return new AtlMarkup(c.plain.toString(), markup);
++		} catch (RuntimeException e) {
++			return new SpannableString(source);
++		}
++	}
++
++	/* the result of fromHtml: its text (toString, length, charAt) is the plain text, as on
++	 * Android (apps that call fromHtml(..).toString() get no tags or entities); TextView shows atlMarkup() */
++	public static final class AtlMarkup extends SpannableString {
++		private final String markup;
++
++		AtlMarkup(String plain, String markup) {
++			super(plain);
++			this.markup = markup;
++		}
++
++		public String atlMarkup() {
++			return markup;
++		}
+ 	}
+ 
+ 	public static Spanned fromHtml(String source, ImageGetter imageGetter, TagHandler tagHandler) {
+@@ -32,6 +75,10 @@ public class Html {
+ 		return text.toString();
+ 	}
+ 
++	public static String toHtml(Spanned text, int option) {
++		return text.toString();
++	}
++
+ 	public static String escapeHtml(CharSequence source) {
+ 		StringBuilder out = new StringBuilder(source.length());
+ 		for (int i = 0; i < source.length(); i++) {
+@@ -54,4 +101,327 @@ public class Html {
+ 		 */
+ 		public void handleTag(boolean opening, String tag, Editable output, XMLReader xmlReader);
+ 	}
++
++	private static final class PangoConverter {
++		private static final HashMap<String, Integer> ENTITIES = new HashMap<>();
++		private static final HashMap<String, String> COLORS = new HashMap<>();
++		static {
++			String[] e = {"amp", "&", "lt", "<", "gt", ">", "quot", "\"", "apos", "'", "nbsp", "\u00a0",
++			              "copy", "\u00a9", "reg", "\u00ae", "trade", "\u2122", "hellip", "\u2026", "mdash", "\u2014",
++			              "ndash", "\u2013", "lsquo", "\u2018", "rsquo", "\u2019", "ldquo", "\u201c", "rdquo", "\u201d",
++			              "bull", "\u2022", "middot", "\u00b7", "laquo", "\u00ab", "raquo", "\u00bb", "deg", "\u00b0",
++			              "euro", "\u20ac", "pound", "\u00a3", "yen", "\u00a5", "cent", "\u00a2", "sect", "\u00a7",
++			              "para", "\u00b6", "times", "\u00d7", "divide", "\u00f7", "plusmn", "\u00b1", "shy", "\u00ad",
++			              "auml", "\u00e4", "ouml", "\u00f6", "uuml", "\u00fc", "Auml", "\u00c4", "Ouml", "\u00d6",
++			              "Uuml", "\u00dc", "szlig", "\u00df", "eacute", "\u00e9", "egrave", "\u00e8", "aacute", "\u00e1",
++			              "agrave", "\u00e0", "ccedil", "\u00e7", "ntilde", "\u00f1", "larr", "\u2190", "rarr", "\u2192"};
++			for (int i = 0; i < e.length; i += 2)
++				ENTITIES.put(e[i], (int)e[i + 1].charAt(0));
++			String[] c = {"aqua", "#00ffff", "black", "#000000", "blue", "#0000ff", "fuchsia", "#ff00ff",
++			              "green", "#008000", "grey", "#808080", "gray", "#808080", "lime", "#00ff00", "maroon", "#800000",
++			              "navy", "#000080", "olive", "#808000", "purple", "#800080", "red", "#ff0000", "silver", "#c0c0c0",
++			              "teal", "#008080", "white", "#ffffff", "yellow", "#ffff00", "cyan", "#00ffff", "magenta", "#ff00ff",
++			              "darkgray", "#a9a9a9", "darkgrey", "#a9a9a9", "lightgray", "#d3d3d3", "lightgrey", "#d3d3d3",
++			              "orange", "#ffa500"};
++			for (int i = 0; i < c.length; i += 2)
++				COLORS.put(c[i], c[i + 1]);
++		}
++
++		private final String src;
++		private final int flags;
++		private final StringBuilder out = new StringBuilder(); // Pango markup
++		final StringBuilder plain = new StringBuilder(); // the same text without markup
++		private char last = '\n'; // last plain-text char emitted ('\n' at the start, as AOSP)
++		private int trailingNewlines = 0;
++		private int plainLength = 0;
++		private final ArrayList<String> openTags = new ArrayList<>();
++		private final ArrayList<String> closeMarkup = new ArrayList<>();
++
++		PangoConverter(String src, int flags) {
++			this.src = src;
++			this.flags = flags;
++		}
++
++		static String escape(String s) {
++			StringBuilder b = new StringBuilder(s.length());
++			for (int i = 0; i < s.length(); i++)
++				appendEscaped(b, s.charAt(i));
++			return b.toString();
++		}
++
++		private static void appendEscaped(StringBuilder b, char c) {
++			switch (c) {
++				case '&': b.append("&amp;"); break;
++				case '<': b.append("&lt;"); break;
++				case '>': b.append("&gt;"); break;
++				default:
++					if (c >= 0x20 || c == '\n' || c == '\t')
++						b.append(c);
++			}
++		}
++
++		private void emitChar(char c) {
++			appendEscaped(out, c);
++			if (c >= 0x20 || c == '\n' || c == '\t')
++				plain.append(c);
++			last = c;
++			plainLength++;
++			trailingNewlines = (c == '\n') ? trailingNewlines + 1 : 0;
++		}
++
++		private void emitText(String text) {
++			for (int i = 0; i < text.length(); i++) {
++				char c = text.charAt(i);
++				if (c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\f') {
++					if (last != ' ' && last != '\n')
++						emitChar(' ');
++				} else {
++					emitChar(c);
++				}
++			}
++		}
++
++		private void newlines(int min) {
++			if (plainLength == 0)
++				return;
++			while (trailingNewlines < min)
++				emitChar('\n');
++		}
++
++		private int margin(int flag) {
++			return (flags & flag) != 0 ? 1 : 2;
++		}
++
++		private String decode(String s) {
++			if (s.indexOf('&') < 0)
++				return s;
++			StringBuilder b = new StringBuilder(s.length());
++			int i = 0;
++			while (i < s.length()) {
++				char c = s.charAt(i);
++				int semi = c == '&' ? s.indexOf(';', i) : -1;
++				if (semi > i + 1 && semi - i <= 10) {
++					String name = s.substring(i + 1, semi);
++					int cp = -1;
++					try {
++						if (name.startsWith("#x") || name.startsWith("#X"))
++							cp = Integer.parseInt(name.substring(2), 16);
++						else if (name.startsWith("#"))
++							cp = Integer.parseInt(name.substring(1));
++						else if (ENTITIES.containsKey(name))
++							cp = ENTITIES.get(name);
++					} catch (NumberFormatException e) {
++						cp = -1;
++					}
++					if (cp > 0 && cp <= 0x10FFFF) {
++						b.appendCodePoint(cp);
++						i = semi + 1;
++						continue;
++					}
++				}
++				b.append(c);
++				i++;
++			}
++			return b.toString();
++		}
++
++		private static String attr(String tag, String name) {
++			String lower = tag.toLowerCase(Locale.ROOT);
++			int i = 0;
++			while ((i = lower.indexOf(name, i)) >= 0) {
++				boolean startOk = i > 0 && Character.isWhitespace(lower.charAt(i - 1));
++				int j = i + name.length();
++				while (j < lower.length() && Character.isWhitespace(lower.charAt(j)))
++					j++;
++				if (startOk && j < lower.length() && lower.charAt(j) == '=') {
++					j++;
++					while (j < lower.length() && Character.isWhitespace(lower.charAt(j)))
++						j++;
++					if (j >= tag.length())
++						return null;
++					char q = tag.charAt(j);
++					int end;
++					if (q == '"' || q == '\'') {
++						end = tag.indexOf(q, j + 1);
++						return end < 0 ? tag.substring(j + 1) : tag.substring(j + 1, end);
++					}
++					end = j;
++					while (end < tag.length() && !Character.isWhitespace(tag.charAt(end)) && tag.charAt(end) != '>')
++						end++;
++					return tag.substring(j, end);
++				}
++				i = j;
++			}
++			return null;
++		}
++
++		private static String color(String c) {
++			if (c == null)
++				return null;
++			c = c.trim().toLowerCase(Locale.ROOT);
++			if (COLORS.containsKey(c))
++				return COLORS.get(c);
++			if (c.matches("#[0-9a-f]{6}") || c.matches("#[0-9a-f]{3}"))
++				return c;
++			return null;
++		}
++
++		private static String cssColor(String style) {
++			if (style == null)
++				return null;
++			for (String decl : style.split(";")) {
++				int colon = decl.indexOf(':');
++				if (colon > 0 && decl.substring(0, colon).trim().equalsIgnoreCase("color"))
++					return color(decl.substring(colon + 1));
++			}
++			return null;
++		}
++
++		private void open(String name, String markupOpen, String markupClose) {
++			out.append(markupOpen);
++			openTags.add(name);
++			closeMarkup.add(markupClose);
++		}
++
++		private void close(String name) {
++			int idx = openTags.lastIndexOf(name);
++			if (idx < 0)
++				return;
++			for (int k = openTags.size() - 1; k >= idx; k--) {
++				out.append(closeMarkup.remove(k));
++				openTags.remove(k);
++			}
++		}
++
++		private void startTag(String name, String tag) {
++			switch (name) {
++				case "br": emitChar('\n'); return;
++				case "p": newlines(margin(FROM_HTML_SEPARATOR_LINE_BREAK_PARAGRAPH)); break;
++				case "div": newlines(margin(FROM_HTML_SEPARATOR_LINE_BREAK_DIV)); break;
++				case "ul": case "ol": case "dl": newlines(margin(FROM_HTML_SEPARATOR_LINE_BREAK_LIST)); break;
++				case "li": case "dt": case "dd":
++					newlines(margin(FROM_HTML_SEPARATOR_LINE_BREAK_LIST_ITEM));
++					if ("li".equals(name)) {
++						emitChar('\u2022');
++						emitChar(' ');
++					}
++					break;
++				case "blockquote":
++					newlines(margin(FROM_HTML_SEPARATOR_LINE_BREAK_BLOCKQUOTE));
++					open(name, "<i>", "</i>");
++					return;
++				case "hr": newlines(1); return;
++				case "b": case "strong": open(name, "<b>", "</b>"); return;
++				case "i": case "em": case "cite": case "dfn": case "var": open(name, "<i>", "</i>"); return;
++				case "u": case "ins": open(name, "<u>", "</u>"); return;
++				case "s": case "strike": case "del": open(name, "<s>", "</s>"); return;
++				case "tt": case "code": case "pre": case "kbd": case "samp": open(name, "<tt>", "</tt>"); return;
++				case "big": open(name, "<big>", "</big>"); return;
++				case "small": open(name, "<small>", "</small>"); return;
++				case "sub": open(name, "<sub>", "</sub>"); return;
++				case "sup": open(name, "<sup>", "</sup>"); return;
++				case "a":
++					if (attr(tag, "href") != null) {
++						open(name, "<u>", "</u>");
++						return;
++					}
++					break;
++				case "font": {
++					String col = color(attr(tag, "color"));
++					if (col != null) {
++						open(name, "<span foreground=\"" + col + "\">", "</span>");
++						return;
++					}
++					break;
++				}
++				case "span": {
++					String col = cssColor(attr(tag, "style"));
++					if (col != null) {
++						open(name, "<span foreground=\"" + col + "\">", "</span>");
++						return;
++					}
++					break;
++				}
++				case "h1": case "h2": case "h3": case "h4": case "h5": case "h6":
++					newlines(margin(FROM_HTML_SEPARATOR_LINE_BREAK_HEADING));
++					open(name, name.charAt(1) <= '2' ? "<b><big>" : "<b>", name.charAt(1) <= '2' ? "</big></b>" : "</b>");
++					return;
++				default:
++					return;
++			}
++		}
++
++		private void endTag(String name) {
++			switch (name) {
++				case "p": close(name); newlines(margin(FROM_HTML_SEPARATOR_LINE_BREAK_PARAGRAPH)); return;
++				case "div": close(name); newlines(margin(FROM_HTML_SEPARATOR_LINE_BREAK_DIV)); return;
++				case "ul": case "ol": case "dl": close(name); newlines(margin(FROM_HTML_SEPARATOR_LINE_BREAK_LIST)); return;
++				case "li": case "dt": case "dd": close(name); newlines(margin(FROM_HTML_SEPARATOR_LINE_BREAK_LIST_ITEM)); return;
++				case "blockquote": close(name); newlines(margin(FROM_HTML_SEPARATOR_LINE_BREAK_BLOCKQUOTE)); return;
++				case "h1": case "h2": case "h3": case "h4": case "h5": case "h6":
++					close(name);
++					newlines(margin(FROM_HTML_SEPARATOR_LINE_BREAK_HEADING));
++					return;
++				default:
++					close(name);
++			}
++		}
++
++		String convert() {
++			int i = 0, n = src.length();
++			StringBuilder text = new StringBuilder();
++			while (i < n) {
++				char c = src.charAt(i);
++				if (c != '<') {
++					text.append(c);
++					i++;
++					continue;
++				}
++				if (src.startsWith("<!--", i)) {
++					int end = src.indexOf("-->", i + 4);
++					emitText(decode(text.toString()));
++					text.setLength(0);
++					i = end < 0 ? n : end + 3;
++					continue;
++				}
++				int gt = src.indexOf('>', i + 1);
++				boolean closing = i + 1 < n && src.charAt(i + 1) == '/';
++				int ns = i + (closing ? 2 : 1);
++				int ne = ns;
++				while (ne < n && (Character.isLetterOrDigit(src.charAt(ne))))
++					ne++;
++				if (gt < 0 || ne == ns) { // not a tag: literal '<'
++					text.append(c);
++					i++;
++					continue;
++				}
++				emitText(decode(text.toString()));
++				text.setLength(0);
++				String name = src.substring(ns, ne).toLowerCase(Locale.ROOT);
++				String tag = src.substring(i, gt + 1);
++				i = gt + 1;
++				if (!closing && (name.equals("script") || name.equals("style") || name.equals("head") || name.equals("title"))) {
++					int end = src.toLowerCase(Locale.ROOT).indexOf("</" + name, i);
++					if (end < 0) {
++						i = n;
++					} else {
++						int g2 = src.indexOf('>', end);
++						i = g2 < 0 ? n : g2 + 1;
++					}
++					continue;
++				}
++				if (closing) {
++					endTag(name);
++				} else {
++					startTag(name, tag);
++					if (tag.endsWith("/>") && !name.equals("br"))
++						close(name);
++				}
++			}
++			emitText(decode(text.toString()));
++			for (int k = closeMarkup.size() - 1; k >= 0; k--)
++				out.append(closeMarkup.get(k));
++			return out.toString();
++		}
++	}
+ }
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index ccc543ab24a3bd110eddb9c49d8d05537843f83c..21fa79a4ad479872723fc43c98a81fa0c846d8c9 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -4,7 +4,14 @@ import android.atl.GskCanvas;
+ import android.graphics.Canvas;
+ import android.graphics.Paint;
+ import android.graphics.Path;
++import android.text.style.AbsoluteSizeSpan;
++import android.text.style.CharacterStyle;
++import android.text.style.ForegroundColorSpan;
++import android.text.style.RelativeSizeSpan;
+ import android.text.style.ReplacementSpan;
++import android.text.style.StrikethroughSpan;
++import android.text.style.StyleSpan;
++import android.text.style.UnderlineSpan;
+ 
+ public class Layout {
+ 
+@@ -26,19 +33,107 @@ public class Layout {
+ 	private Alignment align;
+ 
+ 	protected Layout(CharSequence text, TextPaint paint, int width, Layout.Alignment align, float spacingMult, float spacingAdd) {
++		int[] repl = null;
+ 		if (text instanceof Spanned) {
+ 			Spanned spanned = (Spanned)text;
+ 			// call every ReplacementSpan.getSize method to prevent "PlaceholderSpan is not laid out yet." errors in ComposeUI
+-			for (ReplacementSpan span : spanned.getSpans(0, spanned.length(), ReplacementSpan.class))
+-				span.getSize(paint, text, spanned.getSpanStart(span), spanned.getSpanEnd(span), paint.getFontMetricsInt());
++			ReplacementSpan[] spans = spanned.getSpans(0, spanned.length(), ReplacementSpan.class);
++			/* as in AOSP the span's text is replaced by a box of the span's size (getSize width,
++			 * the font metrics it returns), so the text after it moves over and the replaced characters are not
++			 * drawn; Compose places inline content (InlineTextContent / PlaceholderSpan) in that box */
++			repl = new int[spans.length * 5];
++			int n = 0;
++			for (ReplacementSpan span : spans) {
++				Paint.FontMetricsInt fm = paint.getFontMetricsInt();
++				int start = spanned.getSpanStart(span), end = spanned.getSpanEnd(span);
++				int w = span.getSize(paint, text, start, end, fm);
++				if (start < 0 || end <= start)
++					continue;
++				repl[n++] = start; repl[n++] = end; repl[n++] = w; repl[n++] = fm.ascent; repl[n++] = fm.descent;
++			}
++			if (n < repl.length)
++				repl = java.util.Arrays.copyOf(repl, n);
+ 		}
+ 		String str = text != null ? text.toString() : "";
+-		this.text = str;
++		// Keep the original CharSequence so getText() can return a Spanned when
++		// one was passed in (e.g. React Native's TextLayoutManager casts the
++		// result of getText() to Spanned). The native constructor still gets the
++		// plain string below.
++		this.text = text != null ? text : str;
+ 		this.paint = paint;
+ 		this.spacing_mult = spacingMult;
+ 		this.spacing_add = spacingAdd;
+ 		this.align = align;
+ 		layout = native_constructor(str, paint.paint, width);
++		if (repl != null && repl.length > 0)
++			native_set_replacements(layout, repl);
++		if (text instanceof Spanned) {
++			int[] attrs = spanAttributes((Spanned)text, paint);
++			if (attrs.length > 0)
++				native_set_spans(layout, attrs);
++		}
++		/* Pango aligns inside the layout width like Android (normal = start, opposite = end) */
++		if (align != null && width > 0)
++			native_set_alignment(layout, align == Alignment.ALIGN_CENTER ? 1 : (align == Alignment.ALIGN_OPPOSITE || align == Alignment.ALIGN_RIGHT) ? 2 : 0);
++	}
++
++	/* Span kinds for native_set_spans; the native side turns each into a Pango attribute */
++	private static final int SPAN_COLOR = 0; // value: ARGB
++	private static final int SPAN_SIZE = 1; // value: text size in px * 1024 (Pango units)
++	private static final int SPAN_BOLD = 2;
++	private static final int SPAN_ITALIC = 3;
++	private static final int SPAN_UNDERLINE = 4;
++	private static final int SPAN_STRIKE = 5;
++
++	/*
++	 * The character spans Android applies to a run of text, as {start, end, kind, value} (UTF-16 offsets), in the
++	 * order getSpans returns them (later ones win, as on Android). Before this only ReplacementSpans reached the
++	 * native layout, so a text whose colour came from a ForegroundColorSpan (React Native puts every colour there,
++	 * the TextPaint stays black) was drawn in the paint's colour.
++	 */
++	private static int[] spanAttributes(Spanned spanned, TextPaint paint) {
++		CharacterStyle[] spans = spanned.getSpans(0, spanned.length(), CharacterStyle.class);
++		if (spans == null || spans.length == 0)
++			return new int[0];
++		int[] out = new int[spans.length * 8];
++		int n = 0;
++		for (CharacterStyle span : spans) {
++			int start = spanned.getSpanStart(span), end = spanned.getSpanEnd(span);
++			if (start < 0 || end <= start)
++				continue;
++			if (span instanceof ForegroundColorSpan) {
++				out[n++] = start; out[n++] = end; out[n++] = SPAN_COLOR; out[n++] = ((ForegroundColorSpan)span).getForegroundColor();
++			} else if (span instanceof AbsoluteSizeSpan) {
++				AbsoluteSizeSpan s = (AbsoluteSizeSpan)span;
++				float px = s.getDip() ? s.getSize() * paint.density : s.getSize();
++				if (px > 0) {
++					out[n++] = start; out[n++] = end; out[n++] = SPAN_SIZE; out[n++] = Math.round(px * 1024);
++				}
++			} else if (span instanceof RelativeSizeSpan) {
++				float px = paint.getTextSize() * ((RelativeSizeSpan)span).getSizeChange();
++				if (px > 0) {
++					out[n++] = start; out[n++] = end; out[n++] = SPAN_SIZE; out[n++] = Math.round(px * 1024);
++				}
++			} else if (span instanceof StyleSpan) {
++				int style = ((StyleSpan)span).getStyle();
++				if ((style & 1) != 0) { // Typeface.BOLD
++					out[n++] = start; out[n++] = end; out[n++] = SPAN_BOLD; out[n++] = 0;
++				}
++				if ((style & 2) != 0) { // Typeface.ITALIC
++					out[n++] = start; out[n++] = end; out[n++] = SPAN_ITALIC; out[n++] = 0;
++				}
++			} else if (span instanceof UnderlineSpan) {
++				out[n++] = start; out[n++] = end; out[n++] = SPAN_UNDERLINE; out[n++] = 0;
++			} else if (span instanceof StrikethroughSpan) {
++				out[n++] = start; out[n++] = end; out[n++] = SPAN_STRIKE; out[n++] = 0;
++			}
++		}
++		return n < out.length ? java.util.Arrays.copyOf(out, n) : out;
++	}
++
++	/** at most maxLines lines (Pango: negative height = line count), ellipsized if the layout has an ellipsize mode */
++	protected void applyMaxLines(int maxLines, boolean ellipsized) {
++		native_set_max_lines(layout, maxLines, ellipsized);
+ 	}
+ 
+ 	public int getLineCount() {
+@@ -73,7 +168,7 @@ public class Layout {
+ 
+ 	public void draw(Canvas canvas) {
+ 		if (canvas instanceof GskCanvas)
+-			native_draw(layout, ((GskCanvas)canvas).snapshot, paint.paint);
++			native_draw(layout, ((GskCanvas)canvas).atlSnapshot(), paint.paint);
+ 		else
+ 			native_draw_custom_canvas(layout, canvas, paint);
+ 	}
+@@ -94,6 +189,14 @@ public class Layout {
+ 
+ 	public static float getDesiredWidth(CharSequence source, TextPaint paint) {
+ 		long layout = native_constructor(source != null ? source.toString() : "", paint.paint, -1);
++		/* tv32: with the text's spans, as AOSP measures MetricAffectingSpans. React Native gives the text size only as
++		 * an AbsoluteSizeSpan and asks for a StaticLayout as wide as this: measured at the paint's default size, the
++		 * text wrapped there and the label was clipped ("1." for "1. Hindi", "202" for "2026"). */
++		if (source instanceof Spanned) {
++			int[] attrs = spanAttributes((Spanned)source, paint);
++			if (attrs.length > 0)
++				native_set_spans(layout, attrs);
++		}
+ 		float width = native_get_desired_width(layout);
+ 		native_free(layout);
+ 		return width;
+@@ -150,12 +253,22 @@ public class Layout {
+ 	}
+ 
+ 	public int getLineTop(int line) {
+-		if (line < 0 || line >= getLineCount())
++		int count = getLineCount();
++		// AOSP keeps one more line top than there are lines: getLineTop(getLineCount()) is the
++		// bottom of the last line.
++		if (line == count && count > 0)
++			return native_get_line_bottom(layout, line - 1);
++		if (line < 0 || line >= count)
+ 			throw new ArrayIndexOutOfBoundsException();
+ 		return native_get_line_top(layout, line);
+ 	}
+ 
+ 	public int getLineBottom(int line) {
++		// AOSP: getLineBottom(line) == getLineTop(line + 1), so getLineBottom(-1) is the top of the
++		// first line. Compose's TextLayout.getLineBottom calls layout.getLineBottom(lastLine - 1)
++		// for an empty last line with a LineHeightStyleSpan, i.e. getLineBottom(-1) for an empty text.
++		if (line == -1)
++			return getLineTop(0);
+ 		if (line < 0 || line >= getLineCount())
+ 			throw new ArrayIndexOutOfBoundsException();
+ 		return native_get_line_bottom(layout, line);
+@@ -174,7 +287,12 @@ public class Layout {
+ 	}
+ 
+ 	public int getLineStart(int line) {
+-		if (line < 0 || line >= getLineCount())
++		int count = getLineCount();
++		// AOSP keeps one more line start than there are lines: getLineStart(getLineCount()) is the end of the
++		// text (w3 f19: 031 Qello EllipsizedTextView.setEllipsis AIOOBE in onMeasure)
++		if (line == count && count > 0)
++			return native_get_line_end(layout, line - 1);
++		if (line < 0 || line >= count)
+ 			throw new ArrayIndexOutOfBoundsException();
+ 		return native_get_line_start(layout, line);
+ 	}
+@@ -263,7 +381,11 @@ public class Layout {
+ 	}
+ 
+ 	protected static native long native_constructor(String text, long paint, int width);
++	protected static native void native_set_replacements(long layout, int[] ranges);
++	protected static native void native_set_spans(long layout, int[] spans);
+ 	protected native void native_set_width(long layout, int width);
++	protected native void native_set_alignment(long layout, int alignment);
++	protected native void native_set_max_lines(long layout, int maxLines, boolean ellipsized);
+ 	protected native int native_get_width(long layout);
+ 	protected native int native_get_height(long layout);
+ 	protected native int native_get_line_count(long layout);
+diff --git a/src/api-impl/android/text/StaticLayout.java b/src/api-impl/android/text/StaticLayout.java
+index 8e2f31e530a2e071becfafafb9eb235e0e6a7061..3544e46923148b7acab157243df2305c10478fd4 100644
+--- a/src/api-impl/android/text/StaticLayout.java
++++ b/src/api-impl/android/text/StaticLayout.java
+@@ -8,7 +8,12 @@ public class StaticLayout extends Layout {
+ 	                    float spacingmult, float spacingadd,
+ 	                    boolean includepad,
+ 	                    TextUtils.TruncateAt ellipsize, int ellipsizedWidth, int maxLines) {
+-		super(source, paint, outerwidth, align, spacingmult, spacingadd);
++		super(source != null && (bufstart != 0 || bufend != source.length()) && bufstart >= 0 && bufend <= source.length() && bufstart <= bufend ? source.subSequence(bufstart, bufend) : source,
++		      paint, outerwidth, align, spacingmult, spacingadd);
++		if (ellipsize != null)
++			native_set_ellipsize(layout, ellipsize.ordinal() + 1, ellipsizedWidth);
++		if (maxLines > 0 && maxLines != Integer.MAX_VALUE)
++			applyMaxLines(maxLines, ellipsize != null);
+ 	}
+ 
+ 	public StaticLayout(CharSequence source, TextPaint paint, int outerwidth, Alignment align, float spacingmult, float spacingadd, boolean includepad) {
+@@ -26,27 +31,48 @@ public class StaticLayout extends Layout {
+ 	}
+ 
+ 	public static class Builder {
+-		private StaticLayout layout;
++		/* the Builder used to drop every setting (alignment, max lines, ellipsize): Compose lays out all its
++		 * text through it, so centred labels were drawn left-aligned and shifted out of their clip (YTXTube's
++		 * bottom bar "lome", "ibrary"). The settings are kept and applied in build(). */
++		private CharSequence source;
++		private int start, end, width;
++		private TextPaint paint;
++		private Alignment align = Alignment.ALIGN_NORMAL;
++		private TextUtils.TruncateAt ellipsize;
++		private int ellipsizedWidth = -1;
++		private int maxLines = Integer.MAX_VALUE;
++		private float spacingAdd = 0, spacingMult = 1;
++		private boolean includePad = true;
+ 
+ 		public static Builder obtain(CharSequence source, int bufstart, int bufend, TextPaint paint, int outerwidth) {
+ 			Builder builder = new Builder();
+-			builder.layout = new StaticLayout(source, bufstart, bufend, paint, outerwidth, null, null, 0, 0, false, null, 0, 0);
++			builder.source = source;
++			builder.start = bufstart;
++			builder.end = bufend;
++			builder.paint = paint;
++			builder.width = outerwidth;
+ 			return builder;
+ 		}
+ 
++		public Builder setText(CharSequence source) { this.source = source; this.start = 0; this.end = source != null ? source.length() : 0; return this; }
++
++		public Builder setPaint(TextPaint paint) { this.paint = paint; return this; }
++
++		public Builder setWidth(int width) { this.width = width; return this; }
++
+ 		public Builder setTextDirection(TextDirectionHeuristic textDir) { return this; }
+ 
+-		public Builder setAlignment(Alignment align) { return this; }
++		public Builder setAlignment(Alignment align) { if (align != null) this.align = align; return this; }
+ 
+-		public Builder setMaxLines(int maxLines) { return this; }
++		public Builder setMaxLines(int maxLines) { this.maxLines = maxLines; return this; }
+ 
+-		public Builder setEllipsize(TextUtils.TruncateAt ellipsize) { return this; }
++		public Builder setEllipsize(TextUtils.TruncateAt ellipsize) { this.ellipsize = ellipsize; return this; }
+ 
+-		public Builder setEllipsizedWidth(int ellipsizedWidth) { return this; }
++		public Builder setEllipsizedWidth(int ellipsizedWidth) { this.ellipsizedWidth = ellipsizedWidth; return this; }
+ 
+-		public Builder setLineSpacing(float add, float mult) { return this; }
++		public Builder setLineSpacing(float add, float mult) { this.spacingAdd = add; this.spacingMult = mult; return this; }
+ 
+-		public Builder setIncludePad(boolean includepad) { return this; }
++		public Builder setIncludePad(boolean includepad) { this.includePad = includepad; return this; }
+ 
+ 		public Builder setBreakStrategy(int strategy) { return this; }
+ 
+@@ -56,6 +82,19 @@ public class StaticLayout extends Layout {
+ 
+ 		public Builder setJustificationMode(int mode) { return this; }
+ 
+-		public StaticLayout build() { return layout; }
++		public Builder setUseLineSpacingFromFallbacks(boolean useLineSpacingFromFallbacks) { return this; }
++
++		public Builder setLineBreakConfig(Object config) { return this; }
++
++		public StaticLayout build() {
++			CharSequence text = source;
++			if (text != null && (start != 0 || end != text.length()) && start >= 0 && end <= text.length() && start <= end)
++				text = text.subSequence(start, end);
++			StaticLayout layout = new StaticLayout(text, 0, text != null ? text.length() : 0, paint, width, align,
++			    spacingMult, spacingAdd, includePad, ellipsize, ellipsizedWidth >= 0 ? ellipsizedWidth : width);
++			if (maxLines > 0 && maxLines != Integer.MAX_VALUE)
++				layout.applyMaxLines(maxLines, ellipsize != null);
++			return layout;
++		}
+ 	}
+ }
+diff --git a/src/api-impl/android/text/TextDirectionHeuristics.java b/src/api-impl/android/text/TextDirectionHeuristics.java
+index 4df5844a2471312eb78309cf1f2a434f887dc349..92a746b80bd891e0ecc3ddc33bcc9f3b67e3966c 100644
+--- a/src/api-impl/android/text/TextDirectionHeuristics.java
++++ b/src/api-impl/android/text/TextDirectionHeuristics.java
+@@ -29,4 +29,36 @@ public class TextDirectionHeuristics {
+ 			return true;
+ 		}
+ 	};
++
++	/* ANYRTL_LTR and LOCALE are part of the class on Android. Without them here they were added as
++	 * fields with no value, so an app reading one got null and its first text layout died
++	 * ("NullPointerException ... TextDirectionHeuristic.isRtl ... on a null object reference",
++	 * React Native's FabricUIManager.prepareTextLayout: Instagram then drew no text at all). */
++
++	/** Any strong right-to-left character in the range makes it right to left, else left to right. */
++	public static final TextDirectionHeuristic ANYRTL_LTR = new TextDirectionHeuristic() {
++		@Override
++		public boolean isRtl(CharSequence text, int start, int end) {
++			if (text == null) {
++				return false;
++			}
++			int to = Math.min(end, text.length());
++			for (int i = Math.max(start, 0); i < to; i++) {
++				byte dir = Character.getDirectionality(text.charAt(i));
++				if (dir == Character.DIRECTIONALITY_RIGHT_TO_LEFT ||
++				    dir == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC) {
++					return true;
++				}
++			}
++			return false;
++		}
++	};
++
++	/** The direction of the default locale's script, whatever the text is. */
++	public static final TextDirectionHeuristic LOCALE = new TextDirectionHeuristic() {
++		@Override
++		public boolean isRtl(CharSequence text, int start, int end) {
++			return TextUtils.isRtlLocale(java.util.Locale.getDefault());
++		}
++	};
+ }
+diff --git a/src/api-impl/android/text/TextUtils.java b/src/api-impl/android/text/TextUtils.java
+index 70f2b69c03240745c6139b8aa96c5d7956951c25..2a16ee2d2deb36af5205345cd063c210fb9a2706 100644
+--- a/src/api-impl/android/text/TextUtils.java
++++ b/src/api-impl/android/text/TextUtils.java
+@@ -24,8 +24,28 @@ import java.util.Locale;
+ import java.util.regex.Pattern;
+ 
+ public class TextUtils {
++	/* The scripts written right to left, by ISO 639 language code (the set Android's ICU reports as
++	 * RTL). Needed by TextDirectionHeuristics.LOCALE and by every app that lays its own views out. */
++	private static final java.util.Set<String> RTL_LANGUAGES = new java.util.HashSet<String>(
++	    java.util.Arrays.asList("ar", "arc", "ckb", "dv", "fa", "he", "iw", "ji", "nqo", "ps",
++	                            "sd", "syr", "ug", "ur", "yi"));
++
++	/** True if this locale's script is written right to left. */
++	static boolean isRtlLocale(Locale locale) {
++		if (locale == null) {
++			return false;
++		}
++		String script = locale.getScript();
++		if (script.equals("Arab") || script.equals("Hebr") || script.equals("Syrc") ||
++		    script.equals("Thaa") || script.equals("Nkoo")) {
++			return true;
++		}
++		String lang = locale.getLanguage();
++		return lang != null && RTL_LANGUAGES.contains(lang.toLowerCase(Locale.US));
++	}
++
+ 	public static int getLayoutDirectionFromLocale(Locale locale) {
+-		return 0 /*LTR*/; // FIXME
++		return isRtlLocale(locale) ? 1 /*LayoutDirection.RTL*/ : 0 /*LTR*/;
+ 	}
+ 
+ 	/* split */
+@@ -453,4 +473,106 @@ public class TextUtils {
+ 			throw new UnsupportedOperationException();
+ 		}
+ 	}
++
++	/* the offset one character (a surrogate pair counts as one; a ReplacementSpan as a whole) before offset (AOSP) */
++	public static int getOffsetBefore(CharSequence text, int offset) {
++		if (offset == 0)
++			return 0;
++		if (offset == 1)
++			return 0;
++
++		char c = text.charAt(offset - 1);
++
++		if (c >= '\uDC00' && c <= '\uDFFF') {
++			char c1 = text.charAt(offset - 2);
++
++			if (c1 >= '\uD800' && c1 <= '\uDBFF')
++				offset -= 2;
++			else
++				offset -= 1;
++		} else {
++			offset -= 1;
++		}
++
++		if (text instanceof Spanned) {
++			android.text.style.ReplacementSpan[] spans = ((Spanned)text).getSpans(offset, offset, android.text.style.ReplacementSpan.class);
++
++			for (int i = 0; i < spans.length; i++) {
++				int start = ((Spanned)text).getSpanStart(spans[i]);
++				int end = ((Spanned)text).getSpanEnd(spans[i]);
++
++				if (start < offset && end > offset)
++					offset = start;
++			}
++		}
++
++		return offset;
++	}
++
++	/* the offset one character (a surrogate pair counts as one; a ReplacementSpan as a whole) after offset (AOSP) */
++	public static int getOffsetAfter(CharSequence text, int offset) {
++		int len = text.length();
++
++		if (offset == len)
++			return len;
++		if (offset == len - 1)
++			return len;
++
++		char c = text.charAt(offset);
++
++		if (c >= '\uD800' && c <= '\uDBFF') {
++			char c1 = text.charAt(offset + 1);
++
++			if (c1 >= '\uDC00' && c1 <= '\uDFFF')
++				offset += 2;
++			else
++				offset += 1;
++		} else {
++			offset += 1;
++		}
++
++		if (text instanceof Spanned) {
++			android.text.style.ReplacementSpan[] spans = ((Spanned)text).getSpans(offset, offset, android.text.style.ReplacementSpan.class);
++
++			for (int i = 0; i < spans.length; i++) {
++				int start = ((Spanned)text).getSpanStart(spans[i]);
++				int end = ((Spanned)text).getSpanEnd(spans[i]);
++
++				if (start < offset && end > offset)
++					offset = end;
++			}
++		}
++
++		return offset;
++	}
++
++	/* true if the text has a character that is not whitespace, a control, format or unassigned code point (AOSP) */
++	public static boolean isGraphic(CharSequence str) {
++		final int len = str.length();
++		for (int cp, i = 0; i < len; i += Character.charCount(cp)) {
++			cp = Character.codePointAt(str, i);
++			int gc = Character.getType(cp);
++			if (gc != Character.CONTROL
++			    && gc != Character.FORMAT
++			    && gc != Character.SURROGATE
++			    && gc != Character.UNASSIGNED
++			    && gc != Character.LINE_SEPARATOR
++			    && gc != Character.PARAGRAPH_SEPARATOR
++			    && gc != Character.SPACE_SEPARATOR) {
++				return true;
++			}
++		}
++		return false;
++	}
++
++	public static boolean isGraphic(char c) {
++		int gc = Character.getType(c);
++		return gc != Character.CONTROL
++		    && gc != Character.FORMAT
++		    && gc != Character.SURROGATE
++		    && gc != Character.UNASSIGNED
++		    && gc != Character.LINE_SEPARATOR
++		    && gc != Character.PARAGRAPH_SEPARATOR
++		    && gc != Character.SPACE_SEPARATOR;
++	}
+ }
+diff --git a/src/api-impl/android/text/format/DateUtils.java b/src/api-impl/android/text/format/DateUtils.java
+index c43f53f853a9c790222994731871d434d7f083f2..e49fbbcbb160d86648cac4ed23a8ffad2b8bed47 100644
+--- a/src/api-impl/android/text/format/DateUtils.java
++++ b/src/api-impl/android/text/format/DateUtils.java
+@@ -44,6 +44,14 @@ public class DateUtils {
+ 			return formatDateTime(context, fromMillis, flags) + " - " + formatDateTime(context, toMillis, flags);
+ 	}
+ 
++	public static CharSequence getRelativeTimeSpanString(long startTime) {
++		return getRelativeTimeSpanString(startTime, System.currentTimeMillis(), 60 * 1000L /*MINUTE_IN_MILLIS*/, 0);
++	}
++
++	public static CharSequence getRelativeTimeSpanString(long time, long now, long minResolutionMillis) {
++		return getRelativeTimeSpanString(time, now, minResolutionMillis, 0);
++	}
++
+ 	public static CharSequence getRelativeTimeSpanString(long time, long now, long minResolutionMillis, int flags) {
+ 		return new Date(time).toString();
+ 	}
+diff --git a/src/api-impl/android/text/format/Time.java b/src/api-impl/android/text/format/Time.java
+index 5c280e2db6f6effa073c7561fe1910a7c0ec2871..178503e2c2aee4d40b1d7d6ee1e0c310e7ee5e33 100644
+--- a/src/api-impl/android/text/format/Time.java
++++ b/src/api-impl/android/text/format/Time.java
+@@ -2,7 +2,168 @@ package android.text.format;
+ 
+ public class Time {
+ 
++	public static final int SECOND_IN_MILLIS = 1000;
++	public static final int MINUTE_IN_MILLIS = 60000;
++	public static final int HOUR_IN_MILLIS = 3600000;
++	public static final int DAY_IN_MILLIS = 86400000;
++	public static final int WEEK_IN_MILLIS = 604800000;
++	public static final String TIMEZONE_UTC = "UTC";
++	public static final int EPOCH_JULIAN_DAY = 2440588;
++	public static final int MONDAY_BEFORE_JULIAN_EPOCH = 2440585;
++
++	/* AOSP public fields: Files (651) dies with
++	 * NoSuchFieldError for "year"; the ATL stub only had gmtoff. All
++	 * fields are real ints, populated by set() below. */
++	public int year;
++	public int month;
++	public int monthDay;
++	public int hour;
++	public int minute;
++	public int second;
++	public int weekDay;
++	public int yearDay;
++	public int isDst;
+ 	public long gmtoff = 0;
+ 
+-	public void set(long millis) {}
++	private String timezone;
++
++	public Time() {
++		this(TIMEZONE_UTC);
++	}
++
++	public Time(String timezone) {
++		this.timezone = timezone;
++		clear(timezone);
++	}
++
++	public void clear(String timezone) {
++		this.timezone = timezone;
++		year = 1970;
++		month = 0;
++		monthDay = 1;
++		hour = 0;
++		minute = 0;
++		second = 0;
++		weekDay = 4;
++		yearDay = 0;
++		isDst = 0;
++		gmtoff = 0;
++	}
++
++	public void setToNow() {
++		set(System.currentTimeMillis());
++	}
++
++	/* Populate all fields from epoch millis. UTC only: ATL has no
++	 * java.util.TimeZone/Calendar, so no local-time conversion is
++	 * possible; dates render in UTC (gmtoff 0, isDst 0). Pure
++	 * arithmetic (Howard Hinnant civil-from-days), no libcore deps. */
++	public void set(long millis) {
++		long days = Math.floorDiv(millis, 86400000L);
++		long secs = Math.floorMod(millis, 86400000L);
++		long z = days + 719468;
++		long era = (z >= 0 ? z : z - 146096) / 146097;
++		long doe = z - era * 146097;
++		long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
++		long y = yoe + era * 400;
++		long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++		long mp = (5 * doy + 2) / 153;
++		long d = doy - (153 * mp + 2) / 5 + 1;
++		long m = mp < 10 ? mp + 3 : mp - 9;
++		y += (m <= 2) ? 1 : 0;
++		year = (int) y;
++		month = (int) m - 1;
++		monthDay = (int) d;
++		hour = (int) (secs / 3600);
++		minute = (int) ((secs % 3600) / 60);
++		second = (int) (secs % 60);
++		weekDay = (int) Math.floorMod(days + 4, 7);
++		yearDay = dayOfYear(year, month, monthDay);
++		isDst = 0;
++		gmtoff = 0;
++	}
++
++	private static int dayOfYear(int y, int m0, int d) {
++		int[] cum = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
++		int doy = cum[m0] + d - 1;
++		if (m0 > 1 && isLeap(y)) doy += 1;
++		return doy;
++	}
++
++	private static boolean isLeap(int y) {
++		return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
++	}
++
++	public long toMillis(boolean ignoreDst) {
++		long days = daysFromCivil(year, month + 1, monthDay);
++		return days * 86400000L + hour * 3600000L + minute * 60000L + second * 1000L;
++	}
++
++	private static long daysFromCivil(int y, int m, int d) {
++		y -= (m <= 2) ? 1 : 0;
++		long era = (y >= 0 ? y : y - 399) / 400;
++		long yoe = y - era * 400;
++		long mp = (m > 2) ? m - 3 : m + 9;
++		long doy = (153 * mp + 2) / 5 + d - 1;
++		long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
++		return era * 146097 + doe - 719468;
++	}
++
++	public long normalize(boolean ignoreDst) {
++		long millis = toMillis(ignoreDst);
++		set(millis);
++		return millis;
++	}
++
++	/* Minimal strftime-style formatting (subset: %Y %y %m %d %e %H %M %S
++	 * %b %h %B %a %A %j %p %I %%). Enough for file-manager date display. */
++	public String format(String format) {
++		String[] monthsShort = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
++			"Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
++		String[] monthsLong = {"January", "February", "March", "April",
++			"May", "June", "July", "August", "September", "October",
++			"November", "December"};
++		String[] daysShort = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
++		String[] daysLong = {"Sunday", "Monday", "Tuesday", "Wednesday",
++			"Thursday", "Friday", "Saturday"};
++		StringBuilder sb = new StringBuilder();
++		for (int i = 0; i < format.length(); i++) {
++			char c = format.charAt(i);
++			if (c != 37 || i + 1 >= format.length()) { sb.append(c); continue; }
++			char s = format.charAt(++i);
++			switch (s) {
++				case 89: sb.append(year); break;
++				case 121: sb.append(pad2(year % 100)); break;
++				case 109: sb.append(pad2(month + 1)); break;
++				case 100: sb.append(pad2(monthDay)); break;
++				case 101: sb.append(monthDay); break;
++				case 72: sb.append(pad2(hour)); break;
++				case 77: sb.append(pad2(minute)); break;
++				case 83: sb.append(pad2(second)); break;
++				case 98: case 104: sb.append(monthsShort[month]); break;
++				case 66: sb.append(monthsLong[month]); break;
++				case 97: sb.append(daysShort[weekDay]); break;
++				case 65: sb.append(daysLong[weekDay]); break;
++				case 106: sb.append(pad3(yearDay + 1)); break;
++				case 112: sb.append(hour < 12 ? "AM" : "PM"); break;
++				case 73: { int h12 = hour % 12; if (h12 == 0) h12 = 12; sb.append(pad2(h12)); break; }
++				case 37: sb.append((char) 37); break;
++				default: sb.append((char) 37).append(s); break;
++			}
++		}
++		return sb.toString();
++	}
++
++	private static String pad2(int v) {
++		return v < 10 ? "0" + v : String.valueOf(v);
++	}
++
++	private static String pad3(int v) {
++		return v < 10 ? "00" + v : (v < 100 ? "0" + v : String.valueOf(v));
++	}
++
++	public void switchTimezone(String timezone) {
++		this.timezone = timezone;
++		set(toMillis(false));
++	}
+ }
+diff --git a/src/api-impl/android/text/style/AbsoluteSizeSpan.java b/src/api-impl/android/text/style/AbsoluteSizeSpan.java
+index d3f3b289ea734646dff8f3079bf0c74915245ddb..4de4d11f7f49ab46c258b0d7d52d4e05e5582761 100644
+--- a/src/api-impl/android/text/style/AbsoluteSizeSpan.java
++++ b/src/api-impl/android/text/style/AbsoluteSizeSpan.java
+@@ -1,7 +1,39 @@
+ package android.text.style;
+ 
++import android.text.TextPaint;
++
++/* keeps its size (was a stub that dropped it), so TextView can apply it to the label */
+ public class AbsoluteSizeSpan extends MetricAffectingSpan {
+-	public AbsoluteSizeSpan() {}
+-	public AbsoluteSizeSpan(int dummy) {}
+-	public AbsoluteSizeSpan(int size, boolean dip) {}
++	private final int mSize;
++	private final boolean mDip;
++
++	public AbsoluteSizeSpan() {
++		this(0, false);
++	}
++
++	public AbsoluteSizeSpan(int size) {
++		this(size, false);
++	}
++
++	public AbsoluteSizeSpan(int size, boolean dip) {
++		mSize = size;
++		mDip = dip;
++	}
++
++	public int getSize() {
++		return mSize;
++	}
++
++	public boolean getDip() {
++		return mDip;
++	}
++
++	public void updateDrawState(TextPaint ds) {
++		ds.setTextSize(mDip ? mSize * ds.density : mSize);
++	}
++
++	@Override
++	public void updateMeasureState(TextPaint ds) {
++		ds.setTextSize(mDip ? mSize * ds.density : mSize);
++	}
+ }
+diff --git a/src/api-impl/android/text/style/CharacterStyle.java b/src/api-impl/android/text/style/CharacterStyle.java
+index fadd1d469626598592f093b3fad019a390260cb4..31f0bebded03b98ec26a91f92e88d7c75d03cde8 100644
+--- a/src/api-impl/android/text/style/CharacterStyle.java
++++ b/src/api-impl/android/text/style/CharacterStyle.java
+@@ -1,4 +1,8 @@
+ package android.text.style;
+ 
+ public class CharacterStyle {
++
++	public CharacterStyle getUnderlying() {
++		return this;
++	}
+ }
+diff --git a/src/api-impl/android/text/style/ForegroundColorSpan.java b/src/api-impl/android/text/style/ForegroundColorSpan.java
+index 9f76d2a6118be5c20e2794da4d8e89f02009ef9e..cee5052f2a72bd8a3923c0c0cfc239e2db3ffd53 100644
+--- a/src/api-impl/android/text/style/ForegroundColorSpan.java
++++ b/src/api-impl/android/text/style/ForegroundColorSpan.java
+@@ -1,5 +1,13 @@
+ package android.text.style;
+ 
+ public class ForegroundColorSpan extends CharacterStyle {
+-	public ForegroundColorSpan(int dummy) {}
++	private final int mColor;
++
++	public ForegroundColorSpan(int color) {
++		mColor = color;
++	}
++
++	public int getForegroundColor() {
++		return mColor;
++	}
+ }
+diff --git a/src/api-impl/android/text/style/RelativeSizeSpan.java b/src/api-impl/android/text/style/RelativeSizeSpan.java
+index a758c750f0dec54d37f1f07a70cddc3419ae8471..2c7e54ae32edfdc3d87737e4a99abbc8ac13ee5d 100644
+--- a/src/api-impl/android/text/style/RelativeSizeSpan.java
++++ b/src/api-impl/android/text/style/RelativeSizeSpan.java
+@@ -1,5 +1,24 @@
+ package android.text.style;
+ 
++import android.text.TextPaint;
++
+ public class RelativeSizeSpan extends MetricAffectingSpan {
+-	public RelativeSizeSpan(float proportion) {}
++	private final float mProportion;
++
++	public RelativeSizeSpan(float proportion) {
++		mProportion = proportion;
++	}
++
++	public float getSizeChange() {
++		return mProportion;
++	}
++
++	public void updateDrawState(TextPaint ds) {
++		ds.setTextSize(ds.getTextSize() * mProportion);
++	}
++
++	@Override
++	public void updateMeasureState(TextPaint ds) {
++		ds.setTextSize(ds.getTextSize() * mProportion);
++	}
+ }

@@ -1,0 +1,4686 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: System and binder
+
+diff --git a/src/api-impl/android/os/BaseBundle.java b/src/api-impl/android/os/BaseBundle.java
+index 2e2ff5dcf79532f7d75a85321f1e5e3773f7570b..7c5bdd35a48c9615d68269eef4923dbf7dedff1f 100644
+--- a/src/api-impl/android/os/BaseBundle.java
++++ b/src/api-impl/android/os/BaseBundle.java
+@@ -368,4 +368,67 @@ public class BaseBundle {
+ 			return null;
+ 		}
+ 	}
++
++	/* double / double[] / boolean[] live on BaseBundle in AOSP, so apps (and PersistableBundle, which does not
++	 * extend Bundle) resolve them here. ATL only had them on Bundle, so StubGen generated no-op stubs for the
++	 * BaseBundle references and PersistableBundle silently dropped the values (census: BaseBundle.putDouble et al). */
++	public void putDouble(String key, double value) {
++		mMap.put(key, value);
++	}
++
++	public double getDouble(String key) {
++		return getDouble(key, 0.0);
++	}
++
++	public double getDouble(String key, double defaultValue) {
++		Object o = mMap.get(key);
++		if (o == null) {
++			return defaultValue;
++		}
++		try {
++			return (Double)o;
++		} catch (ClassCastException e) {
++			typeWarning(key, o, "Double", defaultValue, e);
++			return defaultValue;
++		}
++	}
++
++	public void putDoubleArray(String key, double[] value) {
++		mMap.put(key, value);
++	}
++
++	public double[] getDoubleArray(String key) {
++		Object o = mMap.get(key);
++		if (o == null) {
++			return null;
++		}
++		try {
++			return (double[])o;
++		} catch (ClassCastException e) {
++			typeWarning(key, o, "double[]", e);
++			return null;
++		}
++	}
++
++	public void putBooleanArray(String key, boolean[] value) {
++		mMap.put(key, value);
++	}
++
++	public boolean[] getBooleanArray(String key) {
++		Object o = mMap.get(key);
++		if (o == null) {
++			return null;
++		}
++		try {
++			return (boolean[])o;
++		} catch (ClassCastException e) {
++			typeWarning(key, o, "boolean[]", e);
++			return null;
++		}
++	}
++
++	/** Copies all entries from the given PersistableBundle into this one. */
++	public void putAll(PersistableBundle bundle) {
++		mMap.putAll(bundle.mMap);
++	}
+ }
+diff --git a/src/api-impl/android/os/Binder.java b/src/api-impl/android/os/Binder.java
+index 7b2175d312be2680d4ce112800fedb7663666599..0e66c9642b63becd6b6af772a3951f8f2621eebe 100644
+--- a/src/api-impl/android/os/Binder.java
++++ b/src/api-impl/android/os/Binder.java
+@@ -84,11 +84,32 @@ public class Binder implements IBinder {
+ 		return false;
+ 	}
+ 
++	/* declared here, not only as IBinder defaults: stubgen (twinci) adds every android.jar method a class lacks
++	 * as an ATLSTUB returning false/0/null, which hid the IBinder defaults. media3's MediaController sends its queued
++	 * commands (setMediaItems, prepare, play) to the session only while isBinderAlive(); with the stub's false
++	 * BitChord TV never started a track and stayed on "loading" (TV 2026-11-06). Everything is in-process and never
++	 * dies. */
++	@Override
++	public boolean pingBinder() { return true; }
++
++	@Override
++	public boolean isBinderAlive() { return true; }
++
++	@Override
++	public void linkToDeath(DeathRecipient recipient, int flags) {}
++
++	@Override
++	public boolean unlinkToDeath(DeathRecipient recipient, int flags) { return true; }
++
+ 	protected void dump(FileDescriptor fd, PrintWriter fout, String[] args) {}
+ 
+ 	public static final boolean isProxy(IInterface iface) { return false; }
+ 
+-	public static final int getCallingUserHandle() { return 0; }
++	// AOSP: getCallingUserHandle() returns a UserHandle, not an int.
++	// ATL had the int form, so the UserHandle overload was a null stub
++	// and apps calling it (e.g. Shadowsocks DataStore.getUserIndex)
++	// NPE'd on UserHandle.hashCode(). Return OWNER (user 0).
++	public static final UserHandle getCallingUserHandle() { return UserHandle.OWNER; }
+ 
+ 	public static final long getCallingUidOrThrow() { return getCallingUid(); }
+ 
+diff --git a/src/api-impl/android/os/Build.java b/src/api-impl/android/os/Build.java
+index 9725f2d7605064f45808406a70dd769ffadffa48..9b123d303e2803d147cc2d2edead895cd7d921bd 100644
+--- a/src/api-impl/android/os/Build.java
++++ b/src/api-impl/android/os/Build.java
+@@ -136,8 +136,26 @@ public class Build {
+ 				File mainApk = new File(mainApkPath);
+ 				if (mainApk.isFile()) {
+ 					SDK_INT_tmp = EarlyPackageParser.parseMinSdkInt(mainApk, SDK_INT_tmp);
+-					// Always ensure the SDK int is at least gingerbread for older applications.
+-					SDK_INT_tmp = Math.max(SDK_INT_tmp, Build.VERSION_CODES.GINGERBREAD);
++					// Always ensure the SDK int is at least KitKat for older applications
++					// (libGDX refuses < 14, bundled Conscrypt < 19 loads the removed Harmony OpenSSLSocketImpl).
++					SDK_INT_tmp = Math.max(SDK_INT_tmp, Build.VERSION_CODES.KITKAT);
++					// PairIP licensecheck (the 55-app
++					// family behind the "Something went wrong / Check that
++					// Google Play is enabled" dialog) bypasses its local
++					// installer check when SDK_INT < 30 and then sends the
++					// signed checkLicenseV2 (transact code 2), which the
++					// in-process licensing stub must decline (no
++					// signature is forged) -> "Licensing service could not
++					// process request" -> the error dialog -> exit. Apps
++					// declaring the licensecheck error activity get SDK_INT
++					// 30 (Android 11), so the local check runs, sees the
++					// Play installer and takes the auto-verified
++					// report path (transact code 3) the stub acks. Keyed on
++					// the library component, not on any app package.
++					if (EarlyPackageParser.declaresActivity(mainApk,
++					    "com.pairip.licensecheck.LicenseActivity")) {
++						SDK_INT_tmp = Math.max(SDK_INT_tmp, Build.VERSION_CODES.R);
++					}
+ 					String def = System.getenv("ATL_DEFAULT_SDK_INT"); // pretend at least this Android version
+ 					if (def != null) {
+ 						try {
+@@ -145,6 +163,15 @@ public class Build {
+ 						} catch (NumberFormatException e) {
+ 						}
+ 					}
++					// per-package SDK floor. A global floor at 28
++					// broke Gaana/Lemuroid/BT Bilibili (SD2), so only apps that
++					// version-gate themselves out of an old SDK get the floor:
++					// ITVX (089) and HappyOn (090) refuse to start when SDK_INT
++					// is their minSdk (21 / 19).
++					String pkg = EarlyPackageParser.parsePackageName(mainApk, null);
++					if ("air.ITVMobilePlayer".equals(pkg) || "jp.happyon.android".equals(pkg)) {
++						SDK_INT_tmp = Math.max(SDK_INT_tmp, 28);
++					}
+ 				}
+ 			}
+ 
+@@ -1060,6 +1087,16 @@ public class Build {
+ 		return null;
+ 	}
+ 
++	/**
++	 * API 26: gets the hardware serial number. Was a StubGen null, which makes
++	 * callers that expect a non-null String crash (e.g. Flutter device_info_plus
++	 * AndroidDeviceInfo.fromMap: "Null is not a subtype of type String"). Return
++	 * the same value as {@link #SERIAL} instead.
++	 */
++	public static String getSerial() {
++		return SERIAL;
++	}
++
+ 	private static String getString(String property) {
+ 		return SystemProperties.get(property, UNKNOWN);
+ 	}
+diff --git a/src/api-impl/android/os/Bundle.java b/src/api-impl/android/os/Bundle.java
+index 5c4f032ab2b238fc0858d6273ce3c64be36df654..c30eaa9ec2c0f15165ce04b6a20a6955b68614b6 100644
+--- a/src/api-impl/android/os/Bundle.java
++++ b/src/api-impl/android/os/Bundle.java
+@@ -18,6 +18,8 @@ package android.os;
+ 
+ import android.util.ArrayMap;
+ import android.util.Log;
++import android.util.Size;
++import android.util.SizeF;
+ import android.util.SparseArray;
+ import java.io.Serializable;
+ import java.util.ArrayList;
+@@ -793,6 +795,96 @@ public final class Bundle extends BaseBundle implements Cloneable, Parcelable {
+ 		}
+ 	}
+ 
++	/* The Class-typed getters were added in API 33; androidx calls them on 33+. StubGen stubbed them to null,
++	 * which made apps read null extras they had just written. Return the stored value, type-checked against clazz. */
++	public <T> T getParcelable(String key, Class<T> clazz) {
++		Object o = mMap.get(key);
++		if (o == null)
++			return null;
++		try {
++			return clazz.cast(o);
++		} catch (ClassCastException e) {
++			typeWarning(key, o, clazz.getName(), e);
++			return null;
++		}
++	}
++
++	public <T> T[] getParcelableArray(String key, Class<T> clazz) {
++		Object o = mMap.get(key);
++		if (o == null)
++			return null;
++		try {
++			return (T[])o;
++		} catch (ClassCastException e) {
++			typeWarning(key, o, "Parcelable[]", e);
++			return null;
++		}
++	}
++
++	public <T> ArrayList<T> getParcelableArrayList(String key, Class<? extends T> clazz) {
++		Object o = mMap.get(key);
++		if (o == null)
++			return null;
++		try {
++			return (ArrayList<T>)o;
++		} catch (ClassCastException e) {
++			typeWarning(key, o, "ArrayList", e);
++			return null;
++		}
++	}
++
++	public <T> SparseArray<T> getSparseParcelableArray(String key, Class<? extends T> clazz) {
++		Object o = mMap.get(key);
++		if (o == null)
++			return null;
++		try {
++			return (SparseArray<T>)o;
++		} catch (ClassCastException e) {
++			typeWarning(key, o, "SparseArray", e);
++			return null;
++		}
++	}
++
++	public <T extends Serializable> T getSerializable(String key, Class<T> clazz) {
++		Object o = mMap.get(key);
++		if (o == null)
++			return null;
++		try {
++			return clazz.cast(o);
++		} catch (ClassCastException e) {
++			typeWarning(key, o, clazz.getName(), e);
++			return null;
++		}
++	}
++
++	public void putSize(String key, Size value) {
++		mMap.put(key, value);
++	}
++
++	public Size getSize(String key) {
++		final Object o = mMap.get(key);
++		try {
++			return (Size)o;
++		} catch (ClassCastException e) {
++			typeWarning(key, o, "Size", e);
++			return null;
++		}
++	}
++
++	public void putSizeF(String key, SizeF value) {
++		mMap.put(key, value);
++	}
++
++	public SizeF getSizeF(String key) {
++		final Object o = mMap.get(key);
++		try {
++			return (SizeF)o;
++		} catch (ClassCastException e) {
++			typeWarning(key, o, "SizeF", e);
++			return null;
++		}
++	}
++
+ 	/**
+ 	 * Returns the value associated with the given key, or null if
+ 	 * no mapping of the desired type exists for the given key or a null
+diff --git a/src/api-impl/android/os/Environment.java b/src/api-impl/android/os/Environment.java
+index 730ed2fbefd63e2a01c0c8e1a5b0e77556b9255c..9dd80bfb32e03746a1c659c14876a1d4762dfca6 100644
+--- a/src/api-impl/android/os/Environment.java
++++ b/src/api-impl/android/os/Environment.java
+@@ -17,6 +17,7 @@
+ package android.os;
+ 
+ import android.content.Context;
++import android.os.storage.StorageManager;
+ // import android.text.TextUtils;
+ import android.util.Log;
+ // import com.android.internal.annotations.GuardedBy;
+@@ -94,7 +95,13 @@ public class Environment {
+ 	}
+ 
+ 	public static boolean isExternalStorageRemovable(File file) {
+-		return true;
++		android.os.storage.StorageVolume volume = new StorageManager().getStorageVolume(file);
++		return volume != null && volume.isRemovable();
++	}
++
++	public static boolean isExternalStorageEmulated(File file) {
++		android.os.storage.StorageVolume volume = new StorageManager().getStorageVolume(file);
++		return volume != null && volume.isEmulated();
+ 	}
+ 
+ 	/**
+@@ -659,15 +666,8 @@ public class Environment {
+ 	 *		 {@link #MEDIA_BAD_REMOVAL}, or {@link #MEDIA_UNMOUNTABLE}.
+ 	 */
+ 	public static String getStorageState(File path) {
+-		final String rawPath;
+-		try {
+-			rawPath = path.getCanonicalPath();
+-		} catch (IOException e) {
+-			Log.w(TAG, "Failed to resolve target path: " + e);
+-			return Environment.MEDIA_UNKNOWN;
+-		}
+-
+-		return Environment.MEDIA_UNKNOWN;
++		android.os.storage.StorageVolume volume = new StorageManager().getStorageVolume(path);
++		return volume == null ? MEDIA_UNKNOWN : volume.getState();
+ 	}
+ 
+ 	/**
+@@ -801,7 +801,10 @@ public class Environment {
+ 	}
+ 
+ 	public static String getExternalStorageState(File path) {
+-		return Environment.MEDIA_MOUNTED;
++		String state = getStorageState(path);
++		// Preserve ATL's default for unrelated internal paths.
++		return MEDIA_UNKNOWN.equals(state) && path != null && !path.getAbsolutePath().startsWith("/tmp/usb/")
++				? MEDIA_MOUNTED : state;
+ 	}
+ 
+ 	/*
+diff --git a/src/api-impl/android/os/FileUtils.java b/src/api-impl/android/os/FileUtils.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..cfdb44ee2b1563ac60157079d711ea8cac9a2dec
+--- /dev/null
++++ b/src/api-impl/android/os/FileUtils.java
+@@ -0,0 +1,84 @@
++package android.os;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++
++/* hidden android.os.FileUtils helpers apps call by reflection (setPermissions) or directly (copy, closeQuietly) */
++public final class FileUtils {
++	public static final int S_IRWXU = 00700;
++	public static final int S_IRUSR = 00400;
++	public static final int S_IWUSR = 00200;
++	public static final int S_IXUSR = 00100;
++	public static final int S_IRWXG = 00070;
++	public static final int S_IRGRP = 00040;
++	public static final int S_IWGRP = 00020;
++	public static final int S_IXGRP = 00010;
++	public static final int S_IRWXO = 00007;
++	public static final int S_IROTH = 00004;
++	public static final int S_IWOTH = 00002;
++	public static final int S_IXOTH = 00001;
++
++	private FileUtils() {}
++
++	public static int setPermissions(String path, int mode, int uid, int gid) {
++		try {
++			Class.forName("android.system.Os").getMethod("chmod", String.class, int.class).invoke(null, path, mode & 07777);
++			return 0;
++		} catch (Throwable t) {
++			File f = new File(path);
++			if (!f.exists())
++				return 2; /* ENOENT */
++			f.setReadable((mode & S_IROTH) != 0, (mode & S_IROTH) == 0);
++			f.setWritable((mode & S_IWOTH) != 0, (mode & S_IWOTH) == 0);
++			f.setExecutable((mode & S_IXUSR) != 0, (mode & S_IXOTH) == 0);
++			return 0;
++		}
++	}
++
++	public static int setPermissions(File path, int mode, int uid, int gid) {
++		return setPermissions(path.getAbsolutePath(), mode, uid, gid);
++	}
++
++	public static long copy(InputStream in, OutputStream out) throws IOException {
++		byte[] buf = new byte[8192];
++		long total = 0;
++		int n;
++		while ((n = in.read(buf)) != -1) {
++			out.write(buf, 0, n);
++			total += n;
++		}
++		return total;
++	}
++
++	public static boolean copyFile(File srcFile, File destFile) {
++		try (InputStream in = new FileInputStream(srcFile); OutputStream out = new FileOutputStream(destFile)) {
++			copy(in, out);
++			return true;
++		} catch (IOException e) {
++			return false;
++		}
++	}
++
++	public static void closeQuietly(AutoCloseable closeable) {
++		if (closeable != null) {
++			try {
++				closeable.close();
++			} catch (RuntimeException rethrown) {
++				throw rethrown;
++			} catch (Exception ignored) {
++			}
++		}
++	}
++
++	public static void sync(FileOutputStream stream) {
++		try {
++			if (stream != null)
++				stream.getFD().sync();
++		} catch (IOException e) {
++		}
++	}
++}
+diff --git a/src/api-impl/android/os/IVoldTaskListener.java b/src/api-impl/android/os/IVoldTaskListener.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..35dc19acdd95d80985914d1908d090aba8428c2c
+--- /dev/null
++++ b/src/api-impl/android/os/IVoldTaskListener.java
+@@ -0,0 +1,125 @@
++package android.os;
++
++import android.os.Binder;
++import android.os.IBinder;
++import android.os.IInterface;
++import android.os.Parcel;
++import android.os.PersistableBundle;
++import android.os.RemoteException;
++
++/*
++ * hidden AIDL interface (android.os.IVoldTaskListener, oneway).
++ * Listener for the status of a long-running vold task. Needed by
++ * IStorageManager.mount()/unmount()/format()/partitionMixed()/benchmark().
++ * The AIDL declares no explicit transaction codes, so the methods use
++ * FIRST_CALL_TRANSACTION + 0/1 in declaration order.
++ *
++ * Wire note: ATL's PersistableBundle is not Parcelable, so the extras
++ * cannot cross a Parcel; the Proxy writes a 0/1 present-flag and the Stub
++ * passes null for the extras on the binder path. Direct (same-process)
++ * calls pass the real extras object unchanged.
++ */
++public interface IVoldTaskListener extends IInterface {
++
++	String DESCRIPTOR = "android.os.IVoldTaskListener";
++
++	void onStatus(int status, PersistableBundle extras) throws RemoteException;
++
++	void onFinished(int status, PersistableBundle extras) throws RemoteException;
++
++	abstract class Stub extends Binder implements IVoldTaskListener {
++		static final int TRANSACTION_onStatus =
++				IBinder.FIRST_CALL_TRANSACTION + 0;
++		static final int TRANSACTION_onFinished =
++				IBinder.FIRST_CALL_TRANSACTION + 1;
++
++		public Stub() {
++			attachInterface(this, DESCRIPTOR);
++		}
++
++		public static IVoldTaskListener asInterface(IBinder obj) {
++			if (obj == null)
++				return null;
++			IInterface iin = obj.queryLocalInterface(DESCRIPTOR);
++			if (iin != null && iin instanceof IVoldTaskListener)
++				return (IVoldTaskListener) iin;
++			return new Proxy(obj);
++		}
++
++		@Override
++		public IBinder asBinder() {
++			return this;
++		}
++
++		@Override
++		public boolean onTransact(int code, Parcel data, Parcel reply, int flags)
++				throws RemoteException {
++			switch (code) {
++				case INTERFACE_TRANSACTION: {
++					reply.writeString(DESCRIPTOR);
++					return true;
++				}
++				case TRANSACTION_onStatus: {
++					data.enforceInterface(DESCRIPTOR);
++					int status = data.readInt();
++					data.readInt(); // extras present flag; ATL PersistableBundle
++					// is not Parcelable, so the extras are dropped on the
++					// binder path and arrive as null
++					this.onStatus(status, null);
++					return true;
++				}
++				case TRANSACTION_onFinished: {
++					data.enforceInterface(DESCRIPTOR);
++					int status = data.readInt();
++					data.readInt(); // extras present flag (see above)
++					this.onFinished(status, null);
++					return true;
++				}
++			}
++			return super.onTransact(code, data, reply, flags);
++		}
++
++		private static class Proxy implements IVoldTaskListener {
++			private IBinder mRemote;
++
++			Proxy(IBinder remote) {
++				mRemote = remote;
++			}
++
++			@Override
++			public IBinder asBinder() {
++				return mRemote;
++			}
++
++			@Override
++			public void onStatus(int status, PersistableBundle extras)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(status);
++					data.writeInt(extras != null ? 1 : 0);
++					mRemote.transact(TRANSACTION_onStatus,
++							data, null, IBinder.FLAG_ONEWAY);
++				} finally {
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void onFinished(int status, PersistableBundle extras)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(status);
++					data.writeInt(extras != null ? 1 : 0);
++					mRemote.transact(TRANSACTION_onFinished,
++							data, null, IBinder.FLAG_ONEWAY);
++				} finally {
++					data.recycle();
++				}
++			}
++		}
++	}
++}
+diff --git a/src/api-impl/android/os/Messenger.java b/src/api-impl/android/os/Messenger.java
+index f38fb36b46880d7b5ba52ee49b4129805a95b83a..9c0a7c7221d969322049a56086515d6588a77559 100644
+--- a/src/api-impl/android/os/Messenger.java
++++ b/src/api-impl/android/os/Messenger.java
+@@ -58,23 +58,33 @@ public final class Messenger implements Parcelable {
+ 	 */
+ 	public IBinder getBinder() {
+ 		// return mTarget.asBinder();
+-		return new IBinder() {
+-			@Override
+-			public String getInterfaceDescriptor() {
+-				return "android.os.IMessenger";
+-			}
+-			@Override
+-			public IInterface queryLocalInterface(String descriptor) {
+-				return null;
+-			}
+-			@Override
+-			public boolean transact(int code, Parcel data, Parcel reply, int flags) {
+-				mTarget.send(Message.CREATOR.createFromParcel(data));
+-				reply.writeNoException();
+-				reply.setDataPosition(0);
+-				return true;
+-			}
+-		};
++		return new LocalBinder(mTarget);
++	}
++
++	/* The binder of a Messenger in this process. new Messenger(binder) sends to its target directly, as AOSP's
++	 * IMessenger.Stub.asInterface() does for a local binder: the Parcel round trip read the Message's Bundle with the
++	 * boot class loader, so an app Parcelable in it threw BadParcelableException (a075 GeForce NOW) */
++	private static final class LocalBinder implements IBinder {
++		final IMessenger target;
++
++		LocalBinder(IMessenger target) {
++			this.target = target;
++		}
++		@Override
++		public String getInterfaceDescriptor() {
++			return "android.os.IMessenger";
++		}
++		@Override
++		public IInterface queryLocalInterface(String descriptor) {
++			return null;
++		}
++		@Override
++		public boolean transact(int code, Parcel data, Parcel reply, int flags) {
++			target.send(Message.CREATOR.createFromParcel(data));
++			reply.writeNoException();
++			reply.setDataPosition(0);
++			return true;
++		}
+ 	}
+ 
+ 	/**
+@@ -108,6 +118,10 @@ public final class Messenger implements Parcelable {
+ 	 * @param target The IBinder this Messenger should communicate with.
+ 	 */
+ 	public Messenger(IBinder target) {
++		if (target instanceof LocalBinder) {
++			mTarget = ((LocalBinder)target).target;
++			return;
++		}
+ 		mTarget = new IMessenger() {
+ 			@Override
+ 			public void send(Message msg) {
+diff --git a/src/api-impl/android/os/Parcel.java b/src/api-impl/android/os/Parcel.java
+index aaa347b91669162c436972162fa734a6cf49dd47..a29d68f301967870bea6485f9c814c380d2f591e 100644
+--- a/src/api-impl/android/os/Parcel.java
++++ b/src/api-impl/android/os/Parcel.java
+@@ -419,6 +419,14 @@ public class Parcel {
+ 			return null;
+ 		try {
+ 			Parcelable.Creator<?> creator = (Parcelable.Creator<?>)loader.loadClass(className).getField("CREATOR").get(null);
++			if (creator == null) {
++				/* ZDF - a Parcelable whose CREATOR field is null
++				 * (several ATL stubs declare CREATOR = null) must not abort the runtime
++				 * with an NPE here. Return null so the enclosing Bundle read completes;
++				 * the app sees a null value for that entry instead of a crash. */
++				android.util.Log.w("Parcel", "readParcelable: null CREATOR for " + className);
++				return null;
++			}
+ 			return (Parcelable)creator.createFromParcel(this);
+ 		} catch (ReflectiveOperationException | IllegalArgumentException e) {
+ 			throw new BadParcelableException(e);
+diff --git a/src/api-impl/android/os/PersistableBundle.java b/src/api-impl/android/os/PersistableBundle.java
+index 55c531e79e2ca56df495f864412ab713ffb47272..49e893b5b8fc17ece31b698c7ea38f30270e5d07 100644
+--- a/src/api-impl/android/os/PersistableBundle.java
++++ b/src/api-impl/android/os/PersistableBundle.java
+@@ -1,6 +1,51 @@
+ package android.os;
+ 
+-public class PersistableBundle extends BaseBundle {
++public class PersistableBundle extends BaseBundle implements Cloneable {
++
++	public static final PersistableBundle EMPTY;
++
++	static {
++		EMPTY = new PersistableBundle();
++	}
++
++	public PersistableBundle() {
++		super();
++	}
++
++	public PersistableBundle(int capacity) {
++		super();
++	}
++
++	public PersistableBundle(PersistableBundle b) {
++		super();
++		if (b != null && b.mMap != null)
++			mMap.putAll(b.mMap);
++	}
++
++	public void putPersistableBundle(String key, PersistableBundle value) {
++		mMap.put(key, value);
++	}
++
++	public PersistableBundle getPersistableBundle(String key) {
++		Object o = mMap.get(key);
++		if (o == null)
++			return null;
++		try {
++			return (PersistableBundle)o;
++		} catch (ClassCastException e) {
++			typeWarning(key, o, "PersistableBundle", e);
++			return null;
++		}
++	}
++
++	public PersistableBundle deepCopy() {
++		return new PersistableBundle(this);
++	}
++
++	@Override
++	public Object clone() {
++		return new PersistableBundle(this);
++	}
+ 
+ 	@Override
+ 	public synchronized String toString() {
+diff --git a/src/api-impl/android/os/PowerManager.java b/src/api-impl/android/os/PowerManager.java
+index 7d56e31166843a11b7a1ce113364a844b8e5f7e9..949cba5e0d57dc699b84a5edfe1d5a4b6aa68587 100644
+--- a/src/api-impl/android/os/PowerManager.java
++++ b/src/api-impl/android/os/PowerManager.java
+@@ -80,4 +80,8 @@ public final class PowerManager {
+ 	public boolean isWakeLockLevelSupported(int level) {
+ 		return false;
+ 	}
++	// Samsung One UI (sem*) API: present on Samsung firmware, called unguarded by Samsung apps (e.g. TV Plus)
++	public int semGetMinimumScreenBrightnessSetting() { return 1; }
++	public int semGetMaximumScreenBrightnessSetting() { return 255; }
++
+ }
+diff --git a/src/api-impl/android/os/Process.java b/src/api-impl/android/os/Process.java
+index 24b9ace25833be5caf660715f3ae91308c47ece2..91d2ea1fa3d8b663ab1ddd1d6363908963d6b0ee 100644
+--- a/src/api-impl/android/os/Process.java
++++ b/src/api-impl/android/os/Process.java
+@@ -425,7 +425,9 @@ public class Process {
+ 	 * distinct apps running under it each with their own uid.
+ 	 */
+ 	public static final UserHandle myUserHandle() {
+-		return new UserHandle(UserHandle.getUserId(myUid()));
++		// myUid() returns -1 (WhatsApp file-ownership hack); route
++		// through the OWNER handle so callers never see a null/odd handle.
++		return UserHandle.OWNER;
+ 	}
+ 
+ 	/**
+@@ -441,14 +443,46 @@ public class Process {
+ 	 * none.  If the given string consists of only numbers, it is converted
+ 	 * directly to a uid.
+ 	 */
+-	public static final native int getUidForName(String name);
++	public static final int getUidForName(String name) {
++		return atl_id_for_name(name);
++	}
++
++	/* getUidForName/getGidForName had no native implementation (UnsatisfiedLinkError in a Kotlin worker thread
++	 * killed Kick with exit 10). Android's fixed AIDs (system/core android_filesystem_config.h); numbers are parsed. */
++	private static int atl_id_for_name(String name) {
++		if (name == null)
++			return -1;
++		try {
++			return Integer.parseInt(name);
++		} catch (NumberFormatException e) {}
++		switch (name) {
++			case "root": return 0;
++			case "system": return 1000;
++			case "radio": return 1001;
++			case "bluetooth": return 1002;
++			case "graphics": return 1003;
++			case "audio": return 1005;
++			case "camera": return 1006;
++			case "log": return 1007;
++			case "media": return 1013;
++			case "shell": return 2000;
++			case "cache": return 2001;
++			case "inet": return 3003;
++			case "net_raw": return 3004;
++			case "everybody": return 9997;
++			case "nobody": return 9999;
++			default: return -1;
++		}
++	}
+ 
+ 	/**
+ 	 * Returns the GID assigned to a particular user name, or -1 if there is
+ 	 * none.  If the given string consists of only numbers, it is converted
+ 	 * directly to a gid.
+ 	 */
+-	public static final native int getGidForName(String name);
++	public static final int getGidForName(String name) {
++		return atl_id_for_name(name);
++	}
+ 
+ 	/**
+ 	 * Returns a uid for a currently running process.
+@@ -666,6 +700,12 @@ public class Process {
+ 	 */
+ 	public static final native void setArgV0(String text);
+ 
++	/* the package name, as Application.getProcessName() (was a StubGen null: Firebase Sessions then named its
++	 * DataStore file after the runtime command line, a file name over 255 bytes: "File name too long") */
++	public static String myProcessName() {
++		return android.app.Application.getProcessName();
++	}
++
+ 	/**
+ 	 * Kill the process with the given PID.
+ 	 * Note that, though this API allows us to request to
+diff --git a/src/api-impl/android/os/RemoteCallbackList.java b/src/api-impl/android/os/RemoteCallbackList.java
+index 68b2bf33f6380d7f795ef2cf5db58c3dd2ff8805..b30b0435e51949c856853fdf35325bf5c787b4c8 100644
+--- a/src/api-impl/android/os/RemoteCallbackList.java
++++ b/src/api-impl/android/os/RemoteCallbackList.java
+@@ -1,12 +1,128 @@
+ package android.os;
+ 
+-public class RemoteCallbackList {
++import java.util.ArrayList;
++
++/* in-process RemoteCallbackList as in AOSP (register/unregister/broadcast). It was a stub whose
++ * register() returned false and beginBroadcast() 0, so a service never reached the callbacks its clients
++ * registered (MediaSessionCompat / audio_service in 542 Gyawun and 612 Polaris logged ATLSTUB register).
++ * Callbacks are keyed by asBinder() (the object itself when that is null); no binder death in one process. */
++public class RemoteCallbackList<E extends IInterface> {
++	private final ArrayList<E> callbacks = new ArrayList<>();
++	private final ArrayList<Object> cookies = new ArrayList<>();
++	private Object[] broadcastItems;
++	private Object[] broadcastCookies;
++	private int broadcastCount = -1;
++	private boolean killed;
++
++	private static Object key(IInterface cb) {
++		IBinder b = null;
++		try {
++			b = cb.asBinder();
++		} catch (RuntimeException e) {
++		}
++		return b != null ? b : cb;
++	}
++
++	private int indexOf(E cb) {
++		Object k = key(cb);
++		for (int i = 0; i < callbacks.size(); i++)
++			if (key(callbacks.get(i)) == k)
++				return i;
++		return -1;
++	}
++
++	public boolean register(E callback) {
++		return register(callback, null);
++	}
++
++	public boolean register(E callback, Object cookie) {
++		if (callback == null)
++			return false;
++		synchronized (callbacks) {
++			if (killed)
++				return false;
++			int i = indexOf(callback);
++			if (i >= 0) {
++				callbacks.set(i, callback);
++				cookies.set(i, cookie);
++			} else {
++				callbacks.add(callback);
++				cookies.add(cookie);
++			}
++			return true;
++		}
++	}
++
++	public boolean unregister(E callback) {
++		if (callback == null)
++			return false;
++		synchronized (callbacks) {
++			int i = indexOf(callback);
++			if (i < 0)
++				return false;
++			callbacks.remove(i);
++			cookies.remove(i);
++			return true;
++		}
++	}
++
++	public void kill() {
++		synchronized (callbacks) {
++			callbacks.clear();
++			cookies.clear();
++			killed = true;
++		}
++	}
++
++	public void onCallbackDied(E callback) {}
++
++	public void onCallbackDied(E callback, Object cookie) {
++		onCallbackDied(callback);
++	}
+ 
+ 	public int beginBroadcast() {
+-		return 0;
++		synchronized (callbacks) {
++			if (broadcastCount > 0)
++				throw new IllegalStateException("beginBroadcast() called while already in a broadcast");
++			broadcastItems = callbacks.toArray();
++			broadcastCookies = cookies.toArray();
++			broadcastCount = broadcastItems.length;
++			return broadcastCount;
++		}
+ 	}
+ 
+-	public void finishBroadcast() {}
++	@SuppressWarnings("unchecked")
++	public E getBroadcastItem(int index) {
++		return (E)broadcastItems[index];
++	}
+ 
+-	public void kill() {}
++	public Object getBroadcastCookie(int index) {
++		return broadcastCookies[index];
++	}
++
++	public void finishBroadcast() {
++		synchronized (callbacks) {
++			broadcastItems = null;
++			broadcastCookies = null;
++			broadcastCount = -1;
++		}
++	}
++
++	public int getRegisteredCallbackCount() {
++		synchronized (callbacks) {
++			return killed ? 0 : callbacks.size();
++		}
++	}
++
++	public E getRegisteredCallbackItem(int index) {
++		synchronized (callbacks) {
++			return killed ? null : callbacks.get(index);
++		}
++	}
++
++	public Object getRegisteredCallbackCookie(int index) {
++		synchronized (callbacks) {
++			return killed ? null : cookies.get(index);
++		}
++	}
+ }
+diff --git a/src/api-impl/android/os/SELinux.java b/src/api-impl/android/os/SELinux.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..46b98ee7101f67324592fa24f13743d4836b6adc
+--- /dev/null
++++ b/src/api-impl/android/os/SELinux.java
+@@ -0,0 +1,20 @@
++package android.os;
++
++import java.io.FileDescriptor;
++
++/* hidden android.os.SELinux (Termux and others load it by reflection); no SELinux on the TV */
++public class SELinux {
++	public static boolean isSELinuxEnabled() { return false; }
++	public static boolean isSELinuxEnforced() { return false; }
++	public static boolean setFSCreateContext(String context) { return false; }
++	public static boolean setFileContext(String path, String context) { return false; }
++	public static String getFileContext(String path) { return null; }
++	public static String getPeerContext(FileDescriptor fd) { return null; }
++	public static String getFileContext(FileDescriptor fd) { return null; }
++	public static String getContext() { return "u:r:untrusted_app:s0"; }
++	public static String getPidContext(int pid) { return "u:r:untrusted_app:s0"; }
++	public static boolean checkSELinuxAccess(String scon, String tcon, String tclass, String perm) { return true; }
++	public static boolean restorecon(String pathname) { return true; }
++	public static boolean restorecon(java.io.File file) { return true; }
++	public static boolean restoreconRecursive(java.io.File file) { return true; }
++}
+diff --git a/src/api-impl/android/os/SemSystemProperties.java b/src/api-impl/android/os/SemSystemProperties.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..da5da96ba91632dcfaf96f962f7a2cc5d2e0141e
+--- /dev/null
++++ b/src/api-impl/android/os/SemSystemProperties.java
+@@ -0,0 +1,21 @@
++package android.os;
++
++/* Samsung's SystemProperties variant (SmartThings SystemInfo.getBoolean: NoClassDefFoundError);
++ * answers from android.os.SystemProperties */
++public class SemSystemProperties {
++	public static String get(String key) { return SystemProperties.get(key, ""); }
++	public static String get(String key, String def) { return SystemProperties.get(key, def); }
++	public static int getInt(String key, int def) { return SystemProperties.getInt(key, def); }
++	public static long getLong(String key, long def) { return SystemProperties.getLong(key, def); }
++	public static boolean getBoolean(String key, boolean def) {
++		String v = SystemProperties.get(key, "");
++		if (v.equals("1") || v.equalsIgnoreCase("true") || v.equalsIgnoreCase("y") || v.equalsIgnoreCase("yes") || v.equalsIgnoreCase("on"))
++			return true;
++		if (v.equals("0") || v.equalsIgnoreCase("false") || v.equalsIgnoreCase("n") || v.equalsIgnoreCase("no") || v.equalsIgnoreCase("off"))
++			return false;
++		return def;
++	}
++	public static String getSalesCode() { return ""; }
++	public static String getCountryIso() { return ""; }
++	public static String getCountryCode() { return ""; }
++}
+diff --git a/src/api-impl/android/os/ServiceManager.java b/src/api-impl/android/os/ServiceManager.java
+index 9bb3e4ce394d13126cdc8b47fe7a18227680c30b..c26aa5bf886f5a4fcd50d88beb09713700de1966 100644
+--- a/src/api-impl/android/os/ServiceManager.java
++++ b/src/api-impl/android/os/ServiceManager.java
+@@ -1,7 +1,29 @@
+ package android.os;
+ 
++import android.os.storage.IStorageManager;
++import android.service.dreams.IDreamManager;
++
+ public final class ServiceManager {
++	/*
++	 * ATL has no real mount or dreams service, so getService() used
++	 * to return null for everything. These two services now exist as stubs
++	 * (IStorageManager.Stub / IDreamManager.Stub, both with safe-default
++	 * implementations), so lookups for "mount" and "dreams" return a working
++	 * binder instead of null -- otherwise apps that fixed their
++	 * ClassNotFoundException by finding the classes would NPE right after
++	 * in Stub.asInterface(null). Every other name still returns null.
++	 */
++	private static final IStorageManager.Stub sMountService =
++			new IStorageManager.Stub() {};
++
++	private static final IDreamManager.Stub sDreamsService =
++			new IDreamManager.Stub() {};
++
+ 	public static IBinder getService(String name) {
++		if ("mount".equals(name))
++			return sMountService;
++		if ("dreams".equals(name))
++			return sDreamsService;
+ 		return null;
+ 	}
+ }
+diff --git a/src/api-impl/android/os/StatFs.java b/src/api-impl/android/os/StatFs.java
+index 39a05cdbae484efb8f6db7873b7fd7512ccf32ef..ca49d4e8cd0ba771f7e60124a8e480b1f1507635 100644
+--- a/src/api-impl/android/os/StatFs.java
++++ b/src/api-impl/android/os/StatFs.java
+@@ -51,6 +51,29 @@ public class StatFs {
+ 		try {
+ 			return Os.statvfs(path);
+ 		} catch (ErrnoException e) {
++			/* The data partition is not /home everywhere: the webOS app jail has no /home (Twine, requery
++			 * SQLiteGlobal.getDefaultPageSize: StatFs("/data") -> "Invalid path: /home", the app exited). Use the
++			 * filesystem that holds the app's own data for /data and anything below it. */
++			if ("/home".equals(path) || (path != null && path.startsWith("/data/"))) {
++				for (String alt : new String[] {System.getenv("ANDROID_APP_DATA_DIR"), System.getenv("HOME")}) {
++					if (alt == null || alt.isEmpty())
++						continue;
++					try {
++						return Os.statvfs(alt);
++					} catch (ErrnoException e2) {
++					}
++				}
++			}
++			/* Android system partitions do not exist here; SDKs stat them unconditionally (084 Flurry
++			 * StatFs("/system") threw "Invalid path"). Report the root filesystem for them. */
++			if (path != null && (path.equals("/system") || path.startsWith("/system/") || path.equals("/vendor") ||
++			                     path.startsWith("/vendor/") || path.equals("/product") || path.equals("/cache") ||
++			                     path.equals("/odm") || path.equals("/oem"))) {
++				try {
++					return Os.statvfs("/");
++				} catch (ErrnoException e2) {
++				}
++			}
+ 			throw new IllegalArgumentException("Invalid path: " + path, e);
+ 		}
+ 	}
+diff --git a/src/api-impl/android/os/SystemProperties.java b/src/api-impl/android/os/SystemProperties.java
+index 789f30bbed94dfb2f24e89d280e9ac46d6ab8587..c928bd5d7a7a11055ff051d882caf65f6b12a87e 100644
+--- a/src/api-impl/android/os/SystemProperties.java
++++ b/src/api-impl/android/os/SystemProperties.java
+@@ -5,6 +5,10 @@ import java.util.Properties;
+ public class SystemProperties {
+ 	private static final Properties properties = new Properties();
+ 
++	/* hidden API read by Firebase Analytics (property name/value length limits) */
++	public static final int PROP_NAME_MAX = 31;
++	public static final int PROP_VALUE_MAX = 91;
++
+ 	static {
+ 		String SDK_INT_str = System.getProperty("Build.VERSION.SDK_INT");
+ 		if (SDK_INT_str == null)
+@@ -52,7 +56,11 @@ public class SystemProperties {
+ 
+ 	public static String get(String prop) {
+ 		android.util.Log.i("SystemProperties", "Grabbing String prop " + prop);
+-		return properties.getProperty(prop);
++		// AOSP returns "" for unknown keys, never null.
++		// Miui.getSystemProperty NPEd on the null for ro.miui.ui.version.name, and
++		// any app that does not null-check the result dies the same way.
++		String value = properties.getProperty(prop);
++		return value == null ? "" : value;
+ 	}
+ 
+ 	public static String get(String prop, String def) {
+diff --git a/src/api-impl/android/os/UserHandle.java b/src/api-impl/android/os/UserHandle.java
+index a3c694383e39f44bfbba503d1f9bd54b19a18a46..a0826b67733b12ea0a376af4ccb661e488f55a85 100644
+--- a/src/api-impl/android/os/UserHandle.java
++++ b/src/api-impl/android/os/UserHandle.java
+@@ -135,7 +135,13 @@ public final class UserHandle {
+ 	 * @hide
+ 	 */
+ 	public static final int getCallingUserId() {
+-		return 1000; // FIXME
++		/* AOSP derives the user from the calling uid. The old constant 1000 made
++		 * PackageManager hand out the app's own ApplicationInfo (and its Activity/ServiceInfo copies)
++		 * with uid getUid(1000, uid) and dataDir /data/user/1000/<pkg>, which disagrees with
++		 * Process.myUid(), Binder.getCallingUid() and Context.getApplicationInfo(). Media3's
++		 * MediaSessionManager then treats the app's own MediaController as untrusted and only grants
++		 * read-only commands, so play()/prepare()/setMediaItem() are dropped (625 app 411 Aerial). */
++		return getUserId(Binder.getCallingUid());
+ 	}
+ 
+ 	/**
+@@ -193,6 +199,16 @@ public final class UserHandle {
+ 		return 1000;
+ 	}
+ 
++	/**
++	 * Returns this process's user handle (the owner user on ATL).
++	 * AOSP API (missing in ATL): apps dereference the result
++	 * (e.g. Shadowsocks DataStore.userIndex calls hashCode() on it),
++	 * so it must never be null.
++	 */
++	public static UserHandle myUserHandle() {
++		return OWNER;
++	}
++
+ 	/**
+ 	 * @hide
+ 	 */
+@@ -232,4 +248,7 @@ public final class UserHandle {
+ 	public int describeContents() {
+ 		return 0;
+ 	}
++	// Samsung One UI (sem*) API: present on Samsung firmware, called unguarded by Samsung apps (e.g. TV Plus)
++	public static int semGetMyUserId() { return myUserId(); }
++
+ }
+diff --git a/src/api-impl/android/os/UserManager.java b/src/api-impl/android/os/UserManager.java
+index f45ca945a24880adb8dd8e91c38ca45966473315..73f47366376d5b23cbd218d3c72eb134b54df943 100644
+--- a/src/api-impl/android/os/UserManager.java
++++ b/src/api-impl/android/os/UserManager.java
+@@ -8,6 +8,23 @@ public class UserManager {
+ 		return false;
+ 	}
+ 
++	/* were StubGen nulls; AOSP returns an empty Bundle when nothing is restricted (MobiSystems File Commander) */
++	public Bundle getUserRestrictions() {
++		return new Bundle();
++	}
++
++	public Bundle getUserRestrictions(UserHandle userHandle) {
++		return new Bundle();
++	}
++
++	public Bundle getApplicationRestrictions(String packageName) {
++		return new Bundle();
++	}
++
++	public boolean hasUserRestriction(String restrictionKey) {
++		return false;
++	}
++
+ 	public long getSerialNumberForUser(UserHandle user) {
+ 		return user.getIdentifier();
+ 	}
+diff --git a/src/api-impl/android/os/Vibrator.java b/src/api-impl/android/os/Vibrator.java
+index f0588f930374deff0ad808a65eccafbd24b2c0a5..999271ab593a38a8100b9f234f4f19fbeacb7658 100644
+--- a/src/api-impl/android/os/Vibrator.java
++++ b/src/api-impl/android/os/Vibrator.java
+@@ -13,6 +13,18 @@ public class Vibrator {
+ 		return true;
+ 	}
+ 
++	// Samsung One UI hidden API: Samsung apps (e.g. TV Plus) reflectively call
++	// hidden_semGetVibrationIndex(int) via SeslBaseReflector; without it they
++	// throw NoSuchMethodException at startup. ATL has a single vibration
++	// motor, so return the requested index (identity).
++	public int hidden_semGetVibrationIndex(int index) {
++		return index;
++	}
++
++	public int semGetVibrationIndex(int index) {
++		return index;
++	}
++
+ 	public void vibrate(long millis) {
+ 		if (fd != -1)
+ 			native_vibrate(fd, millis);
+diff --git a/src/api-impl/android/os/storage/DiskInfo.java b/src/api-impl/android/os/storage/DiskInfo.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3536ef000733f869c8fc1675ecc81056f8d443cf
+--- /dev/null
++++ b/src/api-impl/android/os/storage/DiskInfo.java
+@@ -0,0 +1,177 @@
++package android.os.storage;
++
++import android.os.Parcel;
++import android.os.Parcelable;
++import android.text.TextUtils;
++
++import java.util.Objects;
++
++/*
++ * hidden AOSP class (android.os.storage.DiskInfo). Information about a
++ * physical disk which may contain one or more VolumeInfo. Needed by
++ * IStorageManager.getDisks() / IStorageEventListener; ATL has no disks of its
++ * own, so the storage service returns an empty array, but the class must
++ * exist with the real fields/getters so apps can read what a disk reports.
++ * Parcel form matches AOSP (id, flags, size, label, volumeCount, sysPath).
++ * getDescription() returns plain strings instead of framework resources,
++ * which ATL does not carry for these strings.
++ */
++public class DiskInfo implements Parcelable {
++
++	public static final String ACTION_DISK_SCANNED =
++			"android.os.storage.action.DISK_SCANNED";
++
++	public static final String EXTRA_DISK_ID =
++			"android.os.storage.extra.DISK_ID";
++
++	public static final String EXTRA_VOLUME_COUNT =
++			"android.os.storage.extra.VOLUME_COUNT";
++
++	public static final int FLAG_ADOPTABLE = 1 << 0;
++
++	public static final int FLAG_DEFAULT_PRIMARY = 1 << 1;
++
++	public static final int FLAG_SD = 1 << 2;
++
++	public static final int FLAG_USB = 1 << 3;
++
++	public static final int FLAG_STUB_VISIBLE = 1 << 6;
++
++	public final String id;
++
++	public final int flags;
++
++	public long size;
++
++	public String label;
++
++	public int volumeCount;
++
++	public String sysPath;
++
++	public DiskInfo(String id, int flags) {
++		if (id == null)
++			throw new NullPointerException("id == null");
++		this.id = id;
++		this.flags = flags;
++	}
++
++	public DiskInfo(Parcel parcel) {
++		id = parcel.readString();
++		flags = parcel.readInt();
++		size = parcel.readLong();
++		label = parcel.readString();
++		volumeCount = parcel.readInt();
++		sysPath = parcel.readString();
++	}
++
++	public String getId() {
++		return id;
++	}
++
++	private boolean isInteresting(String label) {
++		if (TextUtils.isEmpty(label))
++			return false;
++		if (label.equalsIgnoreCase("ata"))
++			return false;
++		if (label.toLowerCase().contains("generic"))
++			return false;
++		if (label.toLowerCase().startsWith("usb"))
++			return false;
++		if (label.toLowerCase().startsWith("multiple"))
++			return false;
++		return true;
++	}
++
++	public String getDescription() {
++		if ((flags & FLAG_SD) != 0)
++			return isInteresting(label) ? "SD card (" + label + ")" : "SD card";
++		if ((flags & FLAG_USB) != 0)
++			return isInteresting(label) ? "USB drive (" + label + ")" : "USB drive";
++		return null;
++	}
++
++	public String getShortDescription() {
++		if (isSd())
++			return "SD card";
++		if (isUsb())
++			return "USB drive";
++		return null;
++	}
++
++	public boolean isAdoptable() {
++		return (flags & FLAG_ADOPTABLE) != 0;
++	}
++
++	public boolean isDefaultPrimary() {
++		return (flags & FLAG_DEFAULT_PRIMARY) != 0;
++	}
++
++	public boolean isSd() {
++		return (flags & FLAG_SD) != 0;
++	}
++
++	public boolean isUsb() {
++		return (flags & FLAG_USB) != 0;
++	}
++
++	public boolean isStubVisible() {
++		return (flags & FLAG_STUB_VISIBLE) != 0;
++	}
++
++	@Override
++	public DiskInfo clone() {
++		final Parcel temp = Parcel.obtain();
++		try {
++			writeToParcel(temp, 0);
++			temp.setDataPosition(0);
++			return CREATOR.createFromParcel(temp);
++		} finally {
++			temp.recycle();
++		}
++	}
++
++	@Override
++	public boolean equals(Object o) {
++		if (o instanceof DiskInfo)
++			return Objects.equals(id, ((DiskInfo) o).id);
++		return false;
++	}
++
++	@Override
++	public int hashCode() {
++		return id.hashCode();
++	}
++
++	@Override
++	public String toString() {
++		return "DiskInfo{" + id + "}: size=" + size + " label=" + label;
++	}
++
++	public static final Creator<DiskInfo> CREATOR = new Creator<DiskInfo>() {
++		@Override
++		public DiskInfo createFromParcel(Parcel in) {
++			return new DiskInfo(in);
++		}
++
++		@Override
++		public DiskInfo[] newArray(int size) {
++			return new DiskInfo[size];
++		}
++	};
++
++	@Override
++	public int describeContents() {
++		return 0;
++	}
++
++	@Override
++	public void writeToParcel(Parcel parcel, int flags) {
++		parcel.writeString(id);
++		parcel.writeInt(this.flags);
++		parcel.writeLong(size);
++		parcel.writeString(label);
++		parcel.writeInt(volumeCount);
++		parcel.writeString(sysPath);
++	}
++}
+diff --git a/src/api-impl/android/os/storage/IObbActionListener.java b/src/api-impl/android/os/storage/IObbActionListener.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8474795f406c2d453c559a8f38c92aa1bd81caff
+--- /dev/null
++++ b/src/api-impl/android/os/storage/IObbActionListener.java
+@@ -0,0 +1,92 @@
++package android.os.storage;
++
++import android.os.Binder;
++import android.os.IBinder;
++import android.os.IInterface;
++import android.os.Parcel;
++import android.os.RemoteException;
++
++/*
++ * hidden AIDL interface (android.os.storage.IObbActionListener,
++ * oneway). Listener for the result of an OBB mount/unmount action. Needed
++ * by IStorageManager.mountObb()/unmountObb(). Transaction code is the one
++ * from the AIDL definition.
++ */
++public interface IObbActionListener extends IInterface {
++
++	String DESCRIPTOR = "android.os.storage.IObbActionListener";
++
++	void onObbResult(String filename, int nonce, int status) throws RemoteException;
++
++	abstract class Stub extends Binder implements IObbActionListener {
++		static final int TRANSACTION_onObbResult =
++				IBinder.FIRST_CALL_TRANSACTION + 0;
++
++		public Stub() {
++			attachInterface(this, DESCRIPTOR);
++		}
++
++		public static IObbActionListener asInterface(IBinder obj) {
++			if (obj == null)
++				return null;
++			IInterface iin = obj.queryLocalInterface(DESCRIPTOR);
++			if (iin != null && iin instanceof IObbActionListener)
++				return (IObbActionListener) iin;
++			return new Proxy(obj);
++		}
++
++		@Override
++		public IBinder asBinder() {
++			return this;
++		}
++
++		@Override
++		public boolean onTransact(int code, Parcel data, Parcel reply, int flags)
++				throws RemoteException {
++			switch (code) {
++				case INTERFACE_TRANSACTION: {
++					reply.writeString(DESCRIPTOR);
++					return true;
++				}
++				case TRANSACTION_onObbResult: {
++					data.enforceInterface(DESCRIPTOR);
++					String filename = data.readString();
++					int nonce = data.readInt();
++					int status = data.readInt();
++					this.onObbResult(filename, nonce, status);
++					return true;
++				}
++			}
++			return super.onTransact(code, data, reply, flags);
++		}
++
++		private static class Proxy implements IObbActionListener {
++			private IBinder mRemote;
++
++			Proxy(IBinder remote) {
++				mRemote = remote;
++			}
++
++			@Override
++			public IBinder asBinder() {
++				return mRemote;
++			}
++
++			@Override
++			public void onObbResult(String filename, int nonce, int status)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(filename);
++					data.writeInt(nonce);
++					data.writeInt(status);
++					mRemote.transact(TRANSACTION_onObbResult,
++							data, null, IBinder.FLAG_ONEWAY);
++				} finally {
++					data.recycle();
++				}
++			}
++		}
++	}
++}
+diff --git a/src/api-impl/android/os/storage/IStorageEventListener.java b/src/api-impl/android/os/storage/IStorageEventListener.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0074b9c30181cb64241b130219a987cc61cb6886
+--- /dev/null
++++ b/src/api-impl/android/os/storage/IStorageEventListener.java
+@@ -0,0 +1,269 @@
++package android.os.storage;
++
++import android.os.Binder;
++import android.os.IBinder;
++import android.os.IInterface;
++import android.os.Parcel;
++import android.os.RemoteException;
++
++/*
++ * hidden AIDL interface (android.os.storage.IStorageEventListener,
++ * oneway). Listener for storage state changes, delivered by the storage
++ * service. Needed by IStorageManager.registerListener()/unregisterListener().
++ * Transaction codes are the ones from the AIDL definition.
++ */
++public interface IStorageEventListener extends IInterface {
++
++	String DESCRIPTOR = "android.os.storage.IStorageEventListener";
++
++	void onUsbMassStorageConnectionChanged(boolean connected) throws RemoteException;
++
++	void onStorageStateChanged(String path, String oldState, String newState)
++			throws RemoteException;
++
++	void onVolumeStateChanged(VolumeInfo vol, int oldState, int newState)
++			throws RemoteException;
++
++	void onVolumeRecordChanged(VolumeRecord rec) throws RemoteException;
++
++	void onVolumeForgotten(String fsUuid) throws RemoteException;
++
++	void onDiskScanned(DiskInfo disk, int volumeCount) throws RemoteException;
++
++	void onDiskDestroyed(DiskInfo disk) throws RemoteException;
++
++	abstract class Stub extends Binder implements IStorageEventListener {
++		static final int TRANSACTION_onUsbMassStorageConnectionChanged =
++				IBinder.FIRST_CALL_TRANSACTION + 0;
++		static final int TRANSACTION_onStorageStateChanged =
++				IBinder.FIRST_CALL_TRANSACTION + 1;
++		static final int TRANSACTION_onVolumeStateChanged =
++				IBinder.FIRST_CALL_TRANSACTION + 2;
++		static final int TRANSACTION_onVolumeRecordChanged =
++				IBinder.FIRST_CALL_TRANSACTION + 3;
++		static final int TRANSACTION_onVolumeForgotten =
++				IBinder.FIRST_CALL_TRANSACTION + 4;
++		static final int TRANSACTION_onDiskScanned =
++				IBinder.FIRST_CALL_TRANSACTION + 5;
++		static final int TRANSACTION_onDiskDestroyed =
++				IBinder.FIRST_CALL_TRANSACTION + 6;
++
++		public Stub() {
++			attachInterface(this, DESCRIPTOR);
++		}
++
++		public static IStorageEventListener asInterface(IBinder obj) {
++			if (obj == null)
++				return null;
++			IInterface iin = obj.queryLocalInterface(DESCRIPTOR);
++			if (iin != null && iin instanceof IStorageEventListener)
++				return (IStorageEventListener) iin;
++			return new Proxy(obj);
++		}
++
++		@Override
++		public IBinder asBinder() {
++			return this;
++		}
++
++		@Override
++		public boolean onTransact(int code, Parcel data, Parcel reply, int flags)
++				throws RemoteException {
++			switch (code) {
++				case INTERFACE_TRANSACTION: {
++					reply.writeString(DESCRIPTOR);
++					return true;
++				}
++				case TRANSACTION_onUsbMassStorageConnectionChanged: {
++					data.enforceInterface(DESCRIPTOR);
++					boolean connected = data.readInt() != 0;
++					this.onUsbMassStorageConnectionChanged(connected);
++					return true;
++				}
++				case TRANSACTION_onStorageStateChanged: {
++					data.enforceInterface(DESCRIPTOR);
++					String path = data.readString();
++					String oldState = data.readString();
++					String newState = data.readString();
++					this.onStorageStateChanged(path, oldState, newState);
++					return true;
++				}
++				case TRANSACTION_onVolumeStateChanged: {
++					data.enforceInterface(DESCRIPTOR);
++					VolumeInfo vol = null;
++					if (data.readInt() != 0)
++						vol = VolumeInfo.CREATOR.createFromParcel(data);
++					int oldState = data.readInt();
++					int newState = data.readInt();
++					this.onVolumeStateChanged(vol, oldState, newState);
++					return true;
++				}
++				case TRANSACTION_onVolumeRecordChanged: {
++					data.enforceInterface(DESCRIPTOR);
++					VolumeRecord rec = null;
++					if (data.readInt() != 0)
++						rec = VolumeRecord.CREATOR.createFromParcel(data);
++					this.onVolumeRecordChanged(rec);
++					return true;
++				}
++				case TRANSACTION_onVolumeForgotten: {
++					data.enforceInterface(DESCRIPTOR);
++					String fsUuid = data.readString();
++					this.onVolumeForgotten(fsUuid);
++					return true;
++				}
++				case TRANSACTION_onDiskScanned: {
++					data.enforceInterface(DESCRIPTOR);
++					DiskInfo disk = null;
++					if (data.readInt() != 0)
++						disk = DiskInfo.CREATOR.createFromParcel(data);
++					int volumeCount = data.readInt();
++					this.onDiskScanned(disk, volumeCount);
++					return true;
++				}
++				case TRANSACTION_onDiskDestroyed: {
++					data.enforceInterface(DESCRIPTOR);
++					DiskInfo disk = null;
++					if (data.readInt() != 0)
++						disk = DiskInfo.CREATOR.createFromParcel(data);
++					this.onDiskDestroyed(disk);
++					return true;
++				}
++			}
++			return super.onTransact(code, data, reply, flags);
++		}
++
++		private static class Proxy implements IStorageEventListener {
++			private IBinder mRemote;
++
++			Proxy(IBinder remote) {
++				mRemote = remote;
++			}
++
++			@Override
++			public IBinder asBinder() {
++				return mRemote;
++			}
++
++			@Override
++			public void onUsbMassStorageConnectionChanged(boolean connected)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(connected ? 1 : 0);
++					mRemote.transact(TRANSACTION_onUsbMassStorageConnectionChanged,
++							data, null, IBinder.FLAG_ONEWAY);
++				} finally {
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void onStorageStateChanged(String path, String oldState,
++					String newState) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(path);
++					data.writeString(oldState);
++					data.writeString(newState);
++					mRemote.transact(TRANSACTION_onStorageStateChanged,
++							data, null, IBinder.FLAG_ONEWAY);
++				} finally {
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void onVolumeStateChanged(VolumeInfo vol, int oldState,
++					int newState) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					if (vol != null) {
++						data.writeInt(1);
++						vol.writeToParcel(data, 0);
++					} else {
++						data.writeInt(0);
++					}
++					data.writeInt(oldState);
++					data.writeInt(newState);
++					mRemote.transact(TRANSACTION_onVolumeStateChanged,
++							data, null, IBinder.FLAG_ONEWAY);
++				} finally {
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void onVolumeRecordChanged(VolumeRecord rec) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					if (rec != null) {
++						data.writeInt(1);
++						rec.writeToParcel(data, 0);
++					} else {
++						data.writeInt(0);
++					}
++					mRemote.transact(TRANSACTION_onVolumeRecordChanged,
++							data, null, IBinder.FLAG_ONEWAY);
++				} finally {
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void onVolumeForgotten(String fsUuid) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(fsUuid);
++					mRemote.transact(TRANSACTION_onVolumeForgotten,
++							data, null, IBinder.FLAG_ONEWAY);
++				} finally {
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void onDiskScanned(DiskInfo disk, int volumeCount)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					if (disk != null) {
++						data.writeInt(1);
++						disk.writeToParcel(data, 0);
++					} else {
++						data.writeInt(0);
++					}
++					data.writeInt(volumeCount);
++					mRemote.transact(TRANSACTION_onDiskScanned,
++							data, null, IBinder.FLAG_ONEWAY);
++				} finally {
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void onDiskDestroyed(DiskInfo disk) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					if (disk != null) {
++						data.writeInt(1);
++						disk.writeToParcel(data, 0);
++					} else {
++						data.writeInt(0);
++					}
++					mRemote.transact(TRANSACTION_onDiskDestroyed,
++							data, null, IBinder.FLAG_ONEWAY);
++				} finally {
++					data.recycle();
++				}
++			}
++		}
++	}
++}
+diff --git a/src/api-impl/android/os/storage/IStorageManager.java b/src/api-impl/android/os/storage/IStorageManager.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c4ba32a773c3d186bc89bda6445e60b22d94775
+--- /dev/null
++++ b/src/api-impl/android/os/storage/IStorageManager.java
+@@ -0,0 +1,2172 @@
++package android.os.storage;
++
++import android.content.Intent;
++import android.content.pm.IPackageMoveObserver;
++import android.content.res.ObbInfo;
++import android.os.Binder;
++import android.os.Environment;
++import android.os.IBinder;
++import android.os.IInterface;
++import android.os.IVoldTaskListener;
++import android.os.Parcel;
++import android.os.ParcelFileDescriptor;
++import android.os.Parcelable;
++import android.os.RemoteException;
++import android.os.StatFs;
++import android.os.UserHandle;
++
++import com.android.internal.os.AppFuseMount;
++
++import java.io.File;
++import java.util.ArrayList;
++
++/*
++ * hidden AIDL interface (android.os.storage.IStorageManager).
++ * The storage service. Nova Video Player (c-) dies with
++ * ClassNotFoundException: android.os.storage.IStorageManager, so the
++ * interface and its Stub must exist. ATL has no storage service, so the
++ * Stub returns safe defaults for most methods; where ATL has real data it
++ * uses it: getVolumeList() delegates to ATL's StorageManager (one default
++ * volume), getVolumes() reports one mounted emulated volume, and the
++ * byte/size queries use StatFs on the data directory. OBB mount/unmount
++ * report an error to the caller's listener instead of hanging.
++ * Transaction codes are the ones from the AIDL definition.
++ *
++ * Wire note: ATL's StorageVolume is not Parcelable, so getVolumeList() over
++ * the binder writes an empty typed array (a length of 0) and the Proxy
++ * returns an empty array; direct (same-process) calls return the real
++ * one-volume array.
++ */
++public interface IStorageManager extends IInterface {
++
++	String DESCRIPTOR = "android.os.storage.IStorageManager";
++
++	void registerListener(IStorageEventListener listener) throws RemoteException;
++
++	void unregisterListener(IStorageEventListener listener) throws RemoteException;
++
++	void shutdown(IStorageShutdownObserver observer) throws RemoteException;
++
++	void mountObb(String rawPath, String canonicalPath, String key,
++			IObbActionListener token, int nonce) throws RemoteException;
++
++	void unmountObb(String filename, boolean force, IObbActionListener token,
++			int nonce) throws RemoteException;
++
++	boolean isObbMounted(String filename) throws RemoteException;
++
++	String getMountedObbPath(String filename) throws RemoteException;
++
++	StorageVolume[] getVolumeList(int userId, String packageName, int flags)
++			throws RemoteException;
++
++	boolean mkdirs(String callingPkg, String appSpecificDir) throws RemoteException;
++
++	long lastMaintenance() throws RemoteException;
++
++	void runMaintenance() throws RemoteException;
++
++	DiskInfo[] getDisks() throws RemoteException;
++
++	VolumeInfo[] getVolumes(int flags) throws RemoteException;
++
++	VolumeRecord[] getVolumeRecords(int flags) throws RemoteException;
++
++	void mount(String volId) throws RemoteException;
++
++	void unmount(String volId) throws RemoteException;
++
++	void format(String volId) throws RemoteException;
++
++	void partitionPublic(String diskId) throws RemoteException;
++
++	void partitionPrivate(String diskId) throws RemoteException;
++
++	void partitionMixed(String diskId, int ratio) throws RemoteException;
++
++	void setVolumeNickname(String fsUuid, String nickname) throws RemoteException;
++
++	void setVolumeUserFlags(String fsUuid, int flags, int mask) throws RemoteException;
++
++	void forgetVolume(String fsUuid) throws RemoteException;
++
++	void forgetAllVolumes() throws RemoteException;
++
++	String getPrimaryStorageUuid() throws RemoteException;
++
++	void setPrimaryStorageUuid(String volumeUuid, IPackageMoveObserver callback)
++			throws RemoteException;
++
++	void benchmark(String volId, IVoldTaskListener listener) throws RemoteException;
++
++	void setDebugFlags(int flags, int mask) throws RemoteException;
++
++	void createUserStorageKeys(int userId, boolean ephemeral) throws RemoteException;
++
++	void destroyUserStorageKeys(int userId) throws RemoteException;
++
++	void unlockCeStorage(int userId, byte[] token) throws RemoteException;
++
++	void lockCeStorage(int userId) throws RemoteException;
++
++	boolean isCeStorageUnlocked(int userId) throws RemoteException;
++
++	void prepareUserStorage(String volumeUuid, int userId, int serialNumber,
++			int flags) throws RemoteException;
++
++	void destroyUserStorage(String volumeUuid, int userId, int flags)
++			throws RemoteException;
++
++	void setCeStorageProtection(int userId, byte[] protection) throws RemoteException;
++
++	void fstrim(int flags, IVoldTaskListener listener) throws RemoteException;
++
++	AppFuseMount mountProxyFileDescriptorBridge() throws RemoteException;
++
++	ParcelFileDescriptor openProxyFileDescriptor(int mountPointId, int fileId,
++			int mode) throws RemoteException;
++
++	long getCacheQuotaBytes(String volumeUuid, int uid) throws RemoteException;
++
++	long getCacheSizeBytes(String volumeUuid, int uid, int flags) throws RemoteException;
++
++	long getAllocatableBytes(String volumeUuid, int flags) throws RemoteException;
++
++	void allocateBytes(String volumeUuid, long bytes, int flags) throws RemoteException;
++
++	void runIdleMaintenance(IVoldTaskListener listener) throws RemoteException;
++
++	void abortIdleMaintenance(IVoldTaskListener listener) throws RemoteException;
++
++	void commitChanges() throws RemoteException;
++
++	boolean supportsCheckpoint() throws RemoteException;
++
++	void startCheckpoint(int retryCount) throws RemoteException;
++
++	boolean needsCheckpoint() throws RemoteException;
++
++	void abortChanges(String message, boolean retry) throws RemoteException;
++
++	void fixupAppDir(String volumeUuid, String appName, int userId)
++			throws RemoteException;
++
++	void disableAppDataIsolation(String volumeUuid, String appName, int userId)
++			throws RemoteException;
++
++	Intent getManageSpaceActivityIntent(String packageName, int userId)
++			throws RemoteException;
++
++	void notifyAppIoBlocked(String volumeUuid, int uid, int tid, int reason)
++			throws RemoteException;
++
++	void notifyAppIoResumed(String volumeUuid, int uid, int tid, int reason)
++			throws RemoteException;
++
++	int getExternalStorageMountMode(int uid, String packageName) throws RemoteException;
++
++	boolean isAppIoBlocked(String volumeUuid, int uid, int tid, int reason)
++			throws RemoteException;
++
++	void setCloudMediaProvider(String authority) throws RemoteException;
++
++	String getCloudMediaProvider() throws RemoteException;
++
++	long getInternalStorageBlockDeviceSize() throws RemoteException;
++
++	long getInternalStorageRemainingLifetime() throws RemoteException;
++
++	abstract class Stub extends Binder implements IStorageManager {
++		static final int TRANSACTION_registerListener = 0;
++		static final int TRANSACTION_unregisterListener = 1;
++		static final int TRANSACTION_shutdown = 19;
++		static final int TRANSACTION_mountObb = 21;
++		static final int TRANSACTION_unmountObb = 22;
++		static final int TRANSACTION_isObbMounted = 23;
++		static final int TRANSACTION_getMountedObbPath = 24;
++		static final int TRANSACTION_getVolumeList = 29;
++		static final int TRANSACTION_mkdirs = 34;
++		static final int TRANSACTION_lastMaintenance = 41;
++		static final int TRANSACTION_runMaintenance = 42;
++		static final int TRANSACTION_getDisks = 44;
++		static final int TRANSACTION_getVolumes = 45;
++		static final int TRANSACTION_getVolumeRecords = 46;
++		static final int TRANSACTION_mount = 47;
++		static final int TRANSACTION_unmount = 48;
++		static final int TRANSACTION_format = 49;
++		static final int TRANSACTION_partitionPublic = 50;
++		static final int TRANSACTION_partitionPrivate = 51;
++		static final int TRANSACTION_partitionMixed = 52;
++		static final int TRANSACTION_setVolumeNickname = 53;
++		static final int TRANSACTION_setVolumeUserFlags = 54;
++		static final int TRANSACTION_forgetVolume = 55;
++		static final int TRANSACTION_forgetAllVolumes = 56;
++		static final int TRANSACTION_getPrimaryStorageUuid = 57;
++		static final int TRANSACTION_setPrimaryStorageUuid = 58;
++		static final int TRANSACTION_benchmark = 59;
++		static final int TRANSACTION_setDebugFlags = 60;
++		static final int TRANSACTION_createUserStorageKeys = 61;
++		static final int TRANSACTION_destroyUserStorageKeys = 62;
++		static final int TRANSACTION_unlockCeStorage = 63;
++		static final int TRANSACTION_lockCeStorage = 64;
++		static final int TRANSACTION_isCeStorageUnlocked = 65;
++		static final int TRANSACTION_prepareUserStorage = 66;
++		static final int TRANSACTION_destroyUserStorage = 67;
++		static final int TRANSACTION_setCeStorageProtection = 70;
++		static final int TRANSACTION_fstrim = 72;
++		static final int TRANSACTION_mountProxyFileDescriptorBridge = 73;
++		static final int TRANSACTION_openProxyFileDescriptor = 74;
++		static final int TRANSACTION_getCacheQuotaBytes = 75;
++		static final int TRANSACTION_getCacheSizeBytes = 76;
++		static final int TRANSACTION_getAllocatableBytes = 77;
++		static final int TRANSACTION_allocateBytes = 78;
++		static final int TRANSACTION_runIdleMaintenance = 79;
++		static final int TRANSACTION_abortIdleMaintenance = 80;
++		static final int TRANSACTION_commitChanges = 83;
++		static final int TRANSACTION_supportsCheckpoint = 84;
++		static final int TRANSACTION_startCheckpoint = 85;
++		static final int TRANSACTION_needsCheckpoint = 86;
++		static final int TRANSACTION_abortChanges = 87;
++		static final int TRANSACTION_fixupAppDir = 89;
++		static final int TRANSACTION_disableAppDataIsolation = 90;
++		static final int TRANSACTION_getManageSpaceActivityIntent = 91;
++		static final int TRANSACTION_notifyAppIoBlocked = 92;
++		static final int TRANSACTION_notifyAppIoResumed = 93;
++		static final int TRANSACTION_getExternalStorageMountMode = 94;
++		static final int TRANSACTION_isAppIoBlocked = 95;
++		static final int TRANSACTION_setCloudMediaProvider = 96;
++		static final int TRANSACTION_getCloudMediaProvider = 97;
++		static final int TRANSACTION_getInternalStorageBlockDeviceSize = 98;
++		static final int TRANSACTION_getInternalStorageRemainingLifetime = 99;
++
++		private final ArrayList<IStorageEventListener> mListeners =
++				new ArrayList<IStorageEventListener>();
++
++		public Stub() {
++			attachInterface(this, DESCRIPTOR);
++		}
++
++		public static IStorageManager asInterface(IBinder obj) {
++			if (obj == null)
++				return null;
++			IInterface iin = obj.queryLocalInterface(DESCRIPTOR);
++			if (iin != null && iin instanceof IStorageManager)
++				return (IStorageManager) iin;
++			return new Proxy(obj);
++		}
++
++		@Override
++		public IBinder asBinder() {
++			return this;
++		}
++
++		// Safe defaults, using ATL's real storage where it has any.
++		@Override
++		public void registerListener(IStorageEventListener listener)
++				throws RemoteException {
++			if (listener != null && !mListeners.contains(listener))
++				mListeners.add(listener);
++		}
++
++		@Override
++		public void unregisterListener(IStorageEventListener listener)
++				throws RemoteException {
++			mListeners.remove(listener);
++		}
++
++		@Override
++		public void shutdown(IStorageShutdownObserver observer) throws RemoteException {
++		}
++
++		@Override
++		public void mountObb(String rawPath, String canonicalPath, String key,
++				IObbActionListener token, int nonce) throws RemoteException {
++			// ATL cannot mount OBBs: report the failure instead of hanging
++			// the caller waiting for a callback that never comes.
++			if (token != null) {
++				try {
++					token.onObbResult(rawPath, nonce, 21 /* ERROR_COULD_NOT_MOUNT */);
++				} catch (RemoteException e) {
++				}
++			}
++		}
++
++		@Override
++		public void unmountObb(String filename, boolean force, IObbActionListener token,
++				int nonce) throws RemoteException {
++			if (token != null) {
++				try {
++					token.onObbResult(filename, nonce, 24 /* ERROR_NOT_MOUNTED */);
++				} catch (RemoteException e) {
++				}
++			}
++		}
++
++		@Override
++		public boolean isObbMounted(String filename) throws RemoteException {
++			return false;
++		}
++
++		@Override
++		public String getMountedObbPath(String filename) throws RemoteException {
++			return null;
++		}
++
++		@Override
++		public StorageVolume[] getVolumeList(int userId, String packageName, int flags)
++				throws RemoteException {
++			return new StorageManager().getVolumeList();
++		}
++
++		@Override
++		public boolean mkdirs(String callingPkg, String appSpecificDir)
++				throws RemoteException {
++			if (appSpecificDir == null)
++				return false;
++			return new File(appSpecificDir).mkdirs();
++		}
++
++		@Override
++		public long lastMaintenance() throws RemoteException {
++			return 0;
++		}
++
++		@Override
++		public void runMaintenance() throws RemoteException {
++		}
++
++		@Override
++		public DiskInfo[] getDisks() throws RemoteException {
++			return new DiskInfo[0];
++		}
++
++		@Override
++		public VolumeInfo[] getVolumes(int flags) throws RemoteException {
++			VolumeInfo vol = new VolumeInfo(VolumeInfo.ID_EMULATED_INTERNAL,
++					VolumeInfo.TYPE_EMULATED, null, null);
++			vol.mountFlags = VolumeInfo.MOUNT_FLAG_PRIMARY
++					| VolumeInfo.MOUNT_FLAG_VISIBLE_FOR_READ
++					| VolumeInfo.MOUNT_FLAG_VISIBLE_FOR_WRITE;
++			vol.mountUserId = UserHandle.USER_OWNER;
++			vol.state = VolumeInfo.STATE_MOUNTED;
++			vol.fsType = "ext4";
++			File ext = Environment.getExternalStorageDirectory();
++			if (ext != null) {
++				vol.path = ext.getPath();
++				vol.internalPath = ext.getPath();
++			}
++			return new VolumeInfo[] { vol };
++		}
++
++		@Override
++		public VolumeRecord[] getVolumeRecords(int flags) throws RemoteException {
++			return new VolumeRecord[0];
++		}
++
++		@Override
++		public void mount(String volId) throws RemoteException {
++		}
++
++		@Override
++		public void unmount(String volId) throws RemoteException {
++		}
++
++		@Override
++		public void format(String volId) throws RemoteException {
++		}
++
++		@Override
++		public void partitionPublic(String diskId) throws RemoteException {
++		}
++
++		@Override
++		public void partitionPrivate(String diskId) throws RemoteException {
++		}
++
++		@Override
++		public void partitionMixed(String diskId, int ratio) throws RemoteException {
++		}
++
++		@Override
++		public void setVolumeNickname(String fsUuid, String nickname)
++				throws RemoteException {
++		}
++
++		@Override
++		public void setVolumeUserFlags(String fsUuid, int flags, int mask)
++				throws RemoteException {
++		}
++
++		@Override
++		public void forgetVolume(String fsUuid) throws RemoteException {
++		}
++
++		@Override
++		public void forgetAllVolumes() throws RemoteException {
++		}
++
++		@Override
++		public String getPrimaryStorageUuid() throws RemoteException {
++			return StorageManager.UUID_DEFAULT.toString();
++		}
++
++		@Override
++		public void setPrimaryStorageUuid(String volumeUuid, IPackageMoveObserver callback)
++				throws RemoteException {
++		}
++
++		@Override
++		public void benchmark(String volId, IVoldTaskListener listener)
++				throws RemoteException {
++			if (listener != null) {
++				try {
++					listener.onFinished(0, null);
++				} catch (RemoteException e) {
++				}
++			}
++		}
++
++		@Override
++		public void setDebugFlags(int flags, int mask) throws RemoteException {
++		}
++
++		@Override
++		public void createUserStorageKeys(int userId, boolean ephemeral)
++				throws RemoteException {
++		}
++
++		@Override
++		public void destroyUserStorageKeys(int userId) throws RemoteException {
++		}
++
++		@Override
++		public void unlockCeStorage(int userId, byte[] token) throws RemoteException {
++		}
++
++		@Override
++		public void lockCeStorage(int userId) throws RemoteException {
++		}
++
++		@Override
++		public boolean isCeStorageUnlocked(int userId) throws RemoteException {
++			// ATL has no credential-encrypted storage to lock.
++			return true;
++		}
++
++		@Override
++		public void prepareUserStorage(String volumeUuid, int userId, int serialNumber,
++				int flags) throws RemoteException {
++		}
++
++		@Override
++		public void destroyUserStorage(String volumeUuid, int userId, int flags)
++				throws RemoteException {
++		}
++
++		@Override
++		public void setCeStorageProtection(int userId, byte[] protection)
++				throws RemoteException {
++		}
++
++		@Override
++		public void fstrim(int flags, IVoldTaskListener listener) throws RemoteException {
++			if (listener != null) {
++				try {
++					listener.onFinished(0, null);
++				} catch (RemoteException e) {
++				}
++			}
++		}
++
++		@Override
++		public AppFuseMount mountProxyFileDescriptorBridge() throws RemoteException {
++			return null;
++		}
++
++		@Override
++		public ParcelFileDescriptor openProxyFileDescriptor(int mountPointId,
++				int fileId, int mode) throws RemoteException {
++			return null;
++		}
++
++		@Override
++		public long getCacheQuotaBytes(String volumeUuid, int uid) throws RemoteException {
++			return getDataAvailableBytes();
++		}
++
++		@Override
++		public long getCacheSizeBytes(String volumeUuid, int uid, int flags)
++				throws RemoteException {
++			return 0;
++		}
++
++		@Override
++		public long getAllocatableBytes(String volumeUuid, int flags)
++				throws RemoteException {
++			return getDataAvailableBytes();
++		}
++
++		@Override
++		public void allocateBytes(String volumeUuid, long bytes, int flags)
++				throws RemoteException {
++		}
++
++		@Override
++		public void runIdleMaintenance(IVoldTaskListener listener) throws RemoteException {
++			if (listener != null) {
++				try {
++					listener.onFinished(0, null);
++				} catch (RemoteException e) {
++				}
++			}
++		}
++
++		@Override
++		public void abortIdleMaintenance(IVoldTaskListener listener)
++				throws RemoteException {
++		}
++
++		@Override
++		public void commitChanges() throws RemoteException {
++		}
++
++		@Override
++		public boolean supportsCheckpoint() throws RemoteException {
++			return false;
++		}
++
++		@Override
++		public void startCheckpoint(int retryCount) throws RemoteException {
++		}
++
++		@Override
++		public boolean needsCheckpoint() throws RemoteException {
++			return false;
++		}
++
++		@Override
++		public void abortChanges(String message, boolean retry) throws RemoteException {
++		}
++
++		@Override
++		public void fixupAppDir(String volumeUuid, String appName, int userId)
++				throws RemoteException {
++		}
++
++		@Override
++		public void disableAppDataIsolation(String volumeUuid, String appName,
++				int userId) throws RemoteException {
++		}
++
++		@Override
++		public Intent getManageSpaceActivityIntent(String packageName, int userId)
++				throws RemoteException {
++			return null;
++		}
++
++		@Override
++		public void notifyAppIoBlocked(String volumeUuid, int uid, int tid, int reason)
++				throws RemoteException {
++		}
++
++		@Override
++		public void notifyAppIoResumed(String volumeUuid, int uid, int tid, int reason)
++				throws RemoteException {
++		}
++
++		@Override
++		public int getExternalStorageMountMode(int uid, String packageName)
++				throws RemoteException {
++			return 0;
++		}
++
++		@Override
++		public boolean isAppIoBlocked(String volumeUuid, int uid, int tid, int reason)
++				throws RemoteException {
++			return false;
++		}
++
++		@Override
++		public void setCloudMediaProvider(String authority) throws RemoteException {
++		}
++
++		@Override
++		public String getCloudMediaProvider() throws RemoteException {
++			return null;
++		}
++
++		@Override
++		public long getInternalStorageBlockDeviceSize() throws RemoteException {
++			File data = Environment.getDataDirectory();
++			if (data == null)
++				return 0;
++			return new StatFs(data.getPath()).getTotalBytes();
++		}
++
++		@Override
++		public long getInternalStorageRemainingLifetime() throws RemoteException {
++			// -1 means unknown (AOSP convention).
++			return -1;
++		}
++
++		private static long getDataAvailableBytes() {
++			File data = Environment.getDataDirectory();
++			if (data == null)
++				return 0;
++			return new StatFs(data.getPath()).getAvailableBytes();
++		}
++
++		@Override
++		public boolean onTransact(int code, Parcel data, Parcel reply, int flags)
++				throws RemoteException {
++			switch (code) {
++				case INTERFACE_TRANSACTION: {
++					reply.writeString(DESCRIPTOR);
++					return true;
++				}
++				case TRANSACTION_registerListener: {
++					data.enforceInterface(DESCRIPTOR);
++					IStorageEventListener listener =
++							IStorageEventListener.Stub.asInterface(data.readStrongBinder());
++					this.registerListener(listener);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_unregisterListener: {
++					data.enforceInterface(DESCRIPTOR);
++					IStorageEventListener listener =
++							IStorageEventListener.Stub.asInterface(data.readStrongBinder());
++					this.unregisterListener(listener);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_shutdown: {
++					data.enforceInterface(DESCRIPTOR);
++					IStorageShutdownObserver observer =
++							IStorageShutdownObserver.Stub.asInterface(data.readStrongBinder());
++					this.shutdown(observer);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_mountObb: {
++					data.enforceInterface(DESCRIPTOR);
++					String rawPath = data.readString();
++					String canonicalPath = data.readString();
++					String key = data.readString();
++					IObbActionListener token =
++							IObbActionListener.Stub.asInterface(data.readStrongBinder());
++					int nonce = data.readInt();
++					this.mountObb(rawPath, canonicalPath, key, token, nonce);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_unmountObb: {
++					data.enforceInterface(DESCRIPTOR);
++					String filename = data.readString();
++					boolean force = data.readInt() != 0;
++					IObbActionListener token =
++							IObbActionListener.Stub.asInterface(data.readStrongBinder());
++					int nonce = data.readInt();
++					this.unmountObb(filename, force, token, nonce);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_isObbMounted: {
++					data.enforceInterface(DESCRIPTOR);
++					String filename = data.readString();
++					boolean result = this.isObbMounted(filename);
++					reply.writeNoException();
++					reply.writeInt(result ? 1 : 0);
++					return true;
++				}
++				case TRANSACTION_getMountedObbPath: {
++					data.enforceInterface(DESCRIPTOR);
++					String filename = data.readString();
++					String result = this.getMountedObbPath(filename);
++					reply.writeNoException();
++					reply.writeString(result);
++					return true;
++				}
++				case TRANSACTION_getVolumeList: {
++					data.enforceInterface(DESCRIPTOR);
++					int userId = data.readInt();
++					String packageName = data.readString();
++					int flagsArg = data.readInt();
++					StorageVolume[] result = this.getVolumeList(userId, packageName, flagsArg);
++					reply.writeNoException();
++					// ATL's StorageVolume is not Parcelable, so the binder
++					// path can only report an empty list. Direct callers
++					// get the real array.
++					reply.writeInt(0);
++					return true;
++				}
++				case TRANSACTION_mkdirs: {
++					data.enforceInterface(DESCRIPTOR);
++					String callingPkg = data.readString();
++					String appSpecificDir = data.readString();
++					boolean result = this.mkdirs(callingPkg, appSpecificDir);
++					reply.writeNoException();
++					reply.writeInt(result ? 1 : 0);
++					return true;
++				}
++				case TRANSACTION_lastMaintenance: {
++					data.enforceInterface(DESCRIPTOR);
++					long result = this.lastMaintenance();
++					reply.writeNoException();
++					reply.writeLong(result);
++					return true;
++				}
++				case TRANSACTION_runMaintenance: {
++					data.enforceInterface(DESCRIPTOR);
++					this.runMaintenance();
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_getDisks: {
++					data.enforceInterface(DESCRIPTOR);
++					DiskInfo[] result = this.getDisks();
++					reply.writeNoException();
++					reply.writeTypedArray(result, 0);
++					return true;
++				}
++				case TRANSACTION_getVolumes: {
++					data.enforceInterface(DESCRIPTOR);
++					int flagsArg = data.readInt();
++					VolumeInfo[] result = this.getVolumes(flagsArg);
++					reply.writeNoException();
++					reply.writeTypedArray(result, 0);
++					return true;
++				}
++				case TRANSACTION_getVolumeRecords: {
++					data.enforceInterface(DESCRIPTOR);
++					int flagsArg = data.readInt();
++					VolumeRecord[] result = this.getVolumeRecords(flagsArg);
++					reply.writeNoException();
++					reply.writeTypedArray(result, 0);
++					return true;
++				}
++				case TRANSACTION_mount: {
++					data.enforceInterface(DESCRIPTOR);
++					String volId = data.readString();
++					this.mount(volId);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_unmount: {
++					data.enforceInterface(DESCRIPTOR);
++					String volId = data.readString();
++					this.unmount(volId);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_format: {
++					data.enforceInterface(DESCRIPTOR);
++					String volId = data.readString();
++					this.format(volId);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_partitionPublic: {
++					data.enforceInterface(DESCRIPTOR);
++					String diskId = data.readString();
++					this.partitionPublic(diskId);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_partitionPrivate: {
++					data.enforceInterface(DESCRIPTOR);
++					String diskId = data.readString();
++					this.partitionPrivate(diskId);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_partitionMixed: {
++					data.enforceInterface(DESCRIPTOR);
++					String diskId = data.readString();
++					int ratio = data.readInt();
++					this.partitionMixed(diskId, ratio);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_setVolumeNickname: {
++					data.enforceInterface(DESCRIPTOR);
++					String fsUuid = data.readString();
++					String nickname = data.readString();
++					this.setVolumeNickname(fsUuid, nickname);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_setVolumeUserFlags: {
++					data.enforceInterface(DESCRIPTOR);
++					String fsUuid = data.readString();
++					int flagsArg = data.readInt();
++					int mask = data.readInt();
++					this.setVolumeUserFlags(fsUuid, flagsArg, mask);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_forgetVolume: {
++					data.enforceInterface(DESCRIPTOR);
++					String fsUuid = data.readString();
++					this.forgetVolume(fsUuid);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_forgetAllVolumes: {
++					data.enforceInterface(DESCRIPTOR);
++					this.forgetAllVolumes();
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_getPrimaryStorageUuid: {
++					data.enforceInterface(DESCRIPTOR);
++					String result = this.getPrimaryStorageUuid();
++					reply.writeNoException();
++					reply.writeString(result);
++					return true;
++				}
++				case TRANSACTION_setPrimaryStorageUuid: {
++					data.enforceInterface(DESCRIPTOR);
++					String volumeUuid = data.readString();
++					IPackageMoveObserver callback =
++							IPackageMoveObserver.Stub.asInterface(data.readStrongBinder());
++					this.setPrimaryStorageUuid(volumeUuid, callback);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_benchmark: {
++					data.enforceInterface(DESCRIPTOR);
++					String volId = data.readString();
++					IVoldTaskListener listener =
++							IVoldTaskListener.Stub.asInterface(data.readStrongBinder());
++					this.benchmark(volId, listener);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_setDebugFlags: {
++					data.enforceInterface(DESCRIPTOR);
++					int flagsArg = data.readInt();
++					int mask = data.readInt();
++					this.setDebugFlags(flagsArg, mask);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_createUserStorageKeys: {
++					data.enforceInterface(DESCRIPTOR);
++					int userId = data.readInt();
++					boolean ephemeral = data.readInt() != 0;
++					this.createUserStorageKeys(userId, ephemeral);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_destroyUserStorageKeys: {
++					data.enforceInterface(DESCRIPTOR);
++					int userId = data.readInt();
++					this.destroyUserStorageKeys(userId);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_unlockCeStorage: {
++					data.enforceInterface(DESCRIPTOR);
++					int userId = data.readInt();
++					byte[] token = data.createByteArray();
++					this.unlockCeStorage(userId, token);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_lockCeStorage: {
++					data.enforceInterface(DESCRIPTOR);
++					int userId = data.readInt();
++					this.lockCeStorage(userId);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_isCeStorageUnlocked: {
++					data.enforceInterface(DESCRIPTOR);
++					int userId = data.readInt();
++					boolean result = this.isCeStorageUnlocked(userId);
++					reply.writeNoException();
++					reply.writeInt(result ? 1 : 0);
++					return true;
++				}
++				case TRANSACTION_prepareUserStorage: {
++					data.enforceInterface(DESCRIPTOR);
++					String volumeUuid = data.readString();
++					int userId = data.readInt();
++					int serialNumber = data.readInt();
++					int flagsArg = data.readInt();
++					this.prepareUserStorage(volumeUuid, userId, serialNumber, flagsArg);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_destroyUserStorage: {
++					data.enforceInterface(DESCRIPTOR);
++					String volumeUuid = data.readString();
++					int userId = data.readInt();
++					int flagsArg = data.readInt();
++					this.destroyUserStorage(volumeUuid, userId, flagsArg);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_setCeStorageProtection: {
++					data.enforceInterface(DESCRIPTOR);
++					int userId = data.readInt();
++					byte[] protection = data.createByteArray();
++					this.setCeStorageProtection(userId, protection);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_fstrim: {
++					data.enforceInterface(DESCRIPTOR);
++					int flagsArg = data.readInt();
++					IVoldTaskListener listener =
++							IVoldTaskListener.Stub.asInterface(data.readStrongBinder());
++					this.fstrim(flagsArg, listener);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_mountProxyFileDescriptorBridge: {
++					data.enforceInterface(DESCRIPTOR);
++					AppFuseMount result = this.mountProxyFileDescriptorBridge();
++					reply.writeNoException();
++					reply.writeParcelable(result, 0);
++					return true;
++				}
++				case TRANSACTION_openProxyFileDescriptor: {
++					data.enforceInterface(DESCRIPTOR);
++					int mountPointId = data.readInt();
++					int fileId = data.readInt();
++					int mode = data.readInt();
++					ParcelFileDescriptor result =
++							this.openProxyFileDescriptor(mountPointId, fileId, mode);
++					reply.writeNoException();
++					reply.writeParcelable(result, 0);
++					return true;
++				}
++				case TRANSACTION_getCacheQuotaBytes: {
++					data.enforceInterface(DESCRIPTOR);
++					String volumeUuid = data.readString();
++					int uid = data.readInt();
++					long result = this.getCacheQuotaBytes(volumeUuid, uid);
++					reply.writeNoException();
++					reply.writeLong(result);
++					return true;
++				}
++				case TRANSACTION_getCacheSizeBytes: {
++					data.enforceInterface(DESCRIPTOR);
++					String volumeUuid = data.readString();
++					int uid = data.readInt();
++					int flagsArg = data.readInt();
++					long result = this.getCacheSizeBytes(volumeUuid, uid, flagsArg);
++					reply.writeNoException();
++					reply.writeLong(result);
++					return true;
++				}
++				case TRANSACTION_getAllocatableBytes: {
++					data.enforceInterface(DESCRIPTOR);
++					String volumeUuid = data.readString();
++					int flagsArg = data.readInt();
++					long result = this.getAllocatableBytes(volumeUuid, flagsArg);
++					reply.writeNoException();
++					reply.writeLong(result);
++					return true;
++				}
++				case TRANSACTION_allocateBytes: {
++					data.enforceInterface(DESCRIPTOR);
++					String volumeUuid = data.readString();
++					long bytes = data.readLong();
++					int flagsArg = data.readInt();
++					this.allocateBytes(volumeUuid, bytes, flagsArg);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_runIdleMaintenance: {
++					data.enforceInterface(DESCRIPTOR);
++					IVoldTaskListener listener =
++							IVoldTaskListener.Stub.asInterface(data.readStrongBinder());
++					this.runIdleMaintenance(listener);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_abortIdleMaintenance: {
++					data.enforceInterface(DESCRIPTOR);
++					IVoldTaskListener listener =
++							IVoldTaskListener.Stub.asInterface(data.readStrongBinder());
++					this.abortIdleMaintenance(listener);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_commitChanges: {
++					data.enforceInterface(DESCRIPTOR);
++					this.commitChanges();
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_supportsCheckpoint: {
++					data.enforceInterface(DESCRIPTOR);
++					boolean result = this.supportsCheckpoint();
++					reply.writeNoException();
++					reply.writeInt(result ? 1 : 0);
++					return true;
++				}
++				case TRANSACTION_startCheckpoint: {
++					data.enforceInterface(DESCRIPTOR);
++					int retryCount = data.readInt();
++					this.startCheckpoint(retryCount);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_needsCheckpoint: {
++					data.enforceInterface(DESCRIPTOR);
++					boolean result = this.needsCheckpoint();
++					reply.writeNoException();
++					reply.writeInt(result ? 1 : 0);
++					return true;
++				}
++				case TRANSACTION_abortChanges: {
++					data.enforceInterface(DESCRIPTOR);
++					String message = data.readString();
++					boolean retry = data.readInt() != 0;
++					this.abortChanges(message, retry);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_fixupAppDir: {
++					data.enforceInterface(DESCRIPTOR);
++					String volumeUuid = data.readString();
++					String appName = data.readString();
++					int userId = data.readInt();
++					this.fixupAppDir(volumeUuid, appName, userId);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_disableAppDataIsolation: {
++					data.enforceInterface(DESCRIPTOR);
++					String volumeUuid = data.readString();
++					String appName = data.readString();
++					int userId = data.readInt();
++					this.disableAppDataIsolation(volumeUuid, appName, userId);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_getManageSpaceActivityIntent: {
++					data.enforceInterface(DESCRIPTOR);
++					String packageName = data.readString();
++					int userId = data.readInt();
++					Intent result = this.getManageSpaceActivityIntent(packageName, userId);
++					reply.writeNoException();
++					// ATL's Intent has no CREATOR and no parcel form, so it
++					// cannot cross a Parcel; only the null case is
++					// representable on the wire (this Stub always returns
++					// null). A non-null result would be lost here.
++					reply.writeInt(result != null ? 1 : 0);
++					return true;
++				}
++				case TRANSACTION_notifyAppIoBlocked: {
++					data.enforceInterface(DESCRIPTOR);
++					String volumeUuid = data.readString();
++					int uid = data.readInt();
++					int tid = data.readInt();
++					int reason = data.readInt();
++					this.notifyAppIoBlocked(volumeUuid, uid, tid, reason);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_notifyAppIoResumed: {
++					data.enforceInterface(DESCRIPTOR);
++					String volumeUuid = data.readString();
++					int uid = data.readInt();
++					int tid = data.readInt();
++					int reason = data.readInt();
++					this.notifyAppIoResumed(volumeUuid, uid, tid, reason);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_getExternalStorageMountMode: {
++					data.enforceInterface(DESCRIPTOR);
++					int uid = data.readInt();
++					String packageName = data.readString();
++					int result = this.getExternalStorageMountMode(uid, packageName);
++					reply.writeNoException();
++					reply.writeInt(result);
++					return true;
++				}
++				case TRANSACTION_isAppIoBlocked: {
++					data.enforceInterface(DESCRIPTOR);
++					String volumeUuid = data.readString();
++					int uid = data.readInt();
++					int tid = data.readInt();
++					int reason = data.readInt();
++					boolean result = this.isAppIoBlocked(volumeUuid, uid, tid, reason);
++					reply.writeNoException();
++					reply.writeInt(result ? 1 : 0);
++					return true;
++				}
++				case TRANSACTION_setCloudMediaProvider: {
++					data.enforceInterface(DESCRIPTOR);
++					String authority = data.readString();
++					this.setCloudMediaProvider(authority);
++					reply.writeNoException();
++					return true;
++				}
++				case TRANSACTION_getCloudMediaProvider: {
++					data.enforceInterface(DESCRIPTOR);
++					String result = this.getCloudMediaProvider();
++					reply.writeNoException();
++					reply.writeString(result);
++					return true;
++				}
++				case TRANSACTION_getInternalStorageBlockDeviceSize: {
++					data.enforceInterface(DESCRIPTOR);
++					long result = this.getInternalStorageBlockDeviceSize();
++					reply.writeNoException();
++					reply.writeLong(result);
++					return true;
++				}
++				case TRANSACTION_getInternalStorageRemainingLifetime: {
++					data.enforceInterface(DESCRIPTOR);
++					long result = this.getInternalStorageRemainingLifetime();
++					reply.writeNoException();
++					reply.writeLong(result);
++					return true;
++				}
++			}
++			return super.onTransact(code, data, reply, flags);
++		}
++
++		private static class Proxy implements IStorageManager {
++			private IBinder mRemote;
++
++			Proxy(IBinder remote) {
++				mRemote = remote;
++			}
++
++			@Override
++			public IBinder asBinder() {
++				return mRemote;
++			}
++
++			@Override
++			public void registerListener(IStorageEventListener listener)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeStrongBinder(listener != null ? listener.asBinder() : null);
++					mRemote.transact(TRANSACTION_registerListener, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void unregisterListener(IStorageEventListener listener)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeStrongBinder(listener != null ? listener.asBinder() : null);
++					mRemote.transact(TRANSACTION_unregisterListener, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void shutdown(IStorageShutdownObserver observer) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeStrongBinder(observer != null ? observer.asBinder() : null);
++					mRemote.transact(TRANSACTION_shutdown, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void mountObb(String rawPath, String canonicalPath, String key,
++					IObbActionListener token, int nonce) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(rawPath);
++					data.writeString(canonicalPath);
++					data.writeString(key);
++					data.writeStrongBinder(token != null ? token.asBinder() : null);
++					data.writeInt(nonce);
++					mRemote.transact(TRANSACTION_mountObb, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void unmountObb(String filename, boolean force, IObbActionListener token,
++					int nonce) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(filename);
++					data.writeInt(force ? 1 : 0);
++					data.writeStrongBinder(token != null ? token.asBinder() : null);
++					data.writeInt(nonce);
++					mRemote.transact(TRANSACTION_unmountObb, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public boolean isObbMounted(String filename) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(filename);
++					mRemote.transact(TRANSACTION_isObbMounted, data, reply, 0);
++					reply.readException();
++					return reply.readInt() != 0;
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public String getMountedObbPath(String filename) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(filename);
++					mRemote.transact(TRANSACTION_getMountedObbPath, data, reply, 0);
++					reply.readException();
++					return reply.readString();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public StorageVolume[] getVolumeList(int userId, String packageName, int flags)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(userId);
++					data.writeString(packageName);
++					data.writeInt(flags);
++					mRemote.transact(TRANSACTION_getVolumeList, data, reply, 0);
++					reply.readException();
++					// ATL's StorageVolume is not Parcelable: the binder path
++					// only ever carries an empty array (see the Stub).
++					int len = reply.readInt();
++					return new StorageVolume[Math.max(0, len)];
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public boolean mkdirs(String callingPkg, String appSpecificDir)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(callingPkg);
++					data.writeString(appSpecificDir);
++					mRemote.transact(TRANSACTION_mkdirs, data, reply, 0);
++					reply.readException();
++					return reply.readInt() != 0;
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public long lastMaintenance() throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					mRemote.transact(TRANSACTION_lastMaintenance, data, reply, 0);
++					reply.readException();
++					return reply.readLong();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void runMaintenance() throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					mRemote.transact(TRANSACTION_runMaintenance, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public DiskInfo[] getDisks() throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					mRemote.transact(TRANSACTION_getDisks, data, reply, 0);
++					reply.readException();
++					return (DiskInfo[]) reply.createTypedArray(
++							(Parcelable.Creator<Parcelable>) (Parcelable.Creator<?>)
++									DiskInfo.CREATOR);
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public VolumeInfo[] getVolumes(int flags) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(flags);
++					mRemote.transact(TRANSACTION_getVolumes, data, reply, 0);
++					reply.readException();
++					return (VolumeInfo[]) reply.createTypedArray(
++							(Parcelable.Creator<Parcelable>) (Parcelable.Creator<?>)
++									VolumeInfo.CREATOR);
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public VolumeRecord[] getVolumeRecords(int flags) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(flags);
++					mRemote.transact(TRANSACTION_getVolumeRecords, data, reply, 0);
++					reply.readException();
++					return (VolumeRecord[]) reply.createTypedArray(
++							(Parcelable.Creator<Parcelable>) (Parcelable.Creator<?>)
++									VolumeRecord.CREATOR);
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void mount(String volId) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volId);
++					mRemote.transact(TRANSACTION_mount, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void unmount(String volId) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volId);
++					mRemote.transact(TRANSACTION_unmount, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void format(String volId) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volId);
++					mRemote.transact(TRANSACTION_format, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void partitionPublic(String diskId) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(diskId);
++					mRemote.transact(TRANSACTION_partitionPublic, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void partitionPrivate(String diskId) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(diskId);
++					mRemote.transact(TRANSACTION_partitionPrivate, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void partitionMixed(String diskId, int ratio) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(diskId);
++					data.writeInt(ratio);
++					mRemote.transact(TRANSACTION_partitionMixed, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void setVolumeNickname(String fsUuid, String nickname)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(fsUuid);
++					data.writeString(nickname);
++					mRemote.transact(TRANSACTION_setVolumeNickname, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void setVolumeUserFlags(String fsUuid, int flags, int mask)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(fsUuid);
++					data.writeInt(flags);
++					data.writeInt(mask);
++					mRemote.transact(TRANSACTION_setVolumeUserFlags, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void forgetVolume(String fsUuid) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(fsUuid);
++					mRemote.transact(TRANSACTION_forgetVolume, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void forgetAllVolumes() throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					mRemote.transact(TRANSACTION_forgetAllVolumes, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public String getPrimaryStorageUuid() throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					mRemote.transact(TRANSACTION_getPrimaryStorageUuid, data, reply, 0);
++					reply.readException();
++					return reply.readString();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void setPrimaryStorageUuid(String volumeUuid, IPackageMoveObserver callback)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volumeUuid);
++					data.writeStrongBinder(callback != null ? callback.asBinder() : null);
++					mRemote.transact(TRANSACTION_setPrimaryStorageUuid, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void benchmark(String volId, IVoldTaskListener listener)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volId);
++					data.writeStrongBinder(listener != null ? listener.asBinder() : null);
++					mRemote.transact(TRANSACTION_benchmark, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void setDebugFlags(int flags, int mask) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(flags);
++					data.writeInt(mask);
++					mRemote.transact(TRANSACTION_setDebugFlags, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void createUserStorageKeys(int userId, boolean ephemeral)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(userId);
++					data.writeInt(ephemeral ? 1 : 0);
++					mRemote.transact(TRANSACTION_createUserStorageKeys, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void destroyUserStorageKeys(int userId) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(userId);
++					mRemote.transact(TRANSACTION_destroyUserStorageKeys, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void unlockCeStorage(int userId, byte[] token) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(userId);
++					data.writeByteArray(token);
++					mRemote.transact(TRANSACTION_unlockCeStorage, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void lockCeStorage(int userId) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(userId);
++					mRemote.transact(TRANSACTION_lockCeStorage, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public boolean isCeStorageUnlocked(int userId) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(userId);
++					mRemote.transact(TRANSACTION_isCeStorageUnlocked, data, reply, 0);
++					reply.readException();
++					return reply.readInt() != 0;
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void prepareUserStorage(String volumeUuid, int userId, int serialNumber,
++					int flags) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volumeUuid);
++					data.writeInt(userId);
++					data.writeInt(serialNumber);
++					data.writeInt(flags);
++					mRemote.transact(TRANSACTION_prepareUserStorage, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void destroyUserStorage(String volumeUuid, int userId, int flags)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volumeUuid);
++					data.writeInt(userId);
++					data.writeInt(flags);
++					mRemote.transact(TRANSACTION_destroyUserStorage, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void setCeStorageProtection(int userId, byte[] protection)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(userId);
++					data.writeByteArray(protection);
++					mRemote.transact(TRANSACTION_setCeStorageProtection, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void fstrim(int flags, IVoldTaskListener listener) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(flags);
++					data.writeStrongBinder(listener != null ? listener.asBinder() : null);
++					mRemote.transact(TRANSACTION_fstrim, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public AppFuseMount mountProxyFileDescriptorBridge() throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					mRemote.transact(TRANSACTION_mountProxyFileDescriptorBridge,
++							data, reply, 0);
++					reply.readException();
++					return (AppFuseMount) reply.readParcelable(
++							AppFuseMount.class.getClassLoader());
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public ParcelFileDescriptor openProxyFileDescriptor(int mountPointId,
++					int fileId, int mode) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(mountPointId);
++					data.writeInt(fileId);
++					data.writeInt(mode);
++					mRemote.transact(TRANSACTION_openProxyFileDescriptor, data, reply, 0);
++					reply.readException();
++					return (ParcelFileDescriptor) reply.readParcelable(
++							ParcelFileDescriptor.class.getClassLoader());
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public long getCacheQuotaBytes(String volumeUuid, int uid) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volumeUuid);
++					data.writeInt(uid);
++					mRemote.transact(TRANSACTION_getCacheQuotaBytes, data, reply, 0);
++					reply.readException();
++					return reply.readLong();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public long getCacheSizeBytes(String volumeUuid, int uid, int flags)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volumeUuid);
++					data.writeInt(uid);
++					data.writeInt(flags);
++					mRemote.transact(TRANSACTION_getCacheSizeBytes, data, reply, 0);
++					reply.readException();
++					return reply.readLong();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public long getAllocatableBytes(String volumeUuid, int flags)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volumeUuid);
++					data.writeInt(flags);
++					mRemote.transact(TRANSACTION_getAllocatableBytes, data, reply, 0);
++					reply.readException();
++					return reply.readLong();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void allocateBytes(String volumeUuid, long bytes, int flags)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volumeUuid);
++					data.writeLong(bytes);
++					data.writeInt(flags);
++					mRemote.transact(TRANSACTION_allocateBytes, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void runIdleMaintenance(IVoldTaskListener listener)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeStrongBinder(listener != null ? listener.asBinder() : null);
++					mRemote.transact(TRANSACTION_runIdleMaintenance, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void abortIdleMaintenance(IVoldTaskListener listener)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeStrongBinder(listener != null ? listener.asBinder() : null);
++					mRemote.transact(TRANSACTION_abortIdleMaintenance, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void commitChanges() throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					mRemote.transact(TRANSACTION_commitChanges, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public boolean supportsCheckpoint() throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					mRemote.transact(TRANSACTION_supportsCheckpoint, data, reply, 0);
++					reply.readException();
++					return reply.readInt() != 0;
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void startCheckpoint(int retryCount) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(retryCount);
++					mRemote.transact(TRANSACTION_startCheckpoint, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public boolean needsCheckpoint() throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					mRemote.transact(TRANSACTION_needsCheckpoint, data, reply, 0);
++					reply.readException();
++					return reply.readInt() != 0;
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void abortChanges(String message, boolean retry) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(message);
++					data.writeInt(retry ? 1 : 0);
++					mRemote.transact(TRANSACTION_abortChanges, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void fixupAppDir(String volumeUuid, String appName, int userId)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volumeUuid);
++					data.writeString(appName);
++					data.writeInt(userId);
++					mRemote.transact(TRANSACTION_fixupAppDir, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void disableAppDataIsolation(String volumeUuid, String appName,
++					int userId) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volumeUuid);
++					data.writeString(appName);
++					data.writeInt(userId);
++					mRemote.transact(TRANSACTION_disableAppDataIsolation, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public Intent getManageSpaceActivityIntent(String packageName, int userId)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(packageName);
++					data.writeInt(userId);
++					mRemote.transact(TRANSACTION_getManageSpaceActivityIntent,
++							data, reply, 0);
++					reply.readException();
++					// See the Stub: ATL's Intent has no parcel form, so the
++					// binder path can only ever carry null here.
++					reply.readInt();
++					return null;
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void notifyAppIoBlocked(String volumeUuid, int uid, int tid, int reason)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volumeUuid);
++					data.writeInt(uid);
++					data.writeInt(tid);
++					data.writeInt(reason);
++					mRemote.transact(TRANSACTION_notifyAppIoBlocked, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void notifyAppIoResumed(String volumeUuid, int uid, int tid, int reason)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volumeUuid);
++					data.writeInt(uid);
++					data.writeInt(tid);
++					data.writeInt(reason);
++					mRemote.transact(TRANSACTION_notifyAppIoResumed, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public int getExternalStorageMountMode(int uid, String packageName)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(uid);
++					data.writeString(packageName);
++					mRemote.transact(TRANSACTION_getExternalStorageMountMode,
++							data, reply, 0);
++					reply.readException();
++					return reply.readInt();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public boolean isAppIoBlocked(String volumeUuid, int uid, int tid, int reason)
++					throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(volumeUuid);
++					data.writeInt(uid);
++					data.writeInt(tid);
++					data.writeInt(reason);
++					mRemote.transact(TRANSACTION_isAppIoBlocked, data, reply, 0);
++					reply.readException();
++					return reply.readInt() != 0;
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public void setCloudMediaProvider(String authority) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeString(authority);
++					mRemote.transact(TRANSACTION_setCloudMediaProvider, data, reply, 0);
++					reply.readException();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public String getCloudMediaProvider() throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					mRemote.transact(TRANSACTION_getCloudMediaProvider, data, reply, 0);
++					reply.readException();
++					return reply.readString();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public long getInternalStorageBlockDeviceSize() throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					mRemote.transact(TRANSACTION_getInternalStorageBlockDeviceSize,
++							data, reply, 0);
++					reply.readException();
++					return reply.readLong();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++
++			@Override
++			public long getInternalStorageRemainingLifetime() throws RemoteException {
++				Parcel data = Parcel.obtain();
++				Parcel reply = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					mRemote.transact(TRANSACTION_getInternalStorageRemainingLifetime,
++							data, reply, 0);
++					reply.readException();
++					return reply.readLong();
++				} finally {
++					reply.recycle();
++					data.recycle();
++				}
++			}
++		}
++	}
++}
+diff --git a/src/api-impl/android/os/storage/IStorageShutdownObserver.java b/src/api-impl/android/os/storage/IStorageShutdownObserver.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..98d02d090e6b66c76264bc1ce83dcdfff93bfc92
+--- /dev/null
++++ b/src/api-impl/android/os/storage/IStorageShutdownObserver.java
+@@ -0,0 +1,87 @@
++package android.os.storage;
++
++import android.os.Binder;
++import android.os.IBinder;
++import android.os.IInterface;
++import android.os.Parcel;
++import android.os.RemoteException;
++
++/*
++ * hidden AIDL interface (android.os.storage.IStorageShutdownObserver).
++ * Observer called when a storage shutdown completes. Needed by
++ * IStorageManager.shutdown(). Transaction code is the one from the AIDL
++ * definition.
++ */
++public interface IStorageShutdownObserver extends IInterface {
++
++	String DESCRIPTOR = "android.os.storage.IStorageShutdownObserver";
++
++	void onShutDownComplete(int statusCode) throws RemoteException;
++
++	abstract class Stub extends Binder implements IStorageShutdownObserver {
++		static final int TRANSACTION_onShutDownComplete =
++				IBinder.FIRST_CALL_TRANSACTION + 0;
++
++		public Stub() {
++			attachInterface(this, DESCRIPTOR);
++		}
++
++		public static IStorageShutdownObserver asInterface(IBinder obj) {
++			if (obj == null)
++				return null;
++			IInterface iin = obj.queryLocalInterface(DESCRIPTOR);
++			if (iin != null && iin instanceof IStorageShutdownObserver)
++				return (IStorageShutdownObserver) iin;
++			return new Proxy(obj);
++		}
++
++		@Override
++		public IBinder asBinder() {
++			return this;
++		}
++
++		@Override
++		public boolean onTransact(int code, Parcel data, Parcel reply, int flags)
++				throws RemoteException {
++			switch (code) {
++				case INTERFACE_TRANSACTION: {
++					reply.writeString(DESCRIPTOR);
++					return true;
++				}
++				case TRANSACTION_onShutDownComplete: {
++					data.enforceInterface(DESCRIPTOR);
++					int statusCode = data.readInt();
++					this.onShutDownComplete(statusCode);
++					return true;
++				}
++			}
++			return super.onTransact(code, data, reply, flags);
++		}
++
++		private static class Proxy implements IStorageShutdownObserver {
++			private IBinder mRemote;
++
++			Proxy(IBinder remote) {
++				mRemote = remote;
++			}
++
++			@Override
++			public IBinder asBinder() {
++				return mRemote;
++			}
++
++			@Override
++			public void onShutDownComplete(int statusCode) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					data.writeInt(statusCode);
++					mRemote.transact(TRANSACTION_onShutDownComplete,
++							data, null, IBinder.FLAG_ONEWAY);
++				} finally {
++					data.recycle();
++				}
++			}
++		}
++	}
++}
+diff --git a/src/api-impl/android/os/storage/StorageManager.java b/src/api-impl/android/os/storage/StorageManager.java
+index fa74251d2a627958a357a6e6d3142bb7e0e71acd..2f3e35755c047ae80ad024321d63a606dcc9b186 100644
+--- a/src/api-impl/android/os/storage/StorageManager.java
++++ b/src/api-impl/android/os/storage/StorageManager.java
+@@ -2,21 +2,89 @@ package android.os.storage;
+ 
+ import android.os.Environment;
+ import android.os.StatFs;
++import android.system.ErrnoException;
++import android.system.Os;
++import android.system.OsConstants;
++import android.system.StructStat;
+ import java.io.File;
+ import java.io.IOException;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
+ import java.util.UUID;
+ 
+ public class StorageManager {
+ 	// AOSP: uuid -v5 ad99aa3d-308e-4191-a200-ebcab371c0ad default
+ 	public static final UUID UUID_DEFAULT = UUID.fromString("41217664-9172-527a-b3d5-edabb50a7d69");
++	private static final File USB = new File("/tmp/usb");
++
++	private static File[] children(File dir) {
++		File[] files = dir.listFiles();
++		if (files == null) return new File[0];
++		Arrays.sort(files);
++		return files;
++	}
++
++	// A drive may disappear between listFiles and lstat. Do not follow aliases.
++	private static StructStat directory(File file) {
++		try {
++			StructStat st = Os.lstat(file.getPath());
++			return OsConstants.S_ISDIR(st.st_mode) ? st : null;
++		} catch (ErrnoException ignored) {
++			return null;
++		}
++	}
++
++	// webOS mounts public media at /tmp/usb/<device>/<partition>.
++	// Ignore stale directories and direct mounts such as the rooted store.
+ 	public StorageVolume[] getVolumeList() {
+-		StorageVolume[] sVolumes = {new StorageVolume()};
+-		return sVolumes;
++		List<StorageVolume> volumes = new ArrayList<>();
++		volumes.add(getPrimaryStorageVolume());
++		try {
++			StructStat root = directory(USB);
++			if (root == null) return volumes.toArray(new StorageVolume[0]);
++			for (File device : children(USB)) {
++				if (device.getName().equals("atl-store")) continue;
++				StructStat dir = directory(device);
++				if (dir == null || dir.st_dev != root.st_dev) continue;
++				for (File part : children(device)) {
++					StructStat st = directory(part);
++					if (st != null && st.st_dev != dir.st_dev && part.canRead() && part.canExecute()) {
++						volumes.add(new StorageVolume(part, "public:" + st.st_dev, part.canWrite()));
++					}
++				}
++			}
++		} catch (SecurityException ignored) { /* no USB access in this jail */ }
++		return volumes.toArray(new StorageVolume[0]);
++	}
++
++	private static boolean contains(String root, String path) {
++		return path.equals(root) || path.startsWith(root + File.separator);
+ 	}
+ 
+-	public StorageVolume getStorageVolume(File file) { return null; }
++	public StorageVolume getStorageVolume(File file) {
++		if (file == null) return null;
++		try {
++			String path = file.getCanonicalPath();
++			StorageVolume primary = getPrimaryStorageVolume();
++			if (contains(primary.getDirectory().getCanonicalPath(), path)) return primary;
++			if (contains(USB.getPath(), path)) {
++				for (StorageVolume volume : getVolumeList()) {
++					if (!volume.isPrimary() && contains(volume.getPath(), path)) return volume;
++				}
++			}
++		} catch (IOException | SecurityException ignored) { }
++		return null;
++	}
++
++	// Public USB mounts have no known filesystem UUID.
++	public StorageVolume findVolumeByUuid(String uuid) {
++		if (uuid == null) return null;
++		if (uuid.equals(UUID_DEFAULT.toString())) return getPrimaryStorageVolume();
++		return null;
++	}
+ 
+-	// there is a single storage volume, so every path is hosted by internal storage
++	// ATL quotas only apply to internal storage.
+ 	public UUID getUuidForPath(File path) throws IOException {
+ 		return UUID_DEFAULT;
+ 	}
+@@ -25,4 +93,13 @@ public class StorageManager {
+ 	public long getCacheQuotaBytes(UUID storageUuid) throws IOException {
+ 		return new StatFs(Environment.getDataDirectory().getPath()).getAvailableBytes();
+ 	}
++
++	public List<StorageVolume> getStorageVolumes() {
++		return Arrays.asList(getVolumeList());
++	}
++
++	// AOSP StorageManager.getPrimaryStorageVolume.
++	public StorageVolume getPrimaryStorageVolume() {
++		return new StorageVolume();
++	}
+ }
+diff --git a/src/api-impl/android/os/storage/StorageVolume.java b/src/api-impl/android/os/storage/StorageVolume.java
+index bb4466cf5ccdab99187b48df74e3c18f40a66dba..ab21c0c249f4c08e95042ef9a3b61bff70534fd1 100644
+--- a/src/api-impl/android/os/storage/StorageVolume.java
++++ b/src/api-impl/android/os/storage/StorageVolume.java
+@@ -1,9 +1,49 @@
+ package android.os.storage;
+ 
+ import android.content.Context;
++import android.os.Environment;
++import java.io.File;
+ 
+ public class StorageVolume {
+-	public boolean isPrimary() { return true; }
+-	public String getPath() { return ""; }
+-	public String getDescription(Context context) { return ""; }
++	// Keep field names for file managers which read them by reflection.
++	private final File mPath;
++	private final String mId;
++	private final boolean mPrimary, mRemovable, mEmulated;
++	private final String mState, mSubSystem;
++
++	public StorageVolume() {
++		this(Environment.getExternalStorageDirectory(), "emulated;0", true);
++	}
++
++	StorageVolume(File path, String id, boolean writable) {
++		mPath = path;
++		mId = id;
++		mPrimary = "emulated;0".equals(id);
++		mRemovable = !mPrimary;
++		mEmulated = mPrimary;
++		mState = writable ? Environment.MEDIA_MOUNTED : Environment.MEDIA_MOUNTED_READ_ONLY;
++		mSubSystem = mPrimary ? null : "usb";
++	}
++
++	public boolean isPrimary() { return mPrimary; }
++	public String getPath() { return mPath.getPath(); }
++	@Override
++	public String toString() { return "StorageVolume: " + getUserLabel(); }
++	public String getDescription(Context context) { return getUserLabel(); }
++	public String getState() { return mState; }
++	public boolean isRemovable() { return mRemovable; }
++	public boolean isEmulated() { return mEmulated; }
++	public String getUuid() { return null; }
++	public String getFsUuid() { return null; }
++	public String getId() { return mId; }
++	public String getUserLabel() { return mPrimary ? "Internal shared storage" : "USB (" + mPath.getName() + ")"; }
++	public String getMediaStoreVolumeName() { return mPrimary ? "external_primary" : null; }
++	public File getDirectory() { return mPath; }
++	public File getPathFile() { return mPath; }
++	public String getInternalPath() { return getPath(); }
++	public boolean isVisible() { return true; }
++	public boolean allowMassStorage() { return false; }
++	public long getMaxFileSize() { return 0; }
++	public android.os.UserHandle getOwner() { return android.os.UserHandle.OWNER; }
++	public String getStorageId() { return mPrimary ? "65537" : "0"; }
+ }
+diff --git a/src/api-impl/android/os/storage/VolumeInfo.java b/src/api-impl/android/os/storage/VolumeInfo.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..be0cbc020ef339287a137bc47609e310c939bdc4
+--- /dev/null
++++ b/src/api-impl/android/os/storage/VolumeInfo.java
+@@ -0,0 +1,358 @@
++package android.os.storage;
++
++import android.content.Intent;
++import android.os.Environment;
++import android.os.Parcel;
++import android.os.Parcelable;
++import android.os.UserHandle;
++import android.text.TextUtils;
++
++import java.io.File;
++import java.util.Comparator;
++import java.util.Locale;
++import java.util.Objects;
++
++/*
++ * hidden AOSP class (android.os.storage.VolumeInfo). Information about
++ * a storage volume that may be mounted. Needed by IStorageManager.getVolumes()
++ * / IStorageEventListener. The type/state/mount-flag constants use the same
++ * numeric values as android.os.IVold in AOSP (IVold does not exist in ATL).
++ * Parcel form matches AOSP (id, type, disk, partGuid, mountFlags,
++ * mountUserId, state, fsType, fsUuid, fsLabel, path, internalPath), using
++ * Parcel.readString/writeString (ATL has no readString8). getDescription()
++ * returns plain strings instead of framework resources.
++ */
++public class VolumeInfo implements Parcelable {
++
++	public static final String ACTION_VOLUME_STATE_CHANGED =
++			"android.os.storage.action.VOLUME_STATE_CHANGED";
++
++	public static final String EXTRA_VOLUME_ID =
++			"android.os.storage.extra.VOLUME_ID";
++
++	public static final String EXTRA_VOLUME_STATE =
++			"android.os.storage.extra.VOLUME_STATE";
++
++	public static final String ID_PRIVATE_INTERNAL = "private";
++
++	public static final String ID_EMULATED_INTERNAL = "emulated";
++
++	public static final int TYPE_PUBLIC = 0;
++
++	public static final int TYPE_PRIVATE = 1;
++
++	public static final int TYPE_EMULATED = 2;
++
++	public static final int TYPE_ASEC = 3;
++
++	public static final int TYPE_OBB = 4;
++
++	public static final int TYPE_STUB = 5;
++
++	public static final int STATE_UNMOUNTED = 0;
++
++	public static final int STATE_CHECKING = 1;
++
++	public static final int STATE_MOUNTED = 2;
++
++	public static final int STATE_MOUNTED_READ_ONLY = 3;
++
++	public static final int STATE_FORMATTING = 4;
++
++	public static final int STATE_EJECTING = 5;
++
++	public static final int STATE_UNMOUNTABLE = 6;
++
++	public static final int STATE_REMOVED = 7;
++
++	public static final int STATE_BAD_REMOVAL = 8;
++
++	public static final int MOUNT_FLAG_PRIMARY = 1;
++
++	public static final int MOUNT_FLAG_VISIBLE_FOR_READ = 1 << 1;
++
++	public static final int MOUNT_FLAG_VISIBLE_FOR_WRITE = 1 << 2;
++
++	public final String id;
++
++	public final int type;
++
++	public final DiskInfo disk;
++
++	public final String partGuid;
++
++	public int mountFlags = 0;
++
++	public int mountUserId = UserHandle.USER_NULL;
++
++	public int state = STATE_UNMOUNTED;
++
++	public String fsType;
++
++	public String fsUuid;
++
++	public String fsLabel;
++
++	public String path;
++
++	public String internalPath;
++
++	public VolumeInfo(String id, int type, DiskInfo disk, String partGuid) {
++		if (id == null)
++			throw new NullPointerException("id == null");
++		this.id = id;
++		this.type = type;
++		this.disk = disk;
++		this.partGuid = partGuid;
++	}
++
++	public VolumeInfo(Parcel parcel) {
++		id = parcel.readString();
++		type = parcel.readInt();
++		if (parcel.readInt() != 0)
++			disk = DiskInfo.CREATOR.createFromParcel(parcel);
++		else
++			disk = null;
++		partGuid = parcel.readString();
++		mountFlags = parcel.readInt();
++		mountUserId = parcel.readInt();
++		state = parcel.readInt();
++		fsType = parcel.readString();
++		fsUuid = parcel.readString();
++		fsLabel = parcel.readString();
++		path = parcel.readString();
++		internalPath = parcel.readString();
++	}
++
++	public VolumeInfo(VolumeInfo volumeInfo) {
++		this.id = volumeInfo.id;
++		this.type = volumeInfo.type;
++		this.disk = volumeInfo.disk;
++		this.partGuid = volumeInfo.partGuid;
++		this.mountFlags = volumeInfo.mountFlags;
++		this.mountUserId = volumeInfo.mountUserId;
++		this.state = volumeInfo.state;
++		this.fsType = volumeInfo.fsType;
++		this.fsUuid = volumeInfo.fsUuid;
++		this.fsLabel = volumeInfo.fsLabel;
++		this.path = volumeInfo.path;
++		this.internalPath = volumeInfo.internalPath;
++	}
++
++	public static String getEnvironmentForState(int state) {
++		switch (state) {
++			case STATE_UNMOUNTED:
++				return Environment.MEDIA_UNMOUNTED;
++			case STATE_CHECKING:
++				return Environment.MEDIA_CHECKING;
++			case STATE_MOUNTED:
++				return Environment.MEDIA_MOUNTED;
++			case STATE_MOUNTED_READ_ONLY:
++				return Environment.MEDIA_MOUNTED_READ_ONLY;
++			case STATE_FORMATTING:
++				return Environment.MEDIA_UNMOUNTED;
++			case STATE_EJECTING:
++				// ATL's Environment has no MEDIA_EJECTING; "ejecting" is the
++				// value AOSP's MEDIA_EJECTING carries.
++				return "ejecting";
++			case STATE_UNMOUNTABLE:
++				return Environment.MEDIA_UNMOUNTABLE;
++			case STATE_REMOVED:
++				return Environment.MEDIA_REMOVED;
++			case STATE_BAD_REMOVAL:
++				return Environment.MEDIA_BAD_REMOVAL;
++			default:
++				return Environment.MEDIA_UNKNOWN;
++		}
++	}
++
++	public static String getBroadcastForEnvironment(String envState) {
++		if (Environment.MEDIA_UNMOUNTED.equals(envState))
++			return Intent.ACTION_MEDIA_UNMOUNTED;
++		if (Environment.MEDIA_CHECKING.equals(envState))
++			return Intent.ACTION_MEDIA_CHECKING;
++		if (Environment.MEDIA_MOUNTED.equals(envState))
++			return Intent.ACTION_MEDIA_MOUNTED;
++		if (Environment.MEDIA_MOUNTED_READ_ONLY.equals(envState))
++			return Intent.ACTION_MEDIA_MOUNTED;
++		if ("ejecting".equals(envState))
++			return Intent.ACTION_MEDIA_EJECT;
++		if (Environment.MEDIA_UNMOUNTABLE.equals(envState))
++			return Intent.ACTION_MEDIA_UNMOUNTABLE;
++		if (Environment.MEDIA_REMOVED.equals(envState))
++			return Intent.ACTION_MEDIA_REMOVED;
++		if (Environment.MEDIA_BAD_REMOVAL.equals(envState))
++			return Intent.ACTION_MEDIA_BAD_REMOVAL;
++		return null;
++	}
++
++	public static String getBroadcastForState(int state) {
++		return getBroadcastForEnvironment(getEnvironmentForState(state));
++	}
++
++	public static Comparator<VolumeInfo> getDescriptionComparator() {
++		return new Comparator<VolumeInfo>() {
++			@Override
++			public int compare(VolumeInfo lhs, VolumeInfo rhs) {
++				if (VolumeInfo.ID_PRIVATE_INTERNAL.equals(lhs.getId()))
++					return -1;
++				if (lhs.getDescription() == null)
++					return 1;
++				if (rhs.getDescription() == null)
++					return -1;
++				return lhs.getDescription().compareTo(rhs.getDescription());
++			}
++		};
++	}
++
++	public String getId() {
++		return id;
++	}
++
++	public DiskInfo getDisk() {
++		return disk;
++	}
++
++	public String getDiskId() {
++		return (disk != null) ? disk.id : null;
++	}
++
++	public int getType() {
++		return type;
++	}
++
++	public int getState() {
++		return state;
++	}
++
++	public String getFsUuid() {
++		return fsUuid;
++	}
++
++	public String getNormalizedFsUuid() {
++		return fsUuid != null ? fsUuid.toLowerCase(Locale.US) : null;
++	}
++
++	public int getMountUserId() {
++		return mountUserId;
++	}
++
++	public int getMountFlags() {
++		return mountFlags;
++	}
++
++	public String getFsType() {
++		return fsType;
++	}
++
++	public String getPath() {
++		return path;
++	}
++
++	public String getInternalPath() {
++		return internalPath;
++	}
++
++	public File getPathFile() {
++		return path != null ? new File(path) : null;
++	}
++
++	public String getDescription() {
++		if (ID_PRIVATE_INTERNAL.equals(id)
++				|| ID_EMULATED_INTERNAL.equals(id)
++				|| id.startsWith(ID_EMULATED_INTERNAL + ";"))
++			return "Internal storage";
++		if (!TextUtils.isEmpty(fsLabel))
++			return fsLabel;
++		return null;
++	}
++
++	public boolean isMountedReadable() {
++		return state == STATE_MOUNTED || state == STATE_MOUNTED_READ_ONLY;
++	}
++
++	public boolean isMountedWritable() {
++		return state == STATE_MOUNTED;
++	}
++
++	public boolean isPrimary() {
++		return (mountFlags & MOUNT_FLAG_PRIMARY) != 0;
++	}
++
++	public boolean isVisibleForRead() {
++		return (mountFlags & MOUNT_FLAG_VISIBLE_FOR_READ) != 0;
++	}
++
++	public boolean isVisibleForWrite() {
++		return (mountFlags & MOUNT_FLAG_VISIBLE_FOR_WRITE) != 0;
++	}
++
++	public boolean isVisible() {
++		return isVisibleForRead() || isVisibleForWrite();
++	}
++
++	@Override
++	public VolumeInfo clone() {
++		final Parcel temp = Parcel.obtain();
++		try {
++			writeToParcel(temp, 0);
++			temp.setDataPosition(0);
++			return CREATOR.createFromParcel(temp);
++		} finally {
++			temp.recycle();
++		}
++	}
++
++	@Override
++	public boolean equals(Object o) {
++		if (o instanceof VolumeInfo)
++			return Objects.equals(id, ((VolumeInfo) o).id);
++		return false;
++	}
++
++	@Override
++	public int hashCode() {
++		return id.hashCode();
++	}
++
++	@Override
++	public String toString() {
++		return "VolumeInfo{" + id + "}: type=" + type + " state=" + state
++				+ " fsUuid=" + fsUuid + " path=" + path;
++	}
++
++	public static final Creator<VolumeInfo> CREATOR = new Creator<VolumeInfo>() {
++		@Override
++		public VolumeInfo createFromParcel(Parcel in) {
++			return new VolumeInfo(in);
++		}
++
++		@Override
++		public VolumeInfo[] newArray(int size) {
++			return new VolumeInfo[size];
++		}
++	};
++
++	@Override
++	public int describeContents() {
++		return 0;
++	}
++
++	@Override
++	public void writeToParcel(Parcel parcel, int flags) {
++		parcel.writeString(id);
++		parcel.writeInt(type);
++		parcel.writeInt(disk != null ? 1 : 0);
++		if (disk != null)
++			disk.writeToParcel(parcel, flags);
++		parcel.writeString(partGuid);
++		parcel.writeInt(mountFlags);
++		parcel.writeInt(mountUserId);
++		parcel.writeInt(state);
++		parcel.writeString(fsType);
++		parcel.writeString(fsUuid);
++		parcel.writeString(fsLabel);
++		parcel.writeString(path);
++		parcel.writeString(internalPath);
++	}
++}
+diff --git a/src/api-impl/android/os/storage/VolumeRecord.java b/src/api-impl/android/os/storage/VolumeRecord.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..81172150eea2f12c2cd8b35366077183f24ece32
+--- /dev/null
++++ b/src/api-impl/android/os/storage/VolumeRecord.java
+@@ -0,0 +1,140 @@
++package android.os.storage;
++
++import android.os.Parcel;
++import android.os.Parcelable;
++import android.text.TextUtils;
++
++import java.util.Locale;
++import java.util.Objects;
++
++/*
++ * hidden AOSP class (android.os.storage.VolumeRecord). Metadata for a
++ * storage volume which may not be currently present. Needed by
++ * IStorageManager.getVolumeRecords() / IStorageEventListener. Parcel form
++ * matches AOSP. buildStorageVolume() is omitted: ATL's StorageVolume has no
++ * AOSP-style constructor, so there is nothing faithful to build from it.
++ */
++public class VolumeRecord implements Parcelable {
++
++	public static final String EXTRA_FS_UUID =
++			"android.os.storage.extra.FS_UUID";
++
++	public static final int USER_FLAG_INITED = 1 << 0;
++
++	public static final int USER_FLAG_SNOOZED = 1 << 1;
++
++	public final int type;
++
++	public final String fsUuid;
++
++	public String partGuid;
++
++	public String nickname;
++
++	public int userFlags;
++
++	public long createdMillis;
++
++	public long lastSeenMillis;
++
++	public long lastTrimMillis;
++
++	public long lastBenchMillis;
++
++	public VolumeRecord(int type, String fsUuid) {
++		if (fsUuid == null)
++			throw new NullPointerException("fsUuid == null");
++		this.type = type;
++		this.fsUuid = fsUuid;
++	}
++
++	public VolumeRecord(Parcel parcel) {
++		type = parcel.readInt();
++		fsUuid = parcel.readString();
++		partGuid = parcel.readString();
++		nickname = parcel.readString();
++		userFlags = parcel.readInt();
++		createdMillis = parcel.readLong();
++		lastSeenMillis = parcel.readLong();
++		lastTrimMillis = parcel.readLong();
++		lastBenchMillis = parcel.readLong();
++	}
++
++	public int getType() {
++		return type;
++	}
++
++	public String getFsUuid() {
++		return fsUuid;
++	}
++
++	public String getNormalizedFsUuid() {
++		return fsUuid != null ? fsUuid.toLowerCase(Locale.US) : null;
++	}
++
++	public String getNickname() {
++		return nickname;
++	}
++
++	public boolean isInited() {
++		return (userFlags & USER_FLAG_INITED) != 0;
++	}
++
++	public boolean isSnoozed() {
++		return (userFlags & USER_FLAG_SNOOZED) != 0;
++	}
++
++	@Override
++	public VolumeRecord clone() {
++		final Parcel temp = Parcel.obtain();
++		try {
++			writeToParcel(temp, 0);
++			temp.setDataPosition(0);
++			return CREATOR.createFromParcel(temp);
++		} finally {
++			temp.recycle();
++		}
++	}
++
++	@Override
++	public boolean equals(Object o) {
++		if (o instanceof VolumeRecord)
++			return Objects.equals(fsUuid, ((VolumeRecord) o).fsUuid);
++		return false;
++	}
++
++	@Override
++	public int hashCode() {
++		return fsUuid.hashCode();
++	}
++
++	public static final Creator<VolumeRecord> CREATOR = new Creator<VolumeRecord>() {
++		@Override
++		public VolumeRecord createFromParcel(Parcel in) {
++			return new VolumeRecord(in);
++		}
++
++		@Override
++		public VolumeRecord[] newArray(int size) {
++			return new VolumeRecord[size];
++		}
++	};
++
++	@Override
++	public int describeContents() {
++		return 0;
++	}
++
++	@Override
++	public void writeToParcel(Parcel parcel, int flags) {
++		parcel.writeInt(type);
++		parcel.writeString(fsUuid);
++		parcel.writeString(partGuid);
++		parcel.writeString(nickname);
++		parcel.writeInt(userFlags);
++		parcel.writeLong(createdMillis);
++		parcel.writeLong(lastSeenMillis);
++		parcel.writeLong(lastTrimMillis);
++		parcel.writeLong(lastBenchMillis);
++	}
++}

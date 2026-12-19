@@ -1,0 +1,163 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Resource loading
+
+diff --git a/src/api-impl/android/content/res/AssetManager.java b/src/api-impl/android/content/res/AssetManager.java
+index 3abc77c11aeff00a69ae265447b092261cc37b17..20f9ca746c2da9c5a952fc32a1d3d8d9652a7d6f 100644
+--- a/src/api-impl/android/content/res/AssetManager.java
++++ b/src/api-impl/android/content/res/AssetManager.java
+@@ -618,17 +618,25 @@ public final class AssetManager {
+ 	public static void extractFromAPK(String apk_resource_path, String path, String target) throws IOException {
+ 		String[] apk_paths = apk_resource_path.split(":");
+ 		if (path.endsWith("/")) { // directory
++			boolean extracted = false;
+ 			for (String apk_path : apk_paths) {
+ 				try (JarFile apk = new JarFile(apk_path)) {
+ 					Enumeration<JarEntry> entries = apk.entries();
+ 					while (entries.hasMoreElements()) {
+ 						JarEntry entry = entries.nextElement();
+ 						if (entry.getName().startsWith(path)) {
++							extracted = true;
+ 							extractFromAPK(apk_path, entry.getName(), entry.getName().replace(path, target));
+ 						}
+ 					}
+ 				}
+ 			}
++			/* armeabi-only APKs (YouKu 134) ship no
++			 * armeabi-v7a libs, so the NATIVE_ARCH extraction above finds
++			 * nothing and the app then fails loadLibrary. Fall back to
++			 * lib/armeabi/ when the requested dir matched no entries. */
++			if (!extracted && path.equals("lib/armeabi-v7a/"))
++				extractFromAPK(apk_resource_path, "lib/armeabi/", target);
+ 		} else { // single file
+ 			Path file = Paths.get(android.os.Environment.getExternalStorageDirectory().getPath(), target);
+ 			for (String apk_path : apk_paths) {
+@@ -642,12 +650,19 @@ public final class AssetManager {
+ 							if (inputStream != null) {
+ 								Files.createDirectories(file.getParent());
+ 								Files.copy(inputStream, file, StandardCopyOption.REPLACE_EXISTING);
++								/* the installer leaves native libraries 0755 in nativeLibraryDir; apps that exec a
++								 * "lib*.so" helper binary check File.canExecute() (625 app 745 Simon Tatham's Puzzles:
++								 * libpuzzlesgen.so, "Puzzles is missing a required file!") */
++								if (target.startsWith("lib/"))
++									file.toFile().setExecutable(true, false);
+ 								return;
+ 							}
+ 						}
+ 					}
+ 				}
+ 			}
++			if (target.startsWith("lib/") && Files.exists(file) && !Files.isExecutable(file))
++				file.toFile().setExecutable(true, false);
+ 			/* TODO: we currently abuse extractFromApk in a few places for extracting stuff that may be in framework-res.apk, remove this once it has been fixed or migrated to using AssetManager.openAsset or AssetManager.openNonAsset */
+ 			if (!Files.exists(file)) {
+ 				try (InputStream inputStream = ClassLoader.getSystemClassLoader().getResourceAsStream(path)) {
+diff --git a/src/api-impl/android/content/res/Configuration.java b/src/api-impl/android/content/res/Configuration.java
+index 257bef627d940ee53ddbb0bbf11eef9edc44cd49..f4fae00424baef31b6eac61eda467d8968933ebc 100644
+--- a/src/api-impl/android/content/res/Configuration.java
++++ b/src/api-impl/android/content/res/Configuration.java
+@@ -1593,4 +1593,10 @@ public final class Configuration implements Comparable<Configuration> {
+ 		// HACK: return true when hardware is identifying as a watch
+ 		return System.getenv("ATL_IS_WATCH") != null;
+ 	}
++	// Samsung One UI (sem*) API: present on Samsung firmware, called unguarded by Samsung apps (e.g. TV Plus)
++	public int semDisplayDeviceType = 0;
++	public int semDesktopModeEnabled = 0;
++	public int semMobileKeyboardCovered = 0;
++	public boolean semIsPopOver() { return false; }
++
+ }
+diff --git a/src/api-impl/android/content/res/ObbInfo.java b/src/api-impl/android/content/res/ObbInfo.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9773af8585805cf38a01774e98c914e06bda70de
+--- /dev/null
++++ b/src/api-impl/android/content/res/ObbInfo.java
+@@ -0,0 +1,72 @@
++package android.content.res;
++
++import android.os.Parcel;
++import android.os.Parcelable;
++
++/*
++ * public AOSP class (android.content.res.ObbInfo) that ATL was
++ * missing. Basic information about an Opaque Binary Blob (OBB). Needed by
++ * IStorageManager.mountObb()/unmountObb(). Parcel form matches AOSP
++ * (filename, packageName, version, flags, salt).
++ */
++public class ObbInfo implements Parcelable {
++
++	public static final int OBB_OVERLAY = 1 << 0;
++
++	public String filename;
++
++	public String packageName;
++
++	public int version;
++
++	public int flags;
++
++	public byte[] salt;
++
++	ObbInfo() {
++	}
++
++	public ObbInfo(String filename, String packageName, int version, int flags) {
++		this.filename = filename;
++		this.packageName = packageName;
++		this.version = version;
++		this.flags = flags;
++	}
++
++	public String toString() {
++		return "ObbInfo{" + Integer.toHexString(System.identityHashCode(this))
++				+ " packageName=" + packageName + ",version=" + version
++				+ ",flags=" + flags + "}";
++	}
++
++	public int describeContents() {
++		return 0;
++	}
++
++	public void writeToParcel(Parcel dest, int parcelableFlags) {
++		dest.writeString(filename);
++		dest.writeString(packageName);
++		dest.writeInt(version);
++		dest.writeInt(flags);
++		dest.writeByteArray(salt);
++	}
++
++	public static final Parcelable.Creator<ObbInfo> CREATOR
++			= new Parcelable.Creator<ObbInfo>() {
++		public ObbInfo createFromParcel(Parcel source) {
++			return new ObbInfo(source);
++		}
++
++		public ObbInfo[] newArray(int size) {
++			return new ObbInfo[size];
++		}
++	};
++
++	private ObbInfo(Parcel source) {
++		filename = source.readString();
++		packageName = source.readString();
++		version = source.readInt();
++		flags = source.readInt();
++		salt = source.createByteArray();
++	}
++}
+diff --git a/src/api-impl/android/content/res/ResourcesImpl.java b/src/api-impl/android/content/res/ResourcesImpl.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..464d0cc1c3e8fa49226bd8983d655692a053ae82
+--- /dev/null
++++ b/src/api-impl/android/content/res/ResourcesImpl.java
+@@ -0,0 +1,11 @@
++package android.content.res;
++
++/**
++ * Minimal stand-in for AOSP's android.content.res.ResourcesImpl.
++ * It exists so Resources.mResourcesImpl can be declared with its real type:
++ * apps (e.g. appcompat ResourcesFlusher) reflect that field up, and the lookup
++ * fails if the type is missing. ATL's Resources keeps its own caches
++ * (mDrawableCache, ...), so this class is empty and mResourcesImpl stays null.
++ */
++public class ResourcesImpl {
++}

@@ -40,8 +40,8 @@ Applied per component with `git apply`, in this order:
 1. `patches/oracle32/NNN-<comp>-*.patch`: build fixes for armel (table below);
 2. `patches/oracle32/webosatl/<comp>/`: the ATL WebOS TV series (0001–0044 and later);
 3. `patches/oracle32/after/<comp>/`: fixes on top of that series for the 32-bit build;
-4. `patchset/<comp>/`: the patch set (713 ATL, 40 bionic, 18 ART, 2 OpenSLES, 1 wolfSSL patches), in sorted order
-   (`z…` and `zz…` sort after the numbered ones).
+4. `patchset/<comp>/` in sorted filename order. The [ATL patch guide](patchset/atl/README.md) maps
+   patch numbers to subsystems and describes how to compare the resulting source trees.
 
 | patch | component | why |
 |---|---|---|

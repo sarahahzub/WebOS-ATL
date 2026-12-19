@@ -1,0 +1,1725 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Content providers
+
+diff --git a/src/api-impl/android/atl/ATLAuthAccountsProvider.java b/src/api-impl/android/atl/ATLAuthAccountsProvider.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b593300a2699331d3badb8d259c1b88446431c8f
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLAuthAccountsProvider.java
+@@ -0,0 +1,71 @@
++package android.atl;
++
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.database.Cursor;
++import android.net.Uri;
++import android.os.Bundle;
++import android.os.ParcelFileDescriptor;
++import java.io.FileNotFoundException;
++import java.util.HashSet;
++import java.util.Set;
++
++/* Wave-6 GMS stub, piece 4 auth: the GMS auth-accounts provider.
++ * Google Videos fails 22x with
++ *   android.os.RemoteException: The com.google.android.gms.auth.accounts
++ *   provider is not available
++ * because GMS client code acquires a ContentProviderClient for
++ * content://com.google.android.gms.auth.accounts and throws when acquire
++ * returns null. Mirrors 99931 (chimera provider): call() returns a non-null
++ * (empty) Bundle so the client falls back gracefully instead of throwing.
++ * query returns null, insert null, update/delete 0, getType null: there are
++ * no Google accounts on ATL (AccountManager.getAccountsByType returns an
++ * empty array), so there is nothing to return. getAuthToken never issues a
++ * token: real Google sign-in / OAuth is impossible on ATL, and no stub here
++ * fakes a credential. Unknown call() methods get the empty-Bundle reply;
++ * the first call per method is logged so testers can prove the stub (not
++ * the absence) served it. */
++public class ATLAuthAccountsProvider extends ContentProvider {
++
++	private static final Set<String> loggedMethods = new HashSet<>();
++
++	@Override
++	public Bundle call(String method, String arg, Bundle extras) {
++		synchronized (loggedMethods) {
++			if (loggedMethods.add(method)) {
++				System.out.println("ATLAuthAccountsProvider.call(" + method + ") from " + getCallingPackage() + ": no Google accounts on ATL, empty reply");
++			}
++		}
++		return new Bundle();
++	}
++
++	@Override
++	public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
++		return null;
++	}
++
++	@Override
++	public Uri insert(Uri uri, ContentValues values) {
++		return null;
++	}
++
++	@Override
++	public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
++		return 0;
++	}
++
++	@Override
++	public int delete(Uri uri, String selection, String[] selectionArgs) {
++		return 0;
++	}
++
++	@Override
++	public String getType(Uri uri) {
++		return null;
++	}
++
++	@Override
++	public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
++		throw new FileNotFoundException("no GMS auth provider file: " + uri);
++	}
++}
+diff --git a/src/api-impl/android/atl/ATLChimeraContentProvider.java b/src/api-impl/android/atl/ATLChimeraContentProvider.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff170d7ea0a6243498e3601fa2ed453a75114285
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLChimeraContentProvider.java
+@@ -0,0 +1,133 @@
++package android.atl;
++
++import android.content.ComponentName;
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.content.Intent;
++import android.database.Cursor;
++import android.net.Uri;
++import android.os.Bundle;
++import android.os.ParcelFileDescriptor;
++import android.util.Slog;
++import java.io.FileNotFoundException;
++
++/* GMS dynamic service resolution (ServiceBindIntentUtils) acquires a ContentProviderClient
++ * for content://com.google.android.gms.chimera and calls call("serviceIntentCall", null, extras)
++ * expecting a Bundle holding the resolved service Intent under "serviceResponseIntentKey".
++ * THE ACTION IS IN THE EXTRAS, NOT IN arg: GMS builds extras = new Bundle() and puts the
++ * action under "serviceActionBundleKey", then calls client.call("serviceIntentCall", null, extras)
++ * (arg is null — verified by dex disassembly of 139's ServiceBindIntentUtils Ltbk;.a: the
++ * invoke-virtual registers decode as this=v5 (client), method=v4 ("serviceIntentCall"),
++ * arg=v2 (const/4 #0 = null), extras=v3 (the Bundle with serviceActionBundleKey)). 99694 read
++ * only arg, so it always saw null and silently returned the empty Bundle — routing never
++ * fired on 139 or 424 despite the provider being live (no ATLChimera log lines at all, and
++ * GMS still logged "Dynamic lookup for intent failed"). 99695 reads the action from
++ * extras.getString("serviceActionBundleKey") first and falls back to arg (older GMS versions
++ * pass the action as arg — fixer20 verified that against the 133 APK), so both are covered.
++ * ATL has no GMS, so there is no service to resolve. Before this provider existed,
++ * acquireContentProviderClient returned null and GMS threw RemoteException("Failed to acquire
++ * ContentProviderClient"), wedging app init (ThaiTV3 133: main thread stuck, GC churn, never paints;
++ * Podcast Addict 424: onboarding stuck on its "In progress" dialog awaiting App Set; BSB Music 429:
++ * System.exit(0) after ~32s). Returning an empty, non-null Bundle lets GMS log "Dynamic lookup for
++ * intent failed" and fall back to its package-restricted intent instead of throwing. A null return
++ * would NPE in GMS Bundle.getParcelable("serviceResponseIntentKey"), so call() must never return
++ * null. The chimera Uri is built in the GMS class static initializer (scheme "content", authority
++ * "com.google.android.gms.chimera").
++ *
++ * for actions the stub knows,
++ * serviceIntentCall now returns an EXPLICIT Intent to the stub service (ComponentName taken from
++ * ATLGStub.GMS_SERVICES — the one registry table piece 7's glue also declares pkg.services
++ * from, so the two cannot drift). An explicit component routes straight to the fake GMS app and
++ * startOrBindService instantiates the class directly, no intent-filter matching needed. Unknown
++ * actions keep the 99931 empty-Bundle fallback. call() still never returns null and never throws,
++ * for any method name. */
++public class ATLChimeraContentProvider extends ContentProvider {
++
++	private static final String TAG = "ATLChimera";
++	private static final String SERVICE_INTENT_CALL = "serviceIntentCall";
++	private static final String SERVICE_ACTION_BUNDLE_KEY = "serviceActionBundleKey";
++	private static final String SERVICE_RESPONSE_INTENT_KEY = "serviceResponseIntentKey";
++
++	@Override
++	public Bundle call(String method, String arg, Bundle extras) {
++		try {
++			if (SERVICE_INTENT_CALL.equals(method))
++				return serviceIntentCall(arg, extras);
++			/* Unknown method (e.g. a Dynamite module-version query): empty Bundle
++			 * + a log line naming it, so testers can see what GMS asked for.
++			 * Never invent a reply for a method that has not been observed. */
++			Slog.i(TAG, "call: unknown method=" + method + " arg=" + arg);
++			return new Bundle();
++		} catch (Throwable t) {
++			/* call() must NEVER throw and NEVER return null: GMS NPEs on a null
++			 * Bundle (Bundle.getParcelable) and wedges on a thrown exception. */
++			Slog.e(TAG, "call: failed method=" + method + " arg=" + arg, t);
++			return new Bundle();
++		}
++	}
++
++	/* Route a Chimera serviceIntentCall to the stub service for the action.
++	 * The action comes in extras under "serviceActionBundleKey" (this GMS
++	 * version passes arg=null); fall back to arg for older GMS versions.
++	 * Known action -> Bundle with serviceResponseIntentKey = explicit Intent.
++	 * Unknown action -> empty non-null Bundle (fallback: GMS falls back
++	 * to its package-restricted intent, which fails fast at "no matching
++	 * service" until glue declares the service). */
++	private Bundle serviceIntentCall(String arg, Bundle extras) {
++		Bundle out = new Bundle();
++		String action = null;
++		if (extras != null) {
++			try {
++				action = extras.getString(SERVICE_ACTION_BUNDLE_KEY);
++			} catch (Throwable t) {
++				/* A malformed extras Bundle must not break the call. */
++			}
++		}
++		if (action == null)
++			action = arg;
++		if (action == null) {
++			Slog.i(TAG, "serviceIntentCall: no action (arg and serviceActionBundleKey both null), empty Bundle");
++			return out;
++		}
++		String[] route = ATLGStub.resolveGmsService(action);
++		if (route == null) {
++			Slog.i(TAG, "serviceIntentCall: no route for " + action + ", empty Bundle (99931 fallback)");
++			return out;
++		}
++		Intent intent = new Intent(action);
++		intent.setComponent(new ComponentName(route[0], route[1]));
++		out.putParcelable(SERVICE_RESPONSE_INTENT_KEY, intent);
++		Slog.i(TAG, "serviceIntentCall: routed " + action + " -> " + route[0] + "/" + route[1]);
++		return out;
++	}
++
++	@Override
++	public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
++		return null;
++	}
++
++	@Override
++	public Uri insert(Uri uri, ContentValues values) {
++		return null;
++	}
++
++	@Override
++	public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
++		return 0;
++	}
++
++	@Override
++	public int delete(Uri uri, String selection, String[] selectionArgs) {
++		return 0;
++	}
++
++	@Override
++	public String getType(Uri uri) {
++		return null;
++	}
++
++	@Override
++	public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
++		throw new FileNotFoundException("no GMS provider file: " + uri);
++	}
++}
+diff --git a/src/api-impl/android/atl/ATLDocumentsProvider.java b/src/api-impl/android/atl/ATLDocumentsProvider.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..eae72d72dfa5d2c7690b3df458e1ba5c4fadf9bf
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLDocumentsProvider.java
+@@ -0,0 +1,256 @@
++package android.atl;
++
++import android.database.Cursor;
++import android.database.MatrixCursor;
++import android.net.Uri;
++import android.os.Environment;
++import android.os.ParcelFileDescriptor;
++import android.provider.DocumentsContract;
++import android.provider.DocumentsProvider;
++import java.io.File;
++import java.io.FileNotFoundException;
++import java.io.IOException;
++import java.nio.file.Files;
++
++/**
++ * Filesystem-backed Storage Access Framework provider for ATL.
++ *
++ * Authority {@code com.android.externalstorage.documents} (the standard external-storage
++ * documents provider): document IDs are absolute filesystem paths, so a tree URI picked
++ * in the GTK file chooser round-trips to the real directory and
++ * {@code DocumentFile.fromTreeUri/fromSingleUri} work on it.
++ *
++ * ATL has no DocumentsUI app. The GTK file chooser is the picker
++ * (Activity.startActivityForResult) and it returns content:// URIs backed by this
++ * provider, so melonDS (746) and Lemuroid can select ROM files/folders.
++ * Registered as a built-in provider in ContentProvider.createContentProviders().
++ */
++public class ATLDocumentsProvider extends DocumentsProvider {
++
++	public static final String AUTHORITY = "com.android.externalstorage.documents";
++
++	private static final String ROOT_ID = "primary";
++
++	/** The storage root the single "primary" root points at. */
++	static File storageRoot() {
++		try {
++			File ext = Environment.getExternalStorageDirectory();
++			if (ext != null) {
++				return ext;
++			}
++		} catch (Throwable t) {
++		}
++		File sdcard = new File("/sdcard");
++		if (sdcard.isDirectory()) {
++			return sdcard;
++		}
++		return new File("/");
++	}
++
++	@Override
++	public Cursor queryRoots(String[] projection) {
++		File root = storageRoot();
++		String[] cols = projection != null ? projection : defaultRootProjection();
++		MatrixCursor cursor = new MatrixCursor(cols);
++		Object[] row = new Object[cols.length];
++		for (int i = 0; i < cols.length; i++) {
++			switch (cols[i]) {
++			case DocumentsContract.Root.COLUMN_ROOT_ID:
++				row[i] = ROOT_ID;
++				break;
++			case DocumentsContract.Root.COLUMN_FLAGS:
++				row[i] = DocumentsContract.Root.FLAG_SUPPORTS_CREATE
++						| DocumentsContract.Root.FLAG_LOCAL_ONLY
++						| DocumentsContract.Root.FLAG_SUPPORTS_IS_CHILD;
++				break;
++			case DocumentsContract.Root.COLUMN_TITLE:
++				row[i] = "Internal storage";
++				break;
++			case DocumentsContract.Root.COLUMN_DOCUMENT_ID:
++				row[i] = root.getAbsolutePath();
++				break;
++			case DocumentsContract.Root.COLUMN_AVAILABLE_BYTES:
++				row[i] = root.getFreeSpace();
++				break;
++			default:
++				row[i] = null;
++				break;
++			}
++		}
++		cursor.addRow(row);
++		return cursor;
++	}
++
++	@Override
++	public Cursor queryDocument(String documentId, String[] projection) throws FileNotFoundException {
++		File file = new File(documentId);
++		if (!file.exists()) {
++			throw new FileNotFoundException("no such document: " + documentId);
++		}
++		String[] cols = projection != null ? projection : defaultDocumentProjection();
++		MatrixCursor cursor = new MatrixCursor(cols);
++		cursor.addRow(documentRow(file, cols));
++		return cursor;
++	}
++
++	@Override
++	public Cursor queryChildDocuments(String parentDocumentId, String[] projection, String sortOrder)
++			throws FileNotFoundException {
++		File parent = new File(parentDocumentId);
++		if (!parent.isDirectory()) {
++			throw new FileNotFoundException("not a directory: " + parentDocumentId);
++		}
++		String[] cols = projection != null ? projection : defaultDocumentProjection();
++		MatrixCursor cursor = new MatrixCursor(cols);
++		File[] children = parent.listFiles();
++		if (children != null) {
++			/* No lambda here: javac 1.8 emits invokedynamic for lambdas and ATL's
++			 * dx rejects it (min-sdk-version < 26). Anonymous class instead. */
++			java.util.Arrays.sort(children, new java.util.Comparator<File>() {
++				@Override public int compare(File a, File b) {
++					return a.getName().compareToIgnoreCase(b.getName());
++				}
++			});
++			for (File child : children) {
++				cursor.addRow(documentRow(child, cols));
++			}
++		}
++		return cursor;
++	}
++
++	@Override
++	public ParcelFileDescriptor openDocument(String documentId, String mode) throws FileNotFoundException {
++		File file = new File(documentId);
++		if (!file.exists()) {
++			if (mode != null && mode.indexOf('w') >= 0) {
++				try {
++					if (!file.createNewFile()) {
++						throw new FileNotFoundException("could not create " + documentId);
++					}
++				} catch (IOException e) {
++					throw new FileNotFoundException("could not create " + documentId + ": " + e);
++				}
++			} else {
++				throw new FileNotFoundException("no such document: " + documentId);
++			}
++		}
++		return ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(mode));
++	}
++
++	@Override
++	public Uri createDocument(String parentDocumentId, String mimeType, String displayName)
++			throws FileNotFoundException {
++		File parent = new File(parentDocumentId);
++		if (!parent.isDirectory()) {
++			throw new FileNotFoundException("parent is not a directory: " + parentDocumentId);
++		}
++		boolean isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mimeType);
++		File out = uniqueChild(parent, displayName, isDir);
++		try {
++			if (!(isDir ? out.mkdir() : out.createNewFile())) {
++				throw new FileNotFoundException("could not create " + displayName);
++			}
++		} catch (IOException e) {
++			throw new FileNotFoundException("could not create " + displayName + ": " + e);
++		}
++		return DocumentsContract.buildDocumentUri(AUTHORITY, out.getAbsolutePath());
++	}
++
++	@Override
++	public boolean deleteDocument(String documentId) {
++		return new File(documentId).delete();
++	}
++
++	@Override
++	public Uri renameDocument(String documentId, String displayName) throws FileNotFoundException {
++		File file = new File(documentId);
++		File target = new File(file.getParentFile(), displayName);
++		if (!file.renameTo(target)) {
++			throw new FileNotFoundException("could not rename " + documentId + " to " + displayName);
++		}
++		return DocumentsContract.buildDocumentUri(AUTHORITY, target.getAbsolutePath());
++	}
++
++	@Override
++	public boolean isChildDocument(String parentDocumentId, String documentId) {
++		String parent = new File(parentDocumentId).getAbsolutePath();
++		String child = new File(documentId).getAbsolutePath();
++		return !child.equals(parent) && child.startsWith(parent + File.separator);
++	}
++
++	private static Object[] documentRow(File file, String[] cols) {
++		Object[] row = new Object[cols.length];
++		for (int i = 0; i < cols.length; i++) {
++			switch (cols[i]) {
++			case DocumentsContract.Document.COLUMN_DOCUMENT_ID:
++				row[i] = file.getAbsolutePath();
++				break;
++			case DocumentsContract.Document.COLUMN_MIME_TYPE:
++				row[i] = mimeOf(file);
++				break;
++			case DocumentsContract.Document.COLUMN_DISPLAY_NAME:
++				String name = file.getName();
++				row[i] = name.isEmpty() ? file.getAbsolutePath() : name;
++				break;
++			case DocumentsContract.Document.COLUMN_SIZE:
++				row[i] = file.isDirectory() ? 0 : file.length();
++				break;
++			case DocumentsContract.Document.COLUMN_LAST_MODIFIED:
++				row[i] = file.lastModified();
++				break;
++			case DocumentsContract.Document.COLUMN_FLAGS:
++				row[i] = file.isDirectory()
++						? DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE
++								| DocumentsContract.Document.FLAG_SUPPORTS_WRITE
++								| DocumentsContract.Document.FLAG_SUPPORTS_DELETE
++								| DocumentsContract.Document.FLAG_SUPPORTS_RENAME
++						: DocumentsContract.Document.FLAG_SUPPORTS_WRITE
++								| DocumentsContract.Document.FLAG_SUPPORTS_DELETE
++								| DocumentsContract.Document.FLAG_SUPPORTS_RENAME;
++				break;
++			default:
++				row[i] = null;
++				break;
++			}
++		}
++		return row;
++	}
++
++	private static String mimeOf(File file) {
++		if (file.isDirectory()) {
++			return DocumentsContract.Document.MIME_TYPE_DIR;
++		}
++		try {
++			String mime = Files.probeContentType(file.toPath());
++			if (mime != null) {
++				return mime;
++			}
++		} catch (IOException e) {
++		}
++		return "application/octet-stream";
++	}
++
++	/** A non-colliding child name under parent (appends " (1)", " (2)", ... like AOSP). */
++	private static File uniqueChild(File parent, String displayName, boolean isDir) {
++		File out = new File(parent, displayName);
++		if (!out.exists()) {
++			return out;
++		}
++		String base = displayName;
++		String ext = "";
++		if (!isDir) {
++			int dot = displayName.lastIndexOf('.');
++			if (dot > 0) {
++				base = displayName.substring(0, dot);
++				ext = displayName.substring(dot);
++			}
++		}
++		for (int i = 1; i < 1000; i++) {
++			out = new File(parent, base + " (" + i + ")" + ext);
++			if (!out.exists()) {
++				return out;
++			}
++		}
++		return out;
++	}
++}
+diff --git a/src/api-impl/android/atl/ATLMediaContentProvider.java b/src/api-impl/android/atl/ATLMediaContentProvider.java
+index 704d700e0d464e73ffa368fcc93525dcf4df9a9f..e75057a42fe412206ee69a6a2821d8138ce5467a 100644
+--- a/src/api-impl/android/atl/ATLMediaContentProvider.java
++++ b/src/api-impl/android/atl/ATLMediaContentProvider.java
+@@ -15,6 +15,13 @@ import java.nio.file.Files;
+ 
+ public class ATLMediaContentProvider extends ContentProvider {
+ 
++	/* every MediaStore query (a music or video player listing its library at start) opened a GTK file
++	 * chooser over the app and blocked the querying thread until a file was picked. The remote cannot drive that
++	 * dialog, so the app's own UI never appeared (Metro, Booming, PlusPlay, XPlayer, Retro Music, Fossify).
++	 * Without a picked file a query now returns an empty cursor, as on a device without media files.
++	 * ATL_MEDIA_FILE_CHOOSER=1 brings the chooser back. */
++	private static final boolean FILE_CHOOSER = "1".equals(System.getenv("ATL_MEDIA_FILE_CHOOSER"));
++
+ 	boolean waitingForFileChooser = false;
+ 	File selectedFile = null;
+ 	long timestamp = 0;
+@@ -57,10 +64,29 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 			timestamp = System.currentTimeMillis();
+ 		}
+ 		// if we haven't selected a file, open the file chooser
+-		if (!"0".equals(uri.getLastPathSegment()) && timestamp + 1000 < System.currentTimeMillis()) {
++		if (FILE_CHOOSER && !"0".equals(uri.getLastPathSegment()) && timestamp + 1000 < System.currentTimeMillis()) {
+ 			openFileChooser();
+ 		}
++		if (projection == null)
++			projection = new String[] {"_id", "_data", "title", "mime_type", "_size", "date_modified"};
+ 		MatrixCursor cursor = new MatrixCursor(projection);
++		if (selectedFile == null) {
++			/* an aggregate query (COUNT(*), MAX(date_modified), ...) always yields one row in SQLite;
++			 * Vanilla Music's MediaScanner reads row 0 of such a query (IndexOutOfBoundsException: After last row) */
++			boolean aggregate = projection.length > 0;
++			for (String col : projection) {
++				String c = col == null ? "" : col.trim().toLowerCase();
++				if (!(c.startsWith("count(") || c.startsWith("max(") || c.startsWith("min(") || c.startsWith("sum(") || c.startsWith("total(")))
++					aggregate = false;
++			}
++			if (aggregate) {
++				Object[] zeros = new Object[projection.length];
++				for (int i = 0; i < zeros.length; i++)
++					zeros[i] = 0;
++				cursor.addRow(zeros);
++			}
++			return cursor; // no media on this device: an empty library
++		}
+ 		Object[] row = new Object[projection.length];
+ 		if (uri.getQueryParameter("distinct") != null) {
+ 			for (int i = 0; i < projection.length; i++) {
+@@ -86,16 +112,20 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 					case "mime_type":
+ 						row[i] = getType(uri);
+ 						break;
+-					case "media_type":
+-						if (getType(uri).startsWith("image/"))
++					case "media_type": {
++						String type = getType(uri);
++						if (type == null)
++							row[i] = 0;
++						else if (type.startsWith("image/"))
+ 							row[i] = 1;
+-						else if (getType(uri).startsWith("audio/"))
++						else if (type.startsWith("audio/"))
+ 							row[i] = 2;
+-						else if (getType(uri).startsWith("video/"))
++						else if (type.startsWith("video/"))
+ 							row[i] = 3;
+ 						else
+ 							row[i] = 0;
+ 						break;
++					}
+ 					case "date_modified":
+ 					case "datetaken":
+ 						row[i] = selectedFile.lastModified();
+@@ -115,6 +145,8 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 
+ 	@Override
+ 	public String getType(Uri uri) {
++		if (selectedFile == null)
++			return null;
+ 		try {
+ 			return Files.probeContentType(selectedFile.toPath());
+ 		} catch (IOException e) {
+@@ -125,6 +157,8 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 
+ 	@Override
+ 	public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
++		if (selectedFile == null)
++			throw new FileNotFoundException("no media file for " + uri);
+ 		return ParcelFileDescriptor.open(selectedFile, ParcelFileDescriptor.parseMode(mode));
+ 	}
+ 
+diff --git a/src/api-impl/android/atl/ATLTVContentProvider.java b/src/api-impl/android/atl/ATLTVContentProvider.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6bb5f39aed039413e4fbc4e131ef838c18d4e613
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLTVContentProvider.java
+@@ -0,0 +1,548 @@
++package android.atl;
++
++import android.content.ContentProvider;
++import android.content.ContentUris;
++import android.content.ContentValues;
++import android.database.Cursor;
++import android.database.MatrixCursor;
++import android.net.Uri;
++import android.os.ParcelFileDescriptor;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileNotFoundException;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.ObjectInputStream;
++import java.io.ObjectOutputStream;
++import java.io.Serializable;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * minimal in-ATL TV provider for authority
++ * "android.media.tv" (precedent: ATLMediaContentProvider registered as "media"
++ * in ContentProvider.createContentProviders()).
++ *
++ * The app's createAppsChannel() calls ContentResolver.insert(
++ * TvContract.Channels.CONTENT_URI, values); with no provider registered that
++ * returned null, so the channel could never be created ("can't create
++ * channel") and the channel id was never persisted. This provider stores
++ * channels, programs, preview/watch-next/recorded programs and channel logos
++ * so insert() returns a real content://android.media.tv/.../&lt;id&gt; URI,
++ * query() returns a (possibly empty, never null) MatrixCursor, and
++ * openFile() serves channel logos.
++ *
++ * Merged (merge 99530): also covers 845 (AMARadio
++ * preview-channel insert). The 845 provider was in-memory only and
++ * accepted one more table, "passthrough" (TvContract passthrough inputs);
++ * this merged provider keeps 682's persistent store (a superset for
++ * 845: preview channels are rebuilt by the app on every launch, and the
++ * real TvProvider persists) and adds the passthrough table.
++ *
++ * Persistence: ATLMediaContentProvider keeps its state in memory only, which
++ * is NOT enough here -- the app persists the channel id in SharedPreferences
++ * and will not re-create the channel after a restart, so an in-memory store
++ * would leave a dangling id. Rows are therefore serialized to
++ * getFilesDir()/tv_provider.dat (atomic write via a .tmp file + rename) on
++ * every insert/update/delete, and reloaded on first use. If the store file
++ * is missing or corrupt the provider starts empty (the app then re-creates
++ * its channel) instead of crashing; if no app context/files dir is
++ * available it degrades to an in-memory store for the session.
++ */
++public class ATLTVContentProvider extends ContentProvider {
++
++	private static final String AUTHORITY = "android.media.tv";
++	private static final String STORE_FILE = "tv_provider.dat";
++	private static final String LOGO_DIR = "tv_logos";
++
++	private static final String TABLE_CHANNEL = "channel";
++	private static final String TABLE_PROGRAM = "program";
++	private static final String TABLE_PREVIEW_PROGRAM = "preview_program";
++	private static final String TABLE_WATCH_NEXT_PROGRAM = "watch_next_program";
++	private static final String TABLE_RECORDED_PROGRAM = "recorded_program";
++	private static final String TABLE_WATCHED_PROGRAM = "watched_program";
++	private static final String TABLE_PASSTHROUGH = "passthrough";
++
++	private static final String[] CHANNEL_COLUMNS = {
++		"_id", "package_name", "input_id", "type", "display_number", "display_name",
++		"description", "video_format", "browsable", "searchable", "locked",
++		"app_link_intent_uri", "app_link_text", "app_link_color", "app_link_icon_uri",
++		"internal_provider_id", "internal_provider_data", "version_number"
++	};
++
++	private static final String[] PROGRAM_COLUMNS = {
++		"_id", "package_name", "channel_id", "title", "episode_title", "season_number",
++		"episode_number", "season_title", "series_id", "short_description",
++		"long_description", "poster_art_uri", "thumbnail_uri", "audio_language",
++		"canonical_genre", "content_rating", "start_time_utc_millis",
++		"end_time_utc_millis", "video_width", "video_height", "internal_provider_id",
++		"version_number", "intent_uri", "browsable", "searchable", "live", "transient",
++		"recording_prohibited", "weight", "last_engagement_time_utc_millis",
++		"last_playback_position_millis", "duration_millis", "watch_next_type",
++		"recording_duration_millis", "internal_provider_flag1"
++	};
++
++	private static final String[] PASSTHROUGH_COLUMNS = {
++		"_id", "package_name", "input_id", "type", "display_number", "display_name",
++		"description", "video_format", "app_link_intent_uri", "app_link_text",
++		"app_link_color", "app_link_icon_uri", "internal_provider_id",
++		"internal_provider_data", "version_number"
++	};
++
++	/** One table's rows + id counter; serialized as a whole to the store file. */
++	private static class TableState implements Serializable {
++		private static final long serialVersionUID = 1L;
++		LinkedHashMap<Long, HashMap<String, Object>> rows = new LinkedHashMap<>();
++		long nextId = 1;
++	}
++
++	private HashMap<String, TableState> mStore;
++	private boolean mLoaded;
++	private boolean mStoreFailed; // logged once; keep serving from memory
++
++	private synchronized void ensureLoaded() {
++		if (mLoaded)
++			return;
++		mLoaded = true;
++		mStore = new HashMap<>();
++		File storeFile = storeFile();
++		if (storeFile == null || !storeFile.exists())
++			return;
++		ObjectInputStream in = null;
++		try {
++			in = new ObjectInputStream(new FileInputStream(storeFile));
++			Object loaded = in.readObject();
++			if (loaded instanceof HashMap) {
++				@SuppressWarnings("unchecked")
++				HashMap<String, TableState> cast = (HashMap<String, TableState>) loaded;
++				mStore = cast;
++			}
++		} catch (Exception e) {
++			// Corrupt/old store: start empty so the app re-creates its channel.
++			System.out.println("ATLTVContentProvider: ignoring unreadable store " + storeFile + ": " + e);
++			mStore = new HashMap<>();
++		} finally {
++			if (in != null) {
++				try {
++					in.close();
++				} catch (IOException ignored) {
++				}
++			}
++		}
++	}
++
++	/** The store file, or null when no app files dir is available (memory-only). */
++	private File storeFile() {
++		try {
++			if (getContext() == null || getContext().getFilesDir() == null)
++				return null;
++			return new File(getContext().getFilesDir(), STORE_FILE);
++		} catch (Exception e) {
++			if (!mStoreFailed) {
++				mStoreFailed = true;
++				System.out.println("ATLTVContentProvider: no files dir, in-memory only: " + e);
++			}
++			return null;
++		}
++	}
++
++	private synchronized void persist() {
++		File storeFile = storeFile();
++		if (storeFile == null)
++			return;
++		File tmp = new File(storeFile.getParentFile(), STORE_FILE + ".tmp");
++		ObjectOutputStream out = null;
++		try {
++			out = new ObjectOutputStream(new FileOutputStream(tmp));
++			out.writeObject(mStore);
++			out.flush();
++			out.close();
++			out = null;
++			if (!tmp.renameTo(storeFile)) {
++				// renameTo can fail across filesystems; same dir so fall back to copy
++				FileInputStream in = new FileInputStream(tmp);
++				FileOutputStream copy = new FileOutputStream(storeFile);
++				byte[] buf = new byte[8192];
++				int n;
++				while ((n = in.read(buf)) != -1)
++					copy.write(buf, 0, n);
++				copy.close();
++				in.close();
++				tmp.delete();
++			}
++		} catch (Exception e) {
++			System.out.println("ATLTVContentProvider: failed to persist store: " + e);
++		} finally {
++			if (out != null) {
++				try {
++					out.close();
++				} catch (IOException ignored) {
++				}
++			}
++			tmp.delete();
++		}
++	}
++
++	private TableState table(String name) {
++		TableState state = mStore.get(name);
++		if (state == null) {
++			state = new TableState();
++			mStore.put(name, state);
++		}
++		return state;
++	}
++
++	private static boolean isTable(String segment) {
++		return TABLE_CHANNEL.equals(segment) || TABLE_PROGRAM.equals(segment)
++			|| TABLE_PREVIEW_PROGRAM.equals(segment) || TABLE_WATCH_NEXT_PROGRAM.equals(segment)
++			|| TABLE_RECORDED_PROGRAM.equals(segment) || TABLE_WATCHED_PROGRAM.equals(segment)
++			|| TABLE_PASSTHROUGH.equals(segment);
++	}
++
++	/** Numeric id in segments[1], or -1 when the URI has no id segment. */
++	private static long uriId(Uri uri) {
++		List<String> segments = uri.getPathSegments();
++		if (segments.size() < 2)
++			return -1;
++		try {
++			return Long.parseLong(segments.get(1));
++		} catch (NumberFormatException e) {
++			return -1;
++		}
++	}
++
++	private static boolean isLogoUri(Uri uri) {
++		List<String> segments = uri.getPathSegments();
++		return segments.size() == 3 && TABLE_CHANNEL.equals(segments.get(0)) && "logo".equals(segments.get(2));
++	}
++
++	private static String tableOf(Uri uri) {
++		List<String> segments = uri.getPathSegments();
++		if (segments.isEmpty())
++			return null;
++		String first = segments.get(0);
++		return isTable(first) ? first : null;
++	}
++
++	@Override
++	public boolean onCreate() {
++		ensureLoaded();
++		return true;
++	}
++
++	@Override
++	public synchronized Uri insert(Uri uri, ContentValues values) {
++		ensureLoaded();
++		String tableName = tableOf(uri);
++		if (tableName == null || isLogoUri(uri))
++			return null;
++		TableState state = table(tableName);
++		long id = state.nextId++;
++		HashMap<String, Object> row = new HashMap<>();
++		if (values != null) {
++			for (Map.Entry<String, Object> entry : values.valueSet())
++				row.put(entry.getKey(), entry.getValue());
++		}
++		row.put("_id", id);
++		state.rows.put(id, row);
++		persist();
++		return ContentUris.withAppendedId(Uri.parse("content://" + AUTHORITY + "/" + tableName), id);
++	}
++
++	@Override
++	public synchronized Cursor query(Uri uri, String[] projection, String selection,
++			String[] selectionArgs, String sortOrder) {
++		ensureLoaded();
++		String tableName = tableOf(uri);
++		if (tableName == null || isLogoUri(uri)) {
++			// Unknown table / logo: an empty cursor, never null.
++			return new MatrixCursor(projection != null ? projection : new String[] {"_id"});
++		}
++		TableState state = mStore.get(tableName);
++		long id = uriId(uri);
++		String channelParam = uri.getQueryParameter("channel");
++		String inputParam = uri.getQueryParameter("input");
++		String browsableOnly = uri.getQueryParameter("browsable_only");
++		String startTime = uri.getQueryParameter("start_time");
++		String endTime = uri.getQueryParameter("end_time");
++
++		String[] columns = projection;
++		if (columns == null) {
++			ArrayList<String> cols = new ArrayList<>();
++			String[] base = TABLE_CHANNEL.equals(tableName) ? CHANNEL_COLUMNS
++					: TABLE_PASSTHROUGH.equals(tableName) ? PASSTHROUGH_COLUMNS : PROGRAM_COLUMNS;
++			for (String col : base)
++				cols.add(col);
++			// Also expose any extra keys the app stored that we do not know by name.
++			if (state != null) {
++				for (HashMap<String, Object> row : state.rows.values()) {
++					for (String key : row.keySet()) {
++						if (!cols.contains(key))
++							cols.add(key);
++					}
++				}
++			}
++			columns = cols.toArray(new String[0]);
++		}
++		MatrixCursor cursor = new MatrixCursor(columns);
++		if (state == null)
++			return cursor;
++		for (Map.Entry<Long, HashMap<String, Object>> entry : state.rows.entrySet()) {
++			long rowId = entry.getKey();
++			HashMap<String, Object> row = entry.getValue();
++			if (id != -1 && rowId != id)
++				continue;
++			if (channelParam != null && !matchesValue(row.get("channel_id"), channelParam))
++				continue;
++			if (inputParam != null && !matchesValue(row.get("input_id"), inputParam))
++				continue;
++			if ("true".equals(browsableOnly) && !isBrowsable(row))
++				continue;
++			if (startTime != null && !overlapsStart(row, startTime))
++				continue;
++			if (endTime != null && !overlapsEnd(row, endTime))
++				continue;
++			if (!matchesSelection(row, rowId, selection, selectionArgs))
++				continue;
++			Object[] out = new Object[columns.length];
++			for (int i = 0; i < columns.length; i++) {
++				if ("_id".equals(columns[i]))
++					out[i] = rowId;
++				else
++					out[i] = row.get(columns[i]);
++			}
++			cursor.addRow(out);
++		}
++		return cursor;
++	}
++
++	@Override
++	public synchronized int delete(Uri uri, String selection, String[] selectionArgs) {
++		ensureLoaded();
++		String tableName = tableOf(uri);
++		if (tableName == null || isLogoUri(uri))
++			return 0;
++		TableState state = mStore.get(tableName);
++		if (state == null)
++			return 0;
++		long id = uriId(uri);
++		String channelParam = uri.getQueryParameter("channel");
++		ArrayList<Long> doomed = new ArrayList<>();
++		for (Map.Entry<Long, HashMap<String, Object>> entry : state.rows.entrySet()) {
++			long rowId = entry.getKey();
++			if (id != -1 && rowId != id)
++				continue;
++			if (channelParam != null && !matchesValue(entry.getValue().get("channel_id"), channelParam))
++				continue;
++			if (!matchesSelection(entry.getValue(), rowId, selection, selectionArgs))
++				continue;
++			doomed.add(rowId);
++		}
++		for (Long rowId : doomed) {
++			state.rows.remove(rowId);
++			if (TABLE_CHANNEL.equals(tableName))
++				logoFile(rowId).delete();
++		}
++		if (!doomed.isEmpty())
++			persist();
++		return doomed.size();
++	}
++
++	@Override
++	public synchronized int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
++		ensureLoaded();
++		String tableName = tableOf(uri);
++		if (tableName == null || isLogoUri(uri))
++			return 0;
++		TableState state = mStore.get(tableName);
++		if (state == null || values == null)
++			return 0;
++		long id = uriId(uri);
++		String channelParam = uri.getQueryParameter("channel");
++		int count = 0;
++		for (Map.Entry<Long, HashMap<String, Object>> entry : state.rows.entrySet()) {
++			long rowId = entry.getKey();
++			if (id != -1 && rowId != id)
++				continue;
++			if (channelParam != null && !matchesValue(entry.getValue().get("channel_id"), channelParam))
++				continue;
++			if (!matchesSelection(entry.getValue(), rowId, selection, selectionArgs))
++				continue;
++			for (Map.Entry<String, Object> change : values.valueSet())
++				entry.getValue().put(change.getKey(), change.getValue());
++			count++;
++		}
++		if (count > 0)
++			persist();
++		return count;
++	}
++
++	@Override
++	public String getType(Uri uri) {
++		String tableName = tableOf(uri);
++		if (tableName == null || isLogoUri(uri))
++			return null;
++		boolean item = uriId(uri) != -1;
++		String suffix = TABLE_CHANNEL.equals(tableName) ? "channel" : tableName;
++		return "vnd.android.cursor." + (item ? "item/" : "dir/") + suffix;
++	}
++
++	@Override
++	public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
++		ensureLoaded();
++		if (!isLogoUri(uri))
++			throw new FileNotFoundException("no file for " + uri);
++		long id = uriId(uri);
++		if (id == -1)
++			throw new FileNotFoundException("no channel id in " + uri);
++		File logo = logoFile(id);
++		if (logo.getParentFile() != null)
++			logo.getParentFile().mkdirs();
++		return ParcelFileDescriptor.open(logo, ParcelFileDescriptor.parseMode(mode));
++	}
++
++	private File logoFile(long channelId) {
++		File dir = null;
++		try {
++			if (getContext() != null && getContext().getFilesDir() != null)
++				dir = new File(getContext().getFilesDir(), LOGO_DIR);
++		} catch (Exception e) {
++			dir = null;
++		}
++		if (dir == null)
++			dir = new File(System.getProperty("java.io.tmpdir", "/tmp"), LOGO_DIR);
++		return new File(dir, "logo_" + channelId);
++	}
++
++	/** AOSP default: a channel with no browsable flag stored counts as browsable. */
++	private static boolean isBrowsable(HashMap<String, Object> row) {
++		Object value = row.get("browsable");
++		if (value == null)
++			return true;
++		if (value instanceof Boolean)
++			return (Boolean) value;
++		if (value instanceof Number)
++			return ((Number) value).longValue() != 0;
++		String s = String.valueOf(value);
++		return !"0".equals(s) && !"false".equalsIgnoreCase(s);
++	}
++
++	/** Program overlaps [startTime, ...): keep rows whose end is unknown or >= start. */
++	private static boolean overlapsStart(HashMap<String, Object> row, String startTime) {
++		Object end = row.get("end_time_utc_millis");
++		if (end == null)
++			return true;
++		try {
++			return toLong(end) >= Long.parseLong(startTime);
++		} catch (NumberFormatException e) {
++			return true;
++		}
++	}
++
++	/** Program overlaps [..., endTime): keep rows whose start is unknown or <= end. */
++	private static boolean overlapsEnd(HashMap<String, Object> row, String endTime) {
++		Object start = row.get("start_time_utc_millis");
++		if (start == null)
++			return true;
++		try {
++			return toLong(start) <= Long.parseLong(endTime);
++		} catch (NumberFormatException e) {
++			return true;
++		}
++	}
++
++	private static long toLong(Object value) {
++		if (value instanceof Number)
++			return ((Number) value).longValue();
++		return Long.parseLong(String.valueOf(value));
++	}
++
++	private static boolean matchesValue(Object rowValue, String arg) {
++		if (rowValue == null || arg == null)
++			return rowValue == null && arg == null;
++		if (rowValue instanceof Boolean) {
++			boolean wanted = "1".equals(arg) || "true".equalsIgnoreCase(arg);
++			return (Boolean) rowValue == wanted;
++		}
++		if (rowValue instanceof Number && arg.length() > 0) {
++			try {
++				return ((Number) rowValue).longValue() == Long.parseLong(arg)
++					|| String.valueOf(rowValue).equals(arg);
++			} catch (NumberFormatException e) {
++				return String.valueOf(rowValue).equals(arg);
++			}
++		}
++		return String.valueOf(rowValue).equals(arg);
++	}
++
++	/**
++	 * Small selection matcher for the forms apps use against this provider:
++	 * "col = ?", "col = 'lit'", "col = lit", "col != ?" / "col &lt;&gt; ?", "col IS NULL",
++	 * "col IS NOT NULL", joined by AND. Unknown clauses do not match (fail closed
++	 * only for that clause: an unparsable clause is ignored so a query still returns
++	 * rows rather than failing the app).
++	 */
++	private static boolean matchesSelection(HashMap<String, Object> row, long rowId,
++			String selection, String[] selectionArgs) {
++		if (selection == null || selection.trim().isEmpty())
++			return true;
++		int argIndex = 0;
++		String[] clauses = selection.split("(?i)\\s+AND\\s+");
++		for (String clause : clauses) {
++			clause = clause.trim();
++			if (clause.isEmpty())
++				continue;
++			String upper = clause.toUpperCase();
++			if (upper.endsWith("IS NULL")) {
++				String col = clause.substring(0, clause.length() - "IS NULL".length()).trim();
++				if (valueOf(row, rowId, col) != null)
++					return false;
++				continue;
++			}
++			if (upper.endsWith("IS NOT NULL")) {
++				String col = clause.substring(0, clause.length() - "IS NOT NULL".length()).trim();
++				if (valueOf(row, rowId, col) == null)
++					return false;
++				continue;
++			}
++			String op = null;
++			int opAt = -1;
++			for (String candidate : new String[] {"!=", "<>", "="}) {
++				opAt = clause.indexOf(candidate);
++				if (opAt != -1) {
++					op = candidate;
++					break;
++				}
++			}
++			if (op == null)
++				continue; // unparsable clause: ignore it
++			String col = clause.substring(0, opAt).trim();
++			String rhs = clause.substring(opAt + op.length()).trim();
++			String arg;
++			if ("?".equals(rhs)) {
++				if (selectionArgs == null || argIndex >= selectionArgs.length)
++					return false;
++				arg = selectionArgs[argIndex++];
++			} else if (rhs.length() >= 2 && rhs.startsWith("'") && rhs.endsWith("'")) {
++				arg = rhs.substring(1, rhs.length() - 1);
++			} else {
++				arg = rhs;
++			}
++			boolean equal = matchesValue(valueOf(row, rowId, col), arg);
++			if ("=".equals(op) && !equal)
++				return false;
++			if (!"=".equals(op) && equal)
++				return false;
++		}
++		return true;
++	}
++
++	private static Object valueOf(HashMap<String, Object> row, long rowId, String column) {
++		if ("_id".equals(column))
++			return rowId;
++		return row.get(column);
++	}
++}
+diff --git a/src/api-impl/android/provider/DocumentsContract.java b/src/api-impl/android/provider/DocumentsContract.java
+index edf0627209b21408ce16b978d53c1b2a4798276b..61cbcf8fa3e74b817e7fece9b68c7855e35e7904 100644
+--- a/src/api-impl/android/provider/DocumentsContract.java
++++ b/src/api-impl/android/provider/DocumentsContract.java
+@@ -16,11 +16,13 @@
+ 
+ package android.provider;
+ 
++import android.content.ContentProviderClient;
+ import android.content.ContentResolver;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.content.pm.ResolveInfo;
+ import android.net.Uri;
++import android.os.Bundle;
+ import java.util.List;
+ 
+ public final class DocumentsContract {
+@@ -78,7 +80,24 @@ public final class DocumentsContract {
+ 	}
+ 
+ 	private static boolean isDocumentsProvider(Context context, String authority) {
+-		return false;
++		/* true when the authority is served by a DocumentsProvider — the
++		 * ATL external-storage provider backs the SAF content:// URIs, so
++		 * DocumentFile.fromSingleUri must accept them (it returns null otherwise, which
++		 * breaks melonDS ROM launch, icon loading and cached-ROM checks). */
++		try {
++			ContentProviderClient client = context.getContentResolver()
++					.acquireContentProviderClient(authority);
++			if (client == null) {
++				return false;
++			}
++			try {
++				return client.getLocalContentProvider() instanceof DocumentsProvider;
++			} finally {
++				client.close();
++			}
++		} catch (Exception e) {
++			return false;
++		}
+ 	}
+ 
+ 	public static boolean isDocumentUri(Context context, Uri uri) {
+@@ -126,25 +145,46 @@ public final class DocumentsContract {
+ 	}
+ 
+ 	public static Uri createDocument(ContentResolver content, Uri parentDocumentUri, String mimeType, String displayName) {
+-		throw new RuntimeException("DocumentsContract.createDocument not implemented yet");
++		Bundle in = new Bundle();
++		in.putString(Document.COLUMN_MIME_TYPE, mimeType);
++		in.putString(Document.COLUMN_DISPLAY_NAME, displayName);
++		Bundle out = content.call(parentDocumentUri.getAuthority(), METHOD_CREATE_DOCUMENT, getDocumentId(parentDocumentUri), in);
++		if (out == null) {
++			throw new IllegalStateException("documents provider returned null for createDocument");
++		}
++		return out.getParcelable(EXTRA_URI, Uri.class);
+ 	}
+ 
+ 	public static boolean deleteDocument(ContentResolver content, Uri documentUri) {
+-		throw new RuntimeException("DocumentsContract.deleteDocument not implemented yet");
++		Bundle out = content.call(documentUri.getAuthority(), METHOD_DELETE_DOCUMENT, getDocumentId(documentUri), null);
++		return out != null && out.getBoolean(EXTRA_RESULT);
+ 	}
+ 
+ 	public static Uri renameDocument(ContentResolver content, Uri documentUri, String displayName) {
+-		throw new RuntimeException("DocumentsContract.renameDocument not implemented yet");
++		Bundle in = new Bundle();
++		in.putString(Document.COLUMN_DISPLAY_NAME, displayName);
++		Bundle out = content.call(documentUri.getAuthority(), METHOD_RENAME_DOCUMENT, getDocumentId(documentUri), in);
++		if (out == null) {
++			throw new IllegalStateException("documents provider returned null for renameDocument");
++		}
++		return out.getParcelable(EXTRA_URI, Uri.class);
+ 	}
+ 
+ 	public static boolean isChildDocument(ContentResolver content, Uri parentDocumentUri, Uri childDocumentUri) {
+-		throw new RuntimeException("DocumentsContract.isChildDocument not implemented yet");
++		Bundle in = new Bundle();
++		in.putParcelable(EXTRA_URI, childDocumentUri);
++		Bundle out = content.call(parentDocumentUri.getAuthority(), METHOD_IS_CHILD_DOCUMENT, getDocumentId(parentDocumentUri), in);
++		return out != null && out.getBoolean(EXTRA_RESULT);
+ 	}
+ 
+ 	public static Uri buildDocumentUri(String authority, String documentId) {
+ 		return new Uri.Builder().scheme(ContentResolver.SCHEME_CONTENT).authority(authority).appendPath(PATH_DOCUMENT).appendPath(documentId).build();
+ 	}
+ 
++	public static Uri buildTreeDocumentUri(String authority, String treeDocumentId) {
++		return new Uri.Builder().scheme(ContentResolver.SCHEME_CONTENT).authority(authority).appendPath(PATH_TREE).appendPath(treeDocumentId).build();
++	}
++
+ 	public final static class Document {
+ 		public static final String COLUMN_DOCUMENT_ID = "document_id";
+ 		public static final String COLUMN_MIME_TYPE = "mime_type";
+@@ -173,4 +213,22 @@ public final class DocumentsContract {
+ 		public static final int FLAG_SUPPORTS_METADATA = 1 << 14;
+ 		public static final int FLAG_DIR_BLOCKS_OPEN_DOCUMENT_TREE = 1 << 15;
+ 	}
++
++	public final static class Root {
++		public static final String COLUMN_ROOT_ID = "root_id";
++		public static final String COLUMN_FLAGS = "flags";
++		public static final String COLUMN_ICON = "icon";
++		public static final String COLUMN_TITLE = "title";
++		public static final String COLUMN_SUMMARY = "summary";
++		public static final String COLUMN_DOCUMENT_ID = "document_id";
++		public static final String COLUMN_AVAILABLE_BYTES = "available_bytes";
++		public static final String COLUMN_MIME_TYPES = "mime_types";
++
++		public static final int FLAG_LOCAL_ONLY = 1;
++		public static final int FLAG_SUPPORTS_CREATE = 1 << 1;
++		public static final int FLAG_SUPPORTS_RECENTS = 1 << 2;
++		public static final int FLAG_SUPPORTS_SEARCH = 1 << 3;
++		public static final int FLAG_SUPPORTS_IS_CHILD = 1 << 4;
++		public static final int FLAG_SUPPORTS_EJECT = 1 << 5;
++	}
+ }
+diff --git a/src/api-impl/android/provider/DocumentsProvider.java b/src/api-impl/android/provider/DocumentsProvider.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a74f2191fb780d0ee0054216e3b9fd1f3384c808
+--- /dev/null
++++ b/src/api-impl/android/provider/DocumentsProvider.java
+@@ -0,0 +1,215 @@
++package android.provider;
++
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.database.Cursor;
++import android.database.MatrixCursor;
++import android.net.Uri;
++import android.os.Bundle;
++import android.os.ParcelFileDescriptor;
++import java.io.FileNotFoundException;
++import java.util.List;
++
++/**
++ * Minimal base class for a Storage Access Framework documents provider, mirroring the
++ * AOSP DocumentsProvider API surface that androidx DocumentFile talks to.
++ *
++ * The provider answers only through {@link android.content.ContentResolver}: apps never
++ * instantiate it directly. {@link #query} routes the standard DocumentsContract URI
++ * shapes (root / document / tree / children) to the query* methods; {@link #openFile}
++ * routes to {@link #openDocument}; {@link #call} routes the METHOD_* RPCs.
++ *
++ * ATL ships no DocumentsUI app, so the GTK file chooser is the picker
++ * (see Activity.startActivityForResult) and this provider backs the content:// URIs it
++ * returns. The filesystem implementation lives in {@code android.atl.ATLDocumentsProvider}.
++ */
++public class DocumentsProvider extends ContentProvider {
++
++	public Cursor queryRoots(String[] projection) throws FileNotFoundException {
++		return emptyCursor(projection, defaultRootProjection());
++	}
++
++	public Cursor queryDocument(String documentId, String[] projection) throws FileNotFoundException {
++		throw new FileNotFoundException("no such document: " + documentId);
++	}
++
++	public Cursor queryChildDocuments(String parentDocumentId, String[] projection, String sortOrder)
++			throws FileNotFoundException {
++		return emptyCursor(projection, defaultDocumentProjection());
++	}
++
++	public Cursor queryRecentDocuments(String rootId, String[] projection) throws FileNotFoundException {
++		return emptyCursor(projection, defaultDocumentProjection());
++	}
++
++	public ParcelFileDescriptor openDocument(String documentId, String mode) throws FileNotFoundException {
++		throw new FileNotFoundException("no such document: " + documentId);
++	}
++
++	public Uri createDocument(String parentDocumentId, String mimeType, String displayName)
++			throws FileNotFoundException {
++		throw new UnsupportedOperationException("createDocument not supported by this provider");
++	}
++
++	public boolean deleteDocument(String documentId) throws FileNotFoundException {
++		throw new UnsupportedOperationException("deleteDocument not supported by this provider");
++	}
++
++	public Uri renameDocument(String documentId, String displayName) throws FileNotFoundException {
++		throw new UnsupportedOperationException("renameDocument not supported by this provider");
++	}
++
++	public boolean isChildDocument(String parentDocumentId, String documentId) {
++		return false;
++	}
++
++	/* ---- ContentProvider plumbing: route DocumentsContract URIs to the methods above ---- */
++
++	@Override
++	public final Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs,
++			String sortOrder) {
++		try {
++			List<String> paths = uri.getPathSegments();
++			if (paths.size() == 1 && "root".equals(paths.get(0))) {
++				return queryRoots(projection);
++			}
++			if (paths.size() == 1 && "recent".equals(paths.get(0))) {
++				return queryRecentDocuments(null, projection);
++			}
++			if (paths.size() == 2 && "document".equals(paths.get(0))) {
++				return queryDocument(paths.get(1), projection);
++			}
++			if (paths.size() == 2 && "tree".equals(paths.get(0))) {
++				return queryDocument(paths.get(1), projection);
++			}
++			if (paths.size() == 4 && "tree".equals(paths.get(0)) && "document".equals(paths.get(2))) {
++				return queryDocument(paths.get(3), projection);
++			}
++			if (paths.size() == 5 && "tree".equals(paths.get(0)) && "document".equals(paths.get(2))
++					&& "children".equals(paths.get(4))) {
++				return queryChildDocuments(paths.get(3), projection, sortOrder);
++			}
++		} catch (FileNotFoundException e) {
++			/* A missing document reads as "not found" (empty cursor), as in AOSP's
++			 * DocumentsProvider, so DocumentFile.exists() is false instead of crashing. */
++			return emptyCursor(projection, defaultDocumentProjection());
++		}
++		return emptyCursor(projection, defaultDocumentProjection());
++	}
++
++	@Override
++	public final ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
++		return openDocument(documentIdFromUri(uri), mode);
++	}
++
++	@Override
++	public final String getType(Uri uri) {
++		try {
++			Cursor cursor = queryDocument(documentIdFromUri(uri),
++					new String[] { DocumentsContract.Document.COLUMN_MIME_TYPE });
++			if (cursor != null && cursor.moveToFirst()) {
++				return cursor.getString(0);
++			}
++		} catch (FileNotFoundException e) {
++		}
++		return null;
++	}
++
++	@Override
++	public Bundle call(String method, String arg, Bundle extras) {
++		try {
++			if (DocumentsContract.METHOD_CREATE_DOCUMENT.equals(method)) {
++				String mimeType = extras != null
++						? extras.getString(DocumentsContract.Document.COLUMN_MIME_TYPE) : null;
++				String displayName = extras != null
++						? extras.getString(DocumentsContract.Document.COLUMN_DISPLAY_NAME) : null;
++				Bundle out = new Bundle();
++				out.putParcelable(DocumentsContract.EXTRA_URI,
++						createDocument(arg, mimeType, displayName));
++				return out;
++			}
++			if (DocumentsContract.METHOD_DELETE_DOCUMENT.equals(method)) {
++				Bundle out = new Bundle();
++				out.putBoolean(DocumentsContract.EXTRA_RESULT, deleteDocument(arg));
++				return out;
++			}
++			if (DocumentsContract.METHOD_RENAME_DOCUMENT.equals(method)) {
++				String displayName = extras != null
++						? extras.getString(DocumentsContract.Document.COLUMN_DISPLAY_NAME) : null;
++				Bundle out = new Bundle();
++				out.putParcelable(DocumentsContract.EXTRA_URI, renameDocument(arg, displayName));
++				return out;
++			}
++			if (DocumentsContract.METHOD_IS_CHILD_DOCUMENT.equals(method)) {
++				Uri childUri = extras != null
++						? extras.getParcelable(DocumentsContract.EXTRA_URI, Uri.class) : null;
++				Bundle out = new Bundle();
++				out.putBoolean(DocumentsContract.EXTRA_RESULT, childUri != null
++						&& isChildDocument(arg, documentIdFromUri(childUri)));
++				return out;
++			}
++		} catch (FileNotFoundException e) {
++			return null;
++		}
++		return null;
++	}
++
++	@Override
++	public Uri insert(Uri uri, ContentValues values) {
++		throw new UnsupportedOperationException("insert not supported by a documents provider");
++	}
++
++	@Override
++	public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
++		throw new UnsupportedOperationException("update not supported by a documents provider");
++	}
++
++	@Override
++	public int delete(Uri uri, String selection, String[] selectionArgs) {
++		try {
++			return deleteDocument(documentIdFromUri(uri)) ? 1 : 0;
++		} catch (FileNotFoundException e) {
++			return 0;
++		}
++	}
++
++	/** The document ID encoded in a document or tree-document URI. */
++	static String documentIdFromUri(Uri uri) {
++		List<String> paths = uri.getPathSegments();
++		if (paths.size() == 2 && "document".equals(paths.get(0))) {
++			return paths.get(1);
++		}
++		if (paths.size() == 2 && "tree".equals(paths.get(0))) {
++			return paths.get(1);
++		}
++		if (paths.size() >= 4 && "tree".equals(paths.get(0)) && "document".equals(paths.get(2))) {
++			return paths.get(3);
++		}
++		throw new IllegalArgumentException("Invalid document URI: " + uri);
++	}
++
++	public static String[] defaultDocumentProjection() {
++		return new String[] {
++				DocumentsContract.Document.COLUMN_DOCUMENT_ID,
++				DocumentsContract.Document.COLUMN_MIME_TYPE,
++				DocumentsContract.Document.COLUMN_DISPLAY_NAME,
++				DocumentsContract.Document.COLUMN_LAST_MODIFIED,
++				DocumentsContract.Document.COLUMN_FLAGS,
++				DocumentsContract.Document.COLUMN_SIZE,
++		};
++	}
++
++	public static String[] defaultRootProjection() {
++		return new String[] {
++				DocumentsContract.Root.COLUMN_ROOT_ID,
++				DocumentsContract.Root.COLUMN_FLAGS,
++				DocumentsContract.Root.COLUMN_TITLE,
++				DocumentsContract.Root.COLUMN_DOCUMENT_ID,
++				DocumentsContract.Root.COLUMN_AVAILABLE_BYTES,
++		};
++	}
++
++	static MatrixCursor emptyCursor(String[] projection, String[] fallback) {
++		return new MatrixCursor(projection != null ? projection : fallback);
++	}
++}
+diff --git a/src/api-impl/android/provider/MediaStore.java b/src/api-impl/android/provider/MediaStore.java
+index 057068867e5ba76e0f17b0e87ff3396497c9436a..1ebc6e41ae7587b48e36ae4749f4c9726dabb2b0 100644
+--- a/src/api-impl/android/provider/MediaStore.java
++++ b/src/api-impl/android/provider/MediaStore.java
+@@ -16,6 +16,11 @@ public class MediaStore {
+ 
+ 			public static final Uri EXTERNAL_CONTENT_URI = Uri.parse("content://media/external/images/media");
+ 			public static final Uri INTERNAL_CONTENT_URI = Uri.parse("content://media/internal/images/media");
++
++			/* was a StubGen null (FX File Explorer: ContentResolver.query(null) NPE) */
++			public static Uri getContentUri(String volumeName) {
++				return Uri.parse("content://media/" + volumeName + "/images/media");
++			}
+ 		}
+ 
+ 		public static class Thumbnails {
+@@ -41,6 +46,11 @@ public class MediaStore {
+ 
+ 			public static final Uri EXTERNAL_CONTENT_URI = Uri.parse("content://media/external/video/media");
+ 			public static final Uri INTERNAL_CONTENT_URI = Uri.parse("content://media/internal/video/media");
++
++			/* was a StubGen null */
++			public static Uri getContentUri(String volumeName) {
++				return Uri.parse("content://media/" + volumeName + "/video/media");
++			}
+ 		}
+ 
+ 		public static class Thumbnails {
+@@ -58,28 +68,91 @@ public class MediaStore {
+ 
+ 	public static class Audio {
+ 
++		/* AOSP content URIs (volume "external"/"internal"). StubGen left Playlists (and the INTERNAL_ and
++		 * getContentUri members) null, so ContentResolver.query(null) died with NPE on Uri.getAuthority()
++		 * (628 LineageOS Eleven PlaylistLoader). Queries on them return an empty cursor (ATLMediaContentProvider). */
+ 		public static class Media {
+ 
+-			public static final Uri EXTERNAL_CONTENT_URI = Uri.parse("content://media/external/audio/media");
++			public static final Uri EXTERNAL_CONTENT_URI = getContentUri("external");
++			public static final Uri INTERNAL_CONTENT_URI = getContentUri("internal");
++
++			public static Uri getContentUri(String volumeName) {
++				return Uri.parse("content://media/" + volumeName + "/audio/media");
++			}
+ 		}
+ 
+ 		public static class Artists {
+-			public static final Uri EXTERNAL_CONTENT_URI = Uri.parse("content://media/external/audio/artists");
++			public static final Uri EXTERNAL_CONTENT_URI = getContentUri("external");
++			public static final Uri INTERNAL_CONTENT_URI = getContentUri("internal");
++
++			public static Uri getContentUri(String volumeName) {
++				return Uri.parse("content://media/" + volumeName + "/audio/artists");
++			}
++
++			public static final class Albums {
++				public static final Uri getContentUri(String volumeName, long artistId) {
++					return Uri.parse("content://media/" + volumeName + "/audio/artists/" + artistId + "/albums");
++				}
++			}
+ 		}
+ 
+ 		public static class Albums {
+-			public static final Uri EXTERNAL_CONTENT_URI = Uri.parse("content://media/external/audio/albums");
++			public static final Uri EXTERNAL_CONTENT_URI = getContentUri("external");
++			public static final Uri INTERNAL_CONTENT_URI = getContentUri("internal");
++
++			public static Uri getContentUri(String volumeName) {
++				return Uri.parse("content://media/" + volumeName + "/audio/albums");
++			}
+ 		}
+ 
+ 		public static class Genres {
+-			public static final Uri EXTERNAL_CONTENT_URI = Uri.parse("content://media/external/audio/genres");
++			public static final Uri EXTERNAL_CONTENT_URI = getContentUri("external");
++			public static final Uri INTERNAL_CONTENT_URI = getContentUri("internal");
++
++			public static Uri getContentUri(String volumeName) {
++				return Uri.parse("content://media/" + volumeName + "/audio/genres");
++			}
++
++			public static Uri getContentUriForAudioId(String volumeName, int audioId) {
++				return Uri.parse("content://media/" + volumeName + "/audio/media/" + audioId + "/genres");
++			}
++
++			public static final class Members {
++				public static final Uri getContentUri(String volumeName, long genreId) {
++					return Uri.parse("content://media/" + volumeName + "/audio/genres/" + genreId + "/members");
++				}
++			}
++		}
++
++		public static class Playlists {
++			public static final Uri EXTERNAL_CONTENT_URI = getContentUri("external");
++			public static final Uri INTERNAL_CONTENT_URI = getContentUri("internal");
++
++			public static Uri getContentUri(String volumeName) {
++				return Uri.parse("content://media/" + volumeName + "/audio/playlists");
++			}
++
++			public static final class Members {
++				public static final Uri getContentUri(String volumeName, long playlistId) {
++					return Uri.parse("content://media/" + volumeName + "/audio/playlists/" + playlistId + "/members");
++				}
++
++				public static final boolean moveItem(ContentResolver res, long playlistId, int from, int to) {
++					return false;
++				}
++			}
+ 		}
+ 	}
+ 
+ 	public static class Files {
+ 
+-		public static Uri getContentUri(String type) {
+-			return Uri.parse("content://media/files/" + type);
++		/* AOSP form content://media/<volume>/file (was content://media/files/<volume>) */
++		public static Uri getContentUri(String volumeName) {
++			return Uri.parse("content://media/" + volumeName + "/file");
++		}
++
++		public static Uri getContentUri(String volumeName, long rowId) {
++			return getContentUri(volumeName).buildUpon().appendPath(String.valueOf(rowId)).build();
+ 		}
+ 	}
+ }
+diff --git a/src/api-impl/android/provider/Settings.java b/src/api-impl/android/provider/Settings.java
+index ddee1de4abfea98da3ef5db56f1d7c1640603984..25153e84ed08111e09a2c0992faf1c13a5a36495 100644
+--- a/src/api-impl/android/provider/Settings.java
++++ b/src/api-impl/android/provider/Settings.java
+@@ -13,11 +13,26 @@ public class Settings {
+ 		private final static String TAG = "Settings$Secure";
+ 		public static final Uri CONTENT_URI = Uri.parse("content://settings/secure");
+ 
++		public static final String INSTALL_NON_MARKET_APPS = "install_non_market_apps";
++
++		/* Settings had no put* at all, so any app that writes a
++		 * Secure setting died with NoSuchMethodError. Keep process-local overrides so
++		 * writes are readable back (same class as the getInt defaults below). */
++		private static final java.util.Map<String, Integer> sIntOverrides =
++			new java.util.HashMap<String, Integer>();
++		private static final java.util.Map<String, String> sStringOverrides =
++			new java.util.HashMap<String, String>();
++		private static final java.util.Map<String, Float> sFloatOverrides =
++			new java.util.HashMap<String, Float>();
++
+ 		public static Uri getUriFor(String name) {
+ 			return Uri.withAppendedPath(CONTENT_URI, name);
+ 		}
+ 
+ 		public static String getString(ContentResolver content_resolver, String key) {
++			String ov = sStringOverrides.get(key);
++			if (ov != null)
++				return ov;
+ 			switch (key) {
+ 				case "android_id":
+ 					return "_totally_an_androidID"; // TODO: is this a good ID? :P
+@@ -30,10 +45,20 @@ public class Settings {
+ 		}
+ 
+ 		protected static Integer getIntOrNull(ContentResolver content_resolver, String key) {
++			Integer ov = sIntOverrides.get(key);
++			if (ov != null)
++				return ov;
+ 			switch (key) {
+ 				case "limit_ad_tracking":
+ 					return 1; // obviously, duh
+ 				case "user_setup_complete":
++				case "device_provisioned":
++					return 1;
++				case "install_non_market_apps":
++					/* ATL has no unknown-source install gate — the
++					 * runtime itself sideloads any APK, so this is honestly true. Without
++					 * it, apps gating onboarding on this setting can never proceed: the
++					 * settings intent they launch has no Settings app to handle it. */
+ 					return 1;
+ 				default:
+ 					Slog.w(TAG, "!!!! getInt: unknown key: >" + key + "<");
+@@ -60,6 +85,9 @@ public class Settings {
+ 		}
+ 
+ 		protected static Float getFloatOrNull(ContentResolver cr, String key) {
++			Float ov = sFloatOverrides.get(key);
++			if (ov != null)
++				return ov;
+ 			switch (key) {
+ 				default:
+ 					Slog.w(TAG, "!!!! getFloat: unknown key: >" + key + "<");
+@@ -84,6 +112,21 @@ public class Settings {
+ 				return def;
+ 			}
+ 		}
++
++		public static boolean putInt(ContentResolver cr, String key, int value) {
++			sIntOverrides.put(key, Integer.valueOf(value));
++			return true;
++		}
++
++		public static boolean putString(ContentResolver cr, String key, String value) {
++			sStringOverrides.put(key, value);
++			return true;
++		}
++
++		public static boolean putFloat(ContentResolver cr, String key, float value) {
++			sFloatOverrides.put(key, Float.valueOf(value));
++			return true;
++		}
+ 	}
+ 
+ 	public static final class System extends NameValueTable {
+@@ -94,6 +137,8 @@ public class Settings {
+ 
+ 		public static final Uri DEFAULT_RINGTONE_URI = getUriFor("ringtone");
+ 
++		public static final Uri DEFAULT_ALARM_ALERT_URI = getUriFor("alarm_alert");
++
+ 		public static Uri getUriFor(String name) {
+ 			return Uri.withAppendedPath(CONTENT_URI, name);
+ 		}
+@@ -166,15 +211,25 @@ public class Settings {
+ 		}
+ 
+ 		public static String getString(ContentResolver cr, String key) {
+-			switch (key) {
+-				default:
+-					Slog.w(TAG, "!!!! getString: unknown key: >" + key + "<");
+-					return "STRING_FROM_SETTINGS_GLOBAL_WITH_KEY_" + key;
+-			}
++			// numeric settings are stored as strings on Android; apps read them with getString + parseFloat/parseInt
++			Float f = getFloatOrNull(cr, key);
++			if (f != null)
++				return f.toString();
++			Integer i = getIntOrNull(cr, key);
++			if (i != null)
++				return i.toString();
++			/* Android TV always has a device name (Settings > Device Preferences > About > Device name);
++			 * 339 Disc Golf Network's TV login (Device.getName, Kotlin non-null) crashed on null */
++			if ("device_name".equals(key))
++				return android.os.Build.MODEL;
++			Slog.w(TAG, "!!!! getString: unknown key: >" + key + "<");
++			return null; // an unset setting is null on Android
+ 		}
+ 
+ 		protected static Integer getIntOrNull(ContentResolver content_resolver, String key) {
+ 			switch (key) {
++				case "device_provisioned":
++					return 1;
+ 				default:
+ 					Slog.w(TAG, "!!!! getInt: unknown key: >" + key + "<");
+ 					return null;
+@@ -202,6 +257,8 @@ public class Settings {
+ 		protected static Float getFloatOrNull(ContentResolver cr, String key) {
+ 			switch (key) {
+ 				case "animator_duration_scale":
++				case "transition_animation_scale":
++				case "window_animation_scale":
+ 					return 1.f;
+ 				default:
+ 					Slog.w(TAG, "!!!! getFloat: unknown key: >" + key + "<");

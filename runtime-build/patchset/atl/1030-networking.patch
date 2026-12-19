@@ -1,0 +1,1891 @@
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Subject: [PATCH] webOS: Networking
+
+diff --git a/src/api-impl/android/net/ConnectivityManager.java b/src/api-impl/android/net/ConnectivityManager.java
+index 3d15e7eea855cdac80a12dafc7383231d38dd90b..03f849679a379e4499317d800337c0bb093331e9 100644
+--- a/src/api-impl/android/net/ConnectivityManager.java
++++ b/src/api-impl/android/net/ConnectivityManager.java
+@@ -24,6 +24,16 @@ public class ConnectivityManager {
+ 		return new NetworkInfo(hostOnline());
+ 	}
+ 
++	public NetworkInfo getNetworkInfo(Network network) {
++		// this overload was an ATLSTUB returning null; the app calls
++		// getNetworkInfo(getActiveNetwork()) onResume and dereferences the result, so the NPE
++		// killed it before any window. getActiveNetworkInfo() already returns non-null in this
++		// tree (upstream + oracle patch 0009), so the overload is the actual gap. Same
++		// fake-connected answer as the int overload: CONNECTED/TYPE_WIFI while the host has
++		// a default route, DISCONNECTED otherwise.
++		return new NetworkInfo(hostOnline());
++	}
++
+ 	public NetworkInfo getActiveNetworkInfo() {
+ 		return new NetworkInfo(hostOnline());
+ 	}
+@@ -100,7 +110,16 @@ public class ConnectivityManager {
+ 
+ 	public ProxyInfo getDefaultProxy() { return null; }
+ 
+-	public LinkProperties getLinkProperties(Network network) { return null; }
++	public LinkProperties getLinkProperties(Network network) { return network == null || !hostOnline() ? null : new LinkProperties(); }
++
++	public static final int RESTRICT_BACKGROUND_STATUS_DISABLED = 1;
++
++	/* Data Saver is off (StubGen returned 0, which is not a valid status) */
++	public int getRestrictBackgroundStatus() { return RESTRICT_BACKGROUND_STATUS_DISABLED; }
++
++	public boolean bindProcessToNetwork(Network network) { return true; }
++
++	public Network getBoundNetworkForProcess() { return null; }
+ 
+ 	public void registerNetworkCallback(NetworkRequest request, NetworkCallback callback) { deliverAvailable(callback, null); }
+ 
+@@ -129,7 +148,7 @@ public class ConnectivityManager {
+ 			return;
+ 		final Network network = getActiveNetwork();
+ 		final boolean online = hostOnline();
+-		(handler != null ? handler : new Handler(Looper.getMainLooper())).post(new Runnable() {
++		final Runnable deliver = new Runnable() {
+ 			@Override
+ 			public void run() {
+ 				if (online) {
+@@ -142,6 +161,44 @@ public class ConnectivityManager {
+ 					callback.onUnavailable();
+ 				}
+ 			}
++		};
++		if (handler != null) {
++			handler.post(deliver);
++			return;
++		}
++		/* a callback registered without a Handler runs on Android's ConnectivityThread, and the first
++		   onAvailable comes right after registration, long before the first Activity is drawn. ATL creates the first
++		   Activity on the main thread before its looper runs, so a post to the main looper arrived after the app's
++		   splash screen had already read the "connected" flag its callback sets (184 cAfrica: "Not Connected to
++		   Internet"). Deliver on a ConnectivityThread and wait for it (bounded, in case the callback blocks). */
++		final java.util.concurrent.CountDownLatch delivered = new java.util.concurrent.CountDownLatch(1);
++		connectivityHandler().post(new Runnable() {
++			@Override
++			public void run() {
++				try {
++					deliver.run();
++				} finally {
++					delivered.countDown();
++				}
++			}
+ 		});
++		if (Looper.myLooper() != connectivityHandler().getLooper()) {
++			try {
++				delivered.await(500, java.util.concurrent.TimeUnit.MILLISECONDS);
++			} catch (InterruptedException e) {
++			}
++		}
++	}
++
++	private static Handler connectivityHandler;
++
++	private static synchronized Handler connectivityHandler() {
++		if (connectivityHandler == null) {
++			android.os.HandlerThread thread = new android.os.HandlerThread("ConnectivityThread");
++			thread.setDaemon(true);
++			thread.start();
++			connectivityHandler = new Handler(thread.getLooper());
++		}
++		return connectivityHandler;
+ 	}
+ }
+diff --git a/src/api-impl/android/net/DhcpInfo.java b/src/api-impl/android/net/DhcpInfo.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0e15cbd07e653fea938949877847cf6fa062bad
+--- /dev/null
++++ b/src/api-impl/android/net/DhcpInfo.java
+@@ -0,0 +1,66 @@
++package android.net;
++
++import android.os.Parcel;
++import android.os.Parcelable;
++
++/*
++ * real DhcpInfo, replacing the StubGen stub that returned null
++ * from WifiManager.getDhcpInfo(). The fields are the AOSP public ints, in AOSP byte
++ * order (first octet in the least significant byte, as Formatter.formatIpAddress
++ * expects). WifiManager populates it from the host network; see getDhcpInfo().
++ */
++public class DhcpInfo implements Parcelable {
++	public int ipAddress;
++	public int gateway;
++	public int netmask;
++	public int dns1;
++	public int dns2;
++	public int serverAddress;
++	public int leaseDuration;
++
++	public DhcpInfo() {
++	}
++
++	public String toString() {
++		return "DhcpInfo: ip=" + ip(ipAddress) + " gateway=" + ip(gateway)
++			+ " netmask=" + ip(netmask) + " dns1=" + ip(dns1) + " dns2=" + ip(dns2)
++			+ " server=" + ip(serverAddress) + " lease=" + leaseDuration + "s";
++	}
++
++	private static String ip(int address) {
++		return (address & 0xff) + "." + ((address >> 8) & 0xff) + "."
++			+ ((address >> 16) & 0xff) + "." + ((address >> 24) & 0xff);
++	}
++
++	public int describeContents() {
++		return 0;
++	}
++
++	public void writeToParcel(Parcel dest, int flags) {
++		dest.writeInt(ipAddress);
++		dest.writeInt(gateway);
++		dest.writeInt(netmask);
++		dest.writeInt(dns1);
++		dest.writeInt(dns2);
++		dest.writeInt(serverAddress);
++		dest.writeInt(leaseDuration);
++	}
++
++	public static final Parcelable.Creator<DhcpInfo> CREATOR = new Parcelable.Creator<DhcpInfo>() {
++		public DhcpInfo createFromParcel(Parcel in) {
++			DhcpInfo info = new DhcpInfo();
++			info.ipAddress = in.readInt();
++			info.gateway = in.readInt();
++			info.netmask = in.readInt();
++			info.dns1 = in.readInt();
++			info.dns2 = in.readInt();
++			info.serverAddress = in.readInt();
++			info.leaseDuration = in.readInt();
++			return info;
++		}
++
++		public DhcpInfo[] newArray(int size) {
++			return new DhcpInfo[size];
++		}
++	};
++}
+diff --git a/src/api-impl/android/net/LinkProperties.java b/src/api-impl/android/net/LinkProperties.java
+index 1ef518b52f99ec63317065099bed99cb28eea12d..796d6195b6fa6250c03f2714a21147d9ed3da67a 100644
+--- a/src/api-impl/android/net/LinkProperties.java
++++ b/src/api-impl/android/net/LinkProperties.java
+@@ -1,4 +1,53 @@
+ package android.net;
+ 
++import java.net.InetAddress;
++import java.util.ArrayList;
++import java.util.List;
++
++/* the host's link: DNS servers from /etc/resolv.conf, no addresses or routes listed (LinkAddress and
++ * RouteInfo are StubGen classes) */
+ public class LinkProperties {
++	public LinkProperties() {}
++
++	public String getInterfaceName() {
++		return "eth0";
++	}
++
++	public List getLinkAddresses() {
++		return new ArrayList();
++	}
++
++	public List getRoutes() {
++		return new ArrayList();
++	}
++
++	public List<InetAddress> getDnsServers() {
++		ArrayList<InetAddress> out = new ArrayList<InetAddress>();
++		try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader("/etc/resolv.conf"))) {
++			String line;
++			while ((line = r.readLine()) != null) {
++				String[] f = line.trim().split("\\s+");
++				if (f.length >= 2 && f[0].equals("nameserver") && f[1].matches("[0-9a-fA-F:.]+"))
++					out.add(InetAddress.getByName(f[1]));
++			}
++		} catch (Exception e) {
++		}
++		return out;
++	}
++
++	public String getDomains() {
++		return null;
++	}
++
++	public int getMtu() {
++		return 0;
++	}
++
++	public boolean isPrivateDnsActive() {
++		return false;
++	}
++
++	public String getPrivateDnsServerName() {
++		return null;
++	}
+ }
+diff --git a/src/api-impl/android/net/LocalServerSocket.java b/src/api-impl/android/net/LocalServerSocket.java
+index fba168dbf807a01b25f4f6a89f1b5bd8c5d37c45..e9687ab8fbdf0f29a0af526838fa2ba316e6a40e 100644
+--- a/src/api-impl/android/net/LocalServerSocket.java
++++ b/src/api-impl/android/net/LocalServerSocket.java
+@@ -1,12 +1,61 @@
+ package android.net;
+ 
++import java.io.FileDescriptor;
+ import java.io.IOException;
+ 
++/* android.net.LocalServerSocket.accept() always threw
++ * "LocalServerSocket not yet implemented". AOSP LocalServerSocket binds a Unix-domain
++ * socket at the named address and accepts connections on it. Implemented here over
++ * JNI (android_net_LocalSocket.c, same AF_UNIX helpers as LocalSocket). The game
++ * server in Freebloks is a native binary, so this side is not needed for 865, but
++ * any app that serves on a local socket needs it. */
+ public class LocalServerSocket {
+ 
+-	public LocalServerSocket(String name) {}
++	private int mFd = -1;
++	private LocalSocketAddress mLocalAddress;
++	private boolean mClosed;
++
++	public LocalServerSocket(String name) throws IOException {
++		this(new LocalSocketAddress(name, LocalSocketAddress.Namespace.FILESYSTEM));
++	}
++
++	public LocalServerSocket(LocalSocketAddress address) throws IOException {
++		if (address == null)
++			throw new IllegalArgumentException("address must not be null");
++		mFd = nativeBind(address.getName(), address.getNamespace().ordinal());
++		mLocalAddress = address;
++	}
+ 
+ 	public LocalSocket accept() throws IOException {
+-		throw new IOException("LocalServerSocket not yet implemented");
++		if (mFd < 0)
++			throw new IOException("socket closed");
++		int fd = nativeAccept(mFd);
++		return new LocalSocket(fd, mLocalAddress, null);
++	}
++
++	public void close() throws IOException {
++		if (mClosed)
++			return;
++		mClosed = true;
++		if (mFd >= 0) {
++			int fd = mFd;
++			mFd = -1;
++			nativeClose(fd);
++		}
+ 	}
++
++	public LocalSocketAddress getLocalSocketAddress() {
++		return mLocalAddress;
++	}
++
++	public FileDescriptor getFileDescriptor() {
++		if (mFd < 0)
++			return null;
++		return nativeGetFileDescriptor(mFd);
++	}
++
++	private static native int nativeBind(String name, int namespace) throws IOException;
++	private static native int nativeAccept(int serverFd) throws IOException;
++	private static native void nativeClose(int fd) throws IOException;
++	private static native FileDescriptor nativeGetFileDescriptor(int fd);
+ }
+diff --git a/src/api-impl/android/net/LocalSocket.java b/src/api-impl/android/net/LocalSocket.java
+index 791fb13b3865ae9383f00405213049f5a00ea7df..90e6e03ad1936e96bbdf856874fcc61184c9f2f0 100644
+--- a/src/api-impl/android/net/LocalSocket.java
++++ b/src/api-impl/android/net/LocalSocket.java
+@@ -1,4 +1,253 @@
+ package android.net;
+ 
++import java.io.FileDescriptor;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++
++/* android.net.LocalSocket was an empty class, so every
++ * LocalSocket.connect() hit the ATLSTUB path and getInputStream() returned null.
++ * Freebloks' game client connects to its local server (the native libserver it
++ * spawns) over an ABSTRACT Unix socket and then does socket.getInputStream().getClass()
++ * (the R8 null-check), which threw NullPointerException and killed the app (exit 10)
++ * as soon as a game was started. AOSP LocalSocket is a real AF_UNIX socket: connect
++ * to the named address, stream I/O over the fd, close/shutdown. Implemented here
++ * over JNI (android_net_LocalSocket.c); the streams are plain InputStream/OutputStream
++ * subclasses reading and writing the fd, so closing a stream does not close the socket. */
+ public class LocalSocket {
++
++	private int mFd = -1;
++	private LocalSocketAddress mLocalAddress;
++	private LocalSocketAddress mRemoteAddress;
++	private boolean mConnected;
++	private boolean mClosed;
++	private boolean mInputShutdown;
++	private boolean mOutputShutdown;
++	private int mSoTimeout;
++	private InputStream mInputStream;
++	private OutputStream mOutputStream;
++
++	public LocalSocket() {
++	}
++
++	/* Used by LocalServerSocket.accept(): the accepted fd is already connected. */
++	LocalSocket(int fd, LocalSocketAddress localAddress, LocalSocketAddress remoteAddress) {
++		mFd = fd;
++		mLocalAddress = localAddress;
++		mRemoteAddress = remoteAddress;
++		mConnected = true;
++	}
++
++	public void connect(LocalSocketAddress endpoint) throws IOException {
++		connect(endpoint, 0);
++	}
++
++	public void connect(LocalSocketAddress endpoint, int timeout) throws IOException {
++		if (endpoint == null)
++			throw new IllegalArgumentException("endpoint must not be null");
++		if (mClosed)
++			throw new IOException("socket closed");
++		if (mFd >= 0)
++			throw new IOException("already connected");
++		mFd = nativeConnect(endpoint.getName(), endpoint.getNamespace().ordinal(), timeout);
++		mRemoteAddress = endpoint;
++		mConnected = true;
++	}
++
++	public void close() throws IOException {
++		if (mClosed)
++			return;
++		mClosed = true;
++		mConnected = false;
++		if (mFd >= 0) {
++			int fd = mFd;
++			mFd = -1;
++			nativeClose(fd);
++		}
++	}
++
++	public InputStream getInputStream() throws IOException {
++		if (mFd < 0)
++			throw new IOException("socket not connected");
++		if (mInputStream == null)
++			mInputStream = new LocalSocketInputStream();
++		return mInputStream;
++	}
++
++	public OutputStream getOutputStream() throws IOException {
++		if (mFd < 0)
++			throw new IOException("socket not connected");
++		if (mOutputStream == null)
++			mOutputStream = new LocalSocketOutputStream();
++		return mOutputStream;
++	}
++
++	public LocalSocketAddress getLocalSocketAddress() {
++		return mLocalAddress;
++	}
++
++	public LocalSocketAddress getRemoteSocketAddress() {
++		return mRemoteAddress;
++	}
++
++	public boolean isConnected() {
++		return mConnected;
++	}
++
++	public boolean isClosed() {
++		return mClosed;
++	}
++
++	public boolean isBound() {
++		return mFd >= 0;
++	}
++
++	public boolean isInputShutdown() {
++		return mInputShutdown;
++	}
++
++	public boolean isOutputShutdown() {
++		return mOutputShutdown;
++	}
++
++	public void shutdownInput() throws IOException {
++		if (mFd < 0)
++			throw new IOException("socket not connected");
++		nativeShutdown(mFd, 0);
++		mInputShutdown = true;
++	}
++
++	public void shutdownOutput() throws IOException {
++		if (mFd < 0)
++			throw new IOException("socket not connected");
++		nativeShutdown(mFd, 1);
++		mOutputShutdown = true;
++	}
++
++	public void setSoTimeout(int timeout) throws IOException {
++		if (mFd < 0)
++			throw new IOException("socket not connected");
++		nativeSetSoTimeout(mFd, timeout);
++		mSoTimeout = timeout;
++	}
++
++	public int getSoTimeout() throws IOException {
++		return mSoTimeout;
++	}
++
++	public void setReceiveBufferSize(int size) throws IOException {
++		if (mFd < 0)
++			throw new IOException("socket not connected");
++		nativeSetReceiveBufferSize(mFd, size);
++	}
++
++	public int getReceiveBufferSize() throws IOException {
++		if (mFd < 0)
++			throw new IOException("socket not connected");
++		return nativeGetReceiveBufferSize(mFd);
++	}
++
++	public void setSendBufferSize(int size) throws IOException {
++		if (mFd < 0)
++			throw new IOException("socket not connected");
++		nativeSetSendBufferSize(mFd, size);
++	}
++
++	public int getSendBufferSize() throws IOException {
++		if (mFd < 0)
++			throw new IOException("socket not connected");
++		return nativeGetSendBufferSize(mFd);
++	}
++
++	public FileDescriptor getFileDescriptor() {
++		if (mFd < 0)
++			return null;
++		return nativeGetFileDescriptor(mFd);
++	}
++
++	private class LocalSocketInputStream extends InputStream {
++		@Override
++		public int read() throws IOException {
++			byte[] b = new byte[1];
++			int n = read(b, 0, 1);
++			return n < 0 ? -1 : b[0] & 0xff;
++		}
++
++		@Override
++		public int read(byte[] b, int off, int len) throws IOException {
++			if (b == null)
++				throw new NullPointerException();
++			if (off < 0 || len < 0 || len > b.length - off)
++				throw new IndexOutOfBoundsException();
++			if (len == 0)
++				return 0;
++			if (mFd < 0)
++				throw new IOException("socket closed");
++			return nativeRead(mFd, b, off, len);
++		}
++
++		@Override
++		public int available() throws IOException {
++			if (mFd < 0)
++				throw new IOException("socket closed");
++			return nativeAvailable(mFd);
++		}
++
++		@Override
++		public void close() throws IOException {
++			/* Closing the stream shuts down the read side only; the socket
++			 * itself stays open until LocalSocket.close(), as in AOSP. */
++			if (mFd >= 0 && !mInputShutdown) {
++				try {
++					shutdownInput();
++				} catch (IOException ignored) {
++				}
++			}
++		}
++	}
++
++	private class LocalSocketOutputStream extends OutputStream {
++		@Override
++		public void write(int b) throws IOException {
++			write(new byte[] { (byte) b }, 0, 1);
++		}
++
++		@Override
++		public void write(byte[] b, int off, int len) throws IOException {
++			if (b == null)
++				throw new NullPointerException();
++			if (off < 0 || len < 0 || len > b.length - off)
++				throw new IndexOutOfBoundsException();
++			if (len == 0)
++				return;
++			if (mFd < 0)
++				throw new IOException("socket closed");
++			nativeWrite(mFd, b, off, len);
++		}
++
++		@Override
++		public void close() throws IOException {
++			/* Closing the stream shuts down the write side only; the socket
++			 * itself stays open until LocalSocket.close(), as in AOSP. */
++			if (mFd >= 0 && !mOutputShutdown) {
++				try {
++					shutdownOutput();
++				} catch (IOException ignored) {
++				}
++			}
++		}
++	}
++
++	private static native int nativeConnect(String name, int namespace, int timeout) throws IOException;
++	private static native int nativeRead(int fd, byte[] buf, int off, int len) throws IOException;
++	private static native void nativeWrite(int fd, byte[] buf, int off, int len) throws IOException;
++	private static native int nativeAvailable(int fd) throws IOException;
++	private static native void nativeClose(int fd) throws IOException;
++	private static native void nativeShutdown(int fd, int how) throws IOException;
++	private static native void nativeSetSoTimeout(int fd, int timeout) throws IOException;
++	private static native void nativeSetReceiveBufferSize(int fd, int size) throws IOException;
++	private static native int nativeGetReceiveBufferSize(int fd) throws IOException;
++	private static native void nativeSetSendBufferSize(int fd, int size) throws IOException;
++	private static native int nativeGetSendBufferSize(int fd) throws IOException;
++	private static native FileDescriptor nativeGetFileDescriptor(int fd);
+ }
+diff --git a/src/api-impl/android/net/LocalSocketAddress.java b/src/api-impl/android/net/LocalSocketAddress.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..09bc30dd0bdaeb245e7eb0ae2ed164c0b136a622
+--- /dev/null
++++ b/src/api-impl/android/net/LocalSocketAddress.java
+@@ -0,0 +1,38 @@
++package android.net;
++
++/* android.net.LocalSocketAddress did not exist in ATL at all
++ * (only the empty LocalSocket and the stub LocalServerSocket). AOSP LocalSocketAddress
++ * names a Unix-domain socket in one of three namespaces; Freebloks' game client
++ * connects to its local server over an ABSTRACT socket. */
++public class LocalSocketAddress {
++
++	public enum Namespace {
++		ABSTRACT,
++		FILESYSTEM,
++		RESERVED
++	}
++
++	private final String name;
++	private final Namespace namespace;
++
++	public LocalSocketAddress(String name) {
++		this(name, Namespace.FILESYSTEM);
++	}
++
++	public LocalSocketAddress(String name, Namespace namespace) {
++		if (name == null)
++			throw new IllegalArgumentException("name must not be null");
++		if (namespace == null)
++			throw new IllegalArgumentException("namespace must not be null");
++		this.name = name;
++		this.namespace = namespace;
++	}
++
++	public String getName() {
++		return name;
++	}
++
++	public Namespace getNamespace() {
++		return namespace;
++	}
++}
+diff --git a/src/api-impl/android/net/Network.java b/src/api-impl/android/net/Network.java
+index f8859c1f73290cdff61db7807a2816477d8922f0..896957af09a302f8f8caa794ca11df4df713ffb9 100644
+--- a/src/api-impl/android/net/Network.java
++++ b/src/api-impl/android/net/Network.java
+@@ -1,5 +1,7 @@
+ package android.net;
+ 
++import javax.net.SocketFactory;
++
+ public class Network {
+ 	public final int netId;
+ 
+@@ -15,6 +17,15 @@ public class Network {
+ 		return ((long)netId << 32) | 0xfacadeL;
+ 	}
+ 
++	public SocketFactory getSocketFactory() {
++		// this was a StubGen null stub; PlayBox TV calls
++		// network.getSocketFactory() at startup and dereferences the result
++		// (Kotlin null-check), so the NPE killed it before any window. ATL has
++		// a single host network, so the default factory is the right answer;
++		// there is nothing network-specific to bind the sockets to.
++		return SocketFactory.getDefault();
++	}
++
+ 	@Override
+ 	public boolean equals(Object obj) {
+ 		return obj instanceof Network && ((Network)obj).netId == netId;
+diff --git a/src/api-impl/android/net/NetworkCapabilities.java b/src/api-impl/android/net/NetworkCapabilities.java
+index 3419af0b540bf4782590778232f8c66cb51d38eb..eddc96ac237c171bdf823b2f5a227ed451d29c96 100644
+--- a/src/api-impl/android/net/NetworkCapabilities.java
++++ b/src/api-impl/android/net/NetworkCapabilities.java
+@@ -65,6 +65,74 @@ public final class NetworkCapabilities {
+ 	private long mNetworkCapabilities = DEFAULT_CAPABILITIES;
+ 	private long mTransportTypes;
+ 
++	public static final int SIGNAL_STRENGTH_UNSPECIFIED = Integer.MIN_VALUE;
++
++	public NetworkCapabilities() {}
++
++	public NetworkCapabilities(NetworkCapabilities nc) {
++		if (nc != null) {
++			mNetworkCapabilities = nc.mNetworkCapabilities;
++			mTransportTypes = nc.mTransportTypes;
++		}
++	}
++
++	void clearAll() {
++		mNetworkCapabilities = 0;
++		mTransportTypes = 0;
++	}
++
++	/* the getters that were StubGen stubs (0 kbps made apps pick the lowest video quality) */
++	public int[] getCapabilities() {
++		return bits(mNetworkCapabilities);
++	}
++
++	public int[] getTransportTypes() {
++		return bits(mTransportTypes);
++	}
++
++	private static int[] bits(long v) {
++		int[] out = new int[Long.bitCount(v)];
++		int n = 0;
++		for (int i = 0; i < 64; i++)
++			if ((v & (1L << i)) != 0)
++				out[n++] = i;
++		return out;
++	}
++
++	public int getLinkDownstreamBandwidthKbps() {
++		return 100000;
++	}
++
++	public int getLinkUpstreamBandwidthKbps() {
++		return 50000;
++	}
++
++	public int getSignalStrength() {
++		return SIGNAL_STRENGTH_UNSPECIFIED;
++	}
++
++	/* every capability and transport this (requested) set names is in nc */
++	boolean satisfiedBy(NetworkCapabilities nc) {
++		long caps = mNetworkCapabilities & ~(NOT_RESTRICTED | TRUSTED | NOT_VPN);
++		return (nc.mNetworkCapabilities & caps) == caps && (mTransportTypes == 0 || (nc.mTransportTypes & mTransportTypes) != 0);
++	}
++
++	@Override
++	public boolean equals(Object o) {
++		return o instanceof NetworkCapabilities && ((NetworkCapabilities)o).mNetworkCapabilities == mNetworkCapabilities &&
++		       ((NetworkCapabilities)o).mTransportTypes == mTransportTypes;
++	}
++
++	@Override
++	public int hashCode() {
++		return (int)(mNetworkCapabilities ^ (mNetworkCapabilities >>> 32)) * 31 + (int)mTransportTypes;
++	}
++
++	@Override
++	public String toString() {
++		return "[ Transports: " + java.util.Arrays.toString(getTransportTypes()) + " Capabilities: " + java.util.Arrays.toString(getCapabilities()) + " ]";
++	}
++
+ 	public boolean hasCapability(int capability) {
+ 		if (!isValidCapability(capability))
+ 			return false;
+diff --git a/src/api-impl/android/net/NetworkInfo.java b/src/api-impl/android/net/NetworkInfo.java
+index cfb4cb9ba368224efc55d25b24e4fa6fa8cb2fd6..5dfa81b099def0e716139eee2746e71d2a41efce 100644
+--- a/src/api-impl/android/net/NetworkInfo.java
++++ b/src/api-impl/android/net/NetworkInfo.java
+@@ -1,6 +1,16 @@
+ package android.net;
+ 
+-public class NetworkInfo {
++import android.os.Parcel;
++import android.os.Parcelable;
++
++/* NetworkInfo must be Parcelable so
++ * the CONNECTIVITY_CHANGE sticky broadcast can carry it as the
++ * EXTRA_NETWORK_INFO ("networkInfo") extra — AOSP always does, and apps
++ * (AT&T NetworkCheckerGatewayImpl) read it back with
++ * Bundle.getParcelable("networkInfo") and dereference it without a null
++ * check. In-process ATL Bundles keep the object itself; writeToParcel +
++ * CREATOR cover the real-parcelling path. */
++public class NetworkInfo implements Parcelable {
+ 	public enum State {
+ 		CONNECTED,
+ 		CONNECTING,
+@@ -32,6 +42,29 @@ public class NetworkInfo {
+ 		state = available ? State.CONNECTED : State.DISCONNECTED;
+ 	}
+ 
++	public NetworkInfo(Parcel in) {
++		int ord = in.readInt();
++		State[] values = State.values();
++		state = (ord >= 0 && ord < values.length) ? values[ord] : State.UNKNOWN;
++	}
++
++	@Override
++	public void writeToParcel(Parcel dest, int flags) {
++		dest.writeInt(state.ordinal());
++	}
++
++	public static final Parcelable.Creator<NetworkInfo> CREATOR = new Parcelable.Creator<NetworkInfo>() {
++		@Override
++		public NetworkInfo createFromParcel(Parcel in) {
++			return new NetworkInfo(in);
++		}
++
++		@Override
++		public NetworkInfo[] newArray(int size) {
++			return new NetworkInfo[size];
++		}
++	};
++
+ 	public NetworkInfo.State getState() {
+ 		return state;
+ 	}
+diff --git a/src/api-impl/android/net/NetworkRequest.java b/src/api-impl/android/net/NetworkRequest.java
+index 1aa9af26e5774344a1cd7895fba50690faa2682d..1de53f2b233bc3b2f2c449fe25ab199761d8930b 100644
+--- a/src/api-impl/android/net/NetworkRequest.java
++++ b/src/api-impl/android/net/NetworkRequest.java
+@@ -1,15 +1,91 @@
+ package android.net;
+ 
++/* Builder is a static class (apps call new NetworkRequest.Builder(); the inner class had no ()V
++ * constructor) and the request keeps its capabilities and transports. */
+ public class NetworkRequest {
++	final NetworkCapabilities networkCapabilities;
+ 
+-	public class Builder {
++	NetworkRequest(NetworkCapabilities nc) {
++		networkCapabilities = nc;
++	}
++
++	public static class Builder {
++		private final NetworkCapabilities mNetworkCapabilities = new NetworkCapabilities();
++
++		public Builder() {
++			mNetworkCapabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
++		}
+ 
+ 		public NetworkRequest build() {
+-			return new NetworkRequest();
++			return new NetworkRequest(new NetworkCapabilities(mNetworkCapabilities));
+ 		}
+ 
+ 		public Builder addCapability(int capability) {
++			mNetworkCapabilities.addCapability(capability);
++			return this;
++		}
++
++		public Builder removeCapability(int capability) {
++			mNetworkCapabilities.removeCapability(capability);
++			return this;
++		}
++
++		public Builder clearCapabilities() {
++			mNetworkCapabilities.clearAll();
++			return this;
++		}
++
++		public Builder addTransportType(int transportType) {
++			mNetworkCapabilities.addTransportType(transportType);
++			return this;
++		}
++
++		public Builder removeTransportType(int transportType) {
++			mNetworkCapabilities.removeTransportType(transportType);
++			return this;
++		}
++
++		public Builder setIncludeOtherUidNetworks(boolean include) {
+ 			return this;
+ 		}
++
++		public Builder setNetworkSpecifier(String networkSpecifier) {
++			return this;
++		}
++	}
++
++	public int[] getCapabilities() {
++		return networkCapabilities.getCapabilities();
++	}
++
++	public int[] getTransportTypes() {
++		return networkCapabilities.getTransportTypes();
++	}
++
++	public boolean hasCapability(int capability) {
++		return networkCapabilities.hasCapability(capability);
++	}
++
++	public boolean hasTransport(int transportType) {
++		return networkCapabilities.hasTransport(transportType);
++	}
++
++	public boolean canBeSatisfiedBy(NetworkCapabilities nc) {
++		return nc != null && networkCapabilities.satisfiedBy(nc);
++	}
++
++	@Override
++	public boolean equals(Object o) {
++		return o instanceof NetworkRequest && ((NetworkRequest)o).networkCapabilities.equals(networkCapabilities);
++	}
++
++	@Override
++	public int hashCode() {
++		return networkCapabilities.hashCode();
++	}
++
++	@Override
++	public String toString() {
++		return "NetworkRequest [ " + networkCapabilities + " ]";
+ 	}
+ }
+diff --git a/src/api-impl/android/net/SSLCertificateSocketFactory.java b/src/api-impl/android/net/SSLCertificateSocketFactory.java
+index 8d8cf852ac4bd313f0d981fa52c52164c31d7700..4b4a3f817124b3474233b61fcc7d5615b0eda199 100644
+--- a/src/api-impl/android/net/SSLCertificateSocketFactory.java
++++ b/src/api-impl/android/net/SSLCertificateSocketFactory.java
+@@ -1,4 +1,166 @@
+ package android.net;
+ 
+-public class SSLCertificateSocketFactory {
++import java.io.IOException;
++import java.net.InetAddress;
++import java.net.Socket;
++import java.security.KeyManagementException;
++import java.security.NoSuchAlgorithmException;
++import java.security.cert.X509Certificate;
++import javax.net.SocketFactory;
++import javax.net.ssl.HttpsURLConnection;
++import javax.net.ssl.KeyManager;
++import javax.net.ssl.SSLContext;
++import javax.net.ssl.SSLSocket;
++import javax.net.ssl.SSLSocketFactory;
++import javax.net.ssl.TrustManager;
++import javax.net.ssl.X509TrustManager;
++
++/* android.net.SSLCertificateSocketFactory after AOSP: an SSLSocketFactory with settable trust/key managers and
++ * an insecure variant. It was an empty class that did not extend javax.net.ssl.SSLSocketFactory, so an app subclass
++ * used as SSLSocketFactory failed verification (734 IP Cam Viewer: VerifyError in SslUtils, JNI abort in onCreate).
++ * NPN/ALPN/session tickets/hostname/handshake timeout are accepted and ignored. */
++public class SSLCertificateSocketFactory extends SSLSocketFactory {
++	private static final TrustManager[] INSECURE_TRUST_MANAGER = new TrustManager[] {new X509TrustManager() {
++		public X509Certificate[] getAcceptedIssuers() { return null; }
++		public void checkClientTrusted(X509Certificate[] certs, String authType) {}
++		public void checkServerTrusted(X509Certificate[] certs, String authType) {}
++	}};
++
++	private final int mHandshakeTimeoutMillis;
++	private final boolean mSecure;
++	private TrustManager[] mTrustManagers = null;
++	private KeyManager[] mKeyManagers = null;
++	private SSLSocketFactory mInsecureFactory = null;
++	private SSLSocketFactory mSecureFactory = null;
++
++	@Deprecated
++	public SSLCertificateSocketFactory(int handshakeTimeoutMillis) {
++		this(handshakeTimeoutMillis, null, true);
++	}
++
++	private SSLCertificateSocketFactory(int handshakeTimeoutMillis, SSLSessionCache cache, boolean secure) {
++		mHandshakeTimeoutMillis = handshakeTimeoutMillis;
++		mSecure = secure;
++	}
++
++	public static SocketFactory getDefault(int handshakeTimeoutMillis) {
++		return new SSLCertificateSocketFactory(handshakeTimeoutMillis, null, true);
++	}
++
++	public static SSLSocketFactory getDefault(int handshakeTimeoutMillis, SSLSessionCache cache) {
++		return new SSLCertificateSocketFactory(handshakeTimeoutMillis, cache, true);
++	}
++
++	public static SSLSocketFactory getInsecure(int handshakeTimeoutMillis, SSLSessionCache cache) {
++		return new SSLCertificateSocketFactory(handshakeTimeoutMillis, cache, false);
++	}
++
++	public static void verifyHostname(Socket socket, String hostname) throws IOException {
++		if (!(socket instanceof SSLSocket))
++			throw new IllegalArgumentException("Attempt to verify non-SSL socket");
++		SSLSocket ssl = (SSLSocket)socket;
++		ssl.startHandshake();
++		if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(hostname, ssl.getSession()))
++			throw new javax.net.ssl.SSLPeerUnverifiedException("Cannot verify hostname: " + hostname);
++	}
++
++	private SSLSocketFactory makeSocketFactory(KeyManager[] keyManagers, TrustManager[] trustManagers) {
++		try {
++			SSLContext context = SSLContext.getInstance("TLS");
++			context.init(keyManagers, trustManagers, null);
++			return context.getSocketFactory();
++		} catch (NoSuchAlgorithmException | KeyManagementException e) {
++			return (SSLSocketFactory)SSLSocketFactory.getDefault();
++		}
++	}
++
++	private synchronized SSLSocketFactory getDelegate() {
++		if (!mSecure) {
++			if (mInsecureFactory == null)
++				mInsecureFactory = makeSocketFactory(mKeyManagers, INSECURE_TRUST_MANAGER);
++			return mInsecureFactory;
++		} else {
++			if (mSecureFactory == null)
++				mSecureFactory = makeSocketFactory(mKeyManagers, mTrustManagers);
++			return mSecureFactory;
++		}
++	}
++
++	public void setTrustManagers(TrustManager[] trustManager) {
++		mTrustManagers = trustManager;
++		mSecureFactory = null;
++	}
++
++	public void setKeyManagers(KeyManager[] keyManagers) {
++		mKeyManagers = keyManagers;
++		mSecureFactory = null;
++		mInsecureFactory = null;
++	}
++
++	public void setNpnProtocols(byte[][] npnProtocols) {}
++
++	public void setAlpnProtocols(byte[][] protocols) {}
++
++	public byte[] getNpnSelectedProtocol(Socket socket) {
++		return null;
++	}
++
++	public byte[] getAlpnSelectedProtocol(Socket socket) {
++		return null;
++	}
++
++	public void setUseSessionTickets(Socket socket, boolean useSessionTickets) {}
++
++	public void setHostname(Socket socket, String hostName) {}
++
++	public void setSoWriteTimeout(Socket socket, int writeTimeoutMilliseconds) throws java.net.SocketException {}
++
++	@Override
++	public Socket createSocket(Socket k, String host, int port, boolean close) throws IOException {
++		Socket s = getDelegate().createSocket(k, host, port, close);
++		if (mSecure && s instanceof SSLSocket)
++			verifyHostname(s, host);
++		return s;
++	}
++
++	@Override
++	public Socket createSocket() throws IOException {
++		return getDelegate().createSocket();
++	}
++
++	@Override
++	public Socket createSocket(InetAddress addr, int port, InetAddress localAddr, int localPort) throws IOException {
++		return getDelegate().createSocket(addr, port, localAddr, localPort);
++	}
++
++	@Override
++	public Socket createSocket(InetAddress addr, int port) throws IOException {
++		return getDelegate().createSocket(addr, port);
++	}
++
++	@Override
++	public Socket createSocket(String host, int port, InetAddress localAddr, int localPort) throws IOException {
++		Socket s = getDelegate().createSocket(host, port, localAddr, localPort);
++		if (mSecure)
++			verifyHostname(s, host);
++		return s;
++	}
++
++	@Override
++	public Socket createSocket(String host, int port) throws IOException {
++		Socket s = getDelegate().createSocket(host, port);
++		if (mSecure)
++			verifyHostname(s, host);
++		return s;
++	}
++
++	@Override
++	public String[] getDefaultCipherSuites() {
++		return getDelegate().getDefaultCipherSuites();
++	}
++
++	@Override
++	public String[] getSupportedCipherSuites() {
++		return getDelegate().getSupportedCipherSuites();
++	}
+ }
+diff --git a/src/api-impl/android/net/TrafficStats.java b/src/api-impl/android/net/TrafficStats.java
+index 71d17145ef0c37994b85294afb3af58349900654..d71b905e11792b97f6b0d253088f20492f1c4080 100644
+--- a/src/api-impl/android/net/TrafficStats.java
++++ b/src/api-impl/android/net/TrafficStats.java
+@@ -1,19 +1,121 @@
+ package android.net;
+ 
++import java.net.DatagramSocket;
++import java.net.Socket;
++
+ public class TrafficStats {
+-	public static void setThreadStatsTag(int dummy) {}
++	public static final long UNSUPPORTED = -1;
++
++	private static final ThreadLocal<Integer> threadTag = new ThreadLocal<Integer>();
++
++	/* the tag is kept per thread like Android (OkHttp/Volley restore it) */
++	public static void setThreadStatsTag(int tag) {
++		threadTag.set(tag);
++	}
+ 
+ 	public static int getThreadStatsTag() {
+-		return 0;
++		Integer tag = threadTag.get();
++		return tag != null ? tag : 0;
++	}
++
++	public static void clearThreadStatsTag() {
++		threadTag.remove();
++	}
++
++	public static int getAndSetThreadStatsTag(int tag) {
++		int old = getThreadStatsTag();
++		setThreadStatsTag(tag);
++		return old;
+ 	}
+ 
+-	public static void clearThreadStatsTag() {}
++	public static void setThreadStatsUid(int uid) {}
++
++	public static void clearThreadStatsUid() {}
++
++	/* socket tagging is accounting only; nothing to do on the host */
++	public static void tagSocket(Socket socket) {}
++
++	public static void untagSocket(Socket socket) {}
++
++	public static void tagDatagramSocket(DatagramSocket socket) {}
++
++	public static void untagDatagramSocket(DatagramSocket socket) {}
++
++	public static void tagFileDescriptor(java.io.FileDescriptor fd) {}
++
++	public static void untagFileDescriptor(java.io.FileDescriptor fd) {}
++
++	public static void incrementOperationCount(int operationCount) {}
++
++	public static void incrementOperationCount(int tag, int operationCount) {}
+ 
+ 	public static long getUidRxBytes(int uid) {
+-		return -1;
++		return UNSUPPORTED;
+ 	}
+ 
+ 	public static long getUidTxBytes(int uid) {
+-		return -1;
++		return UNSUPPORTED;
++	}
++
++	public static long getUidRxPackets(int uid) {
++		return UNSUPPORTED;
++	}
++
++	public static long getUidTxPackets(int uid) {
++		return UNSUPPORTED;
++	}
++
++	/* totals of the non-loopback interfaces in /proc/net/dev (column 0 rx bytes, 1 rx packets, 8 tx bytes, 9 tx packets) */
++	private static long dev(int column) {
++		long sum = 0;
++		boolean any = false;
++		try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader("/proc/net/dev"))) {
++			String line;
++			while ((line = r.readLine()) != null) {
++				int colon = line.indexOf(':');
++				if (colon < 0 || line.substring(0, colon).trim().equals("lo"))
++					continue;
++				String[] f = line.substring(colon + 1).trim().split("\\s+");
++				if (f.length > column) {
++					sum += Long.parseLong(f[column]);
++					any = true;
++				}
++			}
++		} catch (Exception e) {
++			return UNSUPPORTED;
++		}
++		return any ? sum : UNSUPPORTED;
++	}
++
++	public static long getTotalRxBytes() {
++		return dev(0);
++	}
++
++	public static long getTotalRxPackets() {
++		return dev(1);
++	}
++
++	public static long getTotalTxBytes() {
++		return dev(8);
++	}
++
++	public static long getTotalTxPackets() {
++		return dev(9);
++	}
++
++	public static long getMobileRxBytes() {
++		return UNSUPPORTED;
++	}
++
++	public static long getMobileTxBytes() {
++		return UNSUPPORTED;
++	}
++
++	public static long getMobileRxPackets() {
++		return UNSUPPORTED;
++	}
++
++	public static long getMobileTxPackets() {
++		return UNSUPPORTED;
+ 	}
+ }
+diff --git a/src/api-impl/android/net/http/X509TrustManagerExtensions.java b/src/api-impl/android/net/http/X509TrustManagerExtensions.java
+index b17db4e3ca1eec2bcc1a7642553f64f75cddfdd2..a7f7b59a2dc1229b1183874db4203444843bac21 100644
+--- a/src/api-impl/android/net/http/X509TrustManagerExtensions.java
++++ b/src/api-impl/android/net/http/X509TrustManagerExtensions.java
+@@ -1,16 +1,88 @@
+ package android.net.http;
+ 
++import java.security.cert.CertificateException;
+ import java.security.cert.X509Certificate;
++import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.List;
+ import javax.net.ssl.X509TrustManager;
++import javax.security.auth.x500.X500Principal;
+ 
++/**
++ * Android's X509TrustManagerExtensions: checks a server chain with the trust manager and returns the
++ * chain the platform validated, which runs from the server certificate up to and including the trust
++ * anchor.
++ *
++ * Apps that pin certificates read that returned chain (OkHttp's CertificatePinner and apps' own
++ * pinners): a pin on a root certificate authority only matches once the root is in the list. This class
++ * used to return the chain it was given, so the root never was: an app pinning a root saw only the
++ * server certificate and one intermediate, every pin failed and every request of the app ended in
++ * "Certificate pinning failure!" on a connection that was fine.
++ */
+ public class X509TrustManagerExtensions {
+ 
+-	public X509TrustManagerExtensions(X509TrustManager tm) {}
++	private final X509TrustManager tm;
++
++	public X509TrustManagerExtensions(X509TrustManager tm) {
++		this.tm = tm;
++	}
+ 
+ 	public List<X509Certificate> checkServerTrusted(X509Certificate[] chain,
+-	                                                String authType, String host) {
+-		return Arrays.asList(chain);
++	                                                String authType, String host) throws CertificateException {
++		if (chain == null || chain.length == 0) {
++			throw new IllegalArgumentException("Certificate chain is empty");
++		}
++		if (tm != null) {
++			/* throws CertificateException when the chain is not trusted, as on Android */
++			tm.checkServerTrusted(chain, authType);
++		}
++
++		List<X509Certificate> out = new ArrayList<X509Certificate>(Arrays.asList(chain));
++		X509Certificate last = out.get(out.size() - 1);
++
++		/* the server sent its chain without the root (usual): add the authority that issued the last
++		 * certificate, the trust anchor */
++		if (tm != null && !isSelfIssued(last)) {
++			X509Certificate anchor = findAnchor(last);
++			if (anchor != null) {
++				out.add(anchor);
++			}
++		}
++		return out;
++	}
++
++	/** True if the certificate was issued by itself (a root). */
++	private static boolean isSelfIssued(X509Certificate c) {
++		return c.getSubjectX500Principal().equals(c.getIssuerX500Principal());
++	}
++
++	/** The trusted authority whose key signed {@code cert}, or null if there is none. */
++	private X509Certificate findAnchor(X509Certificate cert) {
++		X509Certificate[] anchors;
++		try {
++			anchors = tm.getAcceptedIssuers();
++		} catch (RuntimeException e) {
++			return null;
++		}
++		if (anchors == null) {
++			return null;
++		}
++		X500Principal issuer = cert.getIssuerX500Principal();
++		for (X509Certificate cand : anchors) {
++			if (cand == null || !cand.getSubjectX500Principal().equals(issuer)) {
++				continue;
++			}
++			try {
++				cert.verify(cand.getPublicKey());
++				return cand;
++			} catch (Exception e) {
++				/* same name, other key: keep looking (cross-signed roots) */
++			}
++		}
++		return null;
++	}
++
++	public boolean isUserAddedCertificate(X509Certificate cert) {
++		return false;
+ 	}
+ }
+diff --git a/src/api-impl/android/net/nsd/DiscoveryRequest.java b/src/api-impl/android/net/nsd/DiscoveryRequest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..273785a0c6fe24a26a3cd64ee5a09f1748349b0a
+--- /dev/null
++++ b/src/api-impl/android/net/nsd/DiscoveryRequest.java
+@@ -0,0 +1,100 @@
++package android.net.nsd;
++
++import android.net.Network;
++import android.os.Parcel;
++import android.os.Parcelable;
++
++/* Wave 5 (w5-services): minimal DiscoveryRequest for the NsdManager.discoverServices(
++ * DiscoveryRequest, Executor, DiscoveryListener) overload (API 30+). Plain holder with the AOSP
++ * Builder; ATL has no discovery backend, so the request is only used for its service type. */
++public final class DiscoveryRequest implements Parcelable {
++
++	private final String mServiceType;
++	private final String mSubtype;
++	private final Network mNetwork;
++
++	public DiscoveryRequest() {
++		this(null, null, null);
++	}
++
++	private DiscoveryRequest(String serviceType, String subtype, Network network) {
++		mServiceType = serviceType;
++		mSubtype = subtype;
++		mNetwork = network;
++	}
++
++	public String getServiceType() {
++		return mServiceType;
++	}
++
++	public String getSubtype() {
++		return mSubtype;
++	}
++
++	public Network getNetwork() {
++		return mNetwork;
++	}
++
++	public int describeContents() {
++		return 0;
++	}
++
++	public void writeToParcel(Parcel dest, int flags) {
++	}
++
++	@Override
++	public boolean equals(Object o) {
++		if (this == o)
++			return true;
++		if (!(o instanceof DiscoveryRequest))
++			return false;
++		DiscoveryRequest other = (DiscoveryRequest) o;
++		return eq(mServiceType, other.mServiceType) && eq(mSubtype, other.mSubtype)
++				&& eq(mNetwork, other.mNetwork);
++	}
++
++	@Override
++	public int hashCode() {
++		int result = hash(mServiceType);
++		result = 31 * result + hash(mSubtype);
++		result = 31 * result + hash(mNetwork);
++		return result;
++	}
++
++	@Override
++	public String toString() {
++		return "DiscoveryRequest{type=" + mServiceType + ", subtype=" + mSubtype + "}";
++	}
++
++	private static boolean eq(Object a, Object b) {
++		return a == null ? b == null : a.equals(b);
++	}
++
++	private static int hash(Object o) {
++		return o == null ? 0 : o.hashCode();
++	}
++
++	public static final class Builder {
++		private final String mServiceType;
++		private String mSubtype;
++		private Network mNetwork;
++
++		public Builder(String serviceType) {
++			mServiceType = serviceType;
++		}
++
++		public Builder setSubtype(String subtype) {
++			mSubtype = subtype;
++			return this;
++		}
++
++		public Builder setNetwork(Network network) {
++			mNetwork = network;
++			return this;
++		}
++
++		public DiscoveryRequest build() {
++			return new DiscoveryRequest(mServiceType, mSubtype, mNetwork);
++		}
++	}
++}
+diff --git a/src/api-impl/android/net/nsd/NsdManager.java b/src/api-impl/android/net/nsd/NsdManager.java
+index 7badd814e4eb5f509e7bb2dba7c719a1901ece68..2ff519cd512d948c944a90b074a2fd84ccb1425b 100644
+--- a/src/api-impl/android/net/nsd/NsdManager.java
++++ b/src/api-impl/android/net/nsd/NsdManager.java
+@@ -1,15 +1,25 @@
+ package android.net.nsd;
+ 
++import android.net.Network;
++import android.net.NetworkRequest;
+ import android.os.Handler;
+ import android.os.Looper;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.Executor;
+ 
+ /* minimal NsdManager. There is no mDNS on the TV: registration and discovery report success
+- * and never find anything; resolve fails. Apps that announce a receiver (Miracast RX, Send Files to TV) start their UI. */
++ * and never find anything; resolve fails. Apps that announce a receiver (Miracast RX, Send Files to TV) start their UI.
++ * Wave 5 (w5-services): the Executor overloads, ServiceInfoCallback, stopServiceResolution and the two missing
++ * FAILURE_ constants, so apps using the newer discovery/resolve APIs (Kodi, Send Files to TV, CloudStream) get
++ * the same answers instead of NoSuchMethodError from the StubGen class. */
+ public final class NsdManager {
+ 	public static final int PROTOCOL_DNS_SD = 1;
+ 	public static final int FAILURE_INTERNAL_ERROR = 0;
+ 	public static final int FAILURE_ALREADY_ACTIVE = 3;
+ 	public static final int FAILURE_MAX_LIMIT = 4;
++	public static final int FAILURE_OPERATION_NOT_RUNNING = 5;
++	public static final int FAILURE_BAD_PARAMETERS = 6;
+ 	public static final String ACTION_NSD_STATE_CHANGED = "android.net.nsd.STATE_CHANGED";
+ 	public static final String EXTRA_NSD_STATE = "nsd_state";
+ 	public static final int NSD_STATE_DISABLED = 1;
+@@ -34,15 +44,40 @@ public final class NsdManager {
+ 	public interface ResolveListener {
+ 		public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode);
+ 		public void onServiceResolved(NsdServiceInfo serviceInfo);
++		/* SDK default methods (kept default here: app listeners compiled against the SDK inherit
++		 * them, so they must not become abstract). */
++		public default void onResolutionStopped(NsdServiceInfo serviceInfo) {
++		}
++
++		public default void onStopResolutionFailed(NsdServiceInfo serviceInfo, int errorCode) {
++		}
++	}
++
++	public interface ServiceInfoCallback {
++		public void onServiceInfoCallbackRegistrationFailed(int errorCode);
++		public void onServiceUpdated(NsdServiceInfo serviceInfo);
++		public void onServiceLost();
++		public void onServiceInfoCallbackUnregistered();
+ 	}
+ 
+ 	private final java.util.HashMap<Object, Object> active = new java.util.HashMap<Object, Object>();
++	private final List<ServiceInfoCallback> serviceInfoCallbacks =
++			new ArrayList<ServiceInfoCallback>();
+ 
+ 	private static void post(Runnable r) {
+ 		new Handler(Looper.getMainLooper()).post(r);
+ 	}
+ 
++	private static void deliver(Executor executor, Runnable r) {
++		if (executor != null)
++			executor.execute(r);
++		else
++			post(r);
++	}
++
+ 	public void registerService(final NsdServiceInfo serviceInfo, int protocolType, final RegistrationListener listener) {
++		if (serviceInfo == null || listener == null)
++			throw new IllegalArgumentException("serviceInfo and listener cannot be null");
+ 		synchronized (active) {
+ 			active.put(listener, serviceInfo);
+ 		}
+@@ -51,17 +86,35 @@ public final class NsdManager {
+ 		});
+ 	}
+ 
++	public void registerService(final NsdServiceInfo serviceInfo, int protocolType,
++			Executor executor, final RegistrationListener listener) {
++		if (serviceInfo == null || listener == null)
++			throw new IllegalArgumentException("serviceInfo and listener cannot be null");
++		synchronized (active) {
++			active.put(listener, serviceInfo);
++		}
++		deliver(executor, new Runnable() {
++			public void run() { listener.onServiceRegistered(serviceInfo); }
++		});
++	}
++
+ 	public void unregisterService(final RegistrationListener listener) {
+ 		final Object info;
+ 		synchronized (active) {
+ 			info = active.remove(listener);
+ 		}
++		/* AOSP throws IllegalArgumentException("listener not registered"); apps call this defensively before any
++		 * registerService, so do nothing instead of a callback with a null NsdServiceInfo (711 Uptodown NPE) */
++		if (info == null)
++			return;
+ 		post(new Runnable() {
+ 			public void run() { listener.onServiceUnregistered((NsdServiceInfo)info); }
+ 		});
+ 	}
+ 
+ 	public void discoverServices(final String serviceType, int protocolType, final DiscoveryListener listener) {
++		if (serviceType == null || listener == null)
++			throw new IllegalArgumentException("serviceType and listener cannot be null");
+ 		synchronized (active) {
+ 			active.put(listener, serviceType);
+ 		}
+@@ -70,19 +123,112 @@ public final class NsdManager {
+ 		});
+ 	}
+ 
++	public void discoverServices(final String serviceType, int protocolType, Network network,
++			Executor executor, final DiscoveryListener listener) {
++		/* No backend: the network is ignored, discovery reports started and finds nothing. */
++		discoverServices(serviceType, protocolType, executor, listener);
++	}
++
++	public void discoverServices(final String serviceType, int protocolType, NetworkRequest request,
++			Executor executor, final DiscoveryListener listener) {
++		discoverServices(serviceType, protocolType, executor, listener);
++	}
++
++	public void discoverServices(DiscoveryRequest request, Executor executor,
++			final DiscoveryListener listener) {
++		if (request == null || listener == null)
++			throw new IllegalArgumentException("request and listener cannot be null");
++		discoverServices(request.getServiceType(), PROTOCOL_DNS_SD, executor, listener);
++	}
++
++	private void discoverServices(final String serviceType, int protocolType, Executor executor,
++			final DiscoveryListener listener) {
++		if (serviceType == null || listener == null)
++			throw new IllegalArgumentException("serviceType and listener cannot be null");
++		synchronized (active) {
++			active.put(listener, serviceType);
++		}
++		deliver(executor, new Runnable() {
++			public void run() { listener.onDiscoveryStarted(serviceType); }
++		});
++	}
++
+ 	public void stopServiceDiscovery(final DiscoveryListener listener) {
+ 		final Object type;
+ 		synchronized (active) {
+ 			type = active.remove(listener);
+ 		}
++		if (type == null) /* not discovering: no onDiscoveryStopped(null), see unregisterService */
++			return;
+ 		post(new Runnable() {
+ 			public void run() { listener.onDiscoveryStopped((String)type); }
+ 		});
+ 	}
+ 
+ 	public void resolveService(final NsdServiceInfo serviceInfo, final ResolveListener listener) {
++		resolveService(serviceInfo, null, listener);
++	}
++
++	public void resolveService(final NsdServiceInfo serviceInfo, Executor executor,
++			final ResolveListener listener) {
++		if (serviceInfo == null || listener == null)
++			throw new IllegalArgumentException("serviceInfo and listener cannot be null");
++		/* Tracked in active so stopServiceResolution() can cancel the pending answer: exactly
++		 * one of onServiceResolved/onResolveFailed/onResolutionStopped is ever delivered. */
++		synchronized (active) {
++			active.put(listener, serviceInfo);
++		}
++		/* No discovery backend, so resolution cannot fill in anything new. If the caller already
++		 * knows the host and port, the info is complete as given and resolving succeeds; otherwise
++		 * it fails instead of hanging. */
++		final boolean complete = serviceInfo.getHost() != null && serviceInfo.getPort() > 0;
++		deliver(executor, new Runnable() {
++			public void run() {
++				synchronized (active) {
++					if (active.remove(listener) == null)
++						return; /* stopped already */
++				}
++				if (complete)
++					listener.onServiceResolved(serviceInfo);
++				else
++					listener.onResolveFailed(serviceInfo, FAILURE_INTERNAL_ERROR);
++			}
++		});
++	}
++
++	public void stopServiceResolution(final ResolveListener listener) {
++		if (listener == null)
++			return;
++		final Object info;
++		synchronized (active) {
++			info = active.remove(listener);
++		}
++		if (info == null) /* not resolving (or already answered): nothing to stop */
++			return;
++		post(new Runnable() {
++			public void run() { listener.onResolutionStopped((NsdServiceInfo) info); }
++		});
++	}
++
++	public void registerServiceInfoCallback(NsdServiceInfo serviceInfo, Executor executor,
++			ServiceInfoCallback callback) {
++		if (serviceInfo == null || callback == null)
++			throw new IllegalArgumentException("serviceInfo and callback cannot be null");
++		synchronized (serviceInfoCallbacks) {
++			if (!serviceInfoCallbacks.contains(callback))
++				serviceInfoCallbacks.add(callback);
++		}
++		/* Accepted; no backend, so no onServiceUpdated() will ever arrive. */
++	}
++
++	public void unregisterServiceInfoCallback(final ServiceInfoCallback callback) {
++		if (callback == null)
++			return;
++		synchronized (serviceInfoCallbacks) {
++			serviceInfoCallbacks.remove(callback);
++		}
+ 		post(new Runnable() {
+-			public void run() { listener.onResolveFailed(serviceInfo, FAILURE_INTERNAL_ERROR); }
++			public void run() { callback.onServiceInfoCallbackUnregistered(); }
+ 		});
+ 	}
+ }
+diff --git a/src/api-impl/android/net/ssl/SSLSockets.java b/src/api-impl/android/net/ssl/SSLSockets.java
+index b21b573fcfae67feddde5e2d689a10e155803ea7..fd907de5c2e99223741752668182570819e8fcc7 100644
+--- a/src/api-impl/android/net/ssl/SSLSockets.java
++++ b/src/api-impl/android/net/ssl/SSLSockets.java
+@@ -7,4 +7,7 @@ public class SSLSockets {
+ 	public static boolean isSupportedSocket(SSLSocket socket) {
+ 		return false;
+ 	}
++
++	/* callers check isSupportedSocket first (OkHttp); session tickets are left to the provider */
++	public static void setUseSessionTickets(SSLSocket socket, boolean useSessionTickets) {}
+ }
+diff --git a/src/api-impl/android/net/wifi/SupplicantState.java b/src/api-impl/android/net/wifi/SupplicantState.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..aaaa1bf52aff5d8c34f1bcf9b54de54be1339208
+--- /dev/null
++++ b/src/api-impl/android/net/wifi/SupplicantState.java
+@@ -0,0 +1,31 @@
++package android.net.wifi;
++
++/* WifiInfo.getSupplicantState() returned a StubGen null (AT&T TV: NPE on ordinal() in an AsyncTask
++ * at launch) */
++public enum SupplicantState {
++	DISCONNECTED,
++	INTERFACE_DISABLED,
++	INACTIVE,
++	SCANNING,
++	AUTHENTICATING,
++	ASSOCIATING,
++	ASSOCIATED,
++	FOUR_WAY_HANDSHAKE,
++	GROUP_HANDSHAKE,
++	COMPLETED,
++	DORMANT,
++	UNINITIALIZED,
++	INVALID;
++
++	public static boolean isValidState(SupplicantState state) {
++		return state != UNINITIALIZED && state != INVALID;
++	}
++
++	public int describeContents() {
++		return 0;
++	}
++
++	public void writeToParcel(android.os.Parcel dest, int flags) {
++		dest.writeString(name());
++	}
++}
+diff --git a/src/api-impl/android/net/wifi/WifiInfo.java b/src/api-impl/android/net/wifi/WifiInfo.java
+index 85a6c1475b04e5f698010b593065ca4d3b03064e..dc43b592e7e9c06fa3b28b25e531f8751ff24c7e 100644
+--- a/src/api-impl/android/net/wifi/WifiInfo.java
++++ b/src/api-impl/android/net/wifi/WifiInfo.java
+@@ -1,8 +1,22 @@
+ package android.net.wifi;
+ 
++import android.net.NetworkInfo;
++
++/* the TV's link reported as a connected network without an SSID (Android without location permission) */
+ public class WifiInfo {
++	public static final String LINK_SPEED_UNITS = "Mbps";
++	public static final String FREQUENCY_UNITS = "MHz";
++
++	/* 99846 - getMacAddress() returned "" (not a valid MAC).
++	 * AOSP returns "02:00:00:00:00:00" for apps without location permission, and
++	 * apps parse the result as a 12-hex-digit MAC: AirReceiver (q6.m.d0) does
++	 * sd/c.a(mac.replace(":", "")) then indexes byte [5]; with "" that is a
++	 * 0-length array and throws ArrayIndexOutOfBoundsException length=0 index=5,
++	 * after which the native AirReceiver engine SIGSEGVs. The placeholder routes
++	 * the app through its own fallback chain (NetworkInterface/random/hardcoded)
++	 * exactly as on a real device. */
+ 	public String getMacAddress() {
+-		return "";
++		return "02:00:00:00:00:00";
+ 	}
+ 
+ 	public String getBSSID() {
+@@ -12,4 +26,49 @@ public class WifiInfo {
+ 	public int getIpAddress() {
+ 		return -1;
+ 	}
++
++	public String getSSID() {
++		return WifiManager.UNKNOWN_SSID;
++	}
++
++	public boolean getHiddenSSID() {
++		return false;
++	}
++
++	public int getRssi() {
++		return -50;
++	}
++
++	public int getLinkSpeed() {
++		return 433;
++	}
++
++	public int getTxLinkSpeedMbps() {
++		return 433;
++	}
++
++	public int getRxLinkSpeedMbps() {
++		return 433;
++	}
++
++	public int getFrequency() {
++		return 5180;
++	}
++
++	public int getNetworkId() {
++		return -1;
++	}
++
++	public SupplicantState getSupplicantState() {
++		return SupplicantState.COMPLETED;
++	}
++
++	public static NetworkInfo.DetailedState getDetailedStateOf(SupplicantState suppState) {
++		return suppState == SupplicantState.COMPLETED ? NetworkInfo.DetailedState.CONNECTED : NetworkInfo.DetailedState.DISCONNECTED;
++	}
++
++	@Override
++	public String toString() {
++		return "SSID: " + getSSID() + ", Supplicant state: " + getSupplicantState() + ", RSSI: " + getRssi() + ", Link speed: " + getLinkSpeed() + LINK_SPEED_UNITS;
++	}
+ }
+diff --git a/src/api-impl/android/net/wifi/WifiManager.java b/src/api-impl/android/net/wifi/WifiManager.java
+index 711f252c6692d8b50c04962f4d5fbc04a867884d..a0bcc6abb5f62b5fd24545f33c2e360b5515a52e 100644
+--- a/src/api-impl/android/net/wifi/WifiManager.java
++++ b/src/api-impl/android/net/wifi/WifiManager.java
+@@ -1,5 +1,7 @@
+ package android.net.wifi;
+ 
++import android.net.DhcpInfo;
++
+ public class WifiManager {
+ 
+ 	public static final int WIFI_STATE_DISABLED = 1;
+@@ -44,10 +46,159 @@ public class WifiManager {
+ 		return new MulticastLock();
+ 	}
+ 
++	public static final String UNKNOWN_SSID = "<unknown ssid>";
++
++	/* AOSP's formula (rssi -100..-55 dBm over numLevels) */
++	public static int calculateSignalLevel(int rssi, int numLevels) {
++		final int MIN_RSSI = -100, MAX_RSSI = -55;
++		if (rssi <= MIN_RSSI)
++			return 0;
++		if (rssi >= MAX_RSSI)
++			return numLevels - 1;
++		float inputRange = MAX_RSSI - MIN_RSSI;
++		float outputRange = numLevels - 1;
++		return (int)((float)(rssi - MIN_RSSI) * outputRange / inputRange);
++	}
++
++	public int calculateSignalLevel(int rssi) {
++		return calculateSignalLevel(rssi, 5);
++	}
++
++	public int getMaxSignalLevel() {
++		return 4;
++	}
++
++	public static int compareSignalLevel(int rssiA, int rssiB) {
++		return rssiA - rssiB;
++	}
++
++	public boolean setWifiEnabled(boolean enabled) {
++		return false;
++	}
++
++	public boolean startScan() {
++		return false;
++	}
++
+ 	public WifiInfo getConnectionInfo() {
+ 		return new WifiInfo();
+ 	}
+ 
++	public DhcpInfo getDhcpInfo() {
++		// was an ATLSTUB returning null; the app reads
++		// DhcpInfo.serverAddress 85 times and NPEs on the null. Populate from the host
++		// network: gateway from the kernel routing table, address/netmask from the first
++		// up non-loopback interface, DNS from resolv.conf. Falls back to the home-LAN
++		// values (192.168.1.x) when the host exposes nothing; the TV is online, so a
++		// populated answer is honest here.
++		DhcpInfo info = new DhcpInfo();
++		info.gateway = gatewayAddress();
++		info.serverAddress = info.gateway;
++		info.ipAddress = hostAddress();
++		info.netmask = hostNetmask();
++		info.dns1 = dnsAddress(0);
++		info.dns2 = dnsAddress(1);
++		info.leaseDuration = 86400;
++		return info;
++	}
++
++	/* AOSP DhcpInfo ints carry the address little-endian (first octet in the least
++	   significant byte); /proc/net/route already prints the gateway that way. */
++	private static int gatewayAddress() {
++		try (java.io.BufferedReader r = new java.io.BufferedReader(
++				new java.io.FileReader("/proc/net/route"))) {
++			String line = r.readLine(); // header
++			while ((line = r.readLine()) != null) {
++				String[] f = line.trim().split("\\s+");
++				if (f.length > 3 && f[1].equals("00000000") && !f[0].equals("lo")) {
++					int flags = Integer.parseInt(f[3], 16);
++					if ((flags & 0x1) != 0) // RTF_UP
++						return (int) Long.parseLong(f[2], 16);
++				}
++			}
++		} catch (Exception e) {
++		}
++		return ipToInt("192.168.1.1");
++	}
++
++	private static int hostAddress() {
++		byte[] address = hostInterfaceAddress();
++		return address == null ? ipToInt("192.168.1.22") : bytesToInt(address);
++	}
++
++	private static int hostNetmask() {
++		int prefix = hostInterfacePrefix();
++		if (prefix < 0)
++			return ipToInt("255.255.255.0");
++		return Integer.reverseBytes(prefix == 0 ? 0 : (0xffffffff << (32 - prefix)));
++	}
++
++	private static int dnsAddress(int index) {
++		try (java.io.BufferedReader r = new java.io.BufferedReader(
++				new java.io.FileReader("/etc/resolv.conf"))) {
++			String line;
++			int seen = -1;
++			while ((line = r.readLine()) != null) {
++				line = line.trim();
++				if (line.startsWith("nameserver ")) {
++					if (++seen == index)
++						return ipToInt(line.substring("nameserver ".length()).trim());
++				}
++			}
++		} catch (Exception e) {
++		}
++		return index == 0 ? ipToInt("192.168.1.1") : ipToInt("8.8.8.8");
++	}
++
++	private static byte[] hostInterfaceAddress() {
++		try {
++			java.util.Enumeration<java.net.NetworkInterface> ifs =
++					java.net.NetworkInterface.getNetworkInterfaces();
++			while (ifs.hasMoreElements()) {
++				java.net.NetworkInterface ni = ifs.nextElement();
++				if (!ni.isUp() || ni.isLoopback())
++					continue;
++				for (java.net.InterfaceAddress ia : ni.getInterfaceAddresses()) {
++					if (ia.getAddress() instanceof java.net.Inet4Address)
++						return ia.getAddress().getAddress();
++				}
++			}
++		} catch (Exception e) {
++		}
++		return null;
++	}
++
++	private static int hostInterfacePrefix() {
++		try {
++			java.util.Enumeration<java.net.NetworkInterface> ifs =
++					java.net.NetworkInterface.getNetworkInterfaces();
++			while (ifs.hasMoreElements()) {
++				java.net.NetworkInterface ni = ifs.nextElement();
++				if (!ni.isUp() || ni.isLoopback())
++					continue;
++				for (java.net.InterfaceAddress ia : ni.getInterfaceAddresses()) {
++					if (ia.getAddress() instanceof java.net.Inet4Address)
++						return ia.getNetworkPrefixLength();
++				}
++			}
++		} catch (Exception e) {
++		}
++		return -1;
++	}
++
++	private static int bytesToInt(byte[] address) {
++		return (address[0] & 0xff) | ((address[1] & 0xff) << 8)
++			| ((address[2] & 0xff) << 16) | ((address[3] & 0xff) << 24);
++	}
++
++	private static int ipToInt(String dotted) {
++		String[] octets = dotted.split("\\.");
++		int value = 0;
++		for (int i = 0; i < 4 && i < octets.length; i++)
++			value |= (Integer.parseInt(octets[i]) & 0xff) << (8 * i);
++		return value;
++	}
++
+ 	public int getWifiState() {
+ 		return WIFI_STATE_UNKNOWN;
+ 	}
+@@ -55,4 +206,11 @@ public class WifiManager {
+ 	public boolean isWifiEnabled() {
+ 		return false;
+ 	}
++
++	public boolean isWifiApEnabled() {
++		// Hidden AOSP API; apps reflect it up (n-1034 Screen Mirroring:
++		// NoSuchMethodException isWifiApEnabled). The TV has no Wi-Fi
++		// hotspot, so the AP is never enabled.
++		return false;
++	}
+ }
