@@ -1,0 +1,436 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:51:00 +0530
+Subject: [PATCH] tv32: MediaCodec video without a Surface gives readable I420 buffers;
+ AudioTrack passes write errors through
+
+An app that configures a video decoder with a null Surface reads the decoded pixels from the output
+ByteBuffers. ATL treated a null Surface like a hidden placeholder and discarded the frames. Such requests
+now decode with FFmpeg into I420 buffers, with correct sizes, presentation times, end of stream and
+flush/reset. Two output slots bound the memory of raw video. Normal Surface decoding is unchanged, and
+placeholder surfaces with no destination still decode nothing.
+
+The packet path is fixed too: av_new_packet owns the data (and FFmpeg's zero padding), split codec headers
+(CSD) are copied correctly, and they are kept until the first packet has been accepted.
+
+AudioTrack.write() multiplied a negative error code by the frame size, so callers saw a large "written"
+count instead of the error. Errors are now returned as they are.
+---
+ src/api-impl/android/media/AudioTrack.java        |    4 -
+ src/api-impl/android/media/MediaCodec.java        |   45 ++++++++-
+ src/api-impl-jni/audio/android_media_AudioTrack.c |   21 +++-
+ src/api-impl-jni/media/android_media_MediaCodec.c |  107 ++++++++++++++-------
+ 4 files changed, 129 insertions(+), 48 deletions(-)
+
+diff --git a/src/api-impl/android/media/AudioTrack.java b/src/api-impl/android/media/AudioTrack.java
+--- a/src/api-impl/android/media/AudioTrack.java
++++ b/src/api-impl/android/media/AudioTrack.java
+@@ -352,7 +352,7 @@
+ 		if (ret > 0) {
+ 			playbackHeadPosition += ret;
+ 		}
+-		return ret * channels * 2; // 2 means PCM16
++		return ret < 0 ? ret : ret * channels * 2; // 2 means PCM16
+ 	}
+ 
+ 	/* 16-bit samples as the native track takes them; returns the samples written */
+@@ -423,7 +423,7 @@
+ 		if (ret > 0) {
+ 			playbackHeadPosition += ret;
+ 		}
+-		return ret * channels;
++		return ret < 0 ? ret : ret * channels;
+ 	}
+ 
+ 	public int getAudioSessionId() {
+diff --git a/src/api-impl/android/media/MediaCodec.java b/src/api-impl/android/media/MediaCodec.java
+--- a/src/api-impl/android/media/MediaCodec.java
++++ b/src/api-impl/android/media/MediaCodec.java
+@@ -19,6 +19,13 @@
+ 	private String codecName;
+ 	private ByteBuffer[] inputBuffers;
+ 	private ByteBuffer[] outputBuffers;
++	private int yuvStride, yuvHeight;
++
++	private boolean videoDecoder() {
++		return "h264".equals(codecName) || "hevc".equals(codecName) || "vp8".equals(codecName)
++		    || "vp9".equals(codecName) || "mpeg2video".equals(codecName) || "libdav1d".equals(codecName)
++		    || "av1".equals(codecName);
++	}
+ 	private long[] inputBufferTimestamps;
+ 	long native_codec; /* package: MediaCodecAsync */
+ 	private boolean outputFormatSet = false;
+@@ -85,18 +92,31 @@
+ 			inputBuffers[i] = ByteBuffer.allocateDirect(maxInputSize).order(ByteOrder.LITTLE_ENDIAN);
+ 			freeInputBuffers.add(i);
+ 		}
+-		outputBuffers = new ByteBuffer[4];
++		// A null video Surface means the caller consumes decoded pixels in ByteBuffers.
++		// Keep normal Surface and audio queues small. Two slots bound the cost of raw video.
++		yuvStride = yuvHeight = 0;
++		int capacity = 65536;
++		if (surface == null && videoDecoder()) {
++			int w = format.getInteger("width", 0), h = format.getInteger("height", 0);
++			if (w > 0 && h > 0) {
++				if (w > 4096 || h > 4096 || (long)w * h > 4096L * 2160)
++					throw new IllegalArgumentException("Video too large for ByteBuffer output");
++				yuvStride = (w + 1) & ~1;
++				yuvHeight = (h + 1) & ~1;
++				capacity = yuvStride * yuvHeight * 3 / 2;
++			}
++		}
++		outputBuffers = new ByteBuffer[yuvStride != 0 ? 2 : 4];
+ 		freeOutputBuffers = new ArrayDeque<>(outputBuffers.length);
+ 		for (int i = 0; i < outputBuffers.length; i++) {
+-			outputBuffers[i] = ByteBuffer.allocateDirect(65536).order(ByteOrder.LITTLE_ENDIAN);  /* a FLAC or DTS frame in 16-bit stereo: up to 18 KB */
++			outputBuffers[i] = ByteBuffer.allocateDirect(capacity).order(ByteOrder.LITTLE_ENDIAN);  /* a FLAC or DTS frame in 16-bit stereo: up to 18 KB */
+ 			freeOutputBuffers.add(i);
+ 		}
+ 
+ 		if (MediaCodecList.isAudioDecoder(codecName)) {
+ 			native_configure_audio(native_codec, format.containsKey("csd-0") ? format.getByteBuffer("csd-0") : null,
+ 			                       format.getInteger("sample-rate"), format.getInteger("channel-count"));
+-		} else if ("h264".equals(codecName) || "hevc".equals(codecName) || "vp8".equals(codecName) || "vp9".equals(codecName)
+-		           || "mpeg2video".equals(codecName)) {
++		} else if (videoDecoder()) {
+ 			native_set_video_size(native_codec, format.containsKey("width") ? format.getInteger("width") : 0,
+ 			                      format.containsKey("height") ? format.getInteger("height") : 0);
+ 			native_set_video_info(native_codec, Math.round(frameRate(format) * 1000), (int)number(format, "color-standard"),
+@@ -258,6 +278,8 @@
+ 		outputBuffers[index].clear();
+ 		int ret = native_dequeueOutputBuffer(native_codec, outputBuffers[index], info);
+ 		if (ret == 0) {
++			if (yuvStride != 0)
++				outputBuffers[index].limit(info.size);
+ 			ret = index;
+ 		} else {
+ 			freeOutputBuffers.add(index);
+@@ -285,11 +307,18 @@
+ 	private static final int COLOR_FORMAT_SURFACE = 0x7F000789;
+ 
+ 	public MediaFormat getOutputFormat() {
++		if (yuvStride != 0 && mediaFormat != null) {
++			MediaFormat out = new MediaFormat(mediaFormat);
++			out.setString("mime", "video/raw");
++			out.setInteger("color-format", 19); // COLOR_FormatYUV420Planar
++			out.setInteger("stride", yuvStride);
++			out.setInteger("slice-height", yuvHeight);
++			return out;
++		}
+ 		/* a video decoder's output format has a colour format on Android; it had none, and FFmpeg's MediaCodec
+ 		 * decoder (mpv, hwdec=mediacodec) requires one: it closed the hardware decoder right after start() and
+ 		 * decoded in software */
+-		if (mediaFormat != null && !mediaFormat.containsKey("color-format") && ("h264".equals(codecName)
+-		    || "hevc".equals(codecName) || "vp8".equals(codecName) || "vp9".equals(codecName) || "mpeg2video".equals(codecName))) {
++		if (mediaFormat != null && !mediaFormat.containsKey("color-format") && videoDecoder()) {
+ 			MediaFormat out = new MediaFormat(mediaFormat);
+ 			out.setInteger("color-format", COLOR_FORMAT_SURFACE);
+ 			return out;
+@@ -440,11 +469,15 @@
+ 				}
+ 			}
+ 			native_release(native_codec);
++			outputBuffers = null;
++			inputBuffers = null;
+ 		}
+ 		native_codec = 0;
+ 	}
+ 
+ 	public synchronized void setOutputSurface(Surface surface) {
++		if (yuvStride != 0)
++			throw new IllegalStateException("Codec configured for ByteBuffer output");
+ 		if (native_codec != 0)
+ 			native_set_output_surface(native_codec, surface);
+ 	}
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -406,7 +406,7 @@
+ 	return _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
+ }
+ 
+-static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume, gboolean nonblocking);
++static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume, gboolean nonblocking, int channels);
+ 
+ /* A pending track: made in Mode B while no hardware video was open. ExoPlayer makes its AudioTrack before the video
+  * decoder, and fills it before play(). Its writes are held here (nothing of it has played) until it is decided where it
+@@ -444,7 +444,7 @@
+ 	alsa_setup(env, this, t->rate, t->cfg, t->bytes);
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
+ 	if (pcm_handle && t->held_frames)
+-		write_frames(pcm_handle, t->held, t->held_frames, 1.0f, FALSE);
++		write_frames(pcm_handle, t->held, t->held_frames, 1.0f, FALSE, t->ch);
+ 	avb_held_free(t);
+ 	free(t);
+ 	return pcm_handle;
+@@ -636,6 +636,8 @@
+ 			return;
+ 		avb_to_alsa(env, this, t);
+ 	}
++	if (!_GET_LONG_FIELD(this, "pcm_handle"))
++		return;
+ 	jint period_time = _GET_INT_FIELD(this, "period_time");
+ 
+ 	// FIXME - this callback should probably be set up elsewhere
+@@ -795,8 +797,10 @@
+ 	g_mutex_unlock(&track_stats_lock);
+ }
+ 
+-static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume, gboolean nonblocking)
++static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume, gboolean nonblocking, int channels)
+ {
++	if (!pcm_handle || channels <= 0)
++		return -3; /* AudioTrack.ERROR_INVALID_OPERATION */
+ 	/* WRITE_NON_BLOCKING: only what fits now, and nothing when there is no room (the app tries again later). An
+ 	 * underrun (-EPIPE) goes on to the write below, which recovers the PCM. The "null" PCM keeps its own clock below. */
+ 	if (nonblocking && pcm_handle && snd_pcm_type(pcm_handle) != SND_PCM_TYPE_NULL) {
+@@ -807,7 +811,7 @@
+ 			return 0;
+ 	}
+ 	if (volume != 1.f) {
+-		for (int i = 0; i < frames_to_write * 2; i++)
++		for (int i = 0; i < frames_to_write * channels; i++)
+ 			((jshort *)(buffer))[i] *= volume;
+ 	}
+ 	if (!null_clock_wait(pcm_handle, frames_to_write))
+@@ -853,7 +857,7 @@
+ 
+ 	gboolean nonblocking = _GET_INT_FIELD(this, "write_nonblocking") != 0;
+ 	jbyte *buffer = _GET_BYTE_ARRAY_ELEMENTS(audio_data);
+-	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_bytes, frames_to_write, volume, nonblocking);
++	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_bytes, frames_to_write, volume, nonblocking, _GET_INT_FIELD(this, "channels"));
+ 	_RELEASE_BYTE_ARRAY_ELEMENTS(audio_data, buffer);
+ 
+ 	return frames_written;
+@@ -875,7 +879,7 @@
+ 
+ 	gboolean nonblocking = _GET_INT_FIELD(this, "write_nonblocking") != 0;
+ 	jshort *buffer = (*env)->GetShortArrayElements(env, audio_data, NULL);
+-	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_shorts, frames_to_write, volume, nonblocking);
++	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_shorts, frames_to_write, volume, nonblocking, _GET_INT_FIELD(this, "channels"));
+ 	(*env)->ReleaseShortArrayElements(env, audio_data, buffer, 0);
+ 
+ 	return frames_written;
+@@ -891,6 +895,8 @@
+ 		return;
+ 	}
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	if (!pcm_handle)
++		return;
+ 	snd_pcm_pause(pcm_handle, TRUE);
+ 	null_clock_pause(pcm_handle, TRUE);
+ }
+@@ -925,6 +931,9 @@
+ 		return;
+ 	}
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	if (!pcm_handle)
++		return;
++	_SET_LONG_FIELD(this, "pcm_handle", 0);
+ 	null_clock_release(pcm_handle);
+ 	track_stats_release(pcm_handle);
+ 	snd_pcm_close(pcm_handle);
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -48,8 +48,8 @@
+ 			SurfaceViewWidget *surface_view_widget;
+ 			size_t extradata_size;
+ 			uint8_t *extradata;
+-			/* no SurfaceView -> no decode (see video_discard_*) */
+-			gboolean discard, discard_eos;
++			/* Unattached placeholder surfaces discard. Null surfaces deliver I420. */
++			gboolean discard, discard_eos, pixels;
+ 			int64_t discard_pts[32];
+ 			int discard_n;
+ 			jobject surface_texture; /* global ref: app GL SurfaceTexture consumer (no SurfaceView) */
+@@ -757,7 +757,7 @@
+ 	struct ATL_codec_context *ctx = _PTR(codec);
+ 	if (!ctx->hw) {
+ 		/* FFmpeg path: only a SurfaceTexture consumer follows the new Surface (SurfaceView retarget: no-op) */
+-		if (ctx->codec->codec_type != AVMEDIA_TYPE_VIDEO || ctx->video.discard)
++		if (ctx->codec->codec_type != AVMEDIA_TYPE_VIDEO || ctx->video.discard || ctx->video.pixels)
+ 			return;
+ 		/* follow a SurfaceView Surface too. ExoPlayer configures the decoder on its
+ 		 * PlaceholderSurface (a SurfaceTexture) while the PlayerView's SurfaceView is not ready yet and then calls
+@@ -961,12 +961,8 @@
+ #define INFO_TRY_AGAIN_LATER -1
+ #define INFO_TRY_AGAIN_LATER_DISCARD INFO_TRY_AGAIN_LATER
+ 
+-/* a software video decoder without a SurfaceView (no Surface, a SurfaceTexture or a placeholder Surface) has
+- * nowhere to show its frames: render_texture drops them, setOutputSurface does not retarget the FFmpeg path, and the
+- * output buffer only carries an AVFrame pointer, so an app cannot read pixels from it either. Decoding anyway cost a
+- * TV more than one CPU core (BitChord TV: a 1080x1080 H.264 artwork loop while its view was not attached; the lyrics
+- * and the audio fell behind). Such a decoder now returns one empty output per input, in presentation order (a small
+- * reorder window for B-frames), and decodes nothing. ATL_SWDEC_NOSURFACE=decode restores decoding. */
++/* Avoid decoding invisible placeholder video. A configured SurfaceTexture or
++ * a ByteBuffer consumer has a real destination even without a SurfaceView. */
+ #define DISCARD_REORDER 4
+ static void video_discard_push(struct ATL_codec_context *ctx, int64_t pts)
+ {
+@@ -1022,19 +1018,23 @@
+ 	if (csd1)
+ 		pps_size = get_nio_buffer_size(env, csd1);
+ 
+-	size_t extradata_size = sps_size + pps_size;
++	if (sps_size < 0 || pps_size < 0 || sps_size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE - pps_size) {
++		(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/IllegalArgumentException"), "Invalid codec data");
++		return;
++	}
++	size_t extradata_size = (size_t)sps_size + pps_size;
+ 	uint8_t *extradata = av_mallocz(extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+-	if (csd0) {
+-		memcpy(extradata, get_nio_buffer(env, csd0, &array_ref, &array), extradata_size);
+-		release_nio_buffer(env, array_ref, array);
++	if (!extradata) {
++		(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/OutOfMemoryError"), "Video codec data");
++		return;
+ 	}
+-	if (csd1) {
+-		memcpy(extradata + sps_size, get_nio_buffer(env, csd1, &array_ref, &array), extradata_size);
++	if (sps_size) {
++		memcpy(extradata, get_nio_buffer(env, csd0, &array_ref, &array), sps_size);
+ 		release_nio_buffer(env, array_ref, array);
+ 	}
+-
+-	for (int i = 0; i < extradata_size; i++) {
+-		printf("extradata[%d] = %x\n", i, extradata[i]);
++	if (pps_size) {
++		memcpy(extradata + sps_size, get_nio_buffer(env, csd1, &array_ref, &array), pps_size);
++		release_nio_buffer(env, array_ref, array);
+ 	}
+ 
+ 	/* For some reason, using AVCodecContext.extradata doesn't work with livestreams.
+@@ -1042,16 +1042,18 @@
+ 	ctx->video.extradata = extradata;
+ 	ctx->video.extradata_size = extradata_size;
+ 
+-	if (surface_obj)
++	jlong target = surface_obj ? _GET_LONG_FIELD(surface_obj, "widget") : 0;
++	if (target)
+ 		atl_pageout_before_video(); /* ../atl_pageout.c: room for the TV's media pipeline */
+-	if (surface_obj && hwdec_open(ctx, extradata, extradata_size,
+-	                              SURFACE_VIEW_WIDGET(gtk_widget_get_first_child(_PTR(_GET_LONG_FIELD(surface_obj, "widget")))))) {
++	if (target && hwdec_open(ctx, extradata, extradata_size,
++	                          SURFACE_VIEW_WIDGET(gtk_widget_get_first_child(_PTR(target))))) {
+ 		ctx->video.surface_view_widget = ctx->hw->widget;
+ 		return;
+ 	}
+ 
++	ctx->video.pixels = !surface_obj && ctx->hw_width > 0 && ctx->hw_height > 0;
+ 	int i = 0;
+-	while (1) {
++	while (!ctx->video.pixels) {
+ 		const AVCodecHWConfig *config = avcodec_get_hw_config(codec_ctx->codec, i);
+ 		if (!config) {
+ 			fprintf(stderr, "Decoder %s doesn't support pixel format VAAPI or DRM_PRIME\n",
+@@ -1098,7 +1100,7 @@
+ 		}
+ 	}
+ 	const char *nd = getenv("ATL_SWDEC_NOSURFACE");
+-	if (!surface_view_widget && !ctx->video.surface_texture && !(nd && !strcmp(nd, "decode"))) {
++	if (!ctx->video.pixels && !surface_view_widget && !ctx->video.surface_texture && !(nd && !strcmp(nd, "decode"))) {
+ 		ctx->video.discard = TRUE;
+ 		fprintf(stderr, "MediaCodec: %s without a SurfaceView: frames are not decoded (nothing can show them)\n",
+ 		        codec_ctx->codec->name);
+@@ -1139,16 +1141,19 @@
+ 	}
+ 	if (buffer) { // buffer can be null if we're sending EOF
+ 		pkt = av_packet_alloc();
+-		pkt->size = get_nio_buffer_size(env, buffer);
+-		pkt->data = get_nio_buffer(env, buffer, &array_ref, &array);
+-		if (codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.extradata_size) {
+-			uint8_t *data = pkt->data;
+-			pkt->data = av_malloc(pkt->size + ctx->video.extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+-			memcpy(pkt->data, ctx->video.extradata, ctx->video.extradata_size);
+-			memcpy(pkt->data + ctx->video.extradata_size, data, pkt->size);
+-			pkt->size += ctx->video.extradata_size;
+-			ctx->video.extradata_size = 0;
+-		}
++		int size = get_nio_buffer_size(env, buffer);
++		size_t prefix = codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO ? ctx->video.extradata_size : 0;
++		/* av_new_packet owns the data and supplies FFmpeg's zero padding. Keep the
++		 * codec headers until the first packet has actually been accepted. */
++		if (!pkt || size < 0 || prefix > (size_t)(INT_MAX - size) || av_new_packet(pkt, size + prefix) < 0) {
++			av_packet_free(&pkt);
++			(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/OutOfMemoryError"), "Codec input packet");
++			return AVERROR(ENOMEM);
++		}
++		if (prefix)
++			memcpy(pkt->data, ctx->video.extradata, prefix);
++		memcpy(pkt->data + prefix, get_nio_buffer(env, buffer, &array_ref, &array), size);
++		release_nio_buffer(env, array_ref, array);
+ 		pkt->pts = presentationTimeUs;
+ 	}
+ 	ret = avcodec_send_packet(codec_ctx, pkt);
+@@ -1156,7 +1161,10 @@
+ 		fprintf(stderr, "Error while sending packet: %d = %s\n", ret, av_err2str(ret));
+ 	}
+ 	if (buffer) {
+-		release_nio_buffer(env, array_ref, array);
++		if (ret == 0 && codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.extradata_size) {
++			ctx->video.extradata_size = 0;
++			av_freep(&ctx->video.extradata);
++		}
+ 		av_packet_free(&pkt);
+ 	}
+ 	return ret;
+@@ -1183,6 +1191,8 @@
+ 			_SET_INT_FIELD(buffer_info, "size", 0);
+ 			_SET_LONG_FIELD(buffer_info, "presentationTimeUs", 0);
+ 			av_frame_free(&frame);
++			if (codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.pixels)
++				return 0;
+ 			// set the buffer to NULL, so we don't try to render it
+ 			uint8_t *raw_buffer = get_nio_buffer(env, buffer, &array_ref, &array);
+ 			*((AVFrame **)raw_buffer) = NULL;
+@@ -1241,6 +1251,31 @@
+ 
+ 		av_frame_free(&frame);
+ 	} else if (codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO) {
++		if (ctx->video.pixels) {
++			/* This path never exposes an AVFrame pointer to a pixel consumer. */
++			int w = ctx->hw_width, h = ctx->hw_height;
++			int stride = (w + 1) & ~1, rows = (h + 1) & ~1;
++			int64_t plane = (int64_t)stride * rows;
++			uint8_t *dst = (*env)->GetDirectBufferAddress(env, buffer);
++			if (!dst || plane <= 0 || plane > INT_MAX / 2 ||
++			    (*env)->GetDirectBufferCapacity(env, buffer) < plane + plane / 2)
++				goto pixel_error;
++			uint8_t *planes[] = { dst, dst + plane, dst + plane + plane / 4, NULL };
++			int lines[] = { stride, stride / 2, stride / 2, 0 };
++			ctx->video.sws = sws_getCachedContext(ctx->video.sws, frame->width, frame->height, frame->format,
++			                                      w, h, AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
++			if (!ctx->video.sws || sws_scale(ctx->video.sws, (const uint8_t *const *)frame->data,
++			                                frame->linesize, 0, frame->height, planes, lines) != h)
++				goto pixel_error;
++			_SET_INT_FIELD(buffer_info, "offset", 0);
++			_SET_INT_FIELD(buffer_info, "size", (int)(plane + plane / 2));
++			av_frame_free(&frame);
++			return 0;
++		pixel_error:
++			av_frame_free(&frame);
++			(*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/IllegalStateException"), "Invalid video output buffer");
++			return INFO_TRY_AGAIN_LATER;
++		}
+ 		// copy frame pointer into data buffer to be read by releaseOutputBuffer function
+ 		uint8_t *raw_buffer = get_nio_buffer(env, buffer, &array_ref, &array);
+ 		*((AVFrame **)raw_buffer) = frame;
+@@ -1352,6 +1387,8 @@
+ 		return;
+ 	}
+ 	if (ctx->codec->codec_type == AVMEDIA_TYPE_VIDEO) {
++		if (ctx->video.pixels)
++			return;
+ 		AVFrame **raw_buffer = get_nio_buffer(env, buffer, &array_ref, &array);
+ 		frame = *raw_buffer;
+ 		*raw_buffer = NULL;
+@@ -1455,6 +1492,8 @@
+ 		fprintf(stderr, "ATL_HWDEC: released (%lu AUs fed)\n", hw->fed);
+ 		g_idle_add(hwdec_close_idle, hw);
+ 	}
++	if (ctx->codec->codec_type == AVMEDIA_TYPE_VIDEO)
++		av_free(ctx->video.extradata);
+ 	if (ctx->codec->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.sws) {
+ 		sws_freeContext(ctx->video.sws);
+ 	}
