@@ -3,6 +3,7 @@ and takes the result from the apps' own start checks. No TV needed."""
 import os
 import sys
 import tempfile
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'manager'))
@@ -36,11 +37,15 @@ def light(apps, probe, off=()):
         return lights[0], line
 
 
-# the manager's own check never opens the window
-src = Path(m.__file__).read_text()
-assert 'env["ATL_GL_PROBE_WINDOW"] = "0"' in src
-apprun = (Path(__file__).resolve().parents[1] / 'patchapprun.py').read_text()
-assert '"${ATL_GL_PROBE_WINDOW:-1}" != 0 ] && ! grep -q \'^wl_rc=\'' in apprun
+# Verify what the manager actually passes to AppRun, even if a parent
+# process exported settings that would normally request a window.
+with patch.dict(os.environ, ATL_GL_PROBE_WINDOW="1", WAYLAND_DISPLAY="wayland-0"), \
+        patch.object(m.subprocess, "run") as run, patch.object(m, "log"):
+    run.return_value.stdout = b"result=no-display\n"
+    assert m.gpu_check()["result"] == "no-display"
+    env = run.call_args.kwargs["env"]
+    assert env["ATL_GL_PROBE_WINDOW"] == "0" and env["ATL_GL_PROBE_ONLY"] == "1"
+    assert "WAYLAND_DISPLAY" not in env
 
 g, line = light([], MALI)
 assert g[0] == "none", g

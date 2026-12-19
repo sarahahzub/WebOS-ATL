@@ -2,7 +2,7 @@
 # build.sh RUNTIME32_SQFS VERSION OUT: the no-root ATL WebOS manager (io.github.sarahahzub.webosatl) from source.
 #   RUNTIME32_SQFS  a runtime32 CI image (runtime-build/, e.g. atl32-compat22-<run>.sqfs)
 #   OUT             output folder: io.github.sarahahzub.webosatl_<VERSION>_arm.ipk
-# Sources: this folder (manager/, run, bootimage.sh, dex2oat-nr, patchapprun.py, mkipk.py, tools/), ../xdgshim
+# Sources: this folder (manager/, run, bootimage.sh, dex2oat-nr, AppRun.in, mkipk.py, tools/), ../xdgshim
 # (XDGSHIM=<dir> picks another xdgshim source) and ../../native (TV helpers). Needs an aarch64 host with docker, squashfs-tools and the
 # Debian trixie armel build container (ATL32_CONTAINER, default atl32-build; image: runtime-build/build/32/Dockerfile).
 # One build: the runtime without WebKitGTK, Mesa and GStreamer. Android WebViews run on the TV's own web engine
@@ -94,23 +94,12 @@ rm -rf "$RT/atl/sys/share/X11/locale"
 find "$RT/atl/sys/lib" -xtype l -delete
 M=$(python3 "$Z/needed.py" "$RT/atl" | grep -v -e "^libjavascriptcore" -e "^libwebkitgtk" || true)
 [ -z "$M" ] || { echo "missing NEEDED libraries:"; echo "$M"; exit 1; }
-python3 - "$RT" <<'EOF'
-import os, sys
-for d, _, fs in os.walk(sys.argv[1]):
-    for f in fs:
-        p = os.path.join(d, f)
-        if os.path.islink(p) or p.endswith("boot.oat"):
-            continue
-        b = open(p, "rb").read()
-        if b"/tmp/atl32" in b:
-            open(p, "wb").write(b.replace(b"/tmp/atl32", b"/tmp/atlnr"))
-EOF
+python3 "$Z/prepare_runtime.py" "$RT"
+sh -n "$RT/AppRun"
 mkdir -p /tmp/atlnr; ln -sfn "$RT/atl" /tmp/atlnr/atl
 NR_RT=$RT NR_BI=$W/bi sh "$Z/bootimage.sh"
 cp "$W"/bi/boot*.art "$W"/bi/boot*.oat "$W"/bi/boot*.vdex "$RT/atl/lib/java/dex/art/oat/arm/"
 cp "$Z/dex2oat-nr" "$RT/atl/bin/dex2oat-nr"; chmod 755 "$RT/atl/bin/dex2oat-nr"
-NR_APPRUN=$RT/AppRun python3 "$Z/patchapprun.py"
-sh -n "$RT/AppRun"
 cp "$Z/manager/app-env.conf" "$RT/app-env.conf"; chmod 644 "$RT/app-env.conf"   # per-app switches AppRun applies
 echo "== native helpers"
 mkdir -p "$B"
@@ -121,7 +110,7 @@ docker exec "$C" rm -rf /tmp/nrb-src /tmp/nrb-out
 docker cp "$NAT" "$C":/tmp/nrb-src
 docker exec -e SRC=/tmp/nrb-src "$C" sh /tmp/nrb-src/build32.sh /tmp/nrb-out >/dev/null   # atlimg, atlglprobe
 docker cp "$C":/tmp/nrb-out/atlimg "$B/atlimg"
-# the GL driver check AppRun runs before each app (patchapprun.py): in the runtime, next to the programs it checks for
+# the GL driver check AppRun runs before each app (AppRun.in): in the runtime, next to the programs it checks for
 docker cp "$C":/tmp/nrb-out/atlglprobe "$RT/atl/bin/atlglprobe"; chmod 755 "$RT/atl/bin/atlglprobe"
 # The runtime ships libc.so.6 but not libpthread, librt or libdl, so on webOS 4 (glibc 2.24) the TV's
 # copies got loaded and failed against our newer libc (__libc_vfork and other GLIBC_PRIVATE symbols).

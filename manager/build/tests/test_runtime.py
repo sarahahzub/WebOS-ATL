@@ -1,0 +1,67 @@
+"""Exercise relocation, launcher arguments and the actual GPU probe decision."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+build = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(build))
+import prepare_runtime as runtime
+
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    (root / "atl").mkdir()
+    launcher = root / "AppRun"
+    launcher.write_text("#!/bin/sh\n# old runtime, edited comments\n")
+    library = root / "atl/library"
+    boot = root / "atl/boot.oat"
+    original = b"/tmp/atl32\x00\xff" * 1000
+    library.write_bytes(original)
+    boot.write_bytes(original)
+    (root / "atl/link").symlink_to(boot)
+    (root / "atl/empty").touch()
+    runtime.prepare(root)
+    assert library.read_bytes() == original.replace(b"/tmp/atl32", b"/tmp/atlnr")
+    assert boot.read_bytes() == original
+    assert (root / "atl/link").is_symlink()
+    assert os.access(launcher, os.X_OK)
+    subprocess.run(["sh", "-n", launcher], check=True)
+
+    # Use the same template with a disposable root and a stand-in for the
+    # armel loader. No access to real /tmp/atlnr or a running compositor.
+    prefix = root / "prefix"
+    launcher.write_text(runtime.launcher(prefix))
+    loader = root / "atl/sys/lib/ld-linux.so.3"
+    loader.parent.mkdir(parents=True)
+    loader.write_text("""#!/bin/sh
+case "$*" in
+  *atlglprobe)
+    if [ "$ATL_GL_PROBE_WAYLAND" = 1 ]; then
+      printf '%s\\n' wl_rc=0 wl_result=ok wl_swap=ok wl_gles_major=3
+    else
+      printf '%s\\n' result=no-display egl_load=ok
+      exit 1
+    fi ;;
+  *) printf '%s\\n' "$@" ;;
+esac
+""")
+    loader.chmod(0o755)
+    probe = root / "atl/bin/atlglprobe"
+    probe.parent.mkdir()
+    probe.touch()
+    env = dict(PATH=os.environ["PATH"], ATL_GPU_WL="1", ATL_LG_EGL=str(probe), ATL_LG_GLES=str(probe))
+
+    def launch(*args, **settings):
+        return subprocess.check_output(["sh", launcher, *args], env=dict(env, **settings), text=True)
+
+    info = launch(ATL_GL_PROBE_ONLY="1", ATL_GL_PROBE_WINDOW="0")
+    assert "decision=ATL_GL=sw" in info and "wl_result=" not in info, info
+    info = launch(ATL_GL_PROBE_ONLY="1")
+    assert "decision=ATL_GL=lg GSK=ngl" in info and "wl_result=ok" in info, info
+    args = launch("demo name.apk", "-l", "Main", ATL_GL="sw").splitlines()
+    assert args[-3:] == ["demo name.apk", "-l", "Main"]
+    assert f"-Xcompiler:{prefix}/atl/bin/dex2oat-nr" in args
+    assert launch("arg", ATL_GL="sw", ATL_EXEC="nrui").splitlines()[-2:] == ["nrui", "arg"]
+print("Runtime relocation, GL probe, launcher and manager entry points passed")
