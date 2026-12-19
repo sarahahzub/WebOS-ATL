@@ -1,0 +1,62 @@
+From 10dada065398cf95a7529501845349320b7636e7 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 16:39:52 +0530
+Subject: [PATCH] Keep decoded bitmaps readable from worker threads by default
+
+An app's image loader held the Bitmap monitor in compress()
+while the Cairo renderer tried to download a GL texture. GDK queued the
+download on the main context and spun waiting for it. The UI thread
+needed the same monitor to draw. The upload timeout cannot break this
+cycle.
+
+Keep memory textures at the shared decode boundary. Both the stock
+decoder and libatlbmpfix pass through it. This leaves Skia and GTK
+window rendering on their configured GPU paths. Reserve eager GL storage
+for explicit memory comparisons with ATL_BITMAP_GL=1.
+---
+ .../graphics/android_graphics_Bitmap.c        | 25 ++++++++-----------
+ 1 file changed, 11 insertions(+), 14 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_Bitmap.c b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+index 2d92b398..b993b4ca 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Bitmap.c
++++ b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+@@ -13,14 +13,14 @@
+ #include <GLES3/gl3.h>
+ #include <stdio.h>
+ 
+-/* Decoded images are kept on the GPU only. GTK's GL renderer uploads a memory texture into a GL texture of its own
+- * and keeps it cached while the memory texture lives, so every decoded picture was held twice: its pixels in the
+- * Bitmap and the GL copy (an image-heavy catalogue, ~150 posters, had ~40 MB of pictures twice over on a 1.2 GB TV,
+- * where webOS restarts the TV when memory runs out). atl_bitmap_texture_to_gpu() uploads a decoded image once into a
+- * GL texture shared with GTK's GL contexts and drops the memory copy; GTK draws that GL texture as it is, and reads
+- * (getPixels, compress, drawing into another bitmap) download it. The upload runs on the main thread (GDK's GL
+- * contexts belong to it): a decode on another thread waits for it at most 250 ms and otherwise keeps the memory
+- * texture. Images under 64 KB, a missing GL context (cairo renderer) and ATL_BITMAP_GL=0 keep memory textures. */
++/* Keep decoded Bitmap pixels readable without a round trip to the GTK main
++ * loop. A worker can hold the Bitmap monitor while rasterizing a snapshot
++ * for compress(). Downloading a GL texture then waits for the main loop,
++ * which may already be waiting for that monitor in getTexture().
++ *
++ * GTK and Skia still upload images when drawing. ATL_BITMAP_GL=1 opts into
++ * the old GPU-only storage for memory comparisons on display-only workloads.
++ * Its 250 ms timeout covers upload only, not a later GDK download. */
+ static GdkGLContext *upload_context;
+ static int upload_state; /* 0 unknown, 1 working, -1 off */
+ static GLint upload_max_size;
+@@ -241,12 +241,9 @@ static void bitmap_log(GdkTexture *texture, gboolean uploaded)
+ 
+ GdkTexture *atl_bitmap_texture_to_gpu(GdkTexture *texture)
+ {
+-	static int enabled = -1;
+-	if (enabled < 0) {
+-		const char *env = getenv("ATL_BITMAP_GL");
+-		enabled = !(env && !strcmp(env, "0"));
+-	}
+-	if (!enabled || upload_state < 0 || !texture || !GDK_IS_MEMORY_TEXTURE(texture))
++	if (g_strcmp0(getenv("ATL_BITMAP_GL"), "1") != 0)
++		return texture;
++	if (upload_state < 0 || !texture || !GDK_IS_MEMORY_TEXTURE(texture))
+ 		return texture;
+ 	if ((gint64)gdk_texture_get_width(texture) * gdk_texture_get_height(texture) * 4 < 64 * 1024)
+ 		return texture;

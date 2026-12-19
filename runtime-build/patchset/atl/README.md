@@ -16,6 +16,7 @@ use the assembled tree. Patch numbers specify application order.
 | 0800–0820 | Drawables, image decoding and rendering |
 | 0900–0940 | Android media APIs |
 | 1000–1130 | Widgets, text, WebView, networking, platform and device services |
+| 1140 | Worker access to decoded bitmap pixels |
 
 ## Read or compare the source
 

@@ -234,6 +234,7 @@ public class MainActivity extends Activity {
 
 	static class Done implements Runnable {
 		public void run() {
+			BitmapReadback.check();
 			System.out.println("STUBTEST DONE pass=" + pass + " fail=" + fail);
 		}
 	}
