@@ -904,7 +904,9 @@ def refresh_stale_caches():
     stamp = prep_stamp()
     for a in installed():
         appid = a["id"]
-        if not _cache_stale(appid, stamp) or _app_running(appid):
+        # The launcher checks the runtime stamp and ART validates dex checksums.
+        # With a companion link prepare_app cannot rebuild what we delete here.
+        if helper_moved(appid) or not _cache_stale(appid, stamp) or _app_running(appid):
             continue
         if not lock.acquire(timeout=600):
             return

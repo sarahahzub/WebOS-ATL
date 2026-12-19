@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.241
+
+- **Keep compiled app files for USB apps.** The manager now leaves the Android code cache alone for apps moved by the optional rooted USB helper. Previously, opening the manager could delete those files even though it could not rebuild them, slowing the next launch. A runtime change can still require a one-time rebuild.
+
 ## 0.2.239
 
 - **Android apps can see your USB drive.** Apps that offer to save downloads or open media on removable storage now list each USB drive the TV has mounted, next to internal storage. A read-only drive shows as read-only, and a drive plugged in later appears the next time the app looks. ATL mounts nothing and changes no permissions: an app sees only what webOS already lets it read.
