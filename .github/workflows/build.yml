@@ -33,16 +33,8 @@ jobs:
           pre=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VER" --jq '.prerelease' 2>/dev/null || echo none)
           [ "$pre" != false ] || { echo "::error::v$VER is already a published release: use a new version"; exit 1; }
       - uses: actions/checkout@v4
-      - name: Check runtime sources and audio queue
-        run: |
-          sh runtime-build/tests/avb-same.sh
-          gcc -O1 -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=realloc \
-            native/atlvdec/test_audio_queue.c -ldl -lm -pthread -o "$RUNNER_TEMP/test-audio"
-          "$RUNNER_TEMP/test-audio"
-      - name: Test manager and launcher
-        run: |
-          for test in manager/build/tests/test_*.py; do python3 "$test"; done
-          sh manager/build/tools/test_logtrim.sh
+      - name: Test runtime, manager and launcher
+        run: bash .github/scripts/test-host.sh
       - id: r
         run: |
           sha=$(git rev-parse HEAD)
@@ -74,42 +66,15 @@ jobs:
       - uses: actions/checkout@v4
         with: { ref: "${{ needs.resolve.outputs.sha }}" }
       - name: Run 32-bit ARM natively (no QEMU handlers)
-        run: |
-          for f in /proc/sys/fs/binfmt_misc/qemu-*; do [ -e "$f" ] && { echo "disable $f"; echo -1 | sudo tee "$f" >/dev/null; }; done
-          # Some GitHub arm64 hosts cannot run 32-bit ARM code at all ("exec format error"): the cached build
-          # environment then looked stale and was rebuilt cold, which failed the same way after 10 minutes. Stop at
-          # once instead: re-run the job (another host).
-          base=$(sed -n 's/^ARG BASE=//p' runtime-build/build/32/Dockerfile)
-          if ! docker run --rm --platform linux/arm/v5 "$base" true 2>/tmp/arm32.err; then
-            cat /tmp/arm32.err
-            echo "::error::This runner cannot run 32-bit ARM programs (a GitHub host without AArch32). Re-run the failed jobs."
-            exit 1
-          fi
-          echo "32-bit ARM: ok"
+        run: bash .github/scripts/check-arm32.sh
       - name: Host tools
         run: sudo apt-get update -qq && sudo apt-get install -y -qq squashfs-tools zstd binutils-arm-linux-gnueabi > /dev/null
       - name: Plan (build environment key)
         id: plan
         run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh plan "$GITHUB_WORKSPACE/runtime-build"
-      - name: "cache: build environment image"
-        uses: actions/cache/restore@v4
+      - name: Prepare armel build environment
+        uses: ./.github/actions/build-environment
         with:
-          path: ${{ runner.temp }}/a32/cache/env.tar.zst
-          key: ${{ steps.plan.outputs.env_key }}
-      - name: Build environment (Debian trixie armel)
-        id: env
-        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh env
-      - name: "drop the stale build environment cache"
-        # a cached image that failed the GTK gate was rebuilt cold: the entry with this key must go, or the save
-        # below cannot replace it (cache keys are immutable) and every run pays the 15-minute cold build again
-        if: steps.env.outputs.built == 'true'
-        env: { GH_TOKEN: "${{ github.token }}", KEY: "${{ steps.plan.outputs.env_key }}" }
-        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=$KEY" >/dev/null 2>&1 && echo "deleted $KEY" || echo "no entry $KEY"
-      - name: "save: build environment image"
-        if: steps.env.outputs.built == 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/env.tar.zst
           key: ${{ steps.plan.outputs.env_key }}
       - name: Build container
         run: docker run -d --name atl32-build --platform linux/arm/v5 atl32-env setarch linux32 sleep infinity

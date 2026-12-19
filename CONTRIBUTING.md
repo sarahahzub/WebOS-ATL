@@ -43,6 +43,13 @@ ordinary code changes in this repository.
 For quick Java-only experiments you can also build `api-impl.jar` locally, but a change is only tested once it runs
 in a runtime image on a TV.
 
+## Local checks
+
+Run `bash .github/scripts/test-host.sh` from the repository root on Linux with Python 3, Node.js,
+Git and GCC installed. This is the same host suite used by the IPK workflow. It exercises audio queue
+recovery, the manager, launchers and wrapper packaging. The GPU test uses a simulated loader.
+Check rendering and playback on hardware before claiming device compatibility.
+
 ## Building
 
 1. **Runtime image.** Push your branch to your fork and run the workflow **atl-build32** (Actions tab → atl-build32 →

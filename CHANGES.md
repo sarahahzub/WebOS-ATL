@@ -2,9 +2,19 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
-## 0.2.241
+## 0.2.244
 
-- **Keep compiled app files for USB apps.** The manager now leaves the Android code cache alone for apps moved by the optional rooted USB helper. Previously, opening the manager could delete those files even though it could not rebuild them, slowing the next launch. A runtime change can still require a one-time rebuild.
+- **Installing uses much less memory.** The manager writes an app's package to storage as it builds it, instead of building it in memory first. On a 1.2 GB TV, installing a large app now peaks at about 36–76 MB instead of up to 200 MB.
+- **Installs report what really happened.** A reinstall that failed is no longer shown as installed, an upload that was cut off is refused before it is installed, and the manager no longer leaves temporary files behind after a failed or busy upload.
+- **More split bundles install.** Bundles made with bundletool (`.apks` with `splits/base-master.apk`) now use the right base package, and bundles without native code no longer count as 64-bit only.
+- **A move to USB that fails halfway is undone,** so the app stays complete on internal storage.
+- **Android TV apps start full screen.** They open at 1920×1080 from the first frame, so their first dialogs are no longer laid out for a smaller window. Reinstall an app to get this.
+- **More H.264 video plays in hardware,** and apps that decode video into memory instead of onto the screen now get their frames.
+- **Sound and video keep playing when memory runs low.** Before, a failed allocation could throw away all the audio waiting to be played.
+- **More apps with native libraries start.** Libraries with a read-only part after their data part no longer crash when they load.
+- **The Screen on GPU light is right on more Mali TVs.** On TVs whose GPU driver has only its default display, the light showed red although apps drew on the GPU.
+- An app that opens a web page with extra headers no longer closes on a TV without a web engine.
+- On rooted TVs, the manager keeps the compiled code of apps that an optional USB store has moved, so they don't compile again at every start.
 
 ## 0.2.239
 

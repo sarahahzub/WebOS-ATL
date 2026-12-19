@@ -83,255 +83,82 @@ jobs:
           distribution: temurin
           java-version: "21"
       - name: Run 32-bit ARM natively (no QEMU handlers)
-        run: |
-          for f in /proc/sys/fs/binfmt_misc/qemu-*; do [ -e "$f" ] && { echo "disable $f"; echo -1 | sudo tee "$f" >/dev/null; }; done
-          # Some GitHub arm64 hosts cannot run 32-bit ARM code at all ("exec format error"): the cached build
-          # environment then looked stale and was rebuilt cold, which failed the same way after 10 minutes. Stop at
-          # once instead: re-run the job (another host).
-          base=$(sed -n 's/^ARG BASE=//p' runtime-build/build/32/Dockerfile)
-          if ! docker run --rm --platform linux/arm/v5 "$base" true 2>/tmp/arm32.err; then
-            cat /tmp/arm32.err
-            echo "::error::This runner cannot run 32-bit ARM programs (a GitHub host without AArch32). Re-run the failed jobs."
-            exit 1
-          fi
-          echo "32-bit ARM: ok"
+        run: bash .github/scripts/check-arm32.sh
       - name: Plan (cache keys, what to build)
         id: plan
         run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh plan "$GITHUB_WORKSPACE/${{ inputs.patchset != '' && 'ps/' || '' }}runtime-build"
-      - name: "cache: build environment image"
-        id: renv
-        uses: actions/cache/restore@v4
+      - name: Prepare armel build environment
+        uses: ./.github/actions/build-environment
         with:
-          path: ${{ runner.temp }}/a32/cache/env.tar.zst
           key: ${{ steps.plan.outputs.env_key }}
-      - name: "build environment (Dockerfile: debian trixie armel, Oracle atl32-build packages)"
-        id: env
-        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh env
-      - name: "drop the stale build environment cache"
-        # a cached image that failed the GTK gate was rebuilt cold: the entry with this key must go, or the save
-        # below cannot replace it (cache keys are immutable) and every run pays the 15-minute cold build again
-        if: steps.env.outputs.built == 'true'
-        env: { GH_TOKEN: "${{ github.token }}", KEY: "${{ steps.plan.outputs.env_key }}" }
-        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=$KEY" >/dev/null 2>&1 && echo "deleted $KEY" || echo "no entry $KEY"
-      - name: "save: build environment image"
-        if: steps.env.outputs.built == 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/env.tar.zst
-          key: ${{ steps.plan.outputs.env_key }}
-      - name: "cache: vixl install"
-        id: ri_vixl
-        if: steps.plan.outputs.vixl_force != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/vixl-inst.tar
-          key: ${{ steps.plan.outputs.vixl_inst }}
-      - name: "cache: vixl build directory"
-        if: steps.plan.outputs.vixl_usebld == 'true' && steps.ri_vixl.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/vixl-bld.tar
-          key: ${{ steps.plan.outputs.vixl_bld }}
-          restore-keys: ${{ steps.plan.outputs.vixl_bldp }}
-      - name: "build: vixl"
-        id: b_vixl
+      - name: Build vixl
         timeout-minutes: 90
-        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh comp vixl "${{ steps.ri_vixl.outputs.cache-hit }}"
-      - name: "save: vixl install"
-        if: steps.b_vixl.outputs.built == 'true'
-        uses: actions/cache/save@v4
+        uses: ./.github/actions/build-component
         with:
-          path: ${{ runner.temp }}/a32/cache/vixl-inst.tar
-          key: ${{ steps.plan.outputs.vixl_inst }}
-      - name: "pack: vixl build directory"
-        id: p_vixl
-        if: always() && steps.b_vixl.outputs.started == 'true' && steps.plan.outputs.vixl_cachebld == 'true'
-        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh pack vixl "${{ steps.b_vixl.outcome }}"
-      - name: "save: vixl build directory"
-        if: always() && steps.p_vixl.outcome == 'success'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/vixl-bld.tar
-          key: ${{ steps.plan.outputs.vixl_bld }}
-      - name: "cache: wolfssl install"
-        id: ri_wolfssl
-        if: steps.plan.outputs.wolfssl_force != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/wolfssl-inst.tar
-          key: ${{ steps.plan.outputs.wolfssl_inst }}
-      - name: "cache: wolfssl build directory"
-        if: steps.plan.outputs.wolfssl_usebld == 'true' && steps.ri_wolfssl.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/wolfssl-bld.tar
-          key: ${{ steps.plan.outputs.wolfssl_bld }}
-          restore-keys: ${{ steps.plan.outputs.wolfssl_bldp }}
-      - name: "build: wolfssl"
-        id: b_wolfssl
+          component: vixl
+          install-key: ${{ steps.plan.outputs.vixl_inst }}
+          build-key: ${{ steps.plan.outputs.vixl_bld }}
+          restore-prefix: ${{ steps.plan.outputs.vixl_bldp }}
+          force: ${{ steps.plan.outputs.vixl_force }}
+          use-build: ${{ steps.plan.outputs.vixl_usebld }}
+          save-build: ${{ steps.plan.outputs.vixl_cachebld }}
+      - name: Build wolfssl
         timeout-minutes: 90
-        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh comp wolfssl "${{ steps.ri_wolfssl.outputs.cache-hit }}"
-      - name: "save: wolfssl install"
-        if: steps.b_wolfssl.outputs.built == 'true'
-        uses: actions/cache/save@v4
+        uses: ./.github/actions/build-component
         with:
-          path: ${{ runner.temp }}/a32/cache/wolfssl-inst.tar
-          key: ${{ steps.plan.outputs.wolfssl_inst }}
-      - name: "pack: wolfssl build directory"
-        id: p_wolfssl
-        if: always() && steps.b_wolfssl.outputs.started == 'true' && steps.plan.outputs.wolfssl_cachebld == 'true'
-        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh pack wolfssl "${{ steps.b_wolfssl.outcome }}"
-      - name: "save: wolfssl build directory"
-        if: always() && steps.p_wolfssl.outcome == 'success'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/wolfssl-bld.tar
-          key: ${{ steps.plan.outputs.wolfssl_bld }}
-      - name: "cache: bionic install"
-        id: ri_bionic
-        if: steps.plan.outputs.bionic_force != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/bionic-inst.tar
-          key: ${{ steps.plan.outputs.bionic_inst }}
-      - name: "cache: bionic build directory"
-        if: steps.plan.outputs.bionic_usebld == 'true' && steps.ri_bionic.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/bionic-bld.tar
-          key: ${{ steps.plan.outputs.bionic_bld }}
-          restore-keys: ${{ steps.plan.outputs.bionic_bldp }}
-      - name: "build: bionic"
-        id: b_bionic
+          component: wolfssl
+          install-key: ${{ steps.plan.outputs.wolfssl_inst }}
+          build-key: ${{ steps.plan.outputs.wolfssl_bld }}
+          restore-prefix: ${{ steps.plan.outputs.wolfssl_bldp }}
+          force: ${{ steps.plan.outputs.wolfssl_force }}
+          use-build: ${{ steps.plan.outputs.wolfssl_usebld }}
+          save-build: ${{ steps.plan.outputs.wolfssl_cachebld }}
+      - name: Build bionic
         timeout-minutes: 90
-        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh comp bionic "${{ steps.ri_bionic.outputs.cache-hit }}"
-      - name: "save: bionic install"
-        if: steps.b_bionic.outputs.built == 'true'
-        uses: actions/cache/save@v4
+        uses: ./.github/actions/build-component
         with:
-          path: ${{ runner.temp }}/a32/cache/bionic-inst.tar
-          key: ${{ steps.plan.outputs.bionic_inst }}
-      - name: "pack: bionic build directory"
-        id: p_bionic
-        if: always() && steps.b_bionic.outputs.started == 'true' && steps.plan.outputs.bionic_cachebld == 'true'
-        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh pack bionic "${{ steps.b_bionic.outcome }}"
-      - name: "save: bionic build directory"
-        if: always() && steps.p_bionic.outcome == 'success'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/bionic-bld.tar
-          key: ${{ steps.plan.outputs.bionic_bld }}
-      - name: "cache: art install"
-        id: ri_art
-        if: steps.plan.outputs.art_force != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/art-inst.tar
-          key: ${{ steps.plan.outputs.art_inst }}
-      - name: "cache: art build directory"
-        if: steps.plan.outputs.art_usebld == 'true' && steps.ri_art.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/art-bld.tar
-          key: ${{ steps.plan.outputs.art_bld }}
-          restore-keys: ${{ steps.plan.outputs.art_bldp }}
-      - name: "build: art"
-        id: b_art
+          component: bionic
+          install-key: ${{ steps.plan.outputs.bionic_inst }}
+          build-key: ${{ steps.plan.outputs.bionic_bld }}
+          restore-prefix: ${{ steps.plan.outputs.bionic_bldp }}
+          force: ${{ steps.plan.outputs.bionic_force }}
+          use-build: ${{ steps.plan.outputs.bionic_usebld }}
+          save-build: ${{ steps.plan.outputs.bionic_cachebld }}
+      - name: Build art
         timeout-minutes: 300
-        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh comp art "${{ steps.ri_art.outputs.cache-hit }}"
-      - name: "save: art install"
-        if: steps.b_art.outputs.built == 'true'
-        uses: actions/cache/save@v4
+        uses: ./.github/actions/build-component
         with:
-          path: ${{ runner.temp }}/a32/cache/art-inst.tar
-          key: ${{ steps.plan.outputs.art_inst }}
-      - name: "pack: art build directory"
-        id: p_art
-        if: always() && steps.b_art.outputs.started == 'true' && steps.plan.outputs.art_cachebld == 'true'
-        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh pack art "${{ steps.b_art.outcome }}"
-      - name: "save: art build directory"
-        if: always() && steps.p_art.outcome == 'success'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/art-bld.tar
-          key: ${{ steps.plan.outputs.art_bld }}
-      - name: "cache: opensles install"
-        id: ri_opensles
-        if: steps.plan.outputs.opensles_force != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/opensles-inst.tar
-          key: ${{ steps.plan.outputs.opensles_inst }}
-      - name: "cache: opensles build directory"
-        if: steps.plan.outputs.opensles_usebld == 'true' && steps.ri_opensles.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/opensles-bld.tar
-          key: ${{ steps.plan.outputs.opensles_bld }}
-          restore-keys: ${{ steps.plan.outputs.opensles_bldp }}
-      - name: "build: opensles"
-        id: b_opensles
+          component: art
+          install-key: ${{ steps.plan.outputs.art_inst }}
+          build-key: ${{ steps.plan.outputs.art_bld }}
+          restore-prefix: ${{ steps.plan.outputs.art_bldp }}
+          force: ${{ steps.plan.outputs.art_force }}
+          use-build: ${{ steps.plan.outputs.art_usebld }}
+          save-build: ${{ steps.plan.outputs.art_cachebld }}
+      - name: Build opensles
         timeout-minutes: 90
-        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh comp opensles "${{ steps.ri_opensles.outputs.cache-hit }}"
-      - name: "save: opensles install"
-        if: steps.b_opensles.outputs.built == 'true'
-        uses: actions/cache/save@v4
+        uses: ./.github/actions/build-component
         with:
-          path: ${{ runner.temp }}/a32/cache/opensles-inst.tar
-          key: ${{ steps.plan.outputs.opensles_inst }}
-      - name: "pack: opensles build directory"
-        id: p_opensles
-        if: always() && steps.b_opensles.outputs.started == 'true' && steps.plan.outputs.opensles_cachebld == 'true'
-        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh pack opensles "${{ steps.b_opensles.outcome }}"
-      - name: "save: opensles build directory"
-        if: always() && steps.p_opensles.outcome == 'success'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/opensles-bld.tar
-          key: ${{ steps.plan.outputs.opensles_bld }}
-      - name: "cache: atl install"
-        id: ri_atl
-        if: steps.plan.outputs.atl_force != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/atl-inst.tar
-          key: ${{ steps.plan.outputs.atl_inst }}
-      - name: "cache: atl build directory"
-        if: steps.plan.outputs.atl_usebld == 'true' && steps.ri_atl.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/atl-bld.tar
-          key: ${{ steps.plan.outputs.atl_bld }}
-          restore-keys: ${{ steps.plan.outputs.atl_bldp }}
-      - name: "libavformat headers into the stage (ffmpeg/ffmpeg.sh: for ATL's MediaExtractor, from the pinned FFmpeg source)"
+          component: opensles
+          install-key: ${{ steps.plan.outputs.opensles_inst }}
+          build-key: ${{ steps.plan.outputs.opensles_bld }}
+          restore-prefix: ${{ steps.plan.outputs.opensles_bldp }}
+          force: ${{ steps.plan.outputs.opensles_force }}
+          use-build: ${{ steps.plan.outputs.opensles_usebld }}
+          save-build: ${{ steps.plan.outputs.opensles_cachebld }}
+      - name: Stage FFmpeg headers for MediaExtractor
         run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ffmpeg/ffmpeg.sh headers "$RUNNER_TEMP/a32/stage/atl/include"
-      - name: "build: atl"
-        id: b_atl
+      - name: Build atl
         timeout-minutes: 90
-        # dx (Temurin 8 aarch32, client JIT) dies with SIGSEGV now and then while ATL's jars are dexed (run
-        # 47642654355, attempts 1 and 2, a different jar each time); dx is deterministic, so try again
-        run: |
-          for a in 1 2 3; do
-            sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh comp atl "${{ steps.ri_atl.outputs.cache-hit }}" && exit 0
-            echo "::warning::build: atl attempt $a failed"
-          done
-          exit 1
-      - name: "save: atl install"
-        if: steps.b_atl.outputs.built == 'true'
-        uses: actions/cache/save@v4
+        uses: ./.github/actions/build-component
         with:
-          path: ${{ runner.temp }}/a32/cache/atl-inst.tar
-          key: ${{ steps.plan.outputs.atl_inst }}
-      - name: "pack: atl build directory"
-        id: p_atl
-        if: always() && steps.b_atl.outputs.started == 'true' && steps.plan.outputs.atl_cachebld == 'true'
-        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh pack atl "${{ steps.b_atl.outcome }}"
-      - name: "save: atl build directory"
-        if: always() && steps.p_atl.outcome == 'success'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/a32/cache/atl-bld.tar
-          key: ${{ steps.plan.outputs.atl_bld }}
+          component: atl
+          install-key: ${{ steps.plan.outputs.atl_inst }}
+          build-key: ${{ steps.plan.outputs.atl_bld }}
+          restore-prefix: ${{ steps.plan.outputs.atl_bldp }}
+          force: ${{ steps.plan.outputs.atl_force }}
+          use-build: ${{ steps.plan.outputs.atl_usebld }}
+          save-build: ${{ steps.plan.outputs.atl_cachebld }}
       - name: "cache: libatlskia.so"
         id: c_skia
         uses: actions/cache/restore@v4

@@ -1,0 +1,15 @@
+#!/bin/bash
+# Use the same commands locally and on the release runner.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+sh runtime-build/tests/avb-same.sh
+gcc -O1 -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=realloc \
+    native/atlvdec/test_audio_queue.c -ldl -lm -pthread -o "$tmp/test-audio"
+"$tmp/test-audio"
+for test in manager/build/tests/test_*.py; do
+    echo "Running $test"
+    python3 -B "$test"
+done
+sh manager/build/tools/test_logtrim.sh
