@@ -17,6 +17,7 @@ use the assembled tree. Patch numbers specify application order.
 | 0900–0940 | Android media APIs |
 | 1000–1130 | Widgets, text, WebView, networking, platform and device services |
 | 1140 | Worker access to decoded bitmap pixels |
+| 1150 | AudioTrack PCM drain and restart |
 
 ## Read or compare the source
 

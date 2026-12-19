@@ -1,0 +1,157 @@
+From b9eb8c6541af021da1194ad449c2a62828d0d35f Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:56:00 +0530
+Subject: [PATCH] Drain short PCM streams and handle underruns in AudioTrack
+
+PulseAudio may return a positive output delay on the same query that
+changes the PCM state to XRUN. Treat an underrun as an empty queue.
+On a failed delay query keep the last position until the next sample
+instead of subtracting a negative frame count or resetting the head.
+
+Start queued PCM on stop if a short stream never reached the start
+threshold. Preserve the nonblocking drain and early restart behavior.
+---
+ .../audio/android_media_AudioTrack.c          | 23 ++++++++++++++++---
+ .../android_media_AudioTrack.h                | 10 ++++++++
+ src/api-impl/android/media/AudioTrack.java    | 21 ++++++++++++++---
+ 3 files changed, 48 insertions(+), 6 deletions(-)
+
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+index d6597560..33e49a06 100644
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -482,7 +482,7 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1constructor(JNIEnv
+ 		rate = 44100;
+ 	/* Mode B (ATL_AV_MODE=B): a streaming track while a hardware video that takes the app's audio is open. One track:
+ 	 * the helper refuses a second while the first plays, and that one stays on ALSA. */
+-	if (mode == 1 /* MODE_STREAM */ && atl_avb_wanted()) {
++	if (mode == android_media_AudioTrack_MODE_STREAM && atl_avb_wanted()) {
+ 		int ch = channel_config == 12 ? 2 : 1; /* as helper_hw_params_init */
+ 		/* with such a video open: into its pipeline, or ALSA when the helper refuses; with none open yet: pending */
+ 		struct atl_avb *a = atl_avb_video_open() ? atl_avb_open(rate, ch, buffer_size / ch / 2) : NULL;
+@@ -621,6 +621,16 @@ void periodic_update_callback(snd_async_handler_t *pcm_callback)
+ 	//return G_SOURCE_REMOVE;
+ }
+ 
++/* The caller has already written PCM. The PulseAudio plugin can return
++ * EIO for delay immediately after a successful write, so use the stream
++ * state to start a partial buffer without blocking on a drain. */
++JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1startPending(JNIEnv *env, jobject this)
++{
++	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	if (pcm_handle && snd_pcm_type(pcm_handle) != SND_PCM_TYPE_NULL && snd_pcm_state(pcm_handle) == SND_PCM_STATE_PREPARED)
++		snd_pcm_start(pcm_handle);
++}
++
+ static void track_stats_restart(snd_pcm_t *pcm_handle);
+ 
+ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play(JNIEnv *env, jobject this)
+@@ -952,9 +962,16 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1getPlaybackHeadPosi
+ 	if (pcm_handle == NULL)
+ 		return 0;
+ 	snd_pcm_sframes_t delay = null_clock_delay(pcm_handle);
+-	if (delay < 0)
+-		snd_pcm_delay(pcm_handle, &delay);
++	if (delay >= 0)
++		return delay;
+ 
++	/* The delay query itself can reveal an underrun. PulseAudio still
++	 * reports output latency in XRUN, even though the PCM queue is empty. */
++	int rc = snd_pcm_delay(pcm_handle, &delay);
++	if (rc == -EPIPE || snd_pcm_state(pcm_handle) == SND_PCM_STATE_XRUN)
++		return 0;
++	if (rc < 0 || delay < 0)
++		return -1;
+ 	return delay;
+ }
+ 
+diff --git a/src/api-impl-jni/generated_headers/android_media_AudioTrack.h b/src/api-impl-jni/generated_headers/android_media_AudioTrack.h
+index db329a0a..0754c97c 100644
+--- a/src/api-impl-jni/generated_headers/android_media_AudioTrack.h
++++ b/src/api-impl-jni/generated_headers/android_media_AudioTrack.h
+@@ -9,6 +9,8 @@ extern "C" {
+ #endif
+ #undef android_media_AudioTrack_ERROR_BAD_VALUE
+ #define android_media_AudioTrack_ERROR_BAD_VALUE -2L
++#undef android_media_AudioTrack_MODE_STREAM
++#define android_media_AudioTrack_MODE_STREAM 1L
+ #undef android_media_AudioTrack_PLAYSTATE_STOPPED
+ #define android_media_AudioTrack_PLAYSTATE_STOPPED 1L
+ #undef android_media_AudioTrack_PLAYSTATE_PAUSED
+@@ -39,6 +41,14 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_getMinBufferSize
+ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1getPlaybackHeadPosition
+   (JNIEnv *, jobject);
+ 
++/*
++ * Class:     android_media_AudioTrack
++ * Method:    native_startPending
++ * Signature: ()V
++ */
++JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1startPending
++  (JNIEnv *, jobject);
++
+ /*
+  * Class:     android_media_AudioTrack
+  * Method:    native_play
+diff --git a/src/api-impl/android/media/AudioTrack.java b/src/api-impl/android/media/AudioTrack.java
+index a0c06027..87c9e8eb 100644
+--- a/src/api-impl/android/media/AudioTrack.java
++++ b/src/api-impl/android/media/AudioTrack.java
+@@ -27,6 +27,7 @@ public class AudioTrack {
+ 	private static final int CHANNEL_OUT_SIDE_LEFT = 0x800;
+ 	private static final int CHANNEL_OUT_SIDE_RIGHT = 0x1000;
+ 
++	public static final int MODE_STREAM = 1;
+ 	public static final int PLAYSTATE_STOPPED = 1;
+ 	public static final int PLAYSTATE_PAUSED = 2;
+ 	public static final int PLAYSTATE_PLAYING = 3;
+@@ -238,7 +239,7 @@ public class AudioTrack {
+ 		 * has played; while it still plays, play() just cancels the stop */
+ 		if (stopping) {
+ 			stopping = false;
+-			if (enc == null && native_getPlaybackHeadPosition() <= 0) {
++			if (enc == null && native_getPlaybackHeadPosition() == 0) {
+ 				playbackHeadPosition = 0;
+ 				lastHeadPosition = 0;
+ 			}
+@@ -261,8 +262,12 @@ public class AudioTrack {
+ 			flush();
+ 			return;
+ 		}
+-		if (playbackState == PLAYSTATE_PLAYING)
++		if (playbackState == PLAYSTATE_PLAYING) {
+ 			stopping = true;
++			// A short stream may never reach the PCM's automatic start threshold.
++			if (mode == MODE_STREAM && pcm_handle != 0 && playbackHeadPosition != 0)
++				native_startPending();
++		}
+ 		playbackState = PLAYSTATE_STOPPED;
+ 	}
+ 
+@@ -461,7 +466,15 @@ public class AudioTrack {
+ 	private int lastHeadPosition = 0;
+ 
+ 	public int getPlaybackHeadPosition() {
+-		int pos = enc != null ? (int)enc.position() : playbackHeadPosition - native_getPlaybackHeadPosition();
++		int pos;
++		if (enc != null) {
++			pos = (int)enc.position();
++		} else {
++			int queued = native_getPlaybackHeadPosition();
++			if (queued < 0)
++				return lastHeadPosition;
++			pos = playbackHeadPosition - queued;
++		}
+ 		if (pos < lastHeadPosition)
+ 			pos = lastHeadPosition;
+ 		lastHeadPosition = pos;
+@@ -504,7 +517,9 @@ public class AudioTrack {
+ 		return true;
+ 	}
+ 
++	// Frames queued, or -1 if the PCM could not report its delay.
+ 	private native int native_getPlaybackHeadPosition();
++	private native void native_startPending();
+ 	public native void native_play();
+ 	public native void native_pause();
+ 	private native void native_flush();

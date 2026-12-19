@@ -203,10 +203,29 @@ public class MainActivity extends Activity {
 		AudioLater(AudioTrack t, int frames) { this.t = t; this.frames = frames; }
 		public void run() {
 			int head = t.getPlaybackHeadPosition();
-			check("audiotrack-drained-after-stop", head >= frames - 960, head + " of " + frames);
+			check("audiotrack-drained-after-stop", head == frames, head + " of " + frames);
 			t.play();
 			int h2 = t.getPlaybackHeadPosition();
 			check("audiotrack-head-restarts", h2 == 0, h2);
+
+			// Reuse the track with 40 ms of silence, below its 100 ms start threshold.
+			ByteBuffer shortClip = ByteBuffer.allocateDirect(1920 * 4);
+			int written = t.write(shortClip, shortClip.remaining(), AudioTrack.WRITE_BLOCKING);
+			check("audiotrack-short-write", written == 1920 * 4, written);
+			t.stop();
+			h.postDelayed(new ShortDrain(t), 500);
+		}
+	}
+
+	static class ShortDrain implements Runnable {
+		final AudioTrack t;
+		ShortDrain(AudioTrack t) { this.t = t; }
+		public void run() {
+			int head = t.getPlaybackHeadPosition();
+			check("audiotrack-short-drained", head == 1920, head);
+			t.play();
+			int restart = t.getPlaybackHeadPosition();
+			check("audiotrack-short-restarts", restart == 0, restart);
 			t.release();
 		}
 	}

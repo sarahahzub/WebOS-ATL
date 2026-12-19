@@ -2,6 +2,11 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.245
+
+- **Apps no longer freeze while saving pictures.** An app that saved or compressed a picture on a background thread could lock up together with its screen. Pictures are now kept where both threads can read them, which also lowers the memory peak of image-heavy apps.
+- **Sounds play to the end and restart correctly.** An app's sound position could stop short of the end, so apps waiting for a sound to finish never saw it finish, and a restarted sound kept its old position. Very short sounds (under 100 ms), which could stay silent, now play.
+
 ## 0.2.244
 
 - **Installing uses much less memory.** The manager writes an app's package to storage as it builds it, instead of building it in memory first. On a 1.2 GB TV, installing a large app now peaks at about 36–76 MB instead of up to 200 MB.
