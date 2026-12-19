@@ -9,10 +9,8 @@ runtime (<manager>/rt). The IPK is built here and installed with appInstallServi
 Problem reports (report.py): each app's card has "Get report" (a zip of its last 3 runs' logs, private details
 blanked), "Copy summary" and an "Extra logging" switch (stays on until turned off); the TV window shows a QR code of the page (run/qr.png).
 """
-import glob
 import hashlib
 import http.server
-import io
 import json
 import os
 import random
@@ -21,10 +19,8 @@ import secrets
 import shutil
 import socket
 import socketserver
-import stat
 import subprocess
 import sys
-import tarfile
 import threading
 import tempfile
 import time
@@ -36,6 +32,11 @@ sys.path.insert(0, os.path.join(D, "bin"))
 import apkinfo  # noqa: E402
 import bundleapk  # noqa: E402
 import report  # noqa: E402
+import jail_config  # noqa: E402
+import storage_files  # noqa: E402
+import tv_lights  # noqa: E402
+import wrapper_ipk  # noqa: E402
+from storage_files import ART_CACHE  # noqa: E402
 from manager_assets import CSS, LOGIN, PAGE, RUN_SH  # noqa: E402
 
 MANAGER_ID = os.path.basename(D)
@@ -274,7 +275,7 @@ def installed():
                     "xl": report.extra_requested(os.path.join(APPS, d, "run")),
                     "xl_once": not launcher_keeps_extra(d),
                     "usb": app_usb_state(d),
-                    "usb_cache_bad": _usb_cache_has_zero_bytes(os.path.join(APPS, d))})
+                    "usb_cache_bad": storage_files.usb_cache_has_zero_bytes(os.path.join(APPS, d))})
     return out
 
 
@@ -731,13 +732,13 @@ def _shared_rt(stamp):
         os.makedirs(SHARED, exist_ok=True)
         for n in os.listdir(SHARED):
             if n != key:
-                _remove_tree(os.path.join(SHARED, n))
+                storage_files.remove_tree(os.path.join(SHARED, n))
         tmp = d + ".tmp"
-        _remove_tree(tmp)
+        storage_files.remove_tree(tmp)
         os.makedirs(tmp)
         for j in RT_JARS:
             if not _dex2oat(RT_DEX_DIR + "/" + j, tmp):
-                _remove_tree(tmp)
+                storage_files.remove_tree(tmp)
                 return None
         os.chmod(tmp, 0o755)
         os.rename(tmp, d)
@@ -952,8 +953,6 @@ def refresh_stale_caches():
 # If the drive is missing the links dangle, and the manager refuses to start or rebuild the app
 # rather than run it on an empty data dir.
 USB_ROOT = "/tmp/usb"
-# the ART cache inside an app folder (relative to the app dir)
-ART_CACHE = os.path.join("run", "home", ".cache", "art", "arm")
 USB_DIR = "webosatl"
 USB_ID_FILE = ".webosatl-id"
 USB_CONF = os.path.join(RUN, "usb.conf")
@@ -1129,610 +1128,9 @@ def claim_usb_drive(mount):
     cleanup_helper_sync()  # the uninstall helper now expects USB data
     return True, "USB drive %s is now used for app data" % mount
 
-# LG's signed jail configs (developer.lge.com, the files Developer Mode apps use), per webOS major.minor release:
-# (size in bytes, md5). Every one carries mountusbdir (USB sticks in the app jail). Taken from LG on 2026-12-05 for
-# webOS 3.0 to 12.9, each signature verified (openssl smime); releases with the same file share a row's values.
-# A pair is used only when it matches its release's row: never edit the files, any change breaks LG's signature.
-KNOWN_JAIL_FILES = {
-    "3.0": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.1": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.2": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.3": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.4": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.5": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.6": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.7": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.8": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.9": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.0": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.1": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.2": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.3": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.4": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.5": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.6": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.7": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.8": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.9": (12711, "410cb71a593449bcaccf000134592c87"),
-    "5.0": (12711, "410cb71a593449bcaccf000134592c87"),
-    "5.1": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.2": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.3": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.4": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.5": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.6": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.7": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.8": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.9": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "6.0": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "6.1": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.2": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.3": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.4": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.5": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.6": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.7": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.8": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.9": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "7.0": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "7.1": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.2": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.3": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.4": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.5": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.6": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.7": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.8": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.9": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.0": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.1": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.2": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.3": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.4": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.5": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.6": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.7": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.8": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.9": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "9.0": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "9.1": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.2": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.3": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.4": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.5": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.6": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.7": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.8": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.9": (13755, "2458053fabeb8110a066951fd254f975"),
-    "10.0": (12711, "410cb71a593449bcaccf000134592c87"),
-    "10.1": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.2": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.3": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.4": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.5": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.6": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.7": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.8": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.9": (14199, "46922cc48f679ff69b49a34978279570"),
-    "11.0": (14199, "46922cc48f679ff69b49a34978279570"),
-    "11.1": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.2": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.3": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.4": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.5": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.6": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.7": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.8": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.9": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "12.0": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "12.1": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.2": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.3": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.4": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.5": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.6": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.7": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.8": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.9": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-}
-
-
-def jail_key(release):
-    """the KNOWN_JAIL_FILES key of a webOS release ("5.6.2" -> "5.6", "10.3.2" -> "10.3"), or None"""
-    parts = (release or "").split(".")
-    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
-        return None
-    k = "%d.%d" % (int(parts[0]), int(parts[1]))
-    return k if k in KNOWN_JAIL_FILES else None
-
-
-JAIL_URL = "https://developer.lge.com/common/file/DownloadFile.dev?sdkVersion=%s&fileType=%s"
-_jail_cache = {"at": 0.0}
-
-
-NYX_OS_INFO = "/var/run/nyx/os_info.json"
-OS_RELEASE = "/etc/os-release"
-
-
-def webos_release():
-    """this TV's webOS release (e.g. "10.3.2"): /var/run/nyx/os_info.json first, falling back to
-    /etc/os-release VERSION_ID (twin2 has no nyx file, but os-release says 10.3.1; a real TV has
-    both). None only when neither source can be read — jail_files() then keeps the move feature
-    off and the page says why."""
-    try:
-        info = json.load(open(NYX_OS_INFO))
-        rel = info.get("webos_release") or info.get("webos_version") or ""
-        if rel.strip():
-            return rel.strip()
-    except (OSError, ValueError):
-        pass
-    try:
-        for line in open(OS_RELEASE):
-            key, _sep, val = line.strip().partition("=")
-            if key == "VERSION_ID":
-                val = val.strip().strip('"').strip("'")
-                if val:
-                    return val
-    except OSError:
-        pass
-    return None
-
-
-def _file_md5(path):
-    import hashlib
-    h = hashlib.md5()
-    with open(path, "rb") as f:
-        while True:
-            b = f.read(1 << 20)
-            if not b:
-                break
-            h.update(b)
-    return h.hexdigest()
-
-
-def _jail_sig_ok(conf_path, sig_path):
-    """openssl smime check of LG's PKCS#7 signature. True/False when openssl runs, None when it
-    cannot (no openssl in the jail): the caller then relies on the size+md5 check alone."""
-    try:
-        r = subprocess.run(["openssl", "smime", "-verify", "-noverify", "-inform", "pem",
-                            "-in", sig_path, "-content", conf_path],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-        return r.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
-def _jail_pair_ok(conf_path, sig_path, release):
-    """True if the pair is LG's known signed file for this release (size + md5), and its signature
-    also verifies when openssl is available to check it. Never edit the files: any change breaks
-    the signature and jailer ignores them."""
-    known = KNOWN_JAIL_FILES.get(jail_key(release) or "")
-    if not known:
-        return False
-    try:
-        if os.path.getsize(conf_path) != known[0]:
-            return False
-        if _file_md5(conf_path) != known[1]:
-            return False
-        if not os.path.isfile(sig_path):
-            return False
-    except OSError:
-        return False
-    return _jail_sig_ok(conf_path, sig_path) is not False
-
-
-# The jail files ATL apps were tested with on a TV (LG's file for webOS 10.0 to 11.0). Every other release's file
-# stays out of the apps until it is tested: webOS 11.2's made LG's jailer fail ("SETUP_JAIL_FAIL copyFile failed",
-# issue #10), so the app went back to Home at once and never started. Without the files an app runs, only the move
-# to USB is off.
-TESTED_JAIL_MD5 = ("46922cc48f679ff69b49a34978279570",)
-
 
 def jail_files():
-    """(conf_path, sig_path) of LG's signed jail config for this TV's webOS release when ATL apps were tested with
-    that file (TESTED_JAIL_MD5), or (None, reason)"""
-    conf, sig = lg_jail_files()
-    if conf and _file_md5(conf) not in TESTED_JAIL_MD5:
-        return None, ("LG's jail file for webOS %s is not tested with ATL apps yet (on webOS 11.2 it stopped apps "
-                      "from starting), so apps are built without it" % webos_release())
-    return conf, sig
-
-
-def lg_jail_files():
-    """(conf_path, sig_path) of LG's signed jail config for this TV's webOS release, or (None, reason).
-    Order: the cached pair in run/ (verified), else the pair build.sh shipped in the manager's own
-    folder (LG's 10.3 file) when it is this release's file, else a fresh download from LG
-    (verified, throttled to once an hour). A pair that cannot be verified is never used: the move
-    feature stays off and the page says why."""
-    release = webos_release()
-    cached_conf = os.path.join(RUN, "jail_app.conf")
-    cached_sig = os.path.join(RUN, "jail_app.conf.sig")
-    if os.path.isfile(cached_conf) and os.path.isfile(cached_sig) and _jail_pair_ok(cached_conf, cached_sig, release):
-        return cached_conf, cached_sig
-    bundled_conf = os.path.join(D, "jail_app.conf")
-    bundled_sig = os.path.join(D, "jail_app.conf.sig")
-    if jail_key(release) and _jail_pair_ok(bundled_conf, bundled_sig, release):
-        return bundled_conf, bundled_sig
-    if release and time.time() - _jail_cache["at"] > 3600:
-        _jail_cache["at"] = time.time()
-        try:
-            for kind, path in (("conf", cached_conf), ("sig", cached_sig)):
-                req = urllib.request.Request(JAIL_URL % (urllib.parse.quote(release), kind),
-                                            headers={"User-Agent": "webOS-ATL"})
-                with urllib.request.urlopen(req, timeout=20) as r, open(path + ".tmp", "wb") as f:
-                    shutil.copyfileobj(r, f)
-                os.replace(path + ".tmp", path)
-            if _jail_pair_ok(cached_conf, cached_sig, release):
-                return cached_conf, cached_sig
-            log("jail files: download for", release, "did not match the known file; ignoring it")
-        except Exception as e:
-            log("jail files: download for", release, "failed:", repr(e))
-    if not release:
-        return None, "cannot read this TV's webOS release, so no jail files can be checked"
-    if not jail_key(release):
-        return None, "no known LG jail files for webOS %s" % release
-    return None, "no verified jail files for webOS %s (the LG download failed; tried again within an hour)" % release
-
-
-def _rt_identity():
-    """the shared runtime's identity: the rt/IMAGE name plus the sha256 of the boot image
-    (rt/atl/lib/java/dex/art/oat/arm/boot.art and boot.oat). Two builds can share the IMAGE
-    name while differing in boot.art/boot.oat, and that difference invalidates every ART
-    cache (D3: the broken and fixed 0.2.100 slims shared a name but differed in exactly
-    those two files, and the startup move-home check stayed silent). A boot file that is
-    absent or unreadable contributes an empty slot (name-only for that file) — the
-    identity never fails. Old name-only records won't match, which safely triggers one
-    move-home. "" if the IMAGE name itself is unreadable."""
-    try:
-        name = open(os.path.join(D, "rt", "IMAGE")).read().strip()
-    except OSError:
-        return ""
-    parts = [name]
-    for rel in ("atl/lib/java/dex/art/oat/arm/boot.art",
-                "atl/lib/java/dex/art/oat/arm/boot.oat"):
-        try:
-            parts.append(_file_sha256(os.path.join(D, "rt", rel)))
-        except OSError:
-            parts.append("")
-    return "|".join(parts)
-
-
-def _art_cache_complete(d):
-    """True if the app folder d holds a complete ART cache that is safe to move (rule 1): the app has
-    launched at least once since its last install or rebuild (run/runs.log exists), classes.vdex for
-    app.apk exists and is not empty, and no cache file is 0 bytes (ART writing straight onto USB
-    makes 0-byte files — never move that). A cache that is already a symlink is not complete here.
-    ART names the vdex with the full @-escaped APK path
-    (media@developer@apps@usr@palm@applications@<appid>@app.apk@classes.vdex); the literal
-    "app.apk@classes.vdex" never exists, so matching it refused every real cache (D1)."""
-    cache = os.path.join(d, ART_CACHE)
-    if os.path.islink(cache) or not os.path.isdir(cache):
-        return False
-    # the vdex file is <full-@-escaped-apk-path>@app.apk@classes.vdex; match *@app.apk@classes.vdex
-    # (the glob also matches the bare literal name) and require the match to be non-empty
-    try:
-        vdex = [n for n in os.listdir(cache) if n.endswith("@app.apk@classes.vdex")]
-    except OSError:
-        return False
-    if not vdex:
-        return False
-    try:
-        if any(os.path.getsize(os.path.join(cache, n)) <= 0 for n in vdex):
-            return False
-    except OSError:
-        return False
-    try:
-        if os.path.getsize(os.path.join(d, "run", "runs.log")) <= 0:
-            return False
-    except OSError:
-        return False
-    for root, _dirs, files in os.walk(cache):
-        for name in files:
-            try:
-                if os.path.getsize(os.path.join(root, name)) == 0:
-                    return False
-            except OSError:
-                return False
-    return True
-
-
-def _usb_cache_has_zero_bytes(d):
-    """True if the app folder d has its ART cache on USB (a symlink) and any file in it is 0 bytes:
-    the cache ART wrote straight onto the drive, unusable (rule 2 safety net)."""
-    cache = os.path.join(d, ART_CACHE)
-    if not os.path.islink(cache):
-        return False
-    target = os.path.realpath(cache)
-    for root, _dirs, files in os.walk(target):
-        for name in files:
-            try:
-                if os.path.getsize(os.path.join(root, name)) == 0:
-                    return True
-            except OSError:
-                pass
-    return False
-
-
-def _tree_stats(path):
-    """(file count, total bytes) under a path (a single file counts as 1)"""
-    if os.path.isfile(path) and not os.path.islink(path):
-        return 1, os.path.getsize(path)
-    n = total = 0
-    for root, _dirs, files in os.walk(path):
-        for name in files:
-            try:
-                total += os.path.getsize(os.path.join(root, name))
-                n += 1
-            except OSError:
-                pass
-    return n, total
-
-
-def _file_sha256(path):
-    import hashlib
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            b = f.read(1 << 20)
-            if not b:
-                break
-            h.update(b)
-    return h.hexdigest()
-
-
-def _copy_file_best_effort(src, dst):
-    """copy one file's content to dst, mode best-effort (D2, second half): shutil.copy
-    is copyfile + copymode, and copymode's chmod EPERMs on FAT32/exFAT/NTFS for the
-    unprivileged manager (proven live on twin2 as uid 6107) — so a plain shutil.copy
-    to USB raises even though the content copied fine, and the caller records the entry
-    as skipped and aborts the move. Content is what the move verifies, not metadata."""
-    shutil.copyfile(src, dst)
-    try:
-        shutil.copymode(src, dst)
-    except OSError:
-        pass
-
-
-def _copytree_tolerant(src, dst, skipped):
-    """copytree that never dies on one unreadable entry: entries the manager cannot read (e.g. an app-owned
-    0700 tree under run/home) are skipped and recorded in `skipped` as (path, reason) instead of aborting the
-    whole copy with a bare EACCES. Symlinks are re-created as symlinks, FIFOs are re-created, sockets and
-    device nodes are skipped (they cannot live on the drive). The caller must NOT treat a copy with skipped
-    entries as complete — _move_one refuses to switch to it (see below); the list exists so the failure can
-    name the exact paths and the remedy instead of failing blind."""
-    try:
-        os.makedirs(dst, exist_ok=True)
-    except OSError as e:
-        skipped.append((src, str(e)))
-        return
-    try:
-        names = os.listdir(src)
-    except OSError as e:
-        skipped.append((src, str(e)))
-        return
-    for name in names:
-        s = os.path.join(src, name)
-        d = os.path.join(dst, name)
-        try:
-            st = os.lstat(s)
-        except OSError as e:
-            skipped.append((s, str(e)))
-            continue
-        try:
-            if stat.S_ISLNK(st.st_mode):
-                os.symlink(os.readlink(s), d)
-            elif stat.S_ISDIR(st.st_mode):
-                _copytree_tolerant(s, d, skipped)
-            elif stat.S_ISREG(st.st_mode):
-                # copy content, not copy2: FAT/exFAT/NTFS cannot take ownership or
-                # timestamps, and copystat fails there; the mode copy is best-effort
-                # (shutil.copy's copymode chmod EPERMs on these filesystems — D2)
-                _copy_file_best_effort(s, d)
-            elif stat.S_ISFIFO(st.st_mode):
-                os.mkfifo(d)
-            else:
-                skipped.append((s, "unsupported file type"))
-        except OSError as e:
-            skipped.append((s, str(e)))
-
-
-def _copy_to_usb(src, dst):
-    """copy a file or dir to dst (which must not exist yet); returns (file count, bytes, skipped).
-    `skipped` lists entries that could not be read (see _copytree_tolerant) — a non-empty list means the
-    copy is partial and the caller must not switch to it. Never raises for an unreadable entry."""
-    skipped = []
-    if os.path.isdir(src) and not os.path.islink(src):
-        _copytree_tolerant(src, dst, skipped)
-    elif os.path.islink(src):
-        try:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            os.symlink(os.readlink(src), dst)
-        except OSError as e:
-            skipped.append((src, str(e)))
-    else:
-        try:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            _copy_file_best_effort(src, dst)  # copy, not copy2: see _copytree_tolerant
-        except OSError as e:
-            skipped.append((src, str(e)))
-    return _tree_stats(dst) + (skipped,)
-
-
-def _remove_tree(path):
-    """best-effort removal of a file, symlink or dir tree (a partial USB copy left by a failed move, or the
-    renamed-aside backup after a successful switch). Retries an entry after chmod'ing it writable: a tree the
-    manager itself copied can hold mode-000 files, which rmtree would otherwise fail to unlink. Entries
-    owned by another uid stay behind (only the owner can chmod them) — callers must not assume success."""
-    if os.path.islink(path) or not os.path.isdir(path):
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-        return
-
-    def _onerr(fn, p, _exc):
-        try:
-            os.chmod(p, 0o700)
-            fn(p)
-        except OSError:
-            pass
-
-    try:
-        shutil.rmtree(path, onerror=_onerr)
-    except OSError:
-        pass
-
-
-def _chmod_tree_world(path):
-    """make a USB tree usable by every app user (each wrapper runs as its own uid): dirs 0777, files keep their
-    execute bits and gain read+write for everyone"""
-    if os.path.isfile(path) and not os.path.islink(path):
-        try:
-            mode = os.stat(path).st_mode
-            os.chmod(path, (mode & 0o777) | 0o666)
-        except OSError:
-            pass
-        return
-    for root, _dirs, files in os.walk(path):
-        try:
-            os.chmod(root, 0o777)
-        except OSError:
-            pass
-        for name in files:
-            p = os.path.join(root, name)
-            try:
-                mode = os.stat(p).st_mode
-                os.chmod(p, (mode & 0o777) | 0o666)
-            except OSError:
-                pass
-
-
-def _stage_move(src, dst, staged):
-    """Copy and verify before scheduling a switch. Keep both originals until all links resolve.
-    Returns (ok, message). Never deletes the original before the copy is verified, and never leaves a partial
-    USB copy behind: any failure after the copy removes dst, so a retry can work (0.1.8 left the copy and the
-    retry died on "already exists on the USB drive"). A symlink whose target is gone is reported as missing,
-    not as "already on USB" (0.1.8 compared realpaths without checking the target exists)."""
-    if os.path.islink(src):
-        if os.path.realpath(src) == os.path.realpath(dst):
-            if os.path.exists(dst):
-                return True, "already on USB"
-            return False, ("%s is already on USB but its USB copy is missing — "
-                           "reinstall the app to repair it" % os.path.basename(src))
-        return False, "%s is already a symlink somewhere else" % os.path.basename(src)
-    if not os.path.exists(src) and not os.path.islink(src):
-        # a previous switch died after renaming src aside and before restoring it: the data sits in the
-        # leftover .usb-bak — put it back instead of reporting "nothing to move". The newest backup holds
-        # the data (an older one is a stale duplicate snapshot from a switch whose cleanup failed).
-        bak0 = src + ".usb-bak"
-        cands = [c for c in [bak0] + sorted(glob.glob(bak0 + ".*")) if os.path.lexists(c)]
-        if cands:
-            cands.sort(key=lambda p: os.path.getmtime(p))
-            try:
-                os.rename(cands[-1], src)
-                log("move: restored leftover", cands[-1])
-            except OSError as exc:
-                return False, "cannot restore %s (%s)" % (cands[-1], exc)
-    if not os.path.exists(src):
-        return True, "nothing to move"
-    if os.path.lexists(dst):
-        # a stale copy from an earlier failed move: the original is intact at src, so drop it and retry
-        log("move: removing stale USB copy", dst)
-        _remove_tree(dst)
-    n0, b0 = _tree_stats(src)
-    sha0 = _file_sha256(src) if os.path.isfile(src) else None
-    try:
-        n1, b1, skipped = _copy_to_usb(src, dst)
-    except OSError as e:
-        _remove_tree(dst)
-        return False, "copy failed (%s)" % e
-    if skipped:
-        _remove_tree(dst)
-        shown = ", ".join(p for p, _e in skipped[:3])
-        if len(skipped) > 3:
-            shown += " (+%d more)" % (len(skipped) - 3)
-        return False, ("copy skipped %d unreadable entries (%s): the app made them private to itself — "
-                       "launch the app once so its launcher can make its data readable, then retry"
-                       % (len(skipped), shown))
-    if (n0, b0) != (n1, b1) or (sha0 and _file_sha256(dst) != sha0):
-        _remove_tree(dst)
-        return False, "copy did not verify (%d files/%d bytes -> %d files/%d bytes)" % (n0, b0, n1, b1)
-    staged.append((src, dst))
-    return True, "verified (%d files, %.1f MB)" % (n1, b1 / 1048576.0)
-
-
-def _switch_moves(staged):
-    backups = []
-    try:
-        for src, dst in staged:
-            bak = src + ".usb-bak"
-            if os.path.lexists(bak):
-                bak += "." + secrets.token_hex(6)
-            os.rename(src, bak)
-            backups.append((src, bak))
-            os.symlink(dst, src)
-            if not os.path.exists(src):
-                raise OSError("USB link does not resolve")
-            _chmod_tree_world(dst)
-    except OSError as exc:
-        failed = []
-        for src, bak in reversed(backups):
-            try:
-                if os.path.islink(src):
-                    os.unlink(src)
-                os.rename(bak, src)
-            except OSError:
-                failed.append(bak)
-        if failed:
-            return False, "Incomplete rollback. Keep the drive attached. Backups: " + ", ".join(failed)
-        return False, "Switch failed (%s). Originals restored." % exc
-    for _, bak in backups:
-        _remove_tree(bak)
-    return True, ""
-
-
-def _move_back(link, target):
-    """reverse of _stage_move: copy the USB content back to link's location and remove the USB copy.
-    Like _stage_move, a failed attempt leaves nothing behind: a stale .usb-back temp is dropped at entry and
-    the temp is removed on copy/verify/switch failure, so a retry can work."""
-    tmp = link + ".usb-back"
-    if os.path.lexists(tmp):
-        # a stale temp from an earlier failed move-back: link and target are intact, so dropping it is safe
-        log("move-back: removing stale temp", tmp)
-        _remove_tree(tmp)
-    n0, b0 = _tree_stats(target)
-    sha0 = _file_sha256(target) if os.path.isfile(target) else None
-    try:
-        n1, b1, skipped = _copy_to_usb(target, tmp)
-    except OSError as e:
-        return False, "copy failed (%s)" % e
-    if skipped:
-        _remove_tree(tmp)
-        shown = ", ".join(p for p, _e in skipped[:3])
-        if len(skipped) > 3:
-            shown += " (+%d more)" % (len(skipped) - 3)
-        return False, ("copy skipped %d unreadable entries (%s): the USB copy has entries the manager "
-                       "cannot read — the copy stays on the USB drive" % (len(skipped), shown))
-    if (n0, b0) != (n1, b1) or (sha0 and _file_sha256(tmp) != sha0):
-        _remove_tree(tmp)
-        return False, "copy did not verify"
-    linkbak = link + ".usb-link"
-    try:
-        os.rename(link, linkbak)  # the symlink aside (rename works on symlinks, target untouched)
-        os.rename(tmp, link)
-    except OSError as e:
-        try:
-            os.rename(linkbak, link)
-        except OSError:
-            pass
-        _remove_tree(tmp)
-        return False, "switch failed (%s)" % e
-    try:
-        os.remove(linkbak)
-    except OSError:
-        pass
-    _remove_tree(target)
-    return True, "moved back (%d files, %.1f MB)" % (n1, b1 / 1048576.0)
+    return jail_config.jail_files(D, RUN, log)
 
 
 def _usb_app_dir(drive, appid):
@@ -1780,7 +1178,7 @@ def move_app_to_usb(appid):
         # halfway through the move.
         return False, ("cannot move: this app's folder is not writable by the manager (installed before "
                        "0.1.9) — rebuild the app from its card first, then retry the move")
-    if not _art_cache_complete(d):
+    if not storage_files.art_cache_complete(d):
         return False, ("cannot move yet: launch the app once first so its ART cache is built on internal "
                        "storage (the cache must hold a non-empty classes.vdex)")
     udir = _usb_app_dir(drive, appid)
@@ -1795,7 +1193,7 @@ def move_app_to_usb(appid):
         need += os.path.getsize(apk)
     cache = os.path.join(d, ART_CACHE)
     if os.path.isdir(cache) and not os.path.islink(cache):
-        need += _tree_stats(cache)[1]
+        need += storage_files.tree_stats(cache)[1]
     free = _usb_free_mb(drive["mount"])
     if free is not None and (need >> 20) + 5 > free:
         return False, "not enough room on the USB drive (needs about %d MB, %d MB free)" % ((need >> 20) + 5, free)
@@ -1803,23 +1201,23 @@ def move_app_to_usb(appid):
     try:
         for label, srcp, dst in (("app.apk", apk, os.path.join(udir, "app.apk")),
                                  ("ART cache", cache, os.path.join(udir, "art-arm"))):
-            good, msg = _stage_move(srcp, dst, staged)
+            good, msg = storage_files.stage_move(srcp, dst, staged, log)
             msgs.append("%s: %s" % (label, msg))
             if not good:
                 return False, "; ".join(msgs)
-        ok, reason = _switch_moves(staged)
+        ok, reason = storage_files.switch_moves(staged)
         if not ok:
             msgs.append(reason)
             cleanup_helper_sync()
     finally:
         for original, copy in staged:
             if not os.path.islink(original) and os.path.exists(original):
-                _remove_tree(copy)
+                storage_files.remove_tree(copy)
     if ok:
         # record which runtime this cache was built against: a manager update replaces rt/ and
         # invalidates it, and the startup check moves the app home first (rule 2)
         try:
-            ident = _rt_identity()
+            ident = storage_files.runtime_identity(D)
             if ident:
                 with open(os.path.join(d, "run", "usb-rt-identity"), "w") as f:
                     f.write(ident + "\n")
@@ -1905,7 +1303,7 @@ def _repair_restored_cache(cache_dir, appid):
                     n_dex += 1
             except OSError:
                 pass
-    _chmod_tree_world(cache_dir)
+    storage_files.chmod_tree_world(cache_dir)
     log("move-back: repaired restored ART cache %s for %s (removed %d 0-byte files and %d .dex "
         "outputs; .vdex files kept; cache directories made world-writable so ART rebuilds the "
         "outputs as the app on next launch)" % (cache_dir, appid, n_zero, n_dex))
@@ -1944,7 +1342,7 @@ def move_app_to_internal(appid):
             msgs.append("%s: the USB copy is gone (is the drive connected?)" % label)
             ok = False
             continue
-        good, msg = _move_back(srcp, target)
+        good, msg = storage_files.move_back(srcp, target, log)
         msgs.append("%s: %s" % (label, msg))
         if not good:
             ok = False
@@ -2028,7 +1426,7 @@ def storage_status():
     for a in installed():
         on_usb, ok, drv = app_usb_state(a["id"])
         apps.append({"id": a["id"], "title": a["title"], "on_usb": on_usb, "usb_ok": ok, "usb_drive": drv,
-                     "usb_cache_bad": _usb_cache_has_zero_bytes(os.path.join(APPS, a["id"]))})
+                     "usb_cache_bad": storage_files.usb_cache_has_zero_bytes(os.path.join(APPS, a["id"]))})
     return {"internal_free_mb": free_mb(), "drives": drives,
             "atl_drive": drive["mount"] if drive else None,
             "jail": {"ok": jail_conf is not None, "reason": jail_reason or ""},
@@ -2293,109 +1691,14 @@ def app_id_for(pkg):
     return available
 
 
-def _ti(name, mode, size=0, kind=tarfile.REGTYPE, uid=0, gid=0):
-    ti = tarfile.TarInfo(name)
-    ti.type, ti.mode, ti.size = kind, mode, size
-    ti.uid, ti.gid = uid, gid
-    # no name exists for an app uid (app users are not in /etc/passwd): an empty name makes a name-based
-    # extractor fall back to the numeric uid instead of resolving "root" to 0
-    ti.uname = ti.gname = "" if uid else "root"
-    ti.mtime = int(time.time())
-    return ti
-
-
 def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_png=None, gl=None, resources=None):
-    base = "./usr/palm/applications/" + appid
-    version = int(time.time()) % 60000
-    if app_version(appid) == "1.0.%d" % version:
-        version = (version + 1) % 60000
-    appinfo = {"id": appid, "version": "1.0.%d" % version, "vendor": "ATL WebOS (no root)",
-               "type": "native", "main": "bin/run", "title": title, "icon": "icon.png", "largeIcon": "icon.png",
-               "iconColor": "#1b1d22", "noSplashOnLaunch": True, "disableBackHistoryAPI": True, "useAllMouseButtons": True}
-    if splash_png:
-        appinfo["noSplashOnLaunch"] = False
-        appinfo["splashBackground"] = "splash.png"
-    conf = "PKG=%s\nAPK=app.apk\n%s" % (pkg, "LEANBACK=1\nDPAD=keys\n" if leanback else "DPAD=keys\n")
-    if resources:
-        conf += "DENSITY_SPLIT=1\n"
-    if gl:  # draws only with OpenGL (Flutter, Unity ...): LG's GPU driver (the runtime has no software GL)
-        conf += "ENV_ATL_GL=lg\n"
-    # extractNativeLibs="false": Android names the libraries "<apk>!/lib/<abi>/<name>" (run.sh, bionic's dladdr)
-    libs_in_apk = apkinfo.native_libs_in_apk(apk_path)
-    if libs_in_apk:
-        conf += "LIBS_IN_APK=%s\n" % libs_in_apk
-    files = [("appinfo.json", json.dumps(appinfo, indent=1).encode(), 0o644),
-             ("apk.conf", conf.encode(), 0o644),
-             ("icon.png", icon_png, 0o644),
-             ("bin/run.sh", RUN_SH.replace("@MANAGER@", MANAGER_ID).encode(), 0o755)]
-    if resources:
-        files.append(("density.apk", resources, 0o644))
-    # rule 5: every app gets LG's signed jail files (next to appinfo.json, mode 0644), whether or not
-    # it is on USB now, so a later move needs no reinstall. Without a verified pair the app is still
-    # built — it just cannot use USB storage until the files are available.
-    _jail = jail_files()
-    if _jail[0]:
-        files.append(("jail_app.conf", open(_jail[0], "rb").read(), 0o644))
-        files.append(("jail_app.conf.sig", open(_jail[1], "rb").read(), 0o644))
-    else:
-        log("build_ipk: no verified jail files (%s) — built without them, USB move stays off" % _jail[1])
-    vdec = os.path.join(D, "bin", "atlvdec")
-    if os.path.isfile(vdec):  # bin/run = the hardware video helper (a copy: the luna role names the real exe)
-        files.append(("bin/run", open(vdec, "rb").read(), 0o755))
-        cbe = os.path.join(D, "bin", "libatlcbe.so")
-        if os.path.isfile(cbe):  # the web engine helper bin/run loads for --atlcbe (WebViews on the TV's engine)
-            files.append(("bin/libatlcbe.so", open(cbe, "rb").read(), 0o644))
-    else:  # an older manager without atlvdec: the script is bin/run, software video
-        files.append(("bin/run", RUN_SH.replace("@MANAGER@", MANAGER_ID).encode(), 0o755))
-    if splash_png:
-        files.append(("splash.png", splash_png, 0o644))
-    apk_size = os.path.getsize(apk_path)
-    size = sum(len(b) for _, b, _ in files) + apk_size
-    # the app folder is 0777 and owned by the manager's uid, so the manager can rename app.apk in it
-    # later whatever ownership the installer applies (some create it root-owned 0755)
-    mgr_uid, mgr_gid = os.getuid(), os.getgid()
-    # plain USTAR, no PAX headers: webOS 3's installer drops the files of paths over 100 characters that PAX
-    # names (issue 19: the bin/py3 modules); USTAR stores them as prefix + name, up to 255
-    control = ("Package: %s\nVersion: %s\nSection: misc\nPriority: optional\nArchitecture: arm\nInstalled-Size: %d\n"
-               "Maintainer: ATL WebOS\nDescription: %s (ATL WebOS, no root)\nwebOS-Package-Format-Version: 2\n"
-               "webOS-Packager-Version: x.y.x\n" % (appid, appinfo["version"], size // 1024, title)).encode()
-    ctl = io.BytesIO()
-    with tarfile.open(fileobj=ctl, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
-        tf.addfile(_ti("./control", 0o644, len(control)), io.BytesIO(control))
-
-    def header(name, length):
-        return ("%-16s%-12d%-6d%-6d%-8s%-10d`\n" %
-                (name, int(time.time()), 0, 0, "100644", length)).encode()
-
-    # Write data.tar.gz once. Seek back to the ar size field after gzip closes.
-    # Using an unnamed descriptor keeps the temporary filename out of gzip.
-    with os.fdopen(os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644), "wb") as f:
-        f.write(b"!<arch>\n")
-        for name, content in (("debian-binary", b"2.0\n"), ("control.tar.gz", ctl.getvalue())):
-            f.write(header(name, len(content)))
-            f.write(content)
-            if len(content) % 2:
-                f.write(b"\n")
-        pos = f.tell()
-        f.write(header("data.tar.gz", 0))
-        with tarfile.open(fileobj=f, mode="w:gz", format=tarfile.USTAR_FORMAT, compresslevel=1) as tf:
-            for dname in ("./usr", "./usr/palm", "./usr/palm/applications"):
-                tf.addfile(_ti(dname, 0o755, kind=tarfile.DIRTYPE))
-            # bin/ 0777 as run/: the installer makes the app's files root's, and the manager replaces bin/run (the video
-            # helper) there when it updates (upgrade_app_helpers); with 0755 apps it installed never got a new helper
-            tf.addfile(_ti(base + "/bin", 0o777, kind=tarfile.DIRTYPE))
-            tf.addfile(_ti(base, 0o777, kind=tarfile.DIRTYPE, uid=mgr_uid, gid=mgr_gid))
-            tf.addfile(_ti(base + "/run", 0o777, kind=tarfile.DIRTYPE))
-            for name, b, mode in files:
-                tf.addfile(_ti(base + "/" + name, mode, len(b)), io.BytesIO(b))
-            with open(apk_path, "rb") as apk:
-                tf.addfile(_ti(base + "/app.apk", 0o644, apk_size), apk)
-        length = f.tell() - pos - 60
-        if length % 2:
-            f.write(b"\n")
-        f.seek(pos + 48)
-        f.write(("%-10d" % length).encode())
-    return appinfo["version"]
+    jail = jail_files()
+    if not jail[0]:
+        log("build_ipk: no verified jail files (%s) — built without them, USB move stays off" % jail[1])
+    return wrapper_ipk.write_ipk(
+        appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_png, gl, resources,
+        manager=D, launcher=RUN_SH.replace("@MANAGER@", MANAGER_ID).encode(),
+        previous_version=app_version(appid), jail=jail)
 
 
 # The TV's GL driver as rt/AppRun checks it before each app (bin/atlglprobe): its key=value result, run once per
@@ -2453,167 +1756,10 @@ def gpu_check(fresh=False):
 #   <ok|warn|bad|none>\t<label>\t<detail>   (six lights)   and   line\t<summary>
 TVSTATUS = os.path.join(RUN, "tvstatus.txt")
 RECHECK = os.path.join(RUN, "recheck")  # nrui's "Check again" makes it; removed when the check is done
-_scan_cache = {}
-
-
-def _log_text(path):
-    """a log's text (cached by size and time); "" when missing"""
-    try:
-        st = os.stat(path)
-    except OSError:
-        return ""
-    key = (st.st_size, st.st_mtime)
-    c = _scan_cache.get(path)
-    if c and c[0] == key:
-        return c[1]
-    try:
-        with open(path, "rb") as f:
-            t = f.read().decode("utf-8", "replace")
-    except OSError:
-        t = ""
-    _scan_cache[path] = (key, t)
-    return t
-
-
-def _app_runs(appid):
-    """the app's runs, newest first: (time, app.log text, vdec.log text); a run's trimmed earlier part included"""
-    r = os.path.join(APPS, appid, "run")
-    out = []
-    for suf in ("", ".run1", ".run2"):
-        a = _log_text(os.path.join(r, "app.log" + suf))
-        if not suf:
-            a = _log_text(os.path.join(r, "app.log.1")) + a
-        v = _log_text(os.path.join(r, "vdec.log" + suf)) if suf else _log_text(os.path.join(r, "vdec.log.1")) + _log_text(os.path.join(r, "vdec.log"))
-        try:
-            t = max(os.path.getmtime(os.path.join(r, n + suf)) for n in ("app.log", "nr.log") if os.path.exists(os.path.join(r, n + suf)))
-        except ValueError:
-            continue
-        if a or v:
-            out.append((t, a, v))
-    return out
-
-
-def _video_outcome(v):
-    """the last video session in a vdec.log: (state, codec, details) or None when the app played no video"""
-    sess = re.split(r"\] atlvdec: OPEN codec=", v)
-    if len(sess) < 2:
-        return None
-    last = sess[-1]
-    codec = last.split(" ", 1)[0]
-    if "first frame presented" in last:
-        return "ok", codec, "shown by the TV's decoder (Starfish)"
-    m = re.search(r"NDL_DirectMediaUnload\(\) = \d+ \(fed (\d+), failed (\d+)\)", last)
-    if m and int(m.group(1)) > 0 and int(m.group(2)) * 10 < int(m.group(1)):
-        return "ok", codec, "shown by the TV's decoder (NDL)"
-    for pat in (r"NDL refused: ([^\n]*)", r"NDL unavailable: ([^\n]*)", r"Starfish failed: ([^\n]*)",
-                r"(\S+ needs the Starfish pipeline); refused"):
-        m = re.search(pat, last)
-        if m:
-            return "bad", codec, m.group(1)[:80]
-    return None  # opened, but nothing shown yet (closed at once): says nothing
 
 
 def tv_status():
-    """the six lights: [(state, label, detail)] and the summary line"""
-    apps = []
-    ids = sorted(d for d in os.listdir(APPS) if d.startswith(PREFIX) and os.path.isdir(os.path.join(APPS, d, "run")))
-    for appid in ids:
-        try:
-            title = json.load(open(os.path.join(APPS, appid, "appinfo.json"))).get("title", appid)
-        except (OSError, ValueError):
-            title = appid
-        for t, a, v in _app_runs(appid):
-            apps.append((t, title, appid, a, v))
-    apps.sort(key=lambda x: -x[0])  # newest run first
-    when = lambda t: time.strftime("%d %b %H:%M", time.localtime(t))
-
-    # 1. the screen on the GPU: the probe drew a red pixel and read it back; apps the manager moved off the GPU
-    g = gpu_check()
-    dec = g.get("decision", "")
-    px = g.get("pixel") or (g.get("wl_pixel") if g.get("wl_result") == "ok" else None)
-    off = [x[1] for x in {(y[2], y[1]) for y in apps} if os.path.exists(os.path.join(APPS, x[0], "run", "gpu-off"))]
-    # a driver with no display without a window (Mali): the newest app start's own window check decides
-    app_gl = next(((t, title, m.group(0)) for t, title, appid, a, v in apps
-                   for m in [re.search(r"AppRun: TV GL driver [^\n]*", a)] if m), None)
-    # AppRun decides without a window only for a driver whose check passed on a display of its own (surfaceless): one
-    # with only its default display (Mali-G510, webOS 11.2) draws the test pixel there too, but apps still go by
-    # their window check, and the manager's own probe (no window) always ends in ATL_GL=sw
-    own_display = g.get("result") == "ok" and g.get("platform") not in (None, "", "default")
-    needs_window = g.get("egl_load") == "ok" and not own_display and "wl_result" not in g
-    if needs_window:
-        if not app_gl:
-            gpu = ("none", "Screen on GPU", "not tested yet: open an app")
-        elif "GPU through the Wayland window (" in app_gl[2]:
-            if off:
-                gpu = ("warn", "Screen on GPU", "works; off for %s (it failed on the GPU)" % ", ".join(off[:2]))
-            else:
-                gpu = ("ok", "Screen on GPU", "%s drew on the GPU through its window (%s)" % (app_gl[1], when(app_gl[0])))
-        else:
-            gpu = ("bad", "Screen on GPU", "%s: the GPU window check failed, apps draw on the CPU (%s)" % (app_gl[1], when(app_gl[0])))
-    elif "ATL_GL=sw" in dec or g.get("result") not in ("ok", "skipped", None) and g.get("wl_result") != "ok":
-        gpu = ("bad", "Screen on GPU", "the GPU driver failed its check (%s): apps draw on the CPU" % (g.get("wl_result") or g.get("result")))
-    elif not px:
-        gpu = ("none", "Screen on GPU", "not tested yet")
-    elif px.lower() != "ff0000ff":
-        gpu = ("bad", "Screen on GPU", "the GPU drew a wrong colour (%s)" % px)
-    elif "GSK=cairo" in dec:
-        gpu = ("warn", "Screen on GPU", "the GPU draws, but its OpenGL ES is too old for GTK: screens drawn on the CPU")
-    elif off:
-        gpu = ("warn", "Screen on GPU", "works; off for %s (it failed on the GPU)" % ", ".join(off[:2]))
-    else:
-        gpu = ("ok", "Screen on GPU", "a test frame was drawn and read back")
-
-    # 2.-6. from the apps' own runs, newest first
-    skia = video = sound = av = dolby = None
-    for t, title, appid, a, v in apps:
-        if not skia:
-            i, j = a.rfind("atlskia: GPU drawing on"), a.rfind("atlskia: GPU drawing off (")
-            if j > i:
-                why = a[j + 26:a.find(")", j + 26)]
-                skia = ("warn", "Skia on GPU", "%s drew on the CPU: %s (%s)" % (title, why[:60], when(t)))
-            elif i >= 0:
-                skia = ("ok", "Skia on GPU", "%s drew with Skia on the GPU (%s)" % (title, when(t)))
-        vo = _video_outcome(v) if v else None
-        if not video and vo:
-            video = (vo[0], "HW video", "%s: %s %s (%s)" % (title, vo[1].upper(), vo[2], when(t)))
-        if not av and vo and vo[0] == "ok":
-            last = v[v.rfind("] atlvdec: OPEN codec="):]
-            if "Mode B: loaded with the app's audio" in last:
-                av = ("ok", "A/V: new pipeline", "%s: sound and picture in the TV's pipeline, one clock (%s)" % (title, when(t)))
-            elif "Mode B:" in last:
-                av = ("warn", "A/V: old pipeline", "%s asked for the new pipeline but used the old one (%s)" % (title, when(t)))
-            else:
-                av = ("warn", "A/V: old pipeline", "%s: sound through PulseAudio next to the video (%s)" % (title, when(t)))
-        if not dolby:
-            m = re.search(r"Mode B: loaded with the app's audio \((E-AC-3|AC-3)", v)
-            if m:
-                dolby = ("ok", "Dolby passthrough", "%s: %s went to the TV as it is (%s)" % (title, m.group(1), when(t)))
-            elif re.search(r"Mode B: the Load with audio failed \(AC-3", v):
-                dolby = ("bad", "Dolby passthrough", "%s: the TV refused AC-3 / E-AC-3 (%s)" % (title, when(t)))
-        if not sound:
-            m = re.search(r"AudioTrack: [\d.]+ s playing: wrote (\d+) ms", a)
-            if (m and int(m.group(1)) > 0) or "Mode B: loaded with the app's audio" in v:
-                sound = ("ok", "App sound", "%s played sound (%s)" % (title, when(t)))
-    lights = [gpu,
-              skia or ("none", "Skia on GPU", "not tested yet: open an app with Drawing set to Skia"),
-              video or ("none", "HW video", "not tested yet: play a video in an app"),
-              sound or ("none", "App sound", "not tested yet: play sound in an app"),
-              av or ("none", "A/V pipeline", "not tested yet: play a video in an app"),
-              dolby or ("none", "Dolby passthrough", "not tried yet: needs a Dolby (AC-3) video with the new A/V pipeline")]
-    n = sum(1 for x in lights if x[0] == "ok")
-    tested = sum(1 for x in lights if x[0] != "none")
-    gname = (g.get("wl_gl_renderer") or g.get("gl_renderer") or "").split(",")[0].strip()
-    if not gname and app_gl:
-        m = re.search(r"GPU through the Wayland window \(([^,)]+)", app_gl[2])
-        gname = m.group(1).strip() if m else ""
-    try:
-        o = json.load(open("/var/run/nyx/os_info.json"))
-        wv = "webOS " + o.get("webos_release", "?")
-    except (OSError, ValueError):
-        wv = ""
-    line = " \u00b7 ".join(x for x in ("%d of %d work" % (n, tested) if tested else "nothing tested yet",
-                                       "checked " + time.strftime("%H:%M"), gname, wv) if x)
-    return lights, line
+    return tv_lights.read(APPS, PREFIX, gpu_check())
 
 
 def tv_status_loop():
@@ -2936,7 +2082,7 @@ def _remove_usb_trees(appid):
     removed, left = [], []
     for p in _usb_tree_paths(appid):
         try:
-            _remove_tree(p)
+            storage_files.remove_tree(p)
             if os.path.lexists(p):
                 left.append(p)
             else:
@@ -2984,7 +2130,7 @@ def legacy_items():
             except (OSError, ValueError):
                 pass
             try:
-                mb = round(_tree_stats(os.path.join(APPS, d))[1] / 1048576.0, 1)
+                mb = round(storage_files.tree_stats(os.path.join(APPS, d))[1] / 1048576.0, 1)
             except OSError:
                 mb = 0
             out.append({"id": d, "title": title, "mb": mb, "drive": "",
@@ -3008,7 +2154,7 @@ def legacy_items():
             if e == "rt":
                 if not rt_on_usb and os.path.isdir(p):
                     try:
-                        mb = round(_tree_stats(p)[1] / 1048576.0, 1)
+                        mb = round(storage_files.tree_stats(p)[1] / 1048576.0, 1)
                     except OSError:
                         mb = 0
                     out.append({"id": "rt", "title": "Shared runtime on USB (%s)" % drv["mount"],
@@ -3020,7 +2166,7 @@ def legacy_items():
                 if not os.path.lexists(p):
                     continue
                 try:
-                    mb = round(_tree_stats(p)[1] / 1048576.0, 1)
+                    mb = round(storage_files.tree_stats(p)[1] / 1048576.0, 1)
                 except OSError:
                     mb = 0
                 out.append({"id": e, "title": e, "mb": mb, "drive": drv["mount"], "kind": "usb"})
@@ -3061,7 +2207,7 @@ def remove_legacy(appid, drive, kind):
         if not os.path.lexists(p):
             return False, "already gone"
         try:
-            _remove_tree(p)
+            storage_files.remove_tree(p)
         except OSError as e:
             return False, "could not remove (%s)" % e
         if os.path.lexists(p):
@@ -3353,7 +2499,7 @@ def main():
         # manager update (rule 2): a new runtime invalidates ART caches, so apps moved to USB under
         # an older runtime move home first — ART would otherwise recompile onto the drive and write
         # 0-byte cache files. The runtime each move was built against is in the app's run/usb-rt-identity.
-        _ident = _rt_identity()
+        _ident = storage_files.runtime_identity(D)
         if _ident:
             for _a in installed():
                 _on, _ok, _drv = _a["usb"]

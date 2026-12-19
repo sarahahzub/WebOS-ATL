@@ -21,7 +21,6 @@ POWERVR = {"egl_load": "ok", "platform": "surfaceless", "result": "ok", "pixel":
 def light(apps, probe, off=()):
     with tempfile.TemporaryDirectory() as td:
         m.APPS = td
-        m._scan_cache.clear()
         for i, (name, log) in enumerate(apps):
             r = Path(td) / (m.PREFIX + name) / "run"
             r.mkdir(parents=True)

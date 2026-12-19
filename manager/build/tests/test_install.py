@@ -149,7 +149,7 @@ def check_move(root):
     drive = root / "usb/dev/part"
     drive.mkdir(parents=True)
     m.atl_usb_drive = lambda **kw: {"mount": str(drive)}
-    m._art_cache_complete = lambda d: True
+    m.storage_files.art_cache_complete = lambda d: True
     m.cleanup_helper_sync = lambda: None
     original = m.os.symlink
 
@@ -158,14 +158,14 @@ def check_move(root):
             raise OSError("interrupted")
         original(dst, src)
 
-    copy = m._copy_to_usb
+    copy = m.storage_files._copy_to_usb
     def fail_copy(src, dst):
         if src == str(cache):
             Path(dst).mkdir()
             raise OSError("USB full")
         return copy(src, dst)
 
-    with patch.object(m, "_copy_to_usb", fail_copy):
+    with patch.object(m.storage_files, "_copy_to_usb", fail_copy):
         assert not m.move_app_to_usb(name)[0]
     assert not apk.is_symlink() and not cache.is_symlink()
     assert not list(drive.rglob("app.apk")) and not list(drive.rglob("art-arm"))

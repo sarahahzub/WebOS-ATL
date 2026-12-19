@@ -9,6 +9,21 @@ a "Starting <app>" splash; all apps share the runtime.
 - `xdgshim/`: the Wayland proxy between ATL and LG's compositor (its own README).
 - `../native/`: the TV helpers (atlvdec, atlcbe, atlfix32, atlimg, atlglprobe).
 
+## Manager source
+
+`build/manager/nrmgr.py` handles the web server, app lifecycle and webOS services. The adjacent modules own these tasks.
+
+| Module | Responsibility |
+|---|---|
+| `wrapper_ipk.py` | Stream the APK, resources, launcher and native helpers into one webOS package. |
+| `jail_config.py` | Verify LG configuration files for the detected firmware and select tested versions. |
+| `storage_files.py` | Verify copies and roll back interrupted moves in developer mode. |
+| `tv_lights.py` | Interpret GPU probe output and app logs for the TV status indicators. |
+| `manager_assets.py` | Assemble the web page and standalone app launcher from files in `assets/`. |
+
+`build/stage-manager.sh` copies these modules and resources into the IPK. Add new modules there and run
+`python3 manager/build/tests/test_assets.py` from the repository root to verify a staged import.
+
 ## How it works
 
 - `rt/` is the 32-bit ATL runtime, unpacked from a runtime image (`../runtime-build/`). Its programs use the fixed
