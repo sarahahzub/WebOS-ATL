@@ -1,5 +1,6 @@
 """Manager density selection and wrapper packaging. No TV or app download required."""
 import io
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -53,17 +54,38 @@ with tempfile.TemporaryDirectory() as td, patch.object(m.apkinfo, 'axml', manife
 
     # Read the generated wrapper, including the default single-APK path.
     with patch.object(m, 'jail_files', return_value=(None, 'fixture')), patch.object(m, 'log'):
-        for data in (None, valid):
+        for tv, data in ((False, None), (False, valid), (True, None), (True, valid)):
             ipk = root / 'test.ipk'
-            m.build_ipk('test', 'Test', base, b'', 'test', True, ipk, resources=data)
+            m.build_ipk('test', 'Test', base, b'', 'test', tv, ipk, resources=data)
             ar = ipk.read_bytes()
             pos = ar.index(b'data.tar.gz')
             with tarfile.open(fileobj=io.BytesIO(ar[pos + 60:]), mode='r:gz') as tar:
                 app = './usr/palm/applications/test/'
                 assert (app + 'density.apk' in tar.getnames()) == bool(data)
-                assert (b'DENSITY_SPLIT=1' in tar.extractfile(app + 'apk.conf').read()) == bool(data)
+                conf = tar.extractfile(app + 'apk.conf').read()
+                assert (b'DENSITY_SPLIT=1' in conf) == bool(data)
                 if data:
                     assert tar.extractfile(app + 'density.apk').read() == valid
+
+                # Exercise the actual shell argument expansion, including paths with spaces.
+                folder = root / 'tv app'
+                folder.mkdir(exist_ok=True)
+                (folder / 'apk.conf').write_bytes(conf)
+                script = tar.extractfile(app + 'bin/run.sh').read().decode()
+                start = script.index('# ATL accepts multiple APKs')
+                args = script[script.index('sh "$M/rt/AppRun"', start):].split(' >>', 1)[0]
+                probe = script[start:script.index('GT0=', start)] + args + '\nwait\n'
+                (root / 'rt').mkdir(exist_ok=True)
+                (root / 'rt/AppRun').write_text(
+                    'echo "${ATL_FORCE_FULLSCREEN:-0} ${ATL_DISABLE_WINDOW_DECORATIONS:-0}"\n'
+                    'printf "%s\\n" "$@"\n')
+                result = subprocess.check_output(['sh', '-c', probe], text=True,
+                                                 env={'D': str(folder), 'M': td, 'PATH': '/usr/bin:/bin'})
+                expected = ['1 1', '-w', '1920', '-h', '1080'] if tv else ['0 0']
+                expected.append(str(folder / 'app.apk'))
+                if data:
+                    expected.append(str(folder / 'density.apk'))
+                assert result.splitlines() == expected, result
     # Reinstall builds the installed density split into the new IPK again; apps without one get none.
     m.APPS, m.WORK = td, str(root / 'work')
     got = []
