@@ -95,6 +95,17 @@ public class MainActivity extends Activity {
 		hsv.addView(row);
 		root.addView(hsv, new LinearLayout.LayoutParams(1000, 150));
 		setContentView(root);
+		// Without a web engine, both overloads must stay on the placeholder path.
+		android.webkit.WebView web = new android.webkit.WebView(this);
+		try {
+			web.loadUrl("about:blank");
+			web.loadUrl("about:blank", java.util.Collections.singletonMap("Accept", "text/html"));
+			check("webview-load-with-headers", true, web.getUrl());
+		} catch (UnsatisfiedLinkError e) {
+			check("webview-load-with-headers", false, e);
+		} finally {
+			web.destroy();
+		}
 		tests();
 		h.postDelayed(new Later(this), 1500);
 	}
