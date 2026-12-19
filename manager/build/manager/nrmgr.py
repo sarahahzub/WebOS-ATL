@@ -36,6 +36,7 @@ sys.path.insert(0, os.path.join(D, "bin"))
 import apkinfo  # noqa: E402
 import bundleapk  # noqa: E402
 import report  # noqa: E402
+from manager_assets import CSS, LOGIN, PAGE, RUN_SH  # noqa: E402
 
 MANAGER_ID = os.path.basename(D)
 APPS = os.path.dirname(D)
@@ -2292,15 +2293,6 @@ def app_id_for(pkg):
     return available
 
 
-# The build embeds these files in the single Python entry point deployed on TV.
-def _asset(name):
-    with open(os.path.join(os.path.dirname(__file__), "assets", name), encoding="utf-8") as asset:
-        return asset.read()
-
-
-RUN_SH = _asset("launcher.sh")
-
-
 def _ti(name, mode, size=0, kind=tarfile.REGTYPE, uid=0, gid=0):
     ti = tarfile.TarInfo(name)
     ti.type, ti.mode, ti.size = kind, mode, size
@@ -3176,12 +3168,6 @@ def from_upload(path, name):
 
 
 # ------------------------------------------------------------------ web
-CSS = _asset("manager.css")
-
-PAGE = _asset("index.html").replace("@SCRIPT@", _asset("manager.js"))
-
-LOGIN = _asset("login.html")
-
 _session_secret = secrets.token_hex(24)
 
 

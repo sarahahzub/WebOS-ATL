@@ -8,11 +8,11 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "manager"))
 import nrmgr as m
 
-setup = m.RUN_SH[m.RUN_SH.index('P=$R/private'):m.RUN_SH.index('# problem reports (manager page')]
+setup = Path(m.__file__).parent / "assets" / "private-state.sh"
 
 
 def launch(root, ok=True):
-    result = subprocess.run(["sh", "-c", setup], env=dict(os.environ, R=str(root)),
+    result = subprocess.run(["sh", setup], env=dict(os.environ, R=str(root)),
                             stderr=subprocess.PIPE)
     assert (result.returncode == 0) == ok, result.stderr
 

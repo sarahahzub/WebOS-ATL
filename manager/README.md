@@ -21,7 +21,7 @@ a "Starting <app>" splash; all apps share the runtime.
 - At install the manager unpacks the native libraries and compiles the app's code (verify-only, plus the start code
   from the APK's baseline profile), so the first start does no extra disk work. The space check counts all of it.
 - Each app's `bin/run` is `atlvdec` (`../native/README.md`). Started by webOS it runs the app's `bin/run.sh`
-  (`build/manager/assets/launcher.sh`, embedded by `build/embed_assets.py`): xdgshim, the hardware video helper, then ATL with the app's settings.
+  (`build/manager/assets/launcher.sh`, assembled by `build/manager/manager_assets.py`): xdgshim, the hardware video helper, then ATL with the app's settings.
 - GTK draws with the TV's GPU (`ATL_GL=lg`, GSK `ngl`). Hardware video goes to LG's video plane; GTK punches a real
   hole where a SurfaceView shows it (`XDGSHIM_HOLE=clear`).
 - WebViews run on the TV's own web engine (`../native/atlcbe`, ATL's `android.webkit.CbeEngine`), for every app.
