@@ -299,7 +299,7 @@ def main():
                ATLVDEC_SF_PAIR_MS="700", SFSTUB_RATE=os.environ.get("AVBTEST_RATE", "1.003"))
     err = open(os.path.join(tmp, "atlvdec.log"), "w")
     p = subprocess.Popen([exe, sock], env=env, stderr=err)
-    ok, notes = True, []
+    ok = True
     restarts, stops = [], []
     try:
         vs = connect(sock)

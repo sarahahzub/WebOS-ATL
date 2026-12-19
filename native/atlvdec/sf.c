@@ -1075,6 +1075,19 @@ int sf_audio_open(const struct avd_aopen *a, char *msg, size_t n)
 	return 0;
 }
 
+static int aq_reserve(void)
+{
+	if (aq_n < aq_cap)
+		return 1;
+	int capacity = aq_cap ? aq_cap * 2 : 64;
+	struct achunk *entries = realloc(aq, capacity * sizeof(*entries));
+	if (!entries)
+		return 0;
+	aq = entries;
+	aq_cap = capacity;
+	return 1;
+}
+
 void sf_audio_feed(const void *buf, uint32_t len)
 {
 	if (!a_attached || !mode_b || a_ch <= 0)
@@ -1094,9 +1107,7 @@ void sf_audio_feed(const void *buf, uint32_t len)
 	}
 	if (!len)
 		return;
-	if (aq_bytes + len > AQ_MAX_BYTES || (aq_n == aq_cap && !(aq = realloc(aq, (aq_cap = aq_cap ? aq_cap * 2 : 64) * sizeof(*aq))))) {
-		if (!aq)
-			aq_n = aq_cap = 0, aq_bytes = 0;
+	if (len > AQ_MAX_BYTES - aq_bytes || !aq_reserve()) {
 		ast.dropped++;
 		a_frames += samples; /* the frames after it keep their place */
 		return;
