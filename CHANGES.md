@@ -2,6 +2,11 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.246
+
+- **Hardware video on webOS 4.** On webOS 4.x TVs, apps' videos now play on the TV's own decoder through LG's video plane for that version.
+- **The picture updates when a video starts or stops.** In some apps the screen kept showing the old picture, or a black area, until something else on screen changed.
+
 ## 0.2.245
 
 - **Apps no longer freeze while saving pictures.** An app that saved or compressed a picture on a background thread could lock up together with its screen. Pictures are now kept where both threads can read them, which also lowers the memory peak of image-heavy apps.

@@ -1,0 +1,155 @@
+From ea05e16773f76e195f05ca9c4af63bf6b76e8027 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 08:40:44 +0530
+Subject: [PATCH] Redraw recorded SurfaceView parents on video plane changes
+
+A SurfaceView in a cached RenderNode may never get its own GTK snapshot. Invalidate its ancestors on hardware video attach and detach so the window updates its transparency even when the player controls are idle. Share the transition logic between Java and NDK MediaCodec.
+---
+ src/api-impl-jni/media/android_media_MediaCodec.c  |   22 +++++---------------
+ .../widgets/android_view_SurfaceView.c             |   11 ++++++++++
+ .../widgets/android_view_SurfaceView.h             |    1 +
+ src/libandroid/media.c                             |   22 +++++---------------
+ 4 files changed, 24 insertions(+), 32 deletions(-)
+
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index 317ad331..423bc840 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -227,10 +227,8 @@ static gboolean hwdec_area_idle(gpointer p)
+ 		/* only punch the hole while the SurfaceView is actually mapped: a
+ 		 * stale area update after the view went away must not re-open a hole
+ 		 * the detach path just closed (vlc-fix-b1) */
+-		if (!hw->widget->hole_punch && gtk_widget_get_mapped(w)) {
+-			hw->widget->hole_punch = TRUE;
+-			gtk_widget_queue_draw(w);
+-		}
++		if (gtk_widget_get_mapped(w))
++			surface_view_widget_set_video_hole(hw->widget, TRUE);
+ 		GtkNative *native = gtk_widget_get_native(w);
+ 		graphene_point_t pos;
+ 		/* a SurfaceView that is no longer shown (unmapped, a hidden or fully transparent ancestor, or moved
+@@ -303,10 +301,8 @@ static gboolean hwdec_area_idle(gpointer p)
+ static gboolean hwdec_close_idle(gpointer p)
+ {
+ 	struct hwdec *hw = p;
+-	if (hw->widget && hw->widget->hole_punch) {
+-		hw->widget->hole_punch = FALSE;
+-		gtk_widget_queue_draw(GTK_WIDGET(hw->widget));
+-	}
++	if (hw->widget)
++		surface_view_widget_set_video_hole(hw->widget, FALSE);
+ 	hwdec_unref(hw);
+ 	return G_SOURCE_REMOVE;
+ }
+@@ -355,10 +351,7 @@ void atl_hwdec_close_for_widget(SurfaceViewWidget *widget)
+ 		}
+ 		pthread_mutex_unlock(&hw->lock);
+ 		if (hw->widget == widget) {
+-			if (hw->widget->hole_punch) {
+-				hw->widget->hole_punch = FALSE;
+-				gtk_widget_queue_draw(GTK_WIDGET(hw->widget));
+-			}
++			surface_view_widget_set_video_hole(hw->widget, FALSE);
+ 			g_object_unref(hw->widget);
+ 			hw->widget = NULL;
+ 		}
+@@ -722,10 +715,7 @@ static gboolean hwdec_retarget_idle(gpointer p)
+ 	struct hwdec *hw = rt->hw;
+ 	if (hw->widget != rt->widget) {
+ 		if (hw->widget) {
+-			if (hw->widget->hole_punch) {
+-				hw->widget->hole_punch = FALSE;
+-				gtk_widget_queue_draw(GTK_WIDGET(hw->widget));
+-			}
++			surface_view_widget_set_video_hole(hw->widget, FALSE);
+ 			g_object_unref(hw->widget);
+ 		}
+ 		hw->widget = rt->widget; /* takes the reference */
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index de281f36..8f1498ee 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -23,6 +23,17 @@ static void surface_view_widget_init(SurfaceViewWidget *surface_view_widget)
+ 	g_ptr_array_add(live_surface_views, surface_view_widget);
+ }
+ 
++/* A recorded parent can draw a SurfaceView without snapshotting its GTK
++ * widget. In that case queue_draw on the child alone never reaches the window.
++ * Invalidate the chain only on transitions, not on each video area update. */
++void surface_view_widget_set_video_hole(SurfaceViewWidget *s, gboolean open)
++{
++	if (s->hole_punch == open)
++		return;
++	s->hole_punch = open;
++	atl_queue_draw_chain(GTK_WIDGET(s));
++}
++
+ static gboolean video_hole_open(SurfaceViewWidget *s)
+ {
+ 	/* ATL_HOLE_TEST=1: every SurfaceView has its hole, as in the snapshot below (tests without a decoder) */
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.h b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+index 3dc6bebf..91cb311b 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.h
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+@@ -21,6 +21,7 @@ struct _SurfaceViewWidgetClass {
+ int atl_video_view_hole(void *view_widget);
+ int atl_video_holes_under(GtkWidget *root, int *xywh, int max);
+ 
++void surface_view_widget_set_video_hole(SurfaceViewWidget *s, gboolean open);
+ void surface_view_widget_set_texture(SurfaceViewWidget *surface_view_widget, GdkTexture *texture, gboolean needs_flip);
+ 
+ /* close every live hardware-decode session bound to a
+diff --git a/src/libandroid/media.c b/src/libandroid/media.c
+index 68ee7ede..3ed1e914 100644
+--- a/src/libandroid/media.c
++++ b/src/libandroid/media.c
+@@ -654,10 +654,8 @@ static gboolean ndk_hwdec_area_idle(gpointer p)
+ 		/* only punch the hole while the SurfaceView is actually mapped: a
+ 		 * stale area update after the view went away must not re-open a hole
+ 		 * the detach path just closed (vlc-fix-b1) */
+-		if (!hw->widget->hole_punch && gtk_widget_get_mapped(w)) {
+-			hw->widget->hole_punch = TRUE;
+-			gtk_widget_queue_draw(w);
+-		}
++		if (gtk_widget_get_mapped(w))
++			surface_view_widget_set_video_hole(hw->widget, TRUE);
+ 		GtkNative *native = gtk_widget_get_native(w);
+ 		graphene_point_t pos;
+ 		if (native && gtk_widget_get_mapped(w) && gtk_widget_compute_point(w, GTK_WIDGET(native), &GRAPHENE_POINT_INIT(0, 0), &pos)) {
+@@ -685,10 +683,8 @@ static gboolean ndk_hwdec_area_idle(gpointer p)
+ static gboolean ndk_hwdec_close_idle(gpointer p)
+ {
+ 	struct ndk_hwdec *hw = p;
+-	if (hw->widget && hw->widget->hole_punch) {
+-		hw->widget->hole_punch = FALSE;
+-		gtk_widget_queue_draw(GTK_WIDGET(hw->widget));
+-	}
++	if (hw->widget)
++		surface_view_widget_set_video_hole(hw->widget, FALSE);
+ 	ndk_hwdec_unref(hw);
+ 	return G_SOURCE_REMOVE;
+ }
+@@ -741,10 +737,7 @@ void atl_ndk_hwdec_close_for_widget(SurfaceViewWidget *widget)
+ 		g_cond_broadcast(&hw->cond);
+ 		g_mutex_unlock(&hw->lock);
+ 		if (hw->widget == widget) {
+-			if (hw->widget->hole_punch) {
+-				hw->widget->hole_punch = FALSE;
+-				gtk_widget_queue_draw(GTK_WIDGET(hw->widget));
+-			}
++			surface_view_widget_set_video_hole(hw->widget, FALSE);
+ 			g_object_unref(hw->widget);
+ 			hw->widget = NULL;
+ 		}
+@@ -1155,10 +1148,7 @@ static gboolean ndk_hwdec_retarget_idle(gpointer p)
+ 	struct ndk_hwdec *hw = rt->hw;
+ 	if (hw->widget != rt->widget) {
+ 		if (hw->widget) {
+-			if (hw->widget->hole_punch) {
+-				hw->widget->hole_punch = FALSE;
+-				gtk_widget_queue_draw(GTK_WIDGET(hw->widget));
+-			}
++			surface_view_widget_set_video_hole(hw->widget, FALSE);
+ 			g_object_unref(hw->widget);
+ 		}
+ 		hw->widget = rt->widget; /* takes the reference */
