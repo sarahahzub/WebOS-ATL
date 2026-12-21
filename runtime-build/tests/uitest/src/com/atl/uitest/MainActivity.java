@@ -123,6 +123,15 @@ public class MainActivity extends Activity {
 		/* marker: the content's top-left corner, found in the screenshot by the harness */
 		View mk = new View(this); mk.setBackgroundColor(0xff123456); root.addView(mk, at(0, 0, 12, 12));
 
+		if ("focusframe".equals(System.getenv("UITEST_CASE"))) {
+			FocusFrame host = new FocusFrame(this);
+			root.addView(host, at(0, 40, 300, 300));
+			tile("focus-after-draw", 0, 40, 300, 300, 0x22cc66);
+			host.requestFocus();
+			android.view.Choreographer.getInstance().postFrameCallbackDelayed(host, 500);
+			return;
+		}
+
 		/* 1: setBackgroundColor on a draw()-overriding group before it is attached */
 		DrawGroup g1 = new DrawGroup(this); g1.setBackgroundColor(0xffff6600);
 		root.addView(g1, at(0, 40, 300, 300)); tile("group-bg-before-attach", 0, 40, 300, 300, 0xff6600);

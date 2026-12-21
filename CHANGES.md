@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.247
+
+- **The remote reaches lists that open over a screen.** In some apps, opening a list or details panel over a grid left the remote moving through the hidden grid behind it. The new list now takes the focus.
+
 ## 0.2.246
 
 - **Hardware video on webOS 4.** On webOS 4.x TVs, apps' videos now play on the TV's own decoder through LG's video plane for that version.

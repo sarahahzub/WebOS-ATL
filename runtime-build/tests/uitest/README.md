@@ -9,3 +9,8 @@ the screenshot and compares each tile with the colour Android would show. No key
     python3 uicheck.py /tmp/uishot-com.atl.uitest.png tiles.txt   # PASS/FAIL per tile, DONE fail=N
 
 Run it with `ATL_SKIA=1` and without. `UITEST_CASE=bgm` runs the leanback BackgroundManager case alone.
+
+Use `UITEST_CASE=focusframe` with the same runner to check focus after a slow frame.
+A key-handling view opens a new item and deliberately overruns one frame. The next
+callback must see the item already placed. The tile stays red on failure and turns
+green on success. Run this case with the D-pad enabled, with either outline setting.

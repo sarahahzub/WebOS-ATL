@@ -19,6 +19,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1140 | Worker access to decoded bitmap pixels |
 | 1150 | AudioTrack PCM drain and restart |
 | 1160 | SurfaceView redraw on hardware video attach and detach |
+| 1170 | Frame callback ordering for views with internal D-pad focus |
 
 ## Read or compare the source
 

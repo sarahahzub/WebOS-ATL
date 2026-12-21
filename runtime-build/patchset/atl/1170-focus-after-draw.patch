@@ -1,0 +1,158 @@
+From 5b7b84bcc504459d1722bc72777b191582eea925 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 18:21:33 +0530
+Subject: [PATCH] Order frame callbacks after pending draws for internal focus
+
+A focused view can own both a grid and the list that opens over it.
+If two overdue callbacks run before GTK draws, the second callback
+cannot focus the new rows and the old grid keeps handling keys.
+
+For a key-handling view that reports an inner focus rectangle, let
+its pending screen draw finish before dispatching the next frame.
+Keep the scheduled frame while waiting and post out of draw to avoid
+re-entering layout. Allow two frame intervals for a host that stops
+drawing. Leave other widgets and loopers on their usual schedule.
+---
+ src/api-impl/android/atl/DpadFocus.java      |  7 ++-
+ src/api-impl/android/view/Choreographer.java | 45 ++++++++++++++++++++
+ src/api-impl/android/view/View.java          |  9 ++++
+ 3 files changed, 60 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index ab2b6d4..4d68997 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -1274,6 +1274,11 @@ public final class DpadFocus {
+ 
+ 	/* a Compose view with the GTK focus (it requested the focus itself): keys reach it through its own controller */
+ 	private static View gtkInner;
++
++	public static View innerHost() {
++		return current != null && current.atlInnerFocus() ? current : gtkInner;
++	}
++
+ 	public static void gtkFocus(View v, boolean focused) {
+ 		if (!ENABLED || !v.atlInnerFocus())
+ 			return;
+@@ -1304,7 +1309,7 @@ public final class DpadFocus {
+ 	private static final Runnable innerTick = new Runnable() {
+ 		public void run() {
+ 			handler.removeCallbacks(this);
+-			View v = current != null && current.atlInnerFocus() ? current : gtkInner;
++			View v = innerHost();
+ 			if (v == null || !valid(v) || (v != current && !v.atlGtkFocused()))
+ 				return;
+ 			if (OUTLINE) {
+diff --git a/src/api-impl/android/view/Choreographer.java b/src/api-impl/android/view/Choreographer.java
+index 8c1af63..9e6ab5e 100644
+--- a/src/api-impl/android/view/Choreographer.java
++++ b/src/api-impl/android/view/Choreographer.java
+@@ -100,6 +100,7 @@ public final class Choreographer {
+ 	private static final int MSG_DO_FRAME = 0;
+ 	private static final int MSG_DO_SCHEDULE_VSYNC = 1;
+ 	private static final int MSG_DO_SCHEDULE_CALLBACK = 2;
++	private static final int MSG_AFTER_DRAW = 3;
+ 	// All frame callbacks posted by applications have this token.
+ 	private static final Object FRAME_CALLBACK_TOKEN = new Object() {
+ 		public String toString() { return "FRAME_CALLBACK_TOKEN"; }
+@@ -548,6 +549,42 @@ public final class Choreographer {
+ 		 */
+ 		public void doFrame(long frameTimeNanos);
+ 	}
++
++	/* Android completes traversal before the next animation frame. GTK paints
++	 * independently, so two overdue frames can run before a newly opened
++	 * focus group has placed its children. Only wait for a draw that the
++	 * focused host has already requested. The main looper owns this state. */
++	private static View awaitingDraw;
++
++	private boolean waitForFocusLayout() {
++		if (mLooper != Looper.getMainLooper())
++			return false;
++		View host = android.atl.DpadFocus.innerHost();
++		if (host == null || !host.atlDrawPending || !host.atlCustomKeys() || !host.isAttachedToWindow())
++			return false;
++		awaitingDraw = host;
++		// A hidden or detached host may never draw. Keep the frame scheduled
++		// and coalesce new callbacks until paint or the two-frame deadline.
++		postAfterDraw(2 * mFrameIntervalNanos / NANOS_PER_MS);
++		return true;
++	}
++
++	private void postAfterDraw(long delayMillis) {
++		Message msg = mHandler.obtainMessage(MSG_AFTER_DRAW);
++		msg.setAsynchronous(true);
++		mHandler.sendMessageDelayed(msg, delayMillis);
++	}
++
++	static void onViewDraw(View view) {
++		if (awaitingDraw != view || Looper.myLooper() != Looper.getMainLooper())
++			return;
++		awaitingDraw = null;
++		Choreographer main = getInstance();
++		main.mHandler.removeMessages(MSG_AFTER_DRAW);
++		// Run after the snapshot returns, never re-enter layout from draw().
++		main.postAfterDraw(0);
++	}
++
+ 	private final class FrameHandler extends Handler {
+ 		public FrameHandler(Looper looper) {
+ 			super(looper);
+@@ -556,6 +593,14 @@ public final class Choreographer {
+ 		public void handleMessage(Message msg) {
+ 			switch (msg.what) {
+ 				case MSG_DO_FRAME:
++					if (!waitForFocusLayout())
++						doFrame(System.nanoTime(), 0);
++					break;
++				case MSG_AFTER_DRAW:
++					if (awaitingDraw != null) {
++						awaitingDraw.atlDrawPending = false;
++						awaitingDraw = null;
++					}
+ 					doFrame(System.nanoTime(), 0);
+ 					break;
+ 				case MSG_DO_SCHEDULE_VSYNC:
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 0664474..a0d99a9 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1254,12 +1254,19 @@ public class View implements Drawable.Callback {
+ 		}
+ 		c.restoreToCount(saved);
+ 	}
++
++	boolean atlDrawPending;
++
+ 	/* on-screen draws (GTK snapshot) and layout passes running on the main thread */
+ 	private static int atl_screen_draws = 0;
+ 	private static int atl_layouts = 0;
+ 
+ 	public void draw(Canvas canvas) {
+ 		boolean on_screen = canvas instanceof GskCanvas;
++		if (atlDrawPending && (on_screen || canvas instanceof android.atl.SkiaCanvas)) {
++			atlDrawPending = false;
++			Choreographer.onViewDraw(this);
++		}
+ 		if (on_screen)
+ 			atl_screen_draws++;
+ 		try {
+@@ -1574,6 +1581,7 @@ public class View implements Drawable.Callback {
+ 		invalidate();
+ 	}
+ 	public void invalidate() {
++		atlDrawPending = true;
+ 		propagateInvalidation();
+ 		nativeInvalidate(widget);
+ 	}
+@@ -2122,6 +2130,7 @@ public class View implements Drawable.Callback {
+ 	 * again, which dropped the focused item while it was still being scrolled into view and moved the focus to the
+ 	 * first item (NewPipe). */
+ 	public void requestLayout() {
++		atlDrawPending = true;
+ 		native_requestLayout(widget);
+ 		layoutRequested = true;
+ 		if (parent instanceof View && !((View)parent).layoutRequested)
+-- 
+2.43.0
+
