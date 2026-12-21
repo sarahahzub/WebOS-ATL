@@ -199,7 +199,13 @@ static void *presenter(void *arg)
 		if (!sent_loaded && c) {
 			sent_loaded = 1;
 			usleep(50000);
-			c(1, 0, "{\"loadCompleted\":true}", x);
+			if (getenv("SFSTUB_WEBOS4")) {
+				c(0x04, 0, "{\"width\":1280}", x);
+				c(0x07, 0, "{\"channels\":2}", x);
+				S("LOADCOMPLETED\n");
+				c(0x16, 0, NULL, x);
+			} else
+				c(1, 0, "{\"loadCompleted\":true}", x);
 		}
 		if (pend.on && c && (fr || now >= pend.due)) { /* a report is not overtaken by the next one */
 			c(0, pend.pts, NULL, x);
@@ -223,10 +229,17 @@ void _ZN17StarfishMediaAPIsC1EPKc(void *self, const char *uid) { (void)self, (vo
 void _ZN17StarfishMediaAPIsD1Ev(void *self) { (void)self; S("destructor\n"); }
 void _ZN17StarfishMediaAPIs16notifyForegroundEv(void *self) { (void)self; }
 
+const char *_ZN17StarfishMediaAPIs10getMediaIDEv(void *self)
+{
+	return "stub-media";
+}
+
 int _ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_PvES2_(void *self, const char *payload, cb_t c, void *ctx)
 {
 	(void)self;
 	S("Load %.400s\n", payload);
+	if (getenv("SFSTUB_NO_LOAD"))
+		return 0;
 	const char *r = getenv("SFSTUB_RATE"), *l = getenv("SFSTUB_LOG"), *cp = getenv("SFSTUB_CAP");
 	pthread_mutex_lock(&m);
 	rate = r ? atof(r) : 1.0;
@@ -309,6 +322,8 @@ void _ZN17StarfishMediaAPIs4FeedB5cxx11EPKc(void *sret, void *self, const char *
 int _ZN17StarfishMediaAPIs4PlayEv(void *self)
 {
 	(void)self;
+	if (getenv("SFSTUB_WEBOS4"))
+		S("Play requested\n");
 	pthread_mutex_lock(&m);
 	if (!playing && !preroll) {
 		clock_starts(now_ns());

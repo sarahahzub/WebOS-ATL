@@ -48,7 +48,7 @@ def gop_order(g, n):
 
 def build(out):
     cmd = ["gcc", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror", "-Wno-format-truncation", "-DNDL_STUB", "-DSF_STUB", "-rdynamic", "-o", out,
-           os.path.join(HERE, "atlvdec.c"), os.path.join(HERE, "sf.c"), os.path.join(HERE, "caps.c"), os.path.join(HERE, "ssguard.c"), os.path.join(HERE, "ndl_stub.c"),
+           os.path.join(HERE, "atlvdec.c"), os.path.join(HERE, "sf.c"), os.path.join(HERE, "acb.c"), os.path.join(HERE, "caps.c"), os.path.join(HERE, "ssguard.c"), os.path.join(HERE, "ndl_stub.c"),
            os.path.join(HERE, "sf_stub.c"), "-ldl", "-lpthread"]
     subprocess.check_call(cmd)
 

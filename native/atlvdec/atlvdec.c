@@ -601,8 +601,6 @@ static const char *backend_env(void)
 	return b && *b ? b : "auto";
 }
 
-/* Starfish for this OPEN? (protocol 2 client that feeds ahead, backend not forced to NDL, ATL window exported,
- * libplayerAPIs usable, codec reported by the TV); `why` says why not */
 /* VIDEO_EXPORT=0 with ATLVDEC_VIDEO_WINID_FILE: Starfish on this process's own LG-SDL video element, which xdgshim
  * imports into the ATL window with a punch-through (the CloudStream/wnk model; it shows the picture on webOS 10) */
 static int own_video_win(void)
@@ -611,17 +609,23 @@ static int own_video_win(void)
 	return f && *f;
 }
 
-static int want_starfish(const struct avd_open *o, char *why, size_t n)
+/* Capability reporting and OPEN must agree on how to display the picture. */
+static int starfish_ready(char *why, size_t n)
 {
 	if (!caps.jail_ok)
 		return snprintf(why, n, "this TV's jail lacks /dev/rtkmem (Homebrew Channel 0.8+ repairs it)"), 0;
-	if (!(o->flags & AVD_OPEN_AHEAD))
-		return snprintf(why, n, "client feeds at release time (protocol 1)"), 0;
 	if (!strcmp(backend_env(), "ndl"))
 		return snprintf(why, n, "ATLVDEC_BACKEND=ndl"), 0;
-	if (!atlwin_file() && !own_video_win())
+	if (caps.webos != 4 && !atlwin_file() && !own_video_win())
 		return snprintf(why, n, "no exported ATL window (VIDEO_EXPORT off)"), 0;
-	if (sf_available(why, n))
+	return !sf_available(caps.webos == 4, why, n);
+}
+
+static int want_starfish(const struct avd_open *o, char *why, size_t n)
+{
+	if (!(o->flags & AVD_OPEN_AHEAD))
+		return snprintf(why, n, "client feeds at release time (protocol 1)"), 0;
+	if (!starfish_ready(why, n))
 		return 0;
 	if (!sf_codec_ok(o->codec))
 		return snprintf(why, n, "codec %u not reported by this TV's decoder", o->codec), 0;
@@ -689,8 +693,9 @@ static void do_open(int fd, const struct avd_open *o)
 		unload(); /* an NDL stream that lingers */
 		if (sf_need_fresh())
 			fresh_exec(fd, o); /* returns only if the re-exec failed */
-		const char *id = atlwin_id(5000);
-		if (!id && !atlwin_file()) {
+		int acb = caps.webos == 4;
+		const char *id = acb ? NULL : atlwin_id(5000);
+		if (!acb && !id && !atlwin_file()) {
 			/* No ATL window binding (run.sh VIDEO_EXPORT=0): the CloudStream/wnk model, Starfish on a video element
 			 * this process exports with LG's SDL (SDL_webOSCreateExportedWindow(0)), placed full screen; its id goes
 			 * to ATLVDEC_VIDEO_WINID_FILE for xdgshim's XDGSHIM_IMPORT punch-through. */
@@ -708,16 +713,16 @@ static void do_open(int fd, const struct avd_open *o)
 			if (own[0])
 				id = own;
 		}
-		if (id && !sf_open(o, id, msg, sizeof(msg))) {
+		if ((acb || id) && !sf_open(o, id, msg, sizeof(msg))) {
 			linger_on = 0;
 			sf_mode = 1;
 			LOG("OPEN -> Starfish (%s)", msg);
 			reply(fd, 0, msg);
 			return;
 		}
-		if (!id)
+		if (!acb && !id)
 			snprintf(msg, sizeof(msg), "no ATL window id");
-		LOG("Starfish failed: %s%s", msg, strcmp(backend_env(), "starfish") ? "; using NDL" : "");
+		LOG("Starfish failed: %s%s", msg, caps.ndl_v2_ok && strcmp(backend_env(), "starfish") ? "; using NDL" : "");
 		if (!strcmp(backend_env(), "starfish")) {
 			reply(fd, -4, msg);
 			return;
@@ -1142,7 +1147,7 @@ static void audio_msg(int *fd)
 static void reply_hello(int fd)
 {
 	char why[160], msg[60];
-	int sf = caps.jail_ok && strcmp(backend_env(), "ndl") && (atlwin_file() || own_video_win()) && !sf_available(why, sizeof(why));
+	int sf = starfish_ready(why, sizeof(why));
 	if (sf)
 		snprintf(msg, sizeof(msg), "atlvdec 2 starfish %s", sf_codecs());
 	else
@@ -1282,12 +1287,12 @@ int main(int argc, char **argv)
 	if (strcmp(backend_env(), "ndl") && caps.jail_ok && getenv("ATLVDEC_CAPS")) {
 #endif
 		char why[160];
-		if (sf_available(why, sizeof(why)))
+		if (sf_available(caps.webos == 4, why, sizeof(why)))
 			LOG("starfish: not available at start (%s)", why);
 	}
 	{
 		char why[160];
-		int sf = caps.jail_ok && strcmp(backend_env(), "ndl") && (atlwin_file() || own_video_win()) && !sf_available(why, sizeof(why));
+		int sf = starfish_ready(why, sizeof(why));
 		caps_write(sf ? "starfish" : caps.ndl_v2_ok ? "ndl" : "none");
 	}
 	const char *early = getenv("ATLVDEC_EARLY");

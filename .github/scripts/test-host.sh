@@ -5,6 +5,7 @@ cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 sh runtime-build/tests/avb-same.sh
+python3 -B native/atlvdec/capstest.py
 gcc -O1 -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=realloc \
     native/atlvdec/test_audio_queue.c -ldl -lm -pthread -o "$tmp/test-audio"
 "$tmp/test-audio"

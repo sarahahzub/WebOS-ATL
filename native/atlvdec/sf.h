@@ -9,12 +9,12 @@
 
 #include "proto.h"
 
-int sf_available(char *why, size_t n);           /* libplayerAPIs + entry points (cached); 0 = usable */
+int sf_available(int acb, char *why, size_t n);           /* libplayerAPIs + entry points (cached); 0 = usable */
 const char *sf_codecs(void);                     /* "h264 hevc vp9 av1" (what this TV's decoder reports) */
 int sf_limit(uint32_t codec, int *w, int *h, int *fps); /* 1: the TV's decoder for it is known, and its largest size */
 int sf_has_hdr(void);                            /* setHdrInfo is there (HDR10/HLG metadata reaches the pipeline) */
 int sf_codec_ok(uint32_t codec);                 /* the codec can go to Starfish on this TV */
-/* load for this stream; window_id = the exported ATL window (xdgshim). 0 ok, else msg says why */
+/* load for this stream; window_id = exported window or NULL for webOS 4 ACB. 0 ok, else msg says why */
 int sf_need_fresh(void);                          /* a pipeline was built in this process: the next needs a fresh one */
 int sf_open(const struct avd_open *o, const char *window_id, char *msg, size_t n);
 int sf_is_loaded(void);

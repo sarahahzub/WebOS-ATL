@@ -9,7 +9,7 @@ getConfigs (ATLVDEC_LUNA), then checks the JSON it writes for ATL (ATLVDEC_CAPS)
      codec), the TV's flags from getConfigs, backend starfish;
   2. a second start on the same firmware reuses the TV's flags without asking again; a new firmware asks;
   3. a k5lp TV whose jail lacks /dev/rtkmem: no hardware video (HELLO "none", OPEN refused), and with it: works;
-  4. webOS 4.4: NDL v2 is never called (OPEN in release-time mode refused), Starfish still offered."""
+  4. webOS 4.4: NDL v2 is never called (OPEN in release-time mode refused), Starfish uses ACB without a window ID."""
 import json
 import os
 import shutil
@@ -19,6 +19,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
+
+import sftest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 AVD_OPEN, AVD_HELLO, AVD_RESULT = 1, 8, 16
@@ -27,8 +30,13 @@ AVD_OPEN, AVD_HELLO, AVD_RESULT = 1, 8, 16
 def build(out):
     subprocess.check_call(["gcc", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror", "-Wno-format-truncation",
                            "-DNDL_STUB", "-DSF_STUB", "-rdynamic", "-o", out] +
-                          [os.path.join(HERE, f) for f in ("atlvdec.c", "sf.c", "caps.c", "ssguard.c", "ndl_stub.c", "sf_stub.c")] +
+                          [os.path.join(HERE, f) for f in ("atlvdec.c", "sf.c", "acb.c", "caps.c", "ssguard.c", "ndl_stub.c", "sf_stub.c")] +
                           ["-ldl", "-lpthread"])
+
+
+def build_plane(directory, *flags):
+    subprocess.check_call(["gcc", "-shared", "-fPIC", "-Wall", "-Werror", *flags, "-o",
+                           os.path.join(directory, "libAcbAPI.so.1"), os.path.join(HERE, "acb_stub.c")])
 
 
 def msg(s, typ, payload=b""):
@@ -53,7 +61,8 @@ class Helper:
         self.sock = os.path.join(root, "s")
         self.log = open(os.path.join(root, "helper.log"), "a")
         e = dict(os.environ, ATLVDEC_SYSROOT=root + "/fs", ATLVDEC_CAPS=caps, APPID="test.app", ATLVDEC_SDL="0", ATLVDEC_NOSS="1",
-                 ATLVDEC_WINID="win1", ATLVDEC_VIDEO_WINID_FILE=os.path.join(root, "vwin"), **env)
+                 ATLVDEC_WINID_FILE=os.path.join(root, "vwin"), LD_LIBRARY_PATH=root)
+        e.update(env)
         self.p = subprocess.Popen([exe, self.sock], env=e, stderr=self.log, stdout=self.log)
         for _ in range(100):
             if os.path.exists(self.sock):
@@ -97,11 +106,77 @@ def wait_caps(caps, cond, t=5):
     return json.load(open(caps))
 
 
+def check_plane(exe, root, caps, env, check):
+    fs(root, "4.4.3", "o18", True)
+    # The launcher sets the path, but 4.4's compositor never creates the file.
+    config = dict(env, ATLVDEC_LUNA="0", ATLVDEC_LINGER="0", SFSTUB_WEBOS4="1",
+                  ATLVDEC_WINID_FILE=os.path.join(root, "missing"))
+    log = Path(root, "helper.log")
+    h = Helper(exe, root, caps, config)
+    try:
+        with sftest.connect(h.sock) as sock:
+            started = time.monotonic()
+            st, reply = msg(sock, AVD_OPEN, sftest.open_v2(w=1280, h=720, fps_milli=50000))
+            elapsed = time.monotonic() - started
+            check("4.4 H.264 without a window ID (%.1f ms)" % (elapsed * 1000),
+                  st == 0 and "starfish" in reply and elapsed < 2, reply)
+            if not st:
+                sftest.send(sock, sftest.AVD_AREA, struct.pack("<4i", 160, 90, 1600, 900))
+                for i in range(20):
+                    sftest.send(sock, sftest.AVD_FEED, sftest.au(i * 20000), i * 20000)
+                start = time.monotonic_ns() + 30000000
+                for i in range(20):
+                    sftest.send(sock, sftest.AVD_DUE, struct.pack("<q", start + i * 20000000), i * 20000)
+                    time.sleep(.02)
+    finally:
+        h.stop()
+    trace = log.read_text().rsplit("acb-stub create", 1)[-1]
+    check("4.4 Load holds the first picture without a window ID", '"windowId"' not in trace and
+          '"pauseAtDecodeTime":true' in trace)
+    check("4.4 ACB receives both formats", 'video {"width":1280}' in trace and 'audio {"channels":2}' in trace)
+    check("4.4 ACB accepts a subrectangle", "window 160 90 1600 900 0" in trace)
+    check("4.4 stub presented frames", "first frame presented" in trace)
+    steps = ["initialize 42 10 test.app", "bind stub-media", "[sf-stub] Load ", "window 0 0 1920 1080 1",
+             "LOADCOMPLETED", "sink 0", "state 1 1", "Play requested", "state 1 2", "state 1 0", "finalize", "destroy"]
+    indices = [trace.find(step) for step in steps]
+    check("4.4 ACB binding, sink and teardown in order", min(indices) >= 0 and indices == sorted(indices), str(indices))
+
+    for flag, expected in [("ACBSTUB_NO_INIT", "initialize"), ("ACBSTUB_NO_BIND", "bind"), ("SFSTUB_NO_LOAD", "Load refused")]:
+        h = Helper(exe, root, caps, dict(config, **{flag: "1"}))
+        st, reply = h.ask(AVD_OPEN, open_msg(1, True))
+        h.stop()
+        trace = log.read_text().rsplit("acb-stub create", 1)[-1]
+        check("4.4 clean failure on " + flag, st != 0 and expected in trace and trace.count("acb-stub destroy") == 1
+              and trace.count("acb-stub finalize") == int(flag != "ACBSTUB_NO_INIT"), reply)
+
+    h = Helper(exe, root, caps, dict(config, ATLVDEC_SF_PAIR_MS="5000"))
+    st, reply = h.ask(AVD_OPEN, struct.pack("<IIIII", 1, 1280, 720, 3, 50000) + bytes(36))
+    h.stop()
+    trace = log.read_text().rsplit("acb-stub create", 1)[-1]
+    check("4.4 closing before audio arrives frees ACB", st == 0 and "audio" in reply and
+          "acb-stub finalize" in trace and "acb-stub destroy" in trace and "[sf-stub] Load " not in trace)
+
+    build_plane(root, "-DACBSTUB_INCOMPLETE")
+    h = Helper(exe, root, caps, config)
+    _, hello = h.ask(AVD_HELLO)
+    st, _ = h.ask(AVD_OPEN, open_msg(1, True))
+    h.stop()
+    check("4.4 incomplete ACB disables hardware", hello == "atlvdec 2 none" and st != 0
+          and json.loads(Path(caps).read_text())["backend"] == "none", hello)
+    fs(root, "5.5.0", "m16p", True)
+    h = Helper(exe, root, caps, env)
+    st, reply = h.ask(AVD_OPEN, open_msg(1, True))
+    h.stop()
+    check("5.5 uses the exported window without ACB", st == 0 and "starfish" in reply and
+          '"windowId":"win1"' in log.read_text().rsplit("[sf-stub] Load ", 1)[-1], reply)
+
+
 def main():
     keep = "--keep" in sys.argv
     root = tempfile.mkdtemp(prefix="capstest-")
     exe = os.path.join(root, "atlvdec-stub")
     build(exe)
+    build_plane(root)
     open(os.path.join(root, "vwin"), "w").write("win1\n")
     caps = os.path.join(root, "hwcaps.json")
     asked = os.path.join(root, "asked")
@@ -173,6 +248,7 @@ def main():
     j = json.load(open(caps))
     check("webOS 4.4: NDL v2 refused", st != 0 and "webOS 5" in m, "%d %s" % (st, m))
     check("webOS 4.4: caps ndlV2 false", j["ndlV2"] is False and j["webos"] == 4, str(j))
+    check_plane(exe, root, caps, env, check)
     fs(root, "5.5.0", "m16p", True)
     h = Helper(exe, root, caps, dict(env, ATLVDEC_LUNA="0", ATLVDEC_BACKEND="ndl"))
     st, m = h.ask(AVD_OPEN, open_msg(1, False))

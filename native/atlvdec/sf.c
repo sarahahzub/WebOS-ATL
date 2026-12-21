@@ -40,6 +40,7 @@
 #include <time.h>
 
 #include "ac3.h"
+#include "acb.h"
 #include "sf.h"
 #include "ssguard.h"
 
@@ -136,7 +137,7 @@ static int ask_max(const char *name, int *known, int *w, int *h, int *fps)
 	return *known;
 }
 
-int sf_available(char *why, size_t n)
+int sf_available(int acb, char *why, size_t n)
 {
 	if (!api_tried) {
 		api_tried = 1;
@@ -201,9 +202,12 @@ int sf_available(char *why, size_t n)
 		LOG("libplayerAPIs ready (%s; setHdrInfo %s)", codecs, A.set_hdr ? "yes" : "no");
 	}
 out:
-	if (!api_ok && why)
-		snprintf(why, n, "%s", api_why);
-	return api_ok ? 0 : -1;
+	if (!api_ok) {
+		if (why)
+			snprintf(why, n, "%s", api_why);
+		return -1;
+	}
+	return acb ? acb_probe(A.h, why, n) : 0;
 }
 
 const char *sf_codecs(void)
@@ -258,6 +262,11 @@ static int64_t fr_first_out_us, fr_first_at_ns; /* the first sample since then (
 static long long ev_displayed, ev_dropped, ev_frameready;
 static long long ev_displayed_all, ev_dropped_all; /* since the Load (stats() resets the others) */
 
+/* The callback owns its strings only until it returns. Keep at most the
+ * current format of each track and call ACB on the main thread, outside mu. */
+static int use_acb, acb_play_pending;
+static char *ev_video, *ev_audio;
+
 static void on_event(int type, long long num, const char *str, void *ctx)
 {
 	unsigned e = (unsigned)(uintptr_t)ctx;
@@ -298,7 +307,12 @@ static void on_event(int type, long long num, const char *str, void *ctx)
 		pthread_cond_broadcast(&cv);
 	}
 	const char *s = str ? str : "";
-	if (strstr(s, "loadCompleted") || strstr(s, "\"loaded\""))
+	if (use_acb && (type == 0x04 || type == 0x07) && *s) {
+		char **info = type == 0x04 ? &ev_video : &ev_audio;
+		free(*info);
+		*info = strdup(s);
+	}
+	if ((use_acb && type == 0x16) || strstr(s, "loadCompleted") || strstr(s, "\"loaded\""))
 		ev_load_completed = 1;
 	if (strstr(s, "endOfStream"))
 		ev_eos = 1;
@@ -503,7 +517,21 @@ static void aclock_publish(void);
 static void do_play(int64_t now, const char *why)
 {
 	play_at_ns = 0;
+	/* webOS 4 rejects Play during preroll. Keep feeding until the load
+	 * event attaches the sink, then start the clock with the actual Play. */
+	if (use_acb && !acb_loaded()) {
+		acb_play_pending = 1;
+		return;
+	}
+	acb_play_pending = 0;
 	int rc = A.play(obj);
+	if (use_acb) {
+		if (!(rc & 0xFF)) {
+			LOG("Play refused after ACB sink attachment");
+			return;
+		}
+		acb_playing();
+	}
 	playing = 1;
 	ssguard_state(1);
 	c_guess_ns = now - hold_k_us * 1000;
@@ -525,6 +553,7 @@ static void do_play(int64_t now, const char *why)
 static void do_pause(int64_t now, const char *why)
 {
 	play_at_ns = 0;
+	acb_play_pending = 0;
 	if (!playing)
 		return;
 	if (!mode_b || seg.live) /* Mode B before a frame was presented: the pipeline has not started, the clock stays */
@@ -644,7 +673,7 @@ static int64_t map_pts(int64_t pts)
 
 static void state_reset(void)
 {
-	playing = replayed = realign = 0;
+	playing = replayed = realign = acb_play_pending = 0;
 	ssguard_state(0);
 	hidden = 0;
 	hold_at_us = 0;
@@ -737,8 +766,8 @@ static void build_load(char *p, size_t n, const struct avd_open *o, int audio)
 	/* Mode B: the Load's decode-only frames go to 0, below ptsToDecode, where the pipeline decodes and does not show
 	 * them (Kodi and Nuvio Load with the start position there; ATLVDEC_SF_PTD=0: 0) */
 	char es[160];
-	snprintf(es, sizeof(es), "{\"pauseAtDecodeTime\":false,\"ptsToDecode\":%d,\"seperatedPTS\":true",
-	         audio && !(getenv("ATLVDEC_SF_PTD") && !strcmp(getenv("ATLVDEC_SF_PTD"), "0")) ? 1000000 : 0);
+	snprintf(es, sizeof(es), "{\"pauseAtDecodeTime\":%s,\"ptsToDecode\":%d,\"seperatedPTS\":true",
+	         use_acb ? "true" : "false", audio && !(getenv("ATLVDEC_SF_PTD") && !strcmp(getenv("ATLVDEC_SF_PTD"), "0")) ? 1000000 : 0);
 	if (o->fps_milli) {
 		long long num, den;
 		rate_fraction(o->fps_milli, &num, &den);
@@ -806,8 +835,12 @@ void avd_region_off(void);
 
 static void place(void)
 {
-	if (!loaded || !wid[0] || hidden)
+	if (!loaded || hidden)
 		return;
+	if (use_acb) {
+		acb_place(area);
+		return;
+	}
 	int src[4] = {0, 0, cur.width ? (int)cur.width : 1920, cur.height ? (int)cur.height : 1080};
 	SDL_webOSSetExportedWindow(wid, src, area);
 }
@@ -1139,7 +1172,7 @@ void sf_audio_pause(void)
 {
 	a_playing = 0;
 	a_starved = 0;
-	if (loaded && mode_b && playing)
+	if (loaded && mode_b && (playing || acb_play_pending))
 		do_pause(mono_ns(), "the audio track paused");
 }
 
@@ -1153,7 +1186,7 @@ void sf_audio_close(void)
 {
 	if (!a_attached)
 		return;
-	a_attached = a_playing = a_starved = 0;
+	a_attached = a_playing = a_starved = acb_play_pending = 0;
 	while (aq_n)
 		aq_pop();
 	aclock_publish();
@@ -1623,13 +1656,25 @@ int sf_need_fresh(void)
 	return constructed > 0 && !(e && !strcmp(e, "1"));
 }
 
+/* Call after retiring ev_epoch under mu. No callback can queue more data. */
+static void close_plane(void)
+{
+	free(ev_video);
+	free(ev_audio);
+	ev_video = ev_audio = NULL;
+	acb_stop();
+}
+
 /* Load (Mode B: with the app's audio, a_rate / a_ch) the stream in `cur` */
 static int do_load(int audio, char *msg, size_t n)
 {
 	const struct avd_open *o = &cur;
+	if (use_acb && acb_start(getenv("APPID"), msg, n))
+		return -1;
 	constructed++;
 	void *ob = NULL;
 	if (posix_memalign(&ob, 16, OBJ_SIZE)) {
+		acb_stop();
 		snprintf(msg, n, "out of memory");
 		return -1;
 	}
@@ -1637,14 +1682,20 @@ static int do_load(int audio, char *msg, size_t n)
 	char payload[2048];
 	build_load(payload, sizeof(payload), o, audio);
 	LOG("Load %s", payload);
+	A.ctor(ob, NULL); /* uid NULL: register on the pre-authorised media namespace */
+	A.notify_fg(ob);
+	if (use_acb && acb_bind(ob, msg, n)) {
+		A.dtor(ob);
+		free(ob);
+		acb_stop();
+		return -1;
+	}
 	pthread_mutex_lock(&mu);
 	ev_epoch = ++epoch;
 	ev_load_completed = ev_unload_completed = ev_first_frame = ev_eos = 0;
 	fr_n = fr_i = 0;
 	ev_displayed = ev_dropped = ev_frameready = 0;
 	pthread_mutex_unlock(&mu);
-	A.ctor(ob, NULL); /* uid NULL: the pipeline registers on the pre-authorised media namespace (PlxNative) */
-	A.notify_fg(ob);
 	int64_t t = mono_ns();
 	int ok = A.load(ob, payload, on_event, (void *)(uintptr_t)epoch) & 0xFF;
 	LOG("Load -> %d (%.1f ms)", ok, (mono_ns() - t) / 1e6);
@@ -1652,6 +1703,7 @@ static int do_load(int audio, char *msg, size_t n)
 		pthread_mutex_lock(&mu);
 		ev_epoch = 0;
 		pthread_mutex_unlock(&mu);
+		close_plane();
 		snprintf(msg, n, "Starfish Load refused the stream");
 		return -1;
 	}
@@ -1688,13 +1740,17 @@ static int do_load(int audio, char *msg, size_t n)
 
 int sf_open(const struct avd_open *o, const char *window_id, char *msg, size_t n)
 {
-	if (sf_available(msg, n))
+	if (sf_available(!window_id, msg, n))
 		return -1;
 	if (!sf_codec_ok(o->codec)) {
 		snprintf(msg, n, "codec %s not reported by this TV", codec_name(o->codec));
 		return -1;
 	}
 	sf_unload();
+	use_acb = !window_id;
+	/* Detect a refused registration before acknowledging a deferred audio pair. */
+	if (use_acb && acb_start(getenv("APPID"), msg, n))
+		return -1;
 	snprintf(wid, sizeof(wid), "%s", window_id ? window_id : "");
 	cur = *o;
 	pw_pts = pw_dec_max = INT64_MIN;
@@ -1927,6 +1983,7 @@ void sf_flush(void)
 	seek_dropped = 0;
 	hold_at_us = 0;
 	play_at_ns = 0;
+	acb_play_pending = 0;
 	ring_n = ring_i = 0; /* pts after a seek may repeat old ones */
 	head_pts = head_out = INT64_MIN;
 	corr_left_us = 0;
@@ -2005,8 +2062,16 @@ void sf_tick(void)
 	}
 	pthread_mutex_lock(&mu);
 	int lc = ev_load_completed;
+	char *video = ev_video, *audio = ev_audio;
+	ev_video = ev_audio = NULL;
 	pthread_mutex_unlock(&mu);
-	if (lc && playing && !replayed) { /* a Play before loadCompleted is queued; issued once more after it (kit) */
+	if (use_acb) {
+		acb_update(lc, video, audio);
+		free(video);
+		free(audio);
+		if (lc && acb_play_pending)
+			do_play(mono_ns(), "ACB sink ready");
+	} else if (lc && playing && !replayed) { /* a Play before loadCompleted is queued; issued once more after it (kit) */
 		replayed = 1;
 		LOG("Play after loadCompleted -> %d", A.play(obj) & 0xFF);
 	}
@@ -2035,7 +2100,7 @@ int sf_wait_ms(void)
 		int64_t w = (play_at_ns - mono_ns()) / 1000000;
 		return w < 0 ? 0 : w > 20 ? 20 : (int)w;
 	}
-	return playing ? 20 : 200;
+	return playing || acb_play_pending ? 20 : 200;
 }
 
 void sf_area(int x, int y, int w, int h)
@@ -2061,6 +2126,7 @@ void sf_unload(void)
 			aq_pop();
 	}
 	if (!loaded) {
+		close_plane();
 		mode_b = 0;
 		aclock_publish();
 		return;
@@ -2084,6 +2150,7 @@ void sf_unload(void)
 	int done = ev_unload_completed;
 	ev_epoch = 0; /* later callbacks are dropped */
 	pthread_mutex_unlock(&mu);
+	close_plane();
 	if (done)
 		A.dtor(obj);
 	LOG("Unload -> %d, %s (%.1f ms)", rc, done ? "destroyed" : "no UnloadCompleted: object kept", (mono_ns() - t) / 1e6);
