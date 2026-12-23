@@ -11,6 +11,7 @@ Release notes: the section of a version is the text of its GitHub release.
 - **Install from a Downloader code.** The link field on the phone page also takes a Downloader code. It shows where the code leads and downloads only after you confirm. A link to a web page now says so instead of failing with "not an APK".
 - **Adding apps from the phone is more reliable.** Install no longer stays off after ATL WebOS prepared apps in the background, and phones that greyed out `.apk` files in the file picker can now choose them.
 - **One bad start no longer takes the GPU away from an app.** An app that closed early was moved to drawing on the CPU for good, even when the GPU was not the cause. Now only a graphics failure counts, the next start tries the GPU again, and only a second failure in a row turns it off. An update of ATL WebOS or of the TV gives the GPU another try, so apps that were moved to the CPU earlier can recover.
+- **Large apps fit on TVs with little address space.** Some TVs (seen on webOS 6) give an app only 2 GB of addresses, and ATL reserved half of them for Java. A large app could close when it opened its own video player.
 
 ## 0.2.247
 

@@ -1,0 +1,74 @@
+From e580d6028e76028ef67403fef20ef1c0e4c98907 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:01:23 +0530
+Subject: [PATCH] Java heap without its spare copy on TVs with 2 GB of
+ addresses
+
+ART reserves a second heap of the same size to compact into, 1 GB in all with -Xmx512m. On TVs whose kernel gives a
+process 2 GB of addresses that is half of them, and a big native library loaded later found no room. The copy serves apps
+that go to the background, which ATL apps never do, and allocations that fail in a fragmented heap. On those TVs ART now
+runs without it; the heap itself keeps its size. ATL_HEAP_COPY=1 or =0 overrides.
+---
+ src/main-executable/main.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 3d31639..004847e 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -88,6 +88,7 @@ char *construct_classpath(char *prefix, char **cp_array, size_t len)
+ #define JDWP_ARG    "-XjdwpOptions:transport=dt_socket,server=y,suspend=y,address="
+ #define SDK_INT_ARG "-DBuild.VERSION.SDK_INT="
+ 
++#include <sys/auxv.h>
+ #include <sys/mman.h>
+ 
+ /* -Xmx: ART reserves the whole heap at start as one private read-write mapping. 512 MB fails on some TVs (webOS 4.4,
+@@ -119,6 +120,22 @@ static const char *atl_heap_option(void)
+ 	return opt;
+ }
+ 
++/* ART reserves a spare copy of the heap, as large as -Xmx, to compact into when the app goes to the background (ATL apps
++ * never do) or when the heap is fragmented. With 512 MB that takes half of the addresses on TVs whose kernel gives a
++ * process 2 GB, and big native libraries no longer fit, so ART runs without the copy there. AT_RANDOM's bytes are at the
++ * top of the stack, the top of the address space. ATL_HEAP_COPY=1 keeps the copy, =0 drops it. */
++static int atl_heap_copy(void)
++{
++	const char *e = getenv("ATL_HEAP_COPY");
++	if (e)
++		return strcmp(e, "0") != 0;
++	unsigned long top = getauxval(AT_RANDOM);
++	if (!top || top >= 0x80000000UL)
++		return 1;
++	fprintf(stderr, "ATL: this TV gives a process 2 GB of addresses: Java heap without its spare copy\n");
++	return 0;
++}
++
+ /* TVs under 2 GB of RAM: ART keeps its heap closer to what the app uses. HeapTargetUtilization 0.9 (ART's default:
+  * 0.75) leaves less free space after a GC, and ForegroundHeapGrowthMultiplier 1 (default 2) drops the extra free
+  * space ART grants an app in front (ATL apps always are). A Compose app on the harness: 59.3 -> 54.6-55.1 MB of private
+@@ -188,6 +205,9 @@ JNIEnv *create_vm(char *api_impl_jar, char *apk_classpath, char *framework_res_a
+ 	int tight = atl_heap_tight();
+ 	if (tight)
+ 		args.nOptions += 2;
++	int heap_copy = atl_heap_copy();
++	if (!heap_copy)
++		args.nOptions += 2;
+ 	options = malloc(sizeof(JavaVMOption) * args.nOptions);
+ 
+ 	if (getenv("RUN_FROM_BUILDDIR")) {
+@@ -229,6 +249,11 @@ JNIEnv *create_vm(char *api_impl_jar, char *apk_classpath, char *framework_res_a
+ 		options[option_counter++].optionString = "-XX:ForegroundHeapGrowthMultiplier=1.0";
+ 	}
+ 
++	if (!heap_copy) {
++		options[option_counter++].optionString = "-XX:BackgroundGC=CMS";
++		options[option_counter++].optionString = "-XX:DisableHSpaceCompactForOOM";
++	}
++
+ 	while (extra_jvm_options && *extra_jvm_options) {
+ 		options[option_counter++].optionString = *(extra_jvm_options++);
+ 	}
+-- 
+2.43.0
+
