@@ -14,3 +14,8 @@ Use `UITEST_CASE=focusframe` with the same runner to check focus after a slow fr
 A key-handling view opens a new item and deliberately overruns one frame. The next
 callback must see the item already placed. The tile stays red on failure and turns
 green on success. Run this case with the D-pad enabled, with either outline setting.
+
+Use `UITEST_CASE=recordedsurface` to check surfaces inside a RenderNode, where Compose puts a player's view: a
+locked canvas, without hardware video. The second frame must replace the first, and what the app draws above the
+surface must stay above it. `UITEST_CASE=recordedopengl` does the same with OpenGL, which must be the right way up; it
+needs a display with EGL. Run both with `ATL_SKIA=1`.

@@ -1,0 +1,169 @@
+From f1b85bfede6a4644314627909234cca74b3233a1 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:01:22 +0530
+Subject: [PATCH] Draw software video and OpenGL frames of recorded surfaces
+
+A SurfaceView or TextureView inside a RenderNode is only a mark in the recording, and the mark could only clear a hole for
+hardware video. Software-decoded, OpenGL and locked-canvas frames were never drawn, so the view stayed black with Skia on.
+The mark now draws the view's current frame. Video frames stay out of the image cache, where they pushed out the app's
+images.
+---
+ .../media/android_media_MediaCodec.c          |  4 ++
+ src/api-impl-jni/widgets/WrapperWidget.c      |  6 ++-
+ .../widgets/android_view_SurfaceView.c        | 53 ++++++++++++++-----
+ .../widgets/android_view_SurfaceView.h        |  1 +
+ src/libandroid/native_window.c                |  2 +
+ 5 files changed, 51 insertions(+), 15 deletions(-)
+
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index 423bc84..62a9a7a 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -1314,6 +1314,9 @@ static gboolean render_frame(void *data)
+ 	AVDRMFrameDescriptor *drm_frame_desc = (void *)drm_frame->data[0];
+ 
+ 	GdkTexture *texture = import_drm_frame_desc_as_texture(drm_frame_desc, drm_frame->width, drm_frame->height, drm_frame);
++	/* shown once, then replaced: atlskia keeps it out of its image cache */
++	if (texture)
++		g_object_set_data(G_OBJECT(texture), "atl-video-frame", GINT_TO_POINTER(1));
+ 	surface_view_widget_set_texture(d->surface_view_widget, texture, FALSE);
+ 	free(d);
+ 
+@@ -1333,6 +1336,7 @@ static gboolean render_texture(void *data)
+ 		free(d);
+ 		return G_SOURCE_REMOVE;
+ 	}
++	g_object_set_data(G_OBJECT(d->texture), "atl-video-frame", GINT_TO_POINTER(1));
+ 	surface_view_widget_set_texture(d->surface_view_widget, d->texture, FALSE);
+ 
+ 	free(d);
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 3bee62a..cd4b03c 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -256,7 +256,8 @@ static int (*skia_root_begin)(void);
+ static void (*skia_root_end)(void);
+ static int (*skia_root_render)(void *node, void *snapshot, int w, int h, int scale);
+ static void *(*skia_render_texture)(void *node, int w, int h);
+-/* video views drawn into recordings (android_view_SurfaceView.c): atlskia asks whether a marked view's hole is open, and
++/* video views drawn into recordings (android_view_SurfaceView.c): atlskia asks whether a marked view's hole is open,
++ * draws the view's current frame if it is not, and
+  * gets the open holes under the window's outermost view before it draws the window */
+ static void (*skia_root_video_holes)(const int *xywh, int n);
+ 
+@@ -286,6 +287,9 @@ static gboolean skia_root_ready(void)
+ 	void (*set_video_hole_fn)(int (*)(void *)) = dlsym(lib, "atlskia_set_video_hole_fn");
+ 	if (set_video_hole_fn)
+ 		set_video_hole_fn(atl_video_view_hole);
++	void (*set_video_frame_fn)(void *(*)(void *, int *)) = dlsym(lib, "atlskia_set_video_frame_fn");
++	if (set_video_frame_fn)
++		set_video_frame_fn(atl_video_view_frame);
+ 	dlclose(lib); /* NOLOAD took a reference; Java keeps the library loaded */
+ 	state = skia_root_begin && skia_root_end && skia_root_render ? 1 : -1;
+ 	if (state < 0)
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index 8f1498e..620976e 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -45,23 +45,51 @@ static gboolean video_hole_open(SurfaceViewWidget *s)
+ 	return (s->hole_punch || test) && gtk_widget_get_mapped(GTK_WIDGET(s));
+ }
+ 
+-/* atlskia, while a recording is drawn: TRUE when the view (View.widget: the WrapperWidget above the offload above the
+- * SurfaceView widget) shows hardware video in a hole now. Main thread. */
+-int atl_video_view_hole(void *view_widget)
++/* the live SurfaceView widget of a view (View.widget: the WrapperWidget above the offload above the SurfaceView widget),
++ * NULL when the view is gone */
++static SurfaceViewWidget *live_surface_view(void *view_widget)
+ {
+ 	for (guint i = 0; live_surface_views && i < live_surface_views->len; i++) {
+ 		SurfaceViewWidget *s = g_ptr_array_index(live_surface_views, i);
+ 		GtkWidget *p = gtk_widget_get_parent(GTK_WIDGET(s));
+ 		for (int d = 0; p && d < 3; d++, p = gtk_widget_get_parent(p)) {
+-			if ((void *)p != view_widget)
+-				continue;
+-			if (!video_hole_open(s))
+-				return 0;
+-			s->in_recording = TRUE;
+-			return 1;
++			if ((void *)p == view_widget)
++				return s;
+ 		}
+ 	}
+-	return 0;
++	return NULL;
++}
++
++/* atlskia, while a recording is drawn: TRUE when the view shows hardware video in a hole now. Main thread. */
++int atl_video_view_hole(void *view_widget)
++{
++	SurfaceViewWidget *s = live_surface_view(view_widget);
++	if (!s || !video_hole_open(s))
++		return 0;
++	s->in_recording = TRUE;
++	return 1;
++}
++
++/* the producer waits for this before its next frame (egl.c) */
++static void frame_shown(SurfaceViewWidget *s)
++{
++	if (s->frame_callback) {
++		s->frame_callback(s);
++		s->frame_callback = NULL;
++	}
++}
++
++/* atlskia, while a recording is drawn and the view has no hole: the frame the view shows now (software-decoded video,
++ * OpenGL, a locked canvas), which only this widget's GTK snapshot drew before, and a recording has none. Borrowed;
++ * NULL: no frame. Main thread. */
++void *atl_video_view_frame(void *view_widget, int *flip)
++{
++	SurfaceViewWidget *s = live_surface_view(view_widget);
++	if (!s || !gtk_widget_get_mapped(GTK_WIDGET(s)))
++		return NULL;
++	*flip = s->needs_flip;
++	frame_shown(s);
++	return s->texture;
+ }
+ 
+ /* the open holes of video views that were drawn into recordings, under a window's outermost view: x, y, w, h in its
+@@ -168,10 +196,7 @@ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapsho
+ 		if (surface_view_widget->needs_flip)
+ 			gtk_snapshot_restore(snapshot);
+ 	}
+-	if (surface_view_widget->frame_callback) {
+-		surface_view_widget->frame_callback(surface_view_widget);
+-		surface_view_widget->frame_callback = NULL;
+-	}
++	frame_shown(surface_view_widget);
+ }
+ 
+ static void surface_view_widget_dispose(GObject *object)
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.h b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+index 91cb311..c8fa1bd 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.h
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+@@ -19,6 +19,7 @@ struct _SurfaceViewWidgetClass {
+ /* ATL_SKIA whole-window drawing and a video view inside a RenderNode recording (a view that Compose embeds): the
+  * recording cannot hold the view's widget, so atlskia marks the view in it and asks these (WrapperWidget.c hands them over) */
+ int atl_video_view_hole(void *view_widget);
++void *atl_video_view_frame(void *view_widget, int *flip);
+ int atl_video_holes_under(GtkWidget *root, int *xywh, int max);
+ 
+ void surface_view_widget_set_video_hole(SurfaceViewWidget *s, gboolean open);
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index 4fa6ba3..507512e 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -266,6 +266,8 @@ static gboolean atl_lock_post_idle(gpointer data)
+ 	 * Unrefing here freed the texture the widget holds, so the next snapshot
+ 	 * drew a dangling pointer (GDK_IS_TEXTURE failed) and the process segfaulted
+ 	 * dereferencing offset 4 of the freed object. */
++	/* shown once, then replaced: atlskia keeps it out of its image cache */
++	g_object_set_data(G_OBJECT(texture), "atl-video-frame", GINT_TO_POINTER(1));
+ 	surface_view_widget_set_texture(post->widget, texture, FALSE);
+ 	g_object_unref(post->widget);
+ 	g_bytes_unref(post->bytes);
+-- 
+2.43.0
+

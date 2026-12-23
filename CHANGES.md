@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.248
+
+- **Video shows without the hardware decoder.** In some apps, video that the TV decodes in software, and OpenGL content, stayed black. It is now drawn.
+
 ## 0.2.247
 
 - **The remote reaches lists that open over a screen.** In some apps, opening a list or details panel over a grid left the remote moving through the hidden grid behind it. The new list now takes the focus.

@@ -107,6 +107,7 @@ struct Gtk {
 	void *(*bytes_new_with_free_func)(const void *data, gsize size, void (*free_func)(gpointer), gpointer user) = nullptr;
 	void (*bytes_unref)(void *bytes) = nullptr;
 	void *(*object_get_data)(void *obj, const char *key) = nullptr;
+	void (*object_set_data_full)(void *obj, const char *key, void *data, void (*destroy)(gpointer)) = nullptr;
 	void *(*object_ref)(void *obj) = nullptr;
 	void (*object_unref)(void *obj) = nullptr;
 	void (*texture_download)(void *texture, unsigned char *data, gsize stride) = nullptr;
@@ -127,6 +128,7 @@ void gtk_load()
 	SYM(bytes_new_with_free_func, "g_bytes_new_with_free_func");
 	SYM(bytes_unref, "g_bytes_unref");
 	SYM(object_get_data, "g_object_get_data");
+	SYM(object_set_data_full, "g_object_set_data_full");
 	SYM(object_ref, "g_object_ref");
 	SYM(object_unref, "g_object_unref");
 	SYM(texture_download, "gdk_texture_download");
@@ -183,10 +185,33 @@ size_t g_image_bytes = 0;
 size_t IMAGE_CACHE_LIMIT = 24u << 20; /* 12 MB on a TV with less than 2 GB (memory_limits) */
 pthread_mutex_t g_image_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* a frame of a video ("atl-video-frame"): shown until the next one, so in the cache it would only push out the app's
+ * images (1080p: 8 MB each). Its image lives as long as the texture, for redraws of the same frame. */
+sk_sp<SkImage> image_for_frame(void *texture)
+{
+	if (void *kept = gtk.object_get_data(texture, "atl-frame-image"))
+		return sk_ref_sp((SkImage *)kept);
+	int w = gtk.texture_get_width(texture), h = gtk.texture_get_height(texture);
+	sk_sp<SkImage> img = shared_image(texture, w, h);
+	if (!img) {
+		SkBitmap bm;
+		if (w <= 0 || h <= 0 || !bm.tryAllocPixels(SkImageInfo::MakeN32Premul(w, h)))
+			return nullptr;
+		gtk.texture_download(texture, (unsigned char *)bm.getPixels(), bm.rowBytes());
+		bm.setImmutable();
+		img = bm.asImage();
+	}
+	if (img)
+		gtk.object_set_data_full(texture, "atl-frame-image", SkRef(img.get()), [](gpointer p) { ((SkImage *)p)->unref(); });
+	return img;
+}
+
 sk_sp<SkImage> image_for_texture(void *texture)
 {
 	if (!texture || !gtk_ready())
 		return nullptr;
+	if (gtk.object_get_data && gtk.object_set_data_full && gtk.object_get_data(texture, "atl-video-frame"))
+		return image_for_frame(texture);
 	pthread_mutex_lock(&g_image_lock);
 	auto it = g_image_index.find(texture);
 	if (it != g_image_index.end()) {
@@ -1735,13 +1760,21 @@ void n_node_discard(JNIEnv *, jclass, jlong n)
  * hole for the hardware video plane never reached the window, and the app's background covered the video. Java marks
  * such a view in the recording (SkiaCanvas.atlMarkVideo); when the recording is drawn, the mark asks ATL whether the
  * view's video plays in a hole now and, if so, clears its area there, in the drawing order (what is drawn above it
- * stays). ATL also hands the window's drawing those holes (atlskia_root_video_holes), so the window keeps its alpha and
+ * stays). Without a hole the view's frames are textures (software-decoded video, OpenGL): the mark draws the current one.
+ * ATL also hands the window's drawing those holes (atlskia_root_video_holes), so the window keeps its alpha and
  * GTK clears below it. */
 int (*g_video_hole_fn)(void *view_widget) = nullptr; /* android_view_SurfaceView.c atl_video_view_hole, main thread */
 
 EXPORT void atlskia_set_video_hole_fn(int (*fn)(void *))
 {
 	g_video_hole_fn = fn;
+}
+
+void *(*g_video_frame_fn)(void *view_widget, int *flip) = nullptr; /* the same, atl_video_view_frame */
+
+EXPORT void atlskia_set_video_frame_fn(void *(*fn)(void *, int *))
+{
+	g_video_frame_fn = fn;
 }
 
 class VideoMark final : public SkDrawable {
@@ -1756,11 +1789,28 @@ private:
 
 	void onDraw(SkCanvas *k) override
 	{
-		if (!g_video_hole_fn || !g_video_hole_fn(widget))
+		if (!g_video_hole_fn || !g_video_hole_fn(widget)) {
+			draw_frame(k);
 			return;
+		}
 		SkPaint p;
 		p.setBlendMode(SkBlendMode::kClear);
 		k->drawRect(SkRect::MakeWH(w, h), p);
+	}
+
+	void draw_frame(SkCanvas *k)
+	{
+		int flip = 0;
+		void *texture = g_video_frame_fn ? g_video_frame_fn(widget, &flip) : nullptr;
+		sk_sp<SkImage> img = image_for_texture(texture);
+		if (!img)
+			return;
+		SkAutoCanvasRestore restore(k, true);
+		if (flip) { /* OpenGL's rows are bottom-up */
+			k->translate(0, h);
+			k->scale(1, -1);
+		}
+		k->drawImageRect(img, SkRect::MakeWH(w, h), SkSamplingOptions(SkFilterMode::kLinear));
 	}
 };
 

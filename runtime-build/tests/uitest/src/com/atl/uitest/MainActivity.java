@@ -132,6 +132,15 @@ public class MainActivity extends Activity {
 			return;
 		}
 
+		if ("recordedsurface".equals(System.getenv("UITEST_CASE"))) {
+			new RecordedSurface(this).start(h);
+			return;
+		}
+		if ("recordedopengl".equals(System.getenv("UITEST_CASE"))) {
+			new RecordedSurface(this).startOpenGl(h);
+			return;
+		}
+
 		/* 1: setBackgroundColor on a draw()-overriding group before it is attached */
 		DrawGroup g1 = new DrawGroup(this); g1.setBackgroundColor(0xffff6600);
 		root.addView(g1, at(0, 40, 300, 300)); tile("group-bg-before-attach", 0, 40, 300, 300, 0xff6600);
