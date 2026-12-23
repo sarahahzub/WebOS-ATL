@@ -5,6 +5,7 @@ Release notes: the section of a version is the text of its GitHub release.
 ## 0.2.248
 
 - **Video shows without the hardware decoder.** In some apps, video that the TV decodes in software, and OpenGL content, stayed black. It is now drawn.
+- **Apps use less memory.** ATL kept a second full copy of every native library an app loaded. Apps with large libraries now need up to half as much memory of their own after the start.
 
 ## 0.2.247
 

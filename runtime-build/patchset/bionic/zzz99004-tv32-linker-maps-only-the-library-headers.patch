@@ -1,0 +1,113 @@
+From 19207a069318ededbac9123459454e2cf78d76d3 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:01:23 +0530
+Subject: [PATCH] tv32: the linker maps only a library's headers instead of
+ copying the file
+
+apkenv_load_library() read the whole library into a buffer to look at the ELF and program headers and never freed it, so
+every Android library an app loads kept a full private copy in memory, and needed its size twice while it was loaded.
+
+Only the start of the file up to the end of the program headers is mapped now, and unmapped before returning. A file that
+ends before its headers is refused. The "no vspace available" message names the size and the error.
+---
+ linker/linker.c | 43 +++++++++++++++++++++----------------------
+ 1 file changed, 21 insertions(+), 22 deletions(-)
+
+diff --git a/linker/linker.c b/linker/linker.c
+index fec37da..d8c9a8b 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -1147,20 +1147,14 @@ static int apkenv_alloc_mem_region(soinfo *si)
+ 	void *base = mmap(NULL, si->size, PROT_NONE,
+ 			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+ 	if (base == MAP_FAILED) {
+-		DL_ERR("%5d mmap of library '%s' failed: %d (%s)\n",
+-		       apkenv_pid, si->name,
+-		       errno, strerror(errno));
+-		goto err;
++		DL_ERR("OOPS: %5d cannot map library '%s'. no vspace available: %zu KB in one piece: %d (%s)",
++		       apkenv_pid, si->name, (size_t)si->size / 1024, errno, strerror(errno));
++		return -1;
+ 	}
+ 	si->base = (intptr_t)base;
+ 	PRINT("%5d mapped library '%s' to %016lx via kernel allocator.\n",
+ 	      apkenv_pid, si->name, si->base);
+ 	return 0;
+-
+-err:
+-	DL_ERR("OOPS: %5d cannot map library '%s'. no vspace available.",
+-	       apkenv_pid, si->name);
+-	return -1;
+ }
+ 
+ #define MAYBE_MAP_FLAG(x, from, to) (((x) & (from)) ? (to) : 0)
+@@ -1401,7 +1395,8 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+ {
+ 	char fullpath[512];
+ 	int fd = apkenv_open_library(name, fullpath);
+-	int cnt;
++	off_t end = 0;
++	uint8_t *bytes = MAP_FAILED;
+ 	size_t ext_sz;
+ 	size_t req_base;
+ 	const char *bname;
+@@ -1429,27 +1424,28 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+ 		return NULL;
+ 	}
+ 
+-	off_t end;
+ 	if ((end = lseek(fd, 0, SEEK_END)) < 0) {
+ 		DL_ERR("lseek() failed!");
+ 		goto fail;
+ 	}
+ 
+-	uint8_t *bytes;
+-	if (!(bytes = calloc(1, end))) {
+-		DL_ERR("calloc() failed!");
++	/* We have to read the ELF header to figure out what to do with this image. Map only the file's start up to the
++	 * end of the program headers: the whole file next to the library's own region would need its size twice. */
++	ElfW(Ehdr) eh;
++	if (pread(fd, &eh, sizeof(eh), 0) != (ssize_t)sizeof(eh) || apkenv_verify_elf_object(&eh, name) < 0) {
++		DL_ERR("%5d - %s is not a valid ELF object", apkenv_pid, name);
+ 		goto fail;
+ 	}
+-
+-	/* We have to read the ELF header to figure out what to do with this image
+-	 */
+-	if (lseek(fd, 0, SEEK_SET) < 0) {
+-		DL_ERR("lseek() failed!");
++	uint64_t hdr_end = (uint64_t)eh.e_phoff + (uint64_t)eh.e_phnum * sizeof(ElfW(Phdr));
++	if (hdr_end < sizeof(eh))
++		hdr_end = sizeof(eh);
++	if (hdr_end > (uint64_t)end) {
++		DL_ERR("%5d - '%s' ends before its program headers", apkenv_pid, name);
+ 		goto fail;
+ 	}
+-
+-	if ((cnt = read(fd, bytes, end)) < 0) {
+-		DL_ERR("read() failed!");
++	end = hdr_end;
++	if ((bytes = mmap(NULL, end, PROT_READ, MAP_PRIVATE, fd, 0)) == MAP_FAILED) {
++		DL_ERR("can't map the header of '%s': %s", name, strerror(errno));
+ 		goto fail;
+ 	}
+ 
+@@ -1514,12 +1510,15 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+ 	si->phnum = hdr->e_phnum;
+ 	/**/
+ 
++	munmap(bytes, end);
+ 	close(fd);
+ 	return si;
+ 
+ fail:
+ 	if (si)
+ 		apkenv_free_info(si);
++	if (bytes != MAP_FAILED)
++		munmap(bytes, end);
+ 	close(fd);
+ 	return NULL;
+ }
+-- 
+2.43.0
+
