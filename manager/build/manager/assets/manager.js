@@ -1,8 +1,8 @@
 
-const $=id=>document.getElementById(id);let busy=false;
+const $=id=>document.getElementById(id);let busy=false,theirs=false; /* theirs: busy with work this page did not start */
 const LOST='Lost the connection: is ATL WebOS still open on the TV?';
 function msg(t,c){const m=$('msg');m.textContent=t||'';m.className='msg '+(c||'')}
-function prog(on,t){$('prog').className='prog'+(on?' on':'');if(t)$('pt').textContent=t;busy=on;$('go').disabled=on}
+function prog(on,t){$('prog').className='prog'+(on?' on':'');if(t)$('pt').textContent=t;busy=on;theirs=false;$('go').disabled=on}
 async function api(u,body,h){const r=await fetch(u,{method:'POST',body:body,headers:h||{'Content-Type':'application/json'}});
  if(r.status==403){location.reload();return {ok:false,msg:'PIN needed'}}return r.json()}
 async function run(u,body,h,label){if(busy)return;msg('');prog(true,label);try{const j=await api(u,body,h);msg(j.msg,j.ok?'ok':'err')}
@@ -100,7 +100,7 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  '<button class=ghost onclick="sum(\''+a.id+'\')">Copy summary</button></div></div></div>'}
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){return}
  if(s.auth===false){location.reload();return}
- $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
+ $('log').textContent=s.status||'';if(s.busy&&(!busy||theirs)){prog(true,'Busy: '+s.busy);theirs=true}else if(!s.busy&&theirs)prog(false)
  $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;
  if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}
  const key=JSON.stringify(s.apps);if(key===last)return;last=key;

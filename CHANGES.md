@@ -9,6 +9,7 @@ Release notes: the section of a version is the text of its GitHub release.
 - **No false error when ATL WebOS closes.** Opening an app or pressing Back within seconds of opening ATL WebOS no longer shows "could not open: the TV closed the window at once".
 - **Players that draw video themselves no longer crash.** Some closed at the first picture of a video that the TV did not decode in hardware.
 - **Install from a Downloader code.** The link field on the phone page also takes a Downloader code. It shows where the code leads and downloads only after you confirm. A link to a web page now says so instead of failing with "not an APK".
+- **Adding apps from the phone is more reliable.** Install no longer stays off after ATL WebOS prepared apps in the background, and phones that greyed out `.apk` files in the file picker can now choose them.
 
 ## 0.2.247
 
