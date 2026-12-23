@@ -407,6 +407,7 @@ static void launched(GObject *src, GAsyncResult *res, gpointer data)
 	g_subprocess_communicate_utf8_finish(G_SUBPROCESS(src), res, &out, NULL, &err);
 	g_print("open %s: %s\n", title, out ? out : (err ? err->message : "?"));
 	if (out && (strstr(out, "\"returnValue\": true") || strstr(out, "\"returnValue\":true"))) {
+		g_print("%s is open, closing\n", title); /* bin/run.sh: a close on purpose */
 		g_timeout_add(1500, quit_later, NULL);
 	} else {
 		char *why = out ? strstr(out, "\"errorText\"") : NULL, *m;

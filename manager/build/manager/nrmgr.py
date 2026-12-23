@@ -1485,6 +1485,9 @@ def problem_report(appid):
     # the TV web engine of the app's WebViews: the helper's own log (steps, crash report), the engine's output and,
     # once the app has used it, the engine's class layouts read from this TV's libraries (engdump.py)
     files = [("manager-activity.log", report.lines_about(LOG, appid))] + webview_files(r)
+    # the manager's own last two starts: how its window ended ("ATL closed" while the app kept running)
+    files += [("manager/%s.log%s" % (n, prev), os.path.join(RUN, "%s.log%s" % (n, prev)))
+              for n in ("manager", "nrui", "shim") for prev in ("", ".prev")]
     return report.app_report(appid, d, logs, fields, files, settings=read_settings(appid))
 
 
