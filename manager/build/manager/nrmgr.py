@@ -10,6 +10,7 @@ Problem reports (report.py): each app's card has "Get report" (a zip of its last
 blanked), "Copy summary" and an "Extra logging" switch (stays on until turned off); the TV window shows a QR code of the page (run/qr.png).
 """
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -52,6 +53,9 @@ STATUS = os.path.join(RUN, "status.txt")
 LOG = os.path.join(RUN, "nrmgr.log")
 PORT = int(os.environ.get("NRMGR_PORT", "8792"))
 MAX_APK = 400 << 20
+CODE_SITE = "https://go.aftvnews.com/"  # what the Downloader app opens for a code
+WEB_PAGE = ("That link opens a web page, not an app file. Open it on your phone or PC, then upload the app here or paste "
+            "the link of its download button.")
 # The page is plain HTTP on the home network, so what a listener there could pick up is kept short-lived: the PIN
 # is new at every start of the manager (shown on the TV), and the login cookie is valid only until the manager
 # closes. PIN lockout: the PIN is 4 digits, so 5 wrong PINs in a row lock PIN entry for 10 minutes. The counter is
@@ -2300,15 +2304,43 @@ def _receive(source, dest, length):
     dest.flush()
 
 
+def _open_url(url, timeout):
+    """GET url; spaces and letters outside ASCII in its path are encoded the way a browser does it"""
+    parts = urllib.parse.urlsplit(url)
+    safe = "%/:=&?~+!$,;'@()*[]"
+    url = parts._replace(path=urllib.parse.quote(parts.path, safe), query=urllib.parse.quote(parts.query, safe)).geturl()
+    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "webosatl-nr/1"}), timeout=timeout)
+
+
+def code_link(code):
+    """(ok, link or message) for a Downloader code: a number in AFTVnews' public link shortener. Its page names the link
+    and then goes there. Nothing is downloaded here: the page shows the link first, one wrong digit is another app."""
+    if not re.fullmatch(r"[0-9]{1,12}", code):
+        return False, "A Downloader code has only numbers"
+    try:
+        with _open_url(CODE_SITE + code, 20) as response:
+            text = response.read(1 << 20).decode("utf-8", "replace")
+        link = re.search(r'window\.location\s*=\s*("https?:(?:[^"\\\n]|\\.)+")', text)
+        if link:
+            return True, json.loads(link.group(1))
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        return False, "Could not look up code %s: %s" % (code, e)
+    if "that you entered" in text:
+        return False, "Code %s does not exist. Check the number." % code
+    return False, "aftvnews.com gave no link for code %s. Try again later or paste the link." % code
+
+
 def from_url(url):
     if not re.match(r"^https?://", url or ""):
         return False, "need an http(s) URL"
     os.makedirs(WORK, exist_ok=True)
     status("downloading %s" % url[:80])
-    req = urllib.request.Request(url, headers={"User-Agent": "webosatl-nr/1"})
     with tempfile.NamedTemporaryFile(dir=WORK, suffix=".apk") as tmp:
-        with urllib.request.urlopen(req, timeout=60) as response:
+        with _open_url(url, 60) as response:
             _receive(response, tmp, getattr(response, "length", None))
+        tmp.seek(0)
+        if tmp.read(512).lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"<"):
+            return False, WEB_PAGE
         return _install_file(tmp.name, url.rsplit("/", 1)[-1][:60])
 
 
@@ -2399,6 +2431,7 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(200, LOGIN % (CSS, "<p class='msg err'>Wrong PIN</p>"))
         if not self.authed():
             return self.send(403, json.dumps({"ok": False, "msg": "PIN needed (reload the page)"}), "application/json")
+        more = {}  # beside ok and msg in the reply
         if path.path == "/api/upload":
             if n <= 0 or n > MAX_APK:
                 return self.send(400, json.dumps({"ok": False, "msg": "file too big or empty"}), "application/json")
@@ -2420,6 +2453,12 @@ class H(http.server.BaseHTTPRequestHandler):
                 body = {}
             if path.path == "/api/url":
                 ok, msg = work(from_url, str(body.get("url", "")).strip())
+                if msg == WEB_PAGE:
+                    more["page"] = True
+            elif path.path == "/api/code":
+                ok, msg = code_link(str(body.get("code", "")))
+                if ok:
+                    more["url"], msg = msg, ""
             elif path.path == "/api/remove":
                 ok, msg = work(remove_app, str(body.get("id", "")))
             elif path.path == "/api/remove-all":
@@ -2447,7 +2486,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                        body.get("av") if body.get("av") in ("old", "new") else None, buffers=body.get("buffers"))
             else:
                 return self.send(404, json.dumps({"ok": False, "msg": "?"}), "application/json")
-        self.send(200, json.dumps({"ok": ok, "msg": msg}), "application/json")
+        self.send(200, json.dumps(dict(more, ok=ok, msg=msg)), "application/json")
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):

@@ -10,6 +10,7 @@ STATE = {"auth": True, "status": "idle", "busy": "", "legacy": [],
                    "mb": 9, "ver": "1", "leanback": True, "dpad": "keys", "cursor": False, "hw": True,
                    "usb": [False, False], "usb_cache_bad": False, "xl": False, "xl_once": False}]}
 POSTS = []
+CODES = {"1234567": "https://example.com/app.apk", "28": "https://example.com/list?a=1&b=<b>"}
 SUMMARY = "ATL WebOS 0.2.107 summary\napp: Zoomi (com.vixi.zoomi)\nlast run: exit 0 after 41 s\nline with <tags> & quotes \"x\"\n"
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -28,6 +29,14 @@ class H(http.server.BaseHTTPRequestHandler):
         POSTS.append((self.path, body))
         if self.path.startswith("/api/upload"):
             self.out(200, json.dumps({"ok": True, "msg": "installed (mock)"}), "application/json")
+        elif self.path == "/api/code":
+            code = json.loads(body)["code"]
+            self.out(200, json.dumps({"ok": True, "msg": "", "url": CODES[code]} if code in CODES else
+                                     {"ok": False, "msg": "Code %s does not exist (mock)" % code}), "application/json")
+        elif self.path == "/api/url":
+            page = not json.loads(body)["url"].endswith(".apk")
+            self.out(200, json.dumps({"ok": False, "msg": "a web page (mock)", "page": True} if page else
+                                     {"ok": True, "msg": "installed (mock)"}), "application/json")
         elif self.path == "/api/settings":
             self.out(200, json.dumps({"ok": True, "msg": "saved: applies the next time the app starts"}), "application/json")
         elif self.path == "/api/extra":

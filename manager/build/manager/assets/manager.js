@@ -1,13 +1,23 @@
 
 const $=id=>document.getElementById(id);let busy=false;
+const LOST='Lost the connection: is ATL WebOS still open on the TV?';
 function msg(t,c){const m=$('msg');m.textContent=t||'';m.className='msg '+(c||'')}
 function prog(on,t){$('prog').className='prog'+(on?' on':'');if(t)$('pt').textContent=t;busy=on;$('go').disabled=on}
 async function api(u,body,h){const r=await fetch(u,{method:'POST',body:body,headers:h||{'Content-Type':'application/json'}});
  if(r.status==403){location.reload();return {ok:false,msg:'PIN needed'}}return r.json()}
 async function run(u,body,h,label){if(busy)return;msg('');prog(true,label);try{const j=await api(u,body,h);msg(j.msg,j.ok?'ok':'err')}
- catch(e){msg('Lost the connection: is ATL WebOS still open on the TV?','err')}prog(false);refresh()}
-$('go').onclick=()=>{const u=$('url').value.trim();if(!/^https?:\/\//.test(u)){msg('Paste a link that starts with http(s)://','err');return}
- run('/api/url',JSON.stringify({url:u}),null,'Downloading and installing...')};
+ catch(e){msg(LOST,'err')}prog(false);refresh()}
+async function fromLink(u){if(busy)return;msg('');prog(true,'Downloading and installing...');try{const j=await api('/api/url',JSON.stringify({url:u}));msg(j.msg,j.ok?'ok':'err');
+  if(j.page){const a=document.createElement('a');a.href=u;a.target='_blank';a.rel='noreferrer';a.textContent='Open the page';a.style.color='inherit';$('msg').append(' ',a)}}
+ catch(e){msg(LOST,'err')}prog(false);refresh()}
+/* a Downloader code is a number of AFTVnews' link shortener: show where it leads before the TV downloads anything */
+async function fromCode(c){if(busy)return;msg('');prog(true,'Looking up code '+c+'...');let j;try{j=await api('/api/code',JSON.stringify({code:c}))}catch(e){j={msg:LOST}}prog(false);
+ if(!j.ok){msg(j.msg,'err');return}
+ if(confirm('Code '+c+' leads to:\n'+j.url+'\n\nDownload and install it on the TV?'))fromLink(j.url)}
+$('go').onclick=()=>{const u=$('url').value.trim(),c=/^(?:(?:https?:\/\/)?(?:www\.)?(?:aftv\.news|go\.aftvnews\.com)\/)?(\d+)\/?$/i.exec(u.replace(/\s+/g,''));
+ if(c){fromCode(c[1]);return}
+ if(!/^https?:\/\//.test(u)){msg('Paste a link that starts with http(s)://, or enter a Downloader code (only numbers)','err');return}
+ fromLink(u)};
 function upload(f){if(!f)return;
  if(/\.aab$/i.test(f.name)){msg('Convert the .aab file to .apks with bundletool before uploading.','err');return}
  if(!/\.(apk|apks|xapk|apkm|zip)$/i.test(f.name)&&f.type!='application/vnd.android.package-archive'&&f.type!='application/zip'&&f.type!='application/octet-stream'&&f.type!=''){msg('That is not an APK or bundle (.apk, .apks, .xapk, .apkm, .zip)','err');return}
@@ -41,7 +51,7 @@ function sum(id){const a=(window._apps||[]).find(x=>x.id==id);fetch('/api/summar
 async function xl(id,on){const j=await api('/api/extra',JSON.stringify({id:id,on:on}));rmsg(j.msg,j.ok?'ok':'err');refresh()}
 function sm(t,c){const m=$('smsg');m.textContent=t;m.className='msg '+(c||'')}
 async function useDrive(m){const j=await api('/api/storage/use',JSON.stringify({mount:m}));sm(j.msg,j.ok?'ok':'err');refresh()}
-async function mv(id,to){if(busy)return;sm('');prog(true,to=='usb'?'Moving to the USB drive...':'Moving back to internal storage...');try{const j=await api('/api/storage/move',JSON.stringify({id:id,to:to}));sm(j.msg,j.ok?'ok':'err')}catch(e){sm('Lost the connection: is ATL WebOS still open on the TV?','err')}prog(false);refresh()}
+async function mv(id,to){if(busy)return;sm('');prog(true,to=='usb'?'Moving to the USB drive...':'Moving back to internal storage...');try{const j=await api('/api/storage/move',JSON.stringify({id:id,to:to}));sm(j.msg,j.ok?'ok':'err')}catch(e){sm(LOST,'err')}prog(false);refresh()}
 function storageCard(s){
  if(!s)return '<div class=empty>Loading...</div>';
  let h='<div class=row2><span class=lbl>Internal storage</span><span>'+(s.internal_free_mb==null?'?':s.internal_free_mb+' MB free')+'</span></div>';

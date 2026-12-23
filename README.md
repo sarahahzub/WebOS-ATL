@@ -52,8 +52,8 @@ app, with its real icon in the TV's app list.
 - Android apps run inside webOS's own app jail as an ordinary app user, not as root.
 
 **Easy app install**
-- Add apps from your phone or PC: open the address shown on the TV, enter the PIN, then upload a file or paste a
-  download link.
+- Add apps from your phone or PC: open the address shown on the TV, enter the PIN, then upload a file, paste a
+  download link or enter a Downloader code (the numbers used with the Downloader app on Fire TV and Android TV).
 - The manager page only works while ATL WebOS is open on the TV. This is deliberate: nothing listens on your
   network while you are not using it, and nothing runs in the background to slow the TV down.
 - Takes `.apk` files and the bundle formats `.apks` (SAI, bundletool), `.xapk` (APKPure) and `.apkm` (APKMirror);
@@ -119,8 +119,8 @@ manager takes about 245 MB), and a phone or PC on the same network.
      ```
 3. Open **ATL WebOS** on the TV. It shows a web address and a PIN. The PIN is new every time ATL WebOS starts, and a
    login lasts until it closes. The page is not encrypted.
-4. On your phone or PC, open that address, enter the PIN and add an app (upload a file or paste a link). Keep
-   ATL WebOS open on the TV while it installs.
+4. On your phone or PC, open that address, enter the PIN and add an app (upload a file, paste a link or enter a
+   Downloader code). Keep ATL WebOS open on the TV while it installs.
 5. The app appears in the TV's app list. Open it like any other app.
 
 > [!TIP]
