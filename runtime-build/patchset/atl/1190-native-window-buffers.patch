@@ -1,0 +1,176 @@
+From 19c6e72c568bca6cdfbafbf949905d6799254985 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:01:22 +0530
+Subject: [PATCH] ANativeWindow_lock: aligned buffers in the format the app
+ asked for
+
+An app that draws its window from native code got a buffer with the 8 byte alignment of a 32 bit malloc, always RGBA_8888.
+Players that write RGB_565 with aligned NEON stores ended with SIGBUS at the first software-decoded frame.
+
+Buffer and rows are now 64 byte aligned, RGB_565 and RGBX_8888 are handed out when asked for (RGBA_8888 otherwise), and
+the posted copy is converted to RGBA. A format given with a 0x0 size applies too, as in the NDK.
+---
+ src/libandroid/native_window.c | 81 +++++++++++++++++++++++++---------
+ src/libandroid/native_window.h |  2 +
+ 2 files changed, 63 insertions(+), 20 deletions(-)
+
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index 507512e..cd1758e 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -188,8 +188,10 @@ int32_t ANativeWindow_setBuffersGeometry(ANativeWindow *window,
+ 	if (window && width > 0 && height > 0) {
+ 		window->lock_width = width;
+ 		window->lock_height = height;
+-		window->lock_format = format;
+ 	}
++	/* the format is a value of its own: 0x0 with a format keeps the base size and changes only the format */
++	if (window && width >= 0 && height >= 0 && (width == 0) == (height == 0))
++		window->lock_format = format;
+ 	/* the EGL path ALSO needs the requested geometry: egl.c sizes its surface
+ 	 * from window->width/height, which fromSurface filled from the then-tiny widget, so a video client
+ 	 * could never get its requested buffers (libvlc: "requested 3 got 1"). Honor it here: per the NDK
+@@ -243,9 +245,18 @@ typedef struct {
+  * could never paint. lock() hands out a persistent RGBA_8888 CPU buffer;
+  * unlockAndPost() copies it and presents it as a GdkTexture on the
+  * SurfaceViewWidget via the main loop -- the same present primitive the EGL
+- * path (egl.c queue_texture) and MediaCodec use. The buffer format is always
+- * RGBA_8888 (AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM = 1): callers decide how
+- * to write from outBuffer->format, so returning 1 is the contract. */
++ * path (egl.c queue_texture) and MediaCodec use.
++ * The buffer has the RGBA_8888, RGBX_8888 or RGB_565 format setBuffersGeometry
++ * asked for, else RGBA_8888. Buffer and rows are aligned as Android's graphics
++ * buffers are: apps write them with aligned NEON stores. */
++enum {
++	LOCK_RGBA_8888 = 1, /* AHARDWAREBUFFER_FORMAT_* */
++	LOCK_RGBX_8888 = 2,
++	LOCK_RGB_565 = 4,
++	LOCK_ALIGN = 64,       /* bytes, the buffer */
++	LOCK_ALIGN_PIXELS = 32 /* the rows: 64 bytes or more in every format */
++};
++
+ struct atl_lock_post {
+ 	SurfaceViewWidget *widget;
+ 	GBytes *bytes;
+@@ -275,6 +286,15 @@ static gboolean atl_lock_post_idle(gpointer data)
+ 	return G_SOURCE_REMOVE;
+ }
+ 
++static void lock_describe(const struct ANativeWindow *window, ANativeWindow_Buffer *outBuffer)
++{
++	outBuffer->width = window->lock_buf_width;
++	outBuffer->height = window->lock_buf_height;
++	outBuffer->stride = window->lock_buf_stride;
++	outBuffer->format = window->lock_buf_format;
++	outBuffer->bits = window->lock_bits;
++}
++
+ int32_t ANativeWindow_lock(ANativeWindow *window, ANativeWindow_Buffer *outBuffer,
+                            ARect *inOutDirtyBounds)
+ {
+@@ -292,27 +312,29 @@ int32_t ANativeWindow_lock(ANativeWindow *window, ANativeWindow_Buffer *outBuffe
+ 		/* Already locked: hand back the same buffer. Android leaves this
+ 		 * undefined and SDL never double-locks; failing here would only
+ 		 * break a caller that locks once per dirty rect. */
+-		outBuffer->width = window->lock_buf_width;
+-		outBuffer->height = window->lock_buf_height;
+-		outBuffer->stride = window->lock_buf_width;
+-		outBuffer->format = 1; /* AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM */
+-		outBuffer->bits = window->lock_bits;
++		lock_describe(window, outBuffer);
+ 		return 0;
+ 	}
+-	if (!window->lock_bits || window->lock_buf_width != w || window->lock_buf_height != h) {
++	int32_t format = window->lock_format == LOCK_RGB_565 || window->lock_format == LOCK_RGBX_8888
++	                     ? window->lock_format
++	                     : LOCK_RGBA_8888;
++	if (!window->lock_bits || window->lock_buf_width != w || window->lock_buf_height != h || window->lock_buf_format != format) {
++		int32_t stride = (w + LOCK_ALIGN_PIXELS - 1) & ~(LOCK_ALIGN_PIXELS - 1);
++		size_t size = (size_t)stride * h * (format == LOCK_RGB_565 ? 2 : 4);
+ 		free(window->lock_bits);
+-		window->lock_bits = calloc((size_t)w * h, 4);
+-		if (!window->lock_bits)
++		window->lock_bits = NULL;
++		if (posix_memalign(&window->lock_bits, LOCK_ALIGN, size)) {
++			window->lock_bits = NULL;
+ 			return -1;
++		}
++		memset(window->lock_bits, 0, size);
+ 		window->lock_buf_width = w;
+ 		window->lock_buf_height = h;
++		window->lock_buf_stride = stride;
++		window->lock_buf_format = format;
+ 	}
+ 	window->locked = 1;
+-	outBuffer->width = w;
+-	outBuffer->height = h;
+-	outBuffer->stride = w;
+-	outBuffer->format = 1; /* AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM */
+-	outBuffer->bits = window->lock_bits;
++	lock_describe(window, outBuffer);
+ 	if (inOutDirtyBounds) {
+ 		ARect *r = (ARect *)inOutDirtyBounds;
+ 		r->left = 0;
+@@ -323,6 +345,24 @@ int32_t ANativeWindow_lock(ANativeWindow *window, ANativeWindow_Buffer *outBuffe
+ 	return 0;
+ }
+ 
++/* n pixels of a locked buffer as RGBA_8888, the format they are shown in */
++static void lock_copy_rgba(uint32_t *dst, const void *bits, size_t n, int32_t format)
++{
++	if (format == LOCK_RGB_565) {
++		const uint16_t *src = bits;
++		for (size_t i = 0; i < n; i++) {
++			uint32_t r = src[i] >> 11, g = (src[i] >> 5) & 63, b = src[i] & 31;
++			dst[i] = (r << 3 | r >> 2) | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2) << 16 | 0xff000000u;
++		}
++	} else if (format == LOCK_RGBX_8888) {
++		const uint32_t *src = bits;
++		for (size_t i = 0; i < n; i++)
++			dst[i] = src[i] | 0xff000000u;
++	} else {
++		memcpy(dst, bits, n * 4);
++	}
++}
++
+ /**
+  * Unlock the window's drawing surface after previously locking it,
+  * posting the new buffer to the display.
+@@ -336,17 +376,18 @@ int32_t ANativeWindow_unlockAndPost(ANativeWindow *window)
+ 	window->locked = 0;
+ 	/* Copy the buffer: the app may rewrite it on the next lock() while GTK
+ 	 * still holds the texture, so the posted frame needs its own bytes. */
+-	size_t size = (size_t)window->lock_buf_width * window->lock_buf_height * 4;
++	size_t pixels = (size_t)window->lock_buf_stride * window->lock_buf_height;
++	size_t size = pixels * 4;
+ 	void *copy = g_malloc(size);
+ 	if (!copy)
+ 		return -1;
+-	memcpy(copy, window->lock_bits, size);
++	lock_copy_rgba(copy, window->lock_bits, pixels, window->lock_buf_format);
+ 	struct atl_lock_post *post = g_new0(struct atl_lock_post, 1);
+ 	post->widget = SURFACE_VIEW_WIDGET(g_object_ref(window->surface_view_widget));
+ 	post->bytes = g_bytes_new_take(copy, size);
+ 	post->width = window->lock_buf_width;
+ 	post->height = window->lock_buf_height;
+-	post->stride = window->lock_buf_width;
++	post->stride = window->lock_buf_stride;
+ 	g_idle_add_full(G_PRIORITY_DEFAULT, atl_lock_post_idle, post, NULL);
+ 	return 0;
+ }
+diff --git a/src/libandroid/native_window.h b/src/libandroid/native_window.h
+index afe6c88..88a50b3 100644
+--- a/src/libandroid/native_window.h
++++ b/src/libandroid/native_window.h
+@@ -22,6 +22,8 @@ struct ANativeWindow {
+ 	void *lock_bits;
+ 	int32_t lock_buf_width;
+ 	int32_t lock_buf_height;
++	int32_t lock_buf_stride; /* pixels */
++	int32_t lock_buf_format; /* 1 RGBA_8888, 2 RGBX_8888, 4 RGB_565 */
+ 	int locked;
+ 	int format; /* last ANativeWindow_setBuffersGeometry format, 0 = unset */
+ };
+-- 
+2.43.0
+

@@ -7,6 +7,7 @@ Release notes: the section of a version is the text of its GitHub release.
 - **Video shows without the hardware decoder.** In some apps, video that the TV decodes in software, and OpenGL content, stayed black. It is now drawn.
 - **Apps use less memory.** ATL kept a second full copy of every native library an app loaded. Apps with large libraries now need up to half as much memory of their own after the start.
 - **No false error when ATL WebOS closes.** Opening an app or pressing Back within seconds of opening ATL WebOS no longer shows "could not open: the TV closed the window at once".
+- **Players that draw video themselves no longer crash.** Some closed at the first picture of a video that the TV did not decode in hardware.
 
 ## 0.2.247
 
