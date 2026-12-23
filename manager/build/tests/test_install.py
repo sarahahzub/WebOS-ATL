@@ -85,8 +85,13 @@ def check_wrapper(root, apk):
             patch.object(m.apkinfo, "info", return_value={"package": pkg, "icon_png": b"icon"}), \
             patch.object(m, "room_for", return_value=None), \
             patch.object(m, "lunapub_until", installer), patch.object(m.time, "time", return_value=60077):
+        # run/ stays when an app is installed over itself: the GPU gets another try
+        (root / alternate / "run").mkdir()
+        (root / alternate / "run/gpu-off").touch()
+        (root / alternate / "run/gpu-failed").touch()
         ok, result = m.install_apk(str(apk), "test")
         assert not ok and "fixture failure" in result
+        assert not (root / alternate / "run/gpu-off").exists() and not (root / alternate / "run/gpu-failed").exists()
 
 
 def check_transfers():

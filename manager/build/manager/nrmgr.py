@@ -334,11 +334,9 @@ def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None, sta
     except OSError as e:
         return False, "cannot save (%s)" % e
     if skia == "gpu":
-        # An explicit GPU selection retries a previous per-app crash fallback once.
-        off = os.path.join(APPS, appid, "run", "gpu-off")
+        # An explicit GPU selection retries a previous per-app crash fallback.
         try:
-            if os.path.isfile(off):
-                os.remove(off)
+            if gpu_again(appid):
                 return True, "GPU drawing will retry on the next launch"
         except OSError:
             return False, "Cannot clear the previous GPU failure"
@@ -435,15 +433,6 @@ def rebuild_app(appid):
         if not good:
             return False, "cannot rebuild: the app's data could not be moved back from USB (%s)" % msg
     os.makedirs(WORK, exist_ok=True)
-    # Reinstall gives the GPU another try: run/gpu-off (set when the app ended within a minute on the GPU) stayed
-    # after a reinstall, and only removing the app (and its data) cleared it (issue #17)
-    gpu_off = os.path.join(APPS, appid, "run", "gpu-off")
-    if os.path.exists(gpu_off):
-        try:
-            os.remove(gpu_off)
-            log("rebuild %s: GPU on again (run/gpu-off removed)" % appid)
-        except OSError:
-            pass
     return install_apk(apk, appid, installed_density_split(appid))
 
 
@@ -1586,6 +1575,37 @@ INPUT_RUN = (
     (b'ATL_IS_TELEVISION=1 ATL_DENSITY=320 ', b'ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 '),
     (b'DP=$(cv DPAD); [ "$DP" = mouse ]', b'DP=$(cv DPAD); [ -n "$DP" ] || DP=keys; [ "$DP" = mouse ]'),
 )
+SOCKET_RUN = ((b'''S=/tmp/xdg/wayland-$(echo "$ID" | tr . -)
+''', b'''S=/tmp/xdg/wayland-$(echo "$ID" | tr . -)
+rm -f "$S"  # the last run's: it stays, and the wait below would take it for the new bridge's (app without a display)
+'''),)
+# when an app draws on the CPU instead of the GPU: the choice at the start, the minute after which a failure is
+# forgotten, and the rule at the end (the rest of the script). They only work together, so all are replaced or none
+GPU_PARTS = (rb'(?s)(?<=\nGPUENV=ATL_GPU_WL=1\n).*?(?=# ATL accepts multiple APKs)',
+             rb'(?m)^\( while sleep 60; do .*$',
+             rb'(?s)(?<=\n)# a crash or failure within a minute on the GPU.*')
+
+
+def _gpu_rule(script):
+    """an app's launcher with the GPU rule of RUN_SH"""
+    now = [re.findall(part, RUN_SH.encode()) for part in GPU_PARTS]
+    if any(len(n) != 1 or len(re.findall(part, script)) != 1 for part, n in zip(GPU_PARTS, now)):
+        return script
+    for part, (text,) in zip(GPU_PARTS, now):
+        script = re.sub(part, lambda _m: text, script)
+    return script
+
+
+def gpu_again(appid):
+    """forget that an app failed on the GPU; True if it was off"""
+    off = False
+    for name in ("gpu-failed", "gpu-off"):
+        try:
+            os.remove(os.path.join(APPS, appid, "run", name))
+            off = name == "gpu-off"
+        except FileNotFoundError:
+            pass
+    return off
 
 
 def upgrade_launcher_stamp(appid):
@@ -1602,9 +1622,10 @@ def upgrade_launcher_stamp(appid):
             new = new.replace(o, n, 1)
     if GENERAL_RUN[0] in new and GENERAL_RUN[1].decode() in RUN_SH:
         new = new.replace(GENERAL_RUN[0], GENERAL_RUN[1], 1)
-    for old, changed in INPUT_RUN:
+    for old, changed in INPUT_RUN + SOCKET_RUN:
         if old in new and changed not in new and changed.decode() in RUN_SH:
             new = new.replace(old, changed, 1)
+    new = _gpu_rule(new)
     # Upgrade both the legacy launcher and the first private launcher,
     # which refused to start after the developer-mode boot permission reset.
     legacy = (b'fixperm() { for t in home data;' in new and
@@ -1925,6 +1946,13 @@ def install_apk(apk_path, src, resources=None):
     except Exception as e:
         log("badge/splash failed", repr(e))
     appid = app_id_for(pkg)
+    # another try for the GPU: run/gpu-off (set when the app ended within a minute on the GPU) stays after an
+    # install over the app, and only removing the app (and its data) cleared it (issue #17)
+    try:
+        if gpu_again(appid):
+            log("install %s: GPU on again (run/gpu-off removed)" % appid)
+    except OSError:
+        pass
     if helper_moved(appid):
         return queue_usb_apk(appid, apk_path, resources)
     full = room_for(apk_path, len(resources) if resources else 0)

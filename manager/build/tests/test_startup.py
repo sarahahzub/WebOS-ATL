@@ -14,9 +14,13 @@ with tempfile.TemporaryDirectory() as td:
     (d / "bin").mkdir()
     launcher = d / "bin/run.sh"
     old = m.RUN_SH.encode()
-    for a, b in m.INPUT_RUN:
+    for a, b in m.INPUT_RUN + m.SOCKET_RUN:
         assert b in old
         old = old.replace(b, a)
+    for part, text in zip(m.GPU_PARTS, (b'[ -f "$R/gpu-off" ] && GPUENV=ATL_GPU_WL=0\n', b'( while sleep 60; do trim; done ) &',
+                                        b'# a crash or failure within a minute on the GPU\n: > "$R/gpu-off"\n')):
+        old, n = m.re.subn(part, lambda _m: text, old)
+        assert n == 1
     launcher.write_bytes(old)
     assert m.upgrade_launcher_stamp(app) and launcher.read_bytes() == m.RUN_SH.encode()
     assert not m.upgrade_launcher_stamp(app)
@@ -51,10 +55,12 @@ with tempfile.TemporaryDirectory() as td:
     m._dex2oat = compile_app
     assert m.set_startup(app, 'normal')[0]
     assert (cache / m._art_name(str(apk), 'dex')).read_bytes() == profile
-    off = d / 'run/gpu-off'
+    off, failed = d / 'run/gpu-off', d / 'run/gpu-failed'
     off.touch()
-    assert m.set_settings(app, skia='on')[0] and off.exists()
-    assert m.set_settings(app, skia='gpu')[0] and not off.exists()
+    failed.touch()
+    assert m.set_settings(app, skia='on')[0] and off.exists() and failed.exists()
+    assert m.set_settings(app, skia='gpu') == (True, "GPU drawing will retry on the next launch")
+    assert not off.exists() and not failed.exists()
     assert m.read_settings(app)['SKIA'] == 'gpu'
     assert m.set_settings(app, buffers='small')[0]
     assert m.read_settings(app)['ENV_ATL_SKIA_MALLOC'] == '0'

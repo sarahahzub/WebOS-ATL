@@ -130,6 +130,7 @@ SKIAENV="ATL_SKIA=1 ATL_SKIA_GPU=1"
 if [ "$(cv SKIA)" = 0 ]; then SKIAENV=; fi
 mkdir -p /tmp/xdg 2>/dev/null
 S=/tmp/xdg/wayland-$(echo "$ID" | tr . -)
+rm -f "$S"  # the last run's: it stays, and the wait below would take it for the new bridge's (app without a display)
 # hardware video (HWDEC=0 in the app's settings: software decoding): atlvdec = this app's bin/run, socket V; the
 # window is exported (XDGSHIM_EXPORT) so the helper can place the video plane under it and xdgshim cuts the hole
 V=/tmp/xdg/atlvdec-$(echo "$ID" | tr . -)
@@ -207,7 +208,14 @@ else
 fi
 # the GPU through the Wayland window (Mali TVs, see AppRun): off for this app after it ended within a minute on it
 GPUENV=ATL_GPU_WL=1
-[ -f "$R/gpu-off" ] && GPUENV=ATL_GPU_WL=0
+# run/gpu-off holds the versions of ATL WebOS and the TV's software it was written with: another version of either
+# may have fixed it, so the app gets one more try. ATL_GPU_SKIP: only this start, right after a failure
+GPUVER=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$M/appinfo.json" 2>/dev/null; cat /etc/os-release /proc/version 2>/dev/null)
+if [ -f "$R/gpu-off" ] && [ "$(cat "$R/gpu-off")" != "$GPUVER" ]; then
+	mv -f "$R/gpu-off" "$R/gpu-failed"
+	o "GPU off since another version of ATL WebOS or the TV's software: trying it again"
+fi
+if [ -f "$R/gpu-off" ] || [ -n "${ATL_GPU_SKIP:-}" ]; then GPUENV=ATL_GPU_WL=0; fi
 # ATL accepts multiple APKs. Keep app.apk first for data and native libraries.
 RESAPK=
 if grep -qx 'DENSITY_SPLIT=1' "$D/apk.conf"; then
@@ -245,7 +253,7 @@ if [ "$XL" = true ]; then
 	  } >> "$L" 2>&1 ) < /dev/null > /dev/null 2>&1 &
 fi
 @LOG_TRIM@
-( while sleep 60; do trim; cbetrim; done ) < /dev/null > /dev/null 2>&1 &
+( while sleep 60; do trim; cbetrim; [ "$GPUENV" = ATL_GPU_WL=1 ] && rm -f "$R/gpu-failed"; done ) < /dev/null > /dev/null 2>&1 &
 TRIM=$!
 # the helper must not outlive the app: one stuck in NDL holds the TV's only video decoder
 vstop() { [ -n "$VDEC" ] || return; kill $VDEC 2>/dev/null; i=0; while kill -0 $VDEC 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $VDEC 2>/dev/null; rm -f "$V" "$V.winid" "$V.winid.region"; }
@@ -300,15 +308,32 @@ if [ -f "$AT" ]; then
 		fi
 	fi
 fi
-# a crash or failure within a minute on the GPU: the next start draws on the CPU (run/gpu-off; Reinstall or adding
-# the app again clears it). The Wayland-window GPU path (Mali), or any GPU start where GTK lost the display at its
-# first GL flush (LG C1, webOS 6.5.3: "Error flushing display: Invalid argument"). Not when the app's own code failed:
-# a missing ATL native (UnsatisfiedLinkError) or a JNI abort ends the app on the CPU too (issue #17)
-if [ -n "${BADEND:-}" ] && [ ! -f "$R/gpu-off" ] && grep -a -q -E "GPU through the Wayland window|Error flushing display" "$R/app.log" 2>/dev/null &&
+# a crash or failure within a minute on the GPU: the app starts again on the CPU. The first time (run/gpu-failed) the
+# next start tries the GPU again, a second failure in a row turns it off for the app (run/gpu-off). The Wayland-window
+# GPU path (Mali), or any GPU start where GTK lost the display at its first GL flush (LG C1, webOS 6.5.3: "Error
+# flushing display: Invalid argument"). Not when the app's own code failed: a missing ATL native (UnsatisfiedLinkError)
+# or a JNI abort ends the app on the CPU too (issue #17), and so does its own uncaught exception (exit code 10),
+# unless that is about EGL or OpenGL
+early() { awk -v a="$GT0" -v b="$(up)" 'BEGIN { exit !(b - a < 60) }'; }
+if [ -n "${BADEND:-}" ] && [ "$GPUENV" = ATL_GPU_WL=1 ] && grep -a -q -E "GPU through the Wayland window|Error flushing display" "$R/app.log" 2>/dev/null &&
    ! grep -a -q -E "ATL: root cause .*UnsatisfiedLinkError|JNI DETECTED ERROR|Failed anonymous mmap|heap.cc:[0-9]+\] Check failed" "$R/app.log" 2>/dev/null &&
-   awk -v a="$GT0" -v b="$(up)" 'BEGIN { exit !(b - a < 60) }'; then
-	: > "$R/gpu-off"
-	o "ended within a minute on the GPU: GPU off for this app, starting it again on the CPU"
+   ! { [ "${RC:-}" = 10 ] && grep -a -q "hacky_uncaught_exception_handler: Thread" "$R/app.log" &&
+       ! sed -n '/hacky_uncaught_exception_handler: Thread/,$p' "$R/app.log" | grep -a -q -E "EGL|egl[A-Z]|GLES|GLException|opengl|OpenGL|Error flushing display"; } &&
+   early; then
+	if [ -f "$R/gpu-failed" ]; then
+		printf '%s\n' "$GPUVER" > "$R/gpu-off"
+		rm -f "$R/gpu-failed"
+		o "ended within a minute on the GPU again: GPU off for this app, starting it again on the CPU"
+	else
+		: > "$R/gpu-failed"
+		o "ended within a minute on the GPU: starting it again on the CPU, the next start tries the GPU"
+	fi
 	toast "ATL WebOS: $(title) could not draw with the TV's GPU. Starting it again without the GPU."
+	ATL_GPU_SKIP=1; export ATL_GPU_SKIP
 	exec sh "$0" "$@"
+fi
+# the same early end on the CPU: the GPU was not the cause, so the next start may use it again
+if [ "${RC:-0}" -ne 0 ] && [ "$GPUENV" = ATL_GPU_WL=0 ] && early; then
+	rm -f "$R/gpu-off" "$R/gpu-failed"
+	o "ended within a minute on the CPU too: GPU on again for this app from its next start"
 fi
