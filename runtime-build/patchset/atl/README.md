@@ -25,6 +25,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1200 | Java heap without its spare copy on TVs that give a process 2 GB of addresses |
 | 1210 | `pthread_exit` runs the cleanup handlers the thread registered |
 | 1220 | Closed OpenGL surfaces are freed, no endless wait for a buffer, `eglTerminate` keeps GTK's display |
+| 1230 | `AudioTrack` without a sound device: a write larger than the buffer returns |
 
 ## Read or compare the source
 

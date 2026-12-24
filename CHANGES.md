@@ -6,6 +6,7 @@ Release notes: the section of a version is the text of its GitHub release.
 
 - **Closing a video no longer freezes the app.** Players that bring their own video engine could lock up together with their screen when a video was closed.
 - **Closed videos and games give their memory back.** Each one drawn with OpenGL kept up to 60 MB until the app itself was closed. On TVs with little address space the app ended after some of them.
+- **No freeze without sound output.** When the TV gave ATL no sound device, a player that sends a lot of sound at once could hang.
 
 ## 0.2.248
 
