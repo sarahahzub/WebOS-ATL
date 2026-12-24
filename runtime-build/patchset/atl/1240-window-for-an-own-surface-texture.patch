@@ -1,0 +1,123 @@
+From 6c40e3dd9eaf5ba7ab7fd176063e777bd2fa75e3 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:59:08 +0530
+Subject: [PATCH] Native windows: one for an app's own SurfaceTexture
+
+ANativeWindow_fromSurface returned NULL for the Surface of a SurfaceTexture the app made for its own GL texture, after
+asking a widget that does not exist for its size for a second. Native players draw hardware decoded video through such a
+Surface; one that expects a window, as on Android, aborted after asking once per picture.
+
+The window is now valid and there at once. The TV's decoder cannot draw into it, so AMediaCodec_configure reports an
+error as before and the app goes on with its own decoder. A Surface without a view or SurfaceTexture still gives NULL,
+without the wait.
+---
+ src/libandroid/egl.c           |  2 +-
+ src/libandroid/native_window.c | 41 +++++++++++++++++++++++++++++-----
+ 2 files changed, 36 insertions(+), 7 deletions(-)
+
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 432a844..c0a5a5f 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -613,7 +613,7 @@ EGLBoolean bionic_eglDestroyImageKHR(EGLDisplay dpy, EGLImage image)
+ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, struct ANativeWindow *native_window, EGLint const *attrib_list)
+ {
+ 	// better than crashing (TODO: check if apps try to use the NULL value anyway)
+-	if (!native_window)
++	if (!native_window || !native_window->surface_view_widget) /* no widget: an app's own SurfaceTexture */
+ 		return NULL;
+ 
+ 	ANativeWindow_acquire(native_window);
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index cd1758e..094e48a 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -138,14 +138,17 @@ void ANativeWindow_release(struct ANativeWindow *native_window)
+ 	}
+ }
+ 
++/* a window of an app's own SurfaceTexture has no widget (see ANativeWindow_fromSurface) */
+ int32_t ANativeWindow_getWidth(struct ANativeWindow *native_window)
+ {
+-	return gtk_widget_get_width(native_window->surface_view_widget);
++	GtkWidget *widget = native_window->surface_view_widget;
++	return widget ? gtk_widget_get_width(widget) : native_window->width;
+ }
+ 
+ int32_t ANativeWindow_getHeight(struct ANativeWindow *native_window)
+ {
+-	return gtk_widget_get_height(native_window->surface_view_widget);
++	GtkWidget *widget = native_window->surface_view_widget;
++	return widget ? gtk_widget_get_height(widget) : native_window->height;
+ }
+ 
+ /**
+@@ -203,8 +206,8 @@ int32_t ANativeWindow_setBuffersGeometry(ANativeWindow *window,
+ 	if (width < 0 || height < 0 || (width == 0) != (height == 0))
+ 		return -1;
+ 	if (width == 0) {
+-		window->width = gtk_widget_get_width(window->surface_view_widget);
+-		window->height = gtk_widget_get_height(window->surface_view_widget);
++		window->width = ANativeWindow_getWidth(window);
++		window->height = ANativeWindow_getHeight(window);
+ 		window->format = 0;
+ 	} else {
+ 		window->width = width;
+@@ -298,7 +301,7 @@ static void lock_describe(const struct ANativeWindow *window, ANativeWindow_Buff
+ int32_t ANativeWindow_lock(ANativeWindow *window, ANativeWindow_Buffer *outBuffer,
+                            ARect *inOutDirtyBounds)
+ {
+-	if (!window || !outBuffer)
++	if (!window || !outBuffer || !window->surface_view_widget)
+ 		return -1;
+ 	int32_t w = window->lock_width > 0 ? window->lock_width : window->width;
+ 	int32_t h = window->lock_height > 0 ? window->lock_height : window->height;
+@@ -454,6 +457,27 @@ static void on_resize(GtkWidget *self, gint width, gint height, ANativeWindow *n
+ }
+ 
+ extern GThread *main_thread_id;
++
++/* A Surface of a SurfaceTexture the app made for its own GL texture is on no view, but its window is valid. Nothing can
++ * be drawn into it here: AMediaCodec_configure, eglCreateWindowSurface and ANativeWindow_lock report an error, and the
++ * app goes on with its own decoder. 1x1 is the size of a SurfaceTexture before setDefaultBufferSize. */
++static ANativeWindow *window_without_widget(JNIEnv *env, jobject surface)
++{
++	jobject surface_texture = _GET_OBJ_FIELD(surface, "surfaceTexture", "Landroid/graphics/SurfaceTexture;");
++	gboolean usable = surface_texture && !_GET_BOOL_FIELD(surface_texture, "released");
++	(*env)->DeleteLocalRef(env, surface_texture);
++	fprintf(stderr, "ANativeWindow_fromSurface: %s\n",
++	        usable ? "the app's own SurfaceTexture, a window without a view" : "the Surface has no view, returning NULL");
++	if (!usable)
++		return NULL;
++
++	struct ANativeWindow *native_window = calloc(1, sizeof(struct ANativeWindow));
++	native_window->refcount = 1;
++	native_window->width = 1;
++	native_window->height = 1;
++	return native_window;
++}
++
+ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
+ {
+ 	int width;
+@@ -471,7 +495,10 @@ ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface)
+ 		.global_remove = wl_registry_global_remove_handler
+ 	};
+ 
+-	GtkWidget *surface_view_widget = gtk_widget_get_first_child(_PTR(_GET_LONG_FIELD(surface, "widget")));
++	GtkWidget *surface_widget = _PTR(_GET_LONG_FIELD(surface, "widget"));
++	GtkWidget *surface_view_widget = surface_widget ? gtk_widget_get_first_child(surface_widget) : NULL;
++	if (!surface_view_widget)
++		return window_without_widget(env, surface);
+ 	/* wait until the SurfaceView widget is laid out. On another thread (a player's render thread) this spun at full
+ 	 * CPU without sleeping, and when the main thread was meanwhile waiting for that player (its surface attach
+ 	 * waits for its video thread) the widget was never laid out: the app hung on a black screen with one core busy.
+@@ -647,6 +674,8 @@ ANativeWindow *ANativeWindow_fromSurfaceTexture(JNIEnv *env, jobject surfaceText
+ 
+ VkResult bionic_vkCreateAndroidSurfaceKHR(VkInstance instance, const VkAndroidSurfaceCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface)
+ {
++	if (!pCreateInfo->window->surface_view_widget)
++		return VK_ERROR_INITIALIZATION_FAILED;
+ 	GdkDisplay *display = gtk_widget_get_display(pCreateInfo->window->surface_view_widget);
+ 
+ 	if (GDK_IS_WAYLAND_DISPLAY(display)) {
