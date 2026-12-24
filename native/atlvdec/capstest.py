@@ -9,7 +9,8 @@ getConfigs (ATLVDEC_LUNA), then checks the JSON it writes for ATL (ATLVDEC_CAPS)
      codec), the TV's flags from getConfigs, backend starfish;
   2. a second start on the same firmware reuses the TV's flags without asking again; a new firmware asks;
   3. a k5lp TV whose jail lacks /dev/rtkmem: no hardware video (HELLO "none", OPEN refused), and with it: works;
-  4. webOS 4.4: NDL v2 is never called (OPEN in release-time mode refused), Starfish uses ACB without a window ID."""
+  4. webOS 4.4: NDL v2 is never called (OPEN in release-time mode refused), Starfish uses ACB without a window ID;
+  5. Dolby Vision: declared in the Load on a TV that has it, left out elsewhere, HDR10 when the TV refuses it."""
 import json
 import os
 import shutil
@@ -171,6 +172,41 @@ def check_plane(exe, root, caps, env, check):
           '"windowId":"win1"' in log.read_text().rsplit("[sf-stub] Load ", 1)[-1], reply)
 
 
+def check_dolby(exe, root, caps, env, check):
+    log = Path(root, "helper.log")
+
+    def load(profile, luna=None, codec=2, **extra):
+        """OPEN on a fresh helper: status, the payloads of its Loads (the last one is what plays)"""
+        if os.path.exists(caps):
+            os.unlink(caps)
+        h = Helper(exe, root, caps, dict(env, ATLVDEC_LUNA=luna or env["ATLVDEC_LUNA"], **extra))
+        wait_caps(caps, lambda j: j["tv"]["known"])
+        n = len(log.read_text())
+        o = bytearray(sftest.open_v2(codec=codec, w=3840, h=2160, transfer=16, hdr=True))
+        o[26] = profile
+        st, _ = h.ask(AVD_OPEN, bytes(o))
+        h.stop()
+        text = log.read_text()[n:]
+        return st, [l.split("Load ", 1)[1] for l in text.splitlines() if "[sf-stub] Load " in l], text
+
+    fs(root, "6.5.3", "lm21u", True)
+    tv = env["ATLVDEC_LUNA"].replace("supportDolbyHDRContents\\\":false", "supportDolbyHDRContents\\\":true")
+    for p in (5, 8):
+        st, loads, _ = load(p, tv)
+        option = json.loads(loads[-1])["args"][0]["option"] if loads else {}
+        got = option.get("externalStreamingInfo", {}).get("contents", {}).get("DolbyHdrInfo")
+        check("Dolby Vision profile %d in the Load" % p, st == 0 and len(loads) == 1 and
+              got == {"encryptionType": "clear", "profileId": p, "trackType": "single"}, "%d %s" % (st, got))
+    for name, args in (("HEVC without it", (0, tv)), ("H.264", (5, tv, 1)), ("a TV without it", (8, None))):
+        st, loads, _ = load(*args)
+        check("no Dolby Vision in the Load: " + name, st == 0 and len(loads) == 1 and "DolbyHdrInfo" not in loads[0], str(loads))
+    st, loads, text = load(8, tv, SFSTUB_NO_LOAD="dv")
+    check("profile 8 refused by the TV: loaded as HDR10", st == 0 and len(loads) == 2 and "DolbyHdrInfo" in loads[0] and
+          "DolbyHdrInfo" not in loads[1] and '"hdrType":"HDR10"' in text, "%d %s" % (st, loads))
+    st, loads, text = load(5, tv, SFSTUB_NO_LOAD="dv")
+    check("profile 5 refused by the TV: no HDR10 in it, NDL as for any stream", len(loads) == 1 and "using NDL" in text, "%d %s" % (st, loads))
+
+
 def main():
     keep = "--keep" in sys.argv
     root = tempfile.mkdtemp(prefix="capstest-")
@@ -254,6 +290,7 @@ def main():
     st, m = h.ask(AVD_OPEN, open_msg(1, False))
     h.stop()
     check("webOS 5.5: NDL v2 loads", st == 0, "%d %s" % (st, m))
+    check_dolby(exe, root, caps, env, check)
 
     if fails or keep:
         print("logs in", root)

@@ -41,6 +41,7 @@
 
 #include "ac3.h"
 #include "acb.h"
+#include "caps.h"
 #include "sf.h"
 #include "ssguard.h"
 
@@ -780,16 +781,22 @@ static void build_load(char *p, size_t n, const struct avd_open *o, int audio)
 	else if (audio && a_enc == 1) /* ss4s's pcmInfo (moonlight-tv feeds PCM to this pipeline the same way) */
 		snprintf(pcm, sizeof(pcm), ",\"pcmInfo\":{\"channelMode\":\"%s\",\"format\":\"S16LE\",\"sampleRate\":%g,"
 		         "\"bitsPerSample\":16,\"layout\":\"interleaved\"}", a_ch == 1 ? "mono" : "stereo", a_rate / 1000.0);
+	/* Dolby Vision: one track, as both layers of profile 7 never come here. ATLVDEC_SF_DV=0: HDR10 */
+	const char *no_dv = getenv("ATLVDEC_SF_DV");
+	char dv[96] = "";
+	if (o->dolby_profile && o->codec == AVD_CODEC_HEVC && caps.dolby_vision != 0 && !(no_dv && !strcmp(no_dv, "0")))
+		snprintf(dv, sizeof(dv), ",\"DolbyHdrInfo\":{\"encryptionType\":\"clear\",\"profileId\":%u,\"trackType\":\"single\"}",
+		         o->dolby_profile);
 	snprintf(p, n,
 	         "{\"args\":[{\"mediaTransportType\":\"BUFFERSTREAM\",\"option\":{\"appId\":\"%s\"%s%s%s,"
-	         "\"externalStreamingInfo\":{\"contents\":{\"codec\":{\"video\":\"%s\"%s},\"esInfo\":%s,\"format\":\"RAW\",\"provider\":\"webosatl\"%s},"
+	         "\"externalStreamingInfo\":{\"contents\":{\"codec\":{\"video\":\"%s\"%s},\"esInfo\":%s,\"format\":\"RAW\",\"provider\":\"webosatl\"%s%s},"
 	         "\"streamQualityInfo\":true,\"streamQualityInfoNonFlushable\":true,\"audioSync\":%s,\"restartStreaming\":false,"
 	         "\"bufferingCtrInfo\":{\"bufferMaxLevel\":0,\"bufferMinLevel\":0,\"preBufferByte\":0,\"qBufferLevelAudio\":0,\"qBufferLevelVideo\":0,"
 	         "\"srcBufferLevelAudio\":{\"minimum\":1,\"maximum\":%d},\"srcBufferLevelVideo\":{\"minimum\":1,\"maximum\":8388608}}},"
 	         "\"needAudio\":%s,\"queryPosition\":false,\"lowDelayMode\":%s,\"transmission\":{\"contentsType\":\"LIVE\"},"
 	         "\"adaptiveStreaming\":{\"audioOnly\":false%s,\"maxWidth\":%d,\"maxHeight\":%d,\"maxFrameRate\":%d}}}]}",
 	         app, win[0] ? ",\"windowId\":\"" : "", win, win[0] ? "\"" : "", codec_name(o->codec), !audio ? "" : a_enc == 5 ? ",\"audio\":\"AC3\"" : a_enc == 6 ? ",\"audio\":\"AC3 PLUS\"" : ",\"audio\":\"PCM\"",
-	         es, pcm, audio || env_on("ATLVDEC_SF_AUDIOSYNC") ? "true" : "false", audio ? 1 << 20 : 32768, audio ? "true" : "false",
+	         es, pcm, dv, audio || env_on("ATLVDEC_SF_AUDIOSYNC") ? "true" : "false", audio ? 1 << 20 : 32768, audio ? "true" : "false",
 	         env_on("ATLVDEC_SF_LOWDELAY") ? "true" : "false",
 	         o->fps_milli ? ",\"adaptiveResolution\":true" : "", mw, mh, mfps);
 }
@@ -1704,6 +1711,11 @@ static int do_load(int audio, char *msg, size_t n)
 		ev_epoch = 0;
 		pthread_mutex_unlock(&mu);
 		close_plane();
+		if (cur.dolby_profile == 8) { /* its base layer is HDR10, HLG or SDR: every HEVC decoder shows it */
+			LOG("Load refused with Dolby Vision: once more without it");
+			cur.dolby_profile = 0;
+			return do_load(audio, msg, n);
+		}
 		snprintf(msg, n, "Starfish Load refused the stream");
 		return -1;
 	}
@@ -1779,7 +1791,8 @@ int sf_is_loaded(void)
 
 int sf_same_stream(const struct avd_open *o)
 {
-	return (loaded || pair_wait) && o->codec == cur.codec && o->width == cur.width && o->height == cur.height;
+	return (loaded || pair_wait) && o->codec == cur.codec && o->width == cur.width && o->height == cur.height &&
+	       o->dolby_profile == cur.dolby_profile;
 }
 
 void sf_reuse(void)

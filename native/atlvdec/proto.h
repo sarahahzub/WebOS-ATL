@@ -59,7 +59,9 @@ struct avd_open {
 	uint8_t primaries;   /* 1 BT.709, 9 BT.2020 */
 	uint8_t matrix;      /* 1 BT.709, 9 BT.2020 non-constant */
 	uint8_t full_range;  /* 1 full, 0 limited / unknown */
-	uint8_t has_mastering, has_light_level, pad[2];
+	uint8_t has_mastering, has_light_level;
+	uint8_t dolby_profile; /* HEVC with Dolby Vision that the TV is to show: its profile (5, 8); 0 = none */
+	uint8_t pad;
 	uint16_t primaries_xy[3][2]; /* R, G, B chromaticity in 0.00002 units */
 	uint16_t white_xy[2];
 	uint32_t max_luminance;      /* cd/m2 */

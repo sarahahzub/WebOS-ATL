@@ -1,0 +1,343 @@
+From 085df70ba24a9eac931f23dd489684842bb3972c Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:20:38 +0530
+Subject: [PATCH] MediaCodec: Dolby Vision video
+
+No decoder was listed for video/dolby-vision. Players show profile 8 with the HEVC decoder then (as HDR10), but
+profiles 5 and 7 not at all: no picture.
+
+TVs with Dolby Vision now list a decoder for profiles 5, 7 and 8; other HDR TVs list profile 7. Profiles 5 and 8 go to
+the TV's player as Dolby Vision (the helper declares them in its Load). Profile 7 has a second layer that the TV's player
+does not take in one track: its base layer plays, as HDR10, and Dolby's data and the second layer are left out.
+ATL_HWDEC_DV=0 in an app's settings lists no such decoder, as before.
+---
+ .../media/android_media_MediaCodec.c          | 50 +++++++++++++++++--
+ src/api-impl/android/media/AtlHwCaps.java     | 23 +++++++--
+ src/api-impl/android/media/MediaCodec.java    | 16 ++++++
+ .../android/media/MediaCodecInfo.java         | 29 ++++++++++-
+ .../android/media/MediaCodecList.java         | 13 +++--
+ 5 files changed, 121 insertions(+), 10 deletions(-)
+
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index 62a9a7a..c6007a6 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -59,6 +59,7 @@ struct ATL_codec_context {
+ 	int hw_width, hw_height;
+ 	int hw_fps_milli, hw_standard, hw_transfer, hw_range; /* MediaFormat, for the helper's OPEN */
+ 	uint8_t hw_hdr[25];
++	int hw_dolby; /* Dolby Vision: 5 or 8 = the TV shows it, -1 = only the HDR10 base layer plays */
+ 	int hw_hdr_len;
+ };
+ 
+@@ -74,7 +75,7 @@ enum { AVD_OPEN = 1, AVD_FEED = 2, AVD_AREA = 3, AVD_FLUSH = 4, AVD_CLOSE = 5, A
+ /* protocol 2 OPEN (native/atlvdec/proto.h struct avd_open, 56 bytes); a protocol-1 helper reads the first 12 */
+ struct avd_open2 {
+ 	uint32_t codec, width, height, flags, fps_milli;
+-	uint8_t transfer, primaries, matrix, full_range, has_mastering, has_light_level, pad[2];
++	uint8_t transfer, primaries, matrix, full_range, has_mastering, has_light_level, dolby_profile, pad;
+ 	uint16_t primaries_xy[3][2], white_xy[2];
+ 	uint32_t max_luminance, min_luminance;
+ 	uint16_t max_cll, max_fall;
+@@ -115,6 +116,7 @@ struct hwdec {
+ 	uint8_t *prefix; /* non-VCL input (config) waiting for the next picture */
+ 	size_t prefix_len;
+ 	gboolean hevc;
++	gboolean base_layer; /* Dolby Vision as HDR10: Dolby's NAL units are left out */
+ 	gboolean vp9;   /* frames as they are (VP9, AV1, VP8): no Annex-B parsing, no csd */
+ 	gboolean mpeg2; /* MPEG-2 video: a picture start code (00 00 01 00) makes an AU a picture */
+ 	gboolean ahead; /* protocol-2 helper: AUs at queue time, AVD_DUE with the frame's pts at release */
+@@ -408,6 +410,34 @@ static int hw_result(int fd, int timeout_ms, char *msg, size_t n)
+ 	snprintf(msg, n, "%s", got < sizeof(r) ? "no reply" : r.msg);
+ 	return got < sizeof(r) || r.h.type != AVD_RESULT ? -1000 : r.status;
+ }
++/* Dolby Vision, base layer only: leaves out Dolby's data (NAL type 62) and the second layer (63), and returns the new
++ * length. The second layer can be as large as the picture itself. */
++static size_t hw_drop_dolby(uint8_t *b, size_t n)
++{
++	size_t out = 0, from = 0;
++	gboolean keep = TRUE;
++	for (size_t i = 0; i + 3 < n;) {
++		if (b[i + 2] > 1) {
++			i += 3;
++		} else if (b[i] || b[i + 1] || b[i + 2] != 1) {
++			i++;
++		} else {
++			size_t at = i > from && !b[i - 1] ? i - 1 : i; /* 4-byte start code */
++			if (keep) {
++				memmove(b + out, b + from, at - from);
++				out += at - from;
++			}
++			from = at;
++			keep = ((b[i + 3] >> 1) & 0x3f) < 62;
++			i += 3;
++		}
++	}
++	if (keep) {
++		memmove(b + out, b + from, n - from);
++		out += n - from;
++	}
++	return out;
++}
+ 
+ /* MediaFormat COLOR_STANDARD / COLOR_TRANSFER / COLOR_RANGE / HDR_STATIC_INFO -> the helper's OPEN (ITU-T H.273) */
+ static void hw_colour(const struct ATL_codec_context *ctx, struct avd_open2 *o)
+@@ -424,6 +454,8 @@ static void hw_colour(const struct ATL_codec_context *ctx, struct avd_open2 *o)
+ 		case 6: o->transfer = 16; break; /* ST2084 (PQ, HDR10) */
+ 		case 7: o->transfer = 18; break; /* HLG */
+ 	}
++	if (ctx->hw_dolby < 0 && !o->transfer) /* profile 7: always HDR10 below */
++		o->transfer = 16, o->primaries = o->matrix = 9;
+ 	o->full_range = ctx->hw_range == 1;
+ 	if (ctx->hw_hdr_len == 25 && ctx->hw_hdr[0] == 0) { /* type 0: ST 2086 + CTA-861.3, little-endian uint16 */
+ 		uint16_t v[12];
+@@ -495,6 +527,8 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 		o.o.flags |= 2; /* AVD_OPEN_AUDIO: Mode B, ATL_AV_MODE=B */
+ 	o.o.fps_milli = ctx->hw_fps_milli;
+ 	hw_colour(ctx, &o.o);
++	if (hevc && ctx->hw_dolby > 0)
++		o.o.dolby_profile = ctx->hw_dolby;
+ 	/* NDL load takes ~2 s on the TV */
+ 	int status = hw_write_all(fd, &o, sizeof(o)) ? -1000 : hw_result(fd, 30000, rmsg, sizeof(rmsg));
+ 	/* 30 s, was 10 s. A fresh atlvdec loads libplayerAPIs, SDL and the Starfish pipeline (each OPEN after
+@@ -513,6 +547,7 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 	pthread_mutex_init(&hw->lock, NULL);
+ 	hw->fd = fd;
+ 	hw->hevc = hevc;
++	hw->base_layer = hevc && ctx->hw_dolby < 0;
+ 	hw->vp9 = vp9 || av1 || vp8; /* whole frames (AV1: temporal units), no csd in front */
+ 	hw->mpeg2 = mpeg2;
+ 	hw->ahead = strstr(rmsg, " ahead") != NULL;
+@@ -529,8 +564,9 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 	hw->widget = g_object_ref(widget);
+ 	hw->last_area = -1000000000;
+ 	ctx->hw = hw;
+-	fprintf(stderr, "ATL_HWDEC: hardware decode active: %s %dx%d %.3f fps via %s (%s: %s)\n", name, ctx->hw_width, ctx->hw_height,
+-	        ctx->hw_fps_milli / 1000.0, path, hw->ahead ? "AUs at queue time" : "AUs at release time", rmsg);
++	fprintf(stderr, "ATL_HWDEC: hardware decode active: %s %dx%d %.3f fps via %s (%s: %s)%s\n", name, ctx->hw_width, ctx->hw_height,
++	        ctx->hw_fps_milli / 1000.0, path, hw->ahead ? "AUs at queue time" : "AUs at release time", rmsg,
++	        o.o.dolby_profile ? ", Dolby Vision" : hw->base_layer ? ", Dolby Vision's HDR10 base layer" : "");
+ 	hwdec_check_area(hw);
+ 	return TRUE;
+ }
+@@ -577,6 +613,8 @@ static int hwdec_queue(JNIEnv *env, struct hwdec *hw, jobject buffer, jlong pts)
+ 	if (len)
+ 		memcpy(au + off, data, len);
+ 	release_nio_buffer(env, array_ref, array);
++	if (hw->base_layer)
++		len = hw_drop_dolby(au + pre, len);
+ 	if (!hw->vp9 && !(hw->mpeg2 ? hw_mpeg2_picture(au + pre, len) : hw_has_vcl(au + pre, len, hw->hevc))) { /* config only: goes in front of the next picture */
+ 		free(hw->prefix);
+ 		hw->prefix = au;
+@@ -750,6 +788,12 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1set_1video_1info(JN
+ 	}
+ }
+ 
++JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1set_1dolby_1vision(JNIEnv *env, jobject this, jlong codec, jint profile)
++{
++	struct ATL_codec_context *ctx = _PTR(codec);
++	ctx->hw_dolby = profile > 0 ? profile : -1;
++}
++
+ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1set_1output_1surface(JNIEnv *env, jobject this, jlong codec, jobject surface_obj)
+ {
+ 	struct ATL_codec_context *ctx = _PTR(codec);
+diff --git a/src/api-impl/android/media/AtlHwCaps.java b/src/api-impl/android/media/AtlHwCaps.java
+index bbf44d0..49160cb 100644
+--- a/src/api-impl/android/media/AtlHwCaps.java
++++ b/src/api-impl/android/media/AtlHwCaps.java
+@@ -11,6 +11,8 @@ import org.json.JSONObject;
+  *   - AV1 and VP8 go to the hardware decoder only where the TV's decoder reports them;
+  *   - HDR10/HLG profiles (HEVC Main10 HDR10, VP9 Profile 2 HDR, AV1 Main10 HDR10) only where the TV says it shows
+  *     HDR (getConfigs tv.model.supportHDR) and its pipeline takes HDR metadata (setHdrInfo);
++ *   - Dolby Vision: profiles 5 and 8 only where the TV shows it, profile 7 (UHD Blu-ray) also on other HDR TVs, as its
++ *     HDR10 base layer (dolbyVisionProfiles);
+  *   - sizes above 1080p only when the app's settings opt in (ATL_HWDEC_4K=1): a larger size changes the track every
+  *     player picks, and the 32-bit app process could not feed 2160p VP9 in time on a 1.2 GB TV (2026-11-02); H.264
+  *     stays at 1080p on webOS 25+, whose pipeline refuses H.264 declared as 4K.
+@@ -29,7 +31,7 @@ public final class AtlHwCaps {
+ 	private static long stamp = -1;
+ 	private static boolean ok;
+ 	private static int webos;
+-	private static boolean hdr, dv, dts, atmos;
++	private static boolean hdr, dv, dts, atmos, starfish;
+ 	private static final Map<String, Limit> video = new HashMap<String, Limit>();
+ 
+ 	private static String key(String mime) {
+@@ -37,7 +39,8 @@ public final class AtlHwCaps {
+ 			return null;
+ 		switch (mime) {
+ 			case "video/avc": return "h264";
+-			case "video/hevc": return "hevc";
++			case "video/hevc":
++			case MediaCodecList.DOLBY_VISION: return "hevc";
+ 			case "video/x-vnd.on2.vp9": return "vp9";
+ 			case "video/av01": return "av1";
+ 			case "video/x-vnd.on2.vp8": return "vp8";
+@@ -59,7 +62,7 @@ public final class AtlHwCaps {
+ 		stamp = s;
+ 		ok = false;
+ 		video.clear();
+-		hdr = dv = dts = atmos = false;
++		hdr = dv = dts = atmos = starfish = false;
+ 		if (!f.isFile())
+ 			return;
+ 		try (FileInputStream in = new FileInputStream(f)) {
+@@ -69,6 +72,7 @@ public final class AtlHwCaps {
+ 				n += k;
+ 			JSONObject j = new JSONObject(new String(b, 0, n, "UTF-8"));
+ 			webos = j.optInt("webos", 0);
++			starfish = "starfish".equals(j.optString("backend"));
+ 			JSONObject v = j.optJSONObject("video");
+ 			if (v != null)
+ 				for (java.util.Iterator<String> it = v.keys(); it.hasNext();) {
+@@ -122,6 +126,19 @@ public final class AtlHwCaps {
+ 		return ok && dv;
+ 	}
+ 
++	/* The Dolby Vision profiles ATL plays, as CodecProfileLevel constants. The TV's player takes 5 and 8 as they are. 7 has
++	 * a second layer that LG's player does not take in one track: it plays as HDR10, its base layer (MediaCodec drops the
++	 * rest). Without a decoder for the type, players show 8 with the HEVC decoder, but 5 and 7 not at all.
++	 * ATL_HWDEC_DV=0 (an app's settings): none, as before. */
++	static int[] dolbyVisionProfiles() {
++		load();
++		if (!ok || !starfish || !video.containsKey("hevc") || "0".equals(System.getenv("ATL_HWDEC_DV")))
++			return new int[0];
++		int p5 = MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvheStn, p7 = MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvheDtb,
++		    p8 = MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvheSt;
++		return dv ? hdr ? new int[] {p5, p7, p8} : new int[] {p5, p8} : hdr ? new int[] {p7} : new int[0];
++	}
++
+ 	/* Display.getHdrCapabilities (android.view): the HDR types the TV shows, from the same report as the codecs */
+ 	public static int[] displayHdrTypes() {
+ 		boolean h = hdr(), d = dolbyVision();
+diff --git a/src/api-impl/android/media/MediaCodec.java b/src/api-impl/android/media/MediaCodec.java
+index 9c7679a..708e54e 100644
+--- a/src/api-impl/android/media/MediaCodec.java
++++ b/src/api-impl/android/media/MediaCodec.java
+@@ -122,6 +122,8 @@ public class MediaCodec {
+ 			native_set_video_info(native_codec, Math.round(frameRate(format) * 1000), (int)number(format, "color-standard"),
+ 			                      (int)number(format, "color-transfer"), (int)number(format, "color-range"),
+ 			                      format.containsKey("hdr-static-info") ? format.getByteBuffer("hdr-static-info") : null);
++			if (MediaCodecList.DOLBY_VISION.equals(format.getString(MediaFormat.KEY_MIME)))
++				native_set_dolby_vision(native_codec, dolbyVisionProfile(format));
+ 			native_configure_video(native_codec, format.getByteBuffer("csd-0"), format.getByteBuffer("csd-1"), surface);
+ 		} else {
+ 			System.out.println("configure: format " + format + " not implemented");
+@@ -130,6 +132,19 @@ public class MediaCodec {
+ 		}
+ 	}
+ 
++	/* 5 or 8: the TV's player shows it; 0: only the HDR10 base layer plays. From KEY_PROFILE, else from Dolby's
++	 * configuration record that a MediaExtractor gives as csd-2 */
++	private static int dolbyVisionProfile(MediaFormat format) {
++		int p = (int)number(format, "profile");
++		ByteBuffer r = p == 0 && format.containsKey("csd-2") ? format.getByteBuffer("csd-2") : null;
++		if (r != null && r.remaining() >= 4)
++			p = 1 << ((r.get(r.position() + 2) & 0xff) >> 1);
++		for (int have : AtlHwCaps.dolbyVisionProfiles())
++			if (have == p)
++				return p == MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvheStn ? 5 : p == MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvheSt ? 8 : 0;
++		return 0;
++	}
++
+ 	/* a numeric MediaFormat entry (apps set frame-rate as int or float), 0 when absent or not a number */
+ 	/* "frame-rate", or for H.264 without one the rate its sequence parameter set gives (AtlVideoRate): the TV's
+ 	 * pipeline paces the picture by it */
+@@ -503,6 +518,7 @@ public class MediaCodec {
+ 	private native void native_configure_audio(long codec, ByteBuffer extradata, int sampleRate, int channelCount);
+ 	private native void native_configure_video(long codec, ByteBuffer csd0, ByteBuffer csd1, Surface surface);
+ 	private native void native_set_video_size(long codec, int width, int height);
++	private native void native_set_dolby_vision(long codec, int profile);
+ 	private native void native_set_video_info(long codec, int fpsMilli, int colorStandard, int colorTransfer, int colorRange, ByteBuffer hdrStaticInfo);
+ 	private native void native_set_output_surface(long codec, Surface surface);
+ 	private native void native_start(long codec);
+diff --git a/src/api-impl/android/media/MediaCodecInfo.java b/src/api-impl/android/media/MediaCodecInfo.java
+index 1489d82..8cfffea 100644
+--- a/src/api-impl/android/media/MediaCodecInfo.java
++++ b/src/api-impl/android/media/MediaCodecInfo.java
+@@ -77,6 +77,11 @@ public class MediaCodecInfo {
+ 					new CodecProfileLevel(CodecProfileLevel.HEVCProfileMain10, CodecProfileLevel.HEVCMainTierLevel51),
+ 					new CodecProfileLevel(CodecProfileLevel.HEVCProfileMain10HDR10, CodecProfileLevel.HEVCMainTierLevel51),
+ 				};
++		} else if (MediaCodecList.DOLBY_VISION.equals(type)) {
++			int[] p = AtlHwCaps.dolbyVisionProfiles();
++			caps.profileLevels = new CodecProfileLevel[p.length];
++			for (int i = 0; i < p.length; i++)
++				caps.profileLevels[i] = new CodecProfileLevel(p[i], CodecProfileLevel.DolbyVisionLevelUhd60);
+ 		} else if ("video/x-vnd.on2.vp9".equals(type)) {
+ 			/* empty before (any profile); with the TV's HDR confirmed, the profiles it decodes and shows */
+ 			if (AtlHwCaps.hdr() && MediaCodecList.hwCodec(type))
+@@ -271,6 +276,28 @@ public class MediaCodecInfo {
+ 		public static final int HEVCProfileMain10HDR10 = 0x1000;
+ 		public static final int HEVCProfileMainStill = 0x04;
+ 
++		// Dolby Vision profiles and levels (AOSP values)
++		public static final int DolbyVisionProfileDvavPer = 0x1;
++		public static final int DolbyVisionProfileDvavPen = 0x2;
++		public static final int DolbyVisionProfileDvheDer = 0x4;
++		public static final int DolbyVisionProfileDvheDen = 0x8;
++		public static final int DolbyVisionProfileDvheDtr = 0x10; /* 4 */
++		public static final int DolbyVisionProfileDvheStn = 0x20; /* 5 */
++		public static final int DolbyVisionProfileDvheDth = 0x40;
++		public static final int DolbyVisionProfileDvheDtb = 0x80; /* 7 */
++		public static final int DolbyVisionProfileDvheSt = 0x100; /* 8 */
++		public static final int DolbyVisionProfileDvavSe = 0x200;
++		public static final int DolbyVisionProfileDvav110 = 0x400;
++		public static final int DolbyVisionLevelHd24 = 0x1;
++		public static final int DolbyVisionLevelHd30 = 0x2;
++		public static final int DolbyVisionLevelFhd24 = 0x4;
++		public static final int DolbyVisionLevelFhd30 = 0x8;
++		public static final int DolbyVisionLevelFhd60 = 0x10;
++		public static final int DolbyVisionLevelUhd24 = 0x20;
++		public static final int DolbyVisionLevelUhd30 = 0x40;
++		public static final int DolbyVisionLevelUhd48 = 0x80;
++		public static final int DolbyVisionLevelUhd60 = 0x100;
++
+ 		// HEVC levels
+ 		public static final int HEVCMainTierLevel1 = 0x1;
+ 		public static final int HEVCMainTierLevel2 = 0x2;
+@@ -329,7 +356,7 @@ public class MediaCodecInfo {
+ 		private final long MAX_AREA;
+ 
+ 		VideoCapabilities(String mime) {
+-			if ("video/hevc".equals(mime) || "video/avc".equals(mime))
++			if ("video/hevc".equals(mime) || "video/avc".equals(mime) || MediaCodecList.DOLBY_VISION.equals(mime))
+ 				maxBitrate = 120000000;
+ 			else
+ 				maxBitrate = 40000000;
+diff --git a/src/api-impl/android/media/MediaCodecList.java b/src/api-impl/android/media/MediaCodecList.java
+index 4256513..f3ea27d 100644
+--- a/src/api-impl/android/media/MediaCodecList.java
++++ b/src/api-impl/android/media/MediaCodecList.java
+@@ -5,6 +5,8 @@ public class MediaCodecList {
+ 	public static final int REGULAR_CODECS = 0;
+ 	public static final int ALL_CODECS = 1;
+ 
++	static final String DOLBY_VISION = "video/dolby-vision";
++
+ 	public MediaCodecList(int kind) {}
+ 
+ 	/* the name of a decoder for a MIME type, or null (findDecoderForFormat was a stub that returned null) */
+@@ -43,13 +45,18 @@ public class MediaCodecList {
+ 	}
+ 
+ 	/* decoders that exist only for the hardware path: HEVC (any helper), AV1 (only where the TV's decoder reports
+-	 * it: FFmpeg's dav1d on the TV's CPU is far too slow, so it is no fallback worth advertising) */
++	 * it: FFmpeg's dav1d on the TV's CPU is far too slow, so it is no fallback worth advertising), Dolby Vision (HEVC
++	 * with Dolby's data, AtlHwCaps.dolbyVisionProfiles) */
+ 	private static String[][] hwOnly() {
+ 		if (!hwdec())
+ 			return new String[0][];
++		java.util.ArrayList<String[]> l = new java.util.ArrayList<String[]>();
++		l.add(new String[] {"hevc", "video/hevc"});
+ 		if (AtlHwCaps.active() && AtlHwCaps.decodes("video/av01"))
+-			return new String[][] {{"hevc", "video/hevc"}, {"libdav1d", "video/av01"}};
+-		return new String[][] {{"hevc", "video/hevc"}};
++			l.add(new String[] {"libdav1d", "video/av01"});
++		if (AtlHwCaps.dolbyVisionProfiles().length > 0)
++			l.add(new String[] {"hevc", DOLBY_VISION});
++		return l.toArray(new String[0][]);
+ 	}
+ 
+ 	/* FFmpeg decoder name and the MIME type apps ask for. Audio is decoded by FFmpeg (multichannel downmixed to

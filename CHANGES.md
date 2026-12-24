@@ -6,6 +6,7 @@ Release notes: the section of a version is the text of its GitHub release.
 
 - **Players with their own video engine use the TV's decoder.** They decoded on the CPU: full HD stuttered, and 4K played sound without a picture. The TV now shows the video, with the player's subtitles on top.
 - **No skipped pictures in native players.** Pictures that a player shows without giving a time were treated as not shown.
+- **Dolby Vision.** On TVs that support it, apps can play Dolby Vision video (profiles 5 and 8) as Dolby Vision. Video from UHD Blu-ray (profile 7) plays as HDR10, also on HDR TVs without Dolby Vision. Profiles 5 and 7 had no picture in most players.
 
 ## 0.2.249
 

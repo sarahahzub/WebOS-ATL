@@ -28,6 +28,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1230 | `AudioTrack` without a sound device: a write larger than the buffer returns |
 | 1240 | A valid native window for an app's own `SurfaceTexture` |
 | 1250 | The TV's decoder also for an app that draws the video itself with OpenGL |
+| 1260 | `MediaCodec`: Dolby Vision video, profiles 5 and 8 through the TV's player, 7 as HDR10 (`ATL_HWDEC_DV=0` off) |
 
 ## Read or compare the source
 
