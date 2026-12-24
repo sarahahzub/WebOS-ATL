@@ -1,0 +1,876 @@
+From 0ebb716c0021e74dcf6b9f927a8bedf11c29bddc Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:20:38 +0530
+Subject: [PATCH] NDK MediaCodec: the TV's decoder for an app that draws the
+ video itself
+
+Native players draw hardware decoded video with OpenGL, through a SurfaceTexture of their own, to put subtitles on it.
+The TV's decoder gives no pictures back, so AMediaCodec_configure refused such a window and the player decoded on the
+CPU: 1080p stuttered, 4K showed no picture.
+
+The codec now takes the window when the texture is attached to an OpenGL context that draws to a view. The video goes to
+the video plane behind the window, at the place where the app draws it (its viewport), and the app gets a see-through
+frame for each picture. Its own frames stay above the video, with the subtitles and the black around the picture. Such a
+surface gets buffers with alpha if the app asked for none. An app whose frames are not see-through there keeps them as
+they are, without a hole.
+
+A frame released without a time (AMediaCodec_releaseOutputBuffer with render) is shown now: the helper got 0, which means
+not shown, and never started its clock. The Java MediaCodec did that already.
+---
+ .../android_graphics_SurfaceTexture.c         |  86 ++++++++++
+ .../android_graphics_SurfaceTexture.h         |  11 ++
+ .../widgets/android_view_SurfaceView.c        |  35 ++--
+ .../widgets/android_view_SurfaceView.h        |   9 +-
+ src/libandroid/egl.c                          | 162 +++++++++++++++---
+ src/libandroid/media.c                        | 126 +++++++++++---
+ src/libandroid/native_window.c                |  25 +--
+ src/libandroid/native_window.h                |   7 +
+ 8 files changed, 393 insertions(+), 68 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.c b/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.c
+index c71c8db..0156ee9 100644
+--- a/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.c
++++ b/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.c
+@@ -15,8 +15,11 @@
+ #include <GLES2/gl2ext.h>
+ 
+ #include "../defines.h"
++#include "../util.h"
+ #include "android_graphics_SurfaceTexture.h"
+ 
++EGLSurface bionic_eglGetCurrentSurface(EGLint readdraw); /* src/libandroid/egl.c */
++
+ struct atl_surface_texture {
+ 	pthread_mutex_t lock;
+ 	uint8_t *buf;
+@@ -25,6 +28,7 @@ struct atl_surface_texture {
+ 	int fresh, released;
+ 	/* GL state, only touched with the app's context current */
+ 	EGLContext ctx;
++	void *drawn_to; /* atl_surface_texture_drawn_to */
+ 	GLuint tex2d, ext;
+ 	int tex_w, tex_h;
+ 	EGLImage image;
+@@ -65,6 +69,86 @@ void atl_surface_texture_unlock(jlong ptr, int64_t ts_ns)
+ 	pthread_mutex_unlock(&s->lock);
+ }
+ 
++/* The codec calls below come from the app's own threads, which stay in native code: local references are dropped at the
++ * end of each call, and a thread that Java does not know is attached for it. NULL: no Java, nothing to leave. */
++static JNIEnv *enter_java(int *attached)
++{
++	JNIEnv *env = NULL;
++	*attached = 0;
++	if ((*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {
++		if ((*jvm)->AttachCurrentThread(jvm, (void **)&env, NULL) != JNI_OK)
++			return NULL;
++		*attached = 1;
++	}
++	(*env)->PushLocalFrame(env, 16);
++	return env;
++}
++
++static void leave_java(JNIEnv *env, int attached)
++{
++	(*env)->PopLocalFrame(env, NULL);
++	if (attached)
++		(*jvm)->DetachCurrentThread(jvm);
++}
++
++void *atl_surface_texture_drawn_to(jobject surface_texture)
++{
++	int attached;
++	void *surface = NULL;
++	JNIEnv *env = enter_java(&attached);
++	if (!env)
++		return NULL;
++	struct atl_surface_texture *s = _PTR(_GET_LONG_FIELD(surface_texture, "nativePtr"));
++	if (s) {
++		pthread_mutex_lock(&s->lock);
++		surface = s->released ? NULL : s->drawn_to;
++		pthread_mutex_unlock(&s->lock);
++	}
++	leave_java(env, attached);
++	return surface;
++}
++
++void atl_surface_texture_see_through(jobject surface_texture, int64_t ts_ns)
++{
++	int attached, stride;
++	JNIEnv *env = enter_java(&attached);
++	if (!env)
++		return;
++	jlong ptr = _GET_LONG_FIELD(surface_texture, "nativePtr");
++	uint8_t *dst = atl_surface_texture_lock(ptr, 16, 16, &stride);
++	if (dst) {
++		memset(dst, 0, 16 * stride);
++		atl_surface_texture_unlock(ptr, ts_ns);
++		(*env)->CallVoidMethod(env, surface_texture, _METHOD(_CLASS(surface_texture), "frameAvailable", "()V"));
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionDescribe(env);
++			(*env)->ExceptionClear(env);
++		}
++	}
++	leave_java(env, attached);
++}
++
++jobject atl_surface_texture_ref(jobject surface_texture)
++{
++	int attached;
++	JNIEnv *env = enter_java(&attached);
++	if (!env)
++		return NULL;
++	jobject ref = (*env)->NewGlobalRef(env, surface_texture);
++	leave_java(env, attached);
++	return ref;
++}
++
++void atl_surface_texture_unref(jobject surface_texture)
++{
++	int attached;
++	JNIEnv *env = surface_texture ? enter_java(&attached) : NULL;
++	if (!env)
++		return;
++	(*env)->DeleteGlobalRef(env, surface_texture);
++	leave_java(env, attached);
++}
++
+ static void gl_reset(struct atl_surface_texture *s)
+ {
+ 	if (s->ctx != EGL_NO_CONTEXT && s->ctx == eglGetCurrentContext()) {
+@@ -167,6 +251,7 @@ JNIEXPORT void JNICALL Java_android_graphics_SurfaceTexture_native_1attach(JNIEn
+ 	struct atl_surface_texture *s = _PTR(ptr);
+ 	pthread_mutex_lock(&s->lock);
+ 	gl_reset(s);
++	s->drawn_to = bionic_eglGetCurrentSurface(EGL_DRAW);
+ 	if (s->buf)
+ 		s->fresh = 1; /* the new texture gets the current frame */
+ 	pthread_mutex_unlock(&s->lock);
+@@ -177,6 +262,7 @@ JNIEXPORT void JNICALL Java_android_graphics_SurfaceTexture_native_1detach(JNIEn
+ 	struct atl_surface_texture *s = _PTR(ptr);
+ 	pthread_mutex_lock(&s->lock);
+ 	gl_reset(s);
++	s->drawn_to = NULL;
+ 	pthread_mutex_unlock(&s->lock);
+ }
+ 
+diff --git a/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.h b/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.h
+index 52689a8..7a65582 100644
+--- a/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.h
++++ b/src/api-impl-jni/graphics/android_graphics_SurfaceTexture.h
+@@ -9,4 +9,15 @@
+ uint8_t *atl_surface_texture_lock(jlong ptr, int width, int height, int *stride);
+ void atl_surface_texture_unlock(jlong ptr, int64_t ts_ns);
+ 
++/* the TV's decoder for a SurfaceTexture that the app draws itself: its picture is on the video plane behind the window,
++ * so the app gets a see-through frame for each one (AMediaCodec, src/libandroid/media.c) */
++
++/* the app's OpenGL surface that was current when the texture was attached to its context, NULL if there is none */
++void *atl_surface_texture_drawn_to(jobject surface_texture);
++/* a see-through frame and its onFrameAvailable */
++void atl_surface_texture_see_through(jobject surface_texture, int64_t ts_ns);
++/* a global reference; any thread */
++jobject atl_surface_texture_ref(jobject surface_texture);
++void atl_surface_texture_unref(jobject surface_texture);
++
+ #endif
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index 620976e..3df1863 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -34,6 +34,17 @@ void surface_view_widget_set_video_hole(SurfaceViewWidget *s, gboolean open)
+ 	atl_queue_draw_chain(GTK_WIDGET(s));
+ }
+ 
++gboolean surface_view_widget_set_frame_above(SurfaceViewWidget *s, const graphene_rect_t *video)
++{
++	if (s->frame_above == (video != NULL) && (!video || graphene_rect_equal(&s->video, video)))
++		return FALSE;
++	s->frame_above = video != NULL;
++	if (video)
++		s->video = *video;
++	atl_queue_draw_chain(GTK_WIDGET(s));
++	return TRUE;
++}
++
+ static gboolean video_hole_open(SurfaceViewWidget *s)
+ {
+ 	/* ATL_HOLE_TEST=1: every SurfaceView has its hole, as in the snapshot below (tests without a decoder) */
+@@ -60,14 +71,15 @@ static SurfaceViewWidget *live_surface_view(void *view_widget)
+ 	return NULL;
+ }
+ 
+-/* atlskia, while a recording is drawn: TRUE when the view shows hardware video in a hole now. Main thread. */
++/* atlskia, while a recording is drawn: 1 when the view shows hardware video in a hole now, 2 when its frame belongs above
++ * the hole. Main thread. */
+ int atl_video_view_hole(void *view_widget)
+ {
+ 	SurfaceViewWidget *s = live_surface_view(view_widget);
+ 	if (!s || !video_hole_open(s))
+ 		return 0;
+ 	s->in_recording = TRUE;
+-	return 1;
++	return s->hole_punch && s->frame_above && s->texture ? 2 : 1;
+ }
+ 
+ /* the producer waits for this before its next frame (egl.c) */
+@@ -79,9 +91,9 @@ static void frame_shown(SurfaceViewWidget *s)
+ 	}
+ }
+ 
+-/* atlskia, while a recording is drawn and the view has no hole: the frame the view shows now (software-decoded video,
+- * OpenGL, a locked canvas), which only this widget's GTK snapshot drew before, and a recording has none. Borrowed;
+- * NULL: no frame. Main thread. */
++/* atlskia, while a recording is drawn and the view has no hole, or its frame belongs above it: the frame the view shows
++ * now (software-decoded video, OpenGL, a locked canvas), which only this widget's GTK snapshot drew before, and a
++ * recording has none. Borrowed; NULL: no frame. Main thread. */
+ void *atl_video_view_frame(void *view_widget, int *flip)
+ {
+ 	SurfaceViewWidget *s = live_surface_view(view_widget);
+@@ -153,6 +165,7 @@ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapsho
+ 	const char *hole_test = getenv("ATL_HOLE_TEST");
+ 	if (hole_test && strcmp(hole_test, "0"))
+ 		punch = TRUE;
++	gboolean frame_above = surface_view_widget->hole_punch && surface_view_widget->frame_above;
+ 	/* ATL_HWDEC_KEY=magenta forces the old colour-key path (A/B tests, escape hatch). */
+ 	const char *hwdec_key = getenv("ATL_HWDEC_KEY");
+ 	gboolean force_magenta = hwdec_key && !strcmp(hwdec_key, "magenta");
+@@ -169,11 +182,12 @@ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapsho
+ 		GskRenderNode *mask = gsk_color_node_new(&(GdkRGBA){1, 1, 1, 1}, &bounds);
+ 		GskRenderNode *holepunch = gsk_composite_node_new(hole, mask, GSK_PORTER_DUFF_CLEAR);
+ 		gtk_snapshot_append_node(snapshot, holepunch);
+-		return;
+-	}
+-	if (punch) {
++		if (!frame_above)
++			return;
++	} else if (punch) {
+ 		surface_view_paint_magenta_key(widget, snapshot);
+-		return;
++		if (!frame_above)
++			return;
+ 	}
+ #else
+ 	/* a hardware-decoded video's SurfaceView is painted opaque magenta.
+@@ -182,7 +196,8 @@ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapsho
+ 	 * ATL_HWDEC_KEY=0: draw nothing (older behaviour, the shim's luminance key). */
+ 	if (punch) {
+ 		surface_view_paint_magenta_key(widget, snapshot);
+-		return;
++		if (!frame_above)
++			return;
+ 	}
+ #endif
+ 	if (surface_view_widget->texture) {
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.h b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+index c8fa1bd..6c45342 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.h
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+@@ -7,6 +7,8 @@ struct _SurfaceViewWidget {
+ 	GdkTexture *texture;
+ 	gboolean needs_flip;
+ 	gboolean hole_punch; /* video plane below (ATL_HWDEC): draw a transparent hole */
++	gboolean frame_above; /* with hole_punch: `texture` is see-through where the video is, and is drawn above the hole */
++	graphene_rect_t video; /* with frame_above: the video's part of the view, 0..1 */
+ 	gboolean in_recording; /* its view was drawn into a Skia recording (atl_video_view_hole): the window's Skia drawing cuts its hole */
+ 	void (*frame_callback)(SurfaceViewWidget *surface_view_widget);
+ 	gpointer frame_callback_data;
+@@ -18,11 +20,14 @@ struct _SurfaceViewWidgetClass {
+ 
+ /* ATL_SKIA whole-window drawing and a video view inside a RenderNode recording (a view that Compose embeds): the
+  * recording cannot hold the view's widget, so atlskia marks the view in it and asks these (WrapperWidget.c hands them over) */
+-int atl_video_view_hole(void *view_widget);
++int atl_video_view_hole(void *view_widget); /* 0 no hole, 1 a hole, 2 a hole with the view's frame above it */
+ void *atl_video_view_frame(void *view_widget, int *flip);
+ int atl_video_holes_under(GtkWidget *root, int *xywh, int max);
+ 
+ void surface_view_widget_set_video_hole(SurfaceViewWidget *s, gboolean open);
++/* the video's part of the view (0..1) while the app draws see-through frames above it, NULL: the video fills the view
++ * and nothing is drawn above. TRUE when that changed. Main thread. */
++gboolean surface_view_widget_set_frame_above(SurfaceViewWidget *s, const graphene_rect_t *video);
+ void surface_view_widget_set_texture(SurfaceViewWidget *surface_view_widget, GdkTexture *texture, gboolean needs_flip);
+ 
+ /* close every live hardware-decode session bound to a
+@@ -33,4 +38,6 @@ void surface_view_widget_set_texture(SurfaceViewWidget *surface_view_widget, Gdk
+  * widget). Both are no-ops when no session is bound to the widget, and both
+  * are idempotent. Called on the main thread when the widget unrealizes. */
+ void atl_ndk_hwdec_close_for_widget(SurfaceViewWidget *surface_view_widget);
++/* the video of the view's session moved (surface_view_widget_set_frame_above); main thread */
++void atl_ndk_hwdec_place(SurfaceViewWidget *surface_view_widget);
+ void atl_hwdec_close_for_widget(SurfaceViewWidget *surface_view_widget);
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index c0a5a5f..d54aca7 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -477,7 +477,15 @@ struct _ATLSurface {
+ 		GdkGLTextureBuilder *texture_builder;
+ 		uint32_t gl_texture;
+ 		uint32_t gl_framebuffer;
++		int32_t format;
++		gboolean video_shown;
++		graphene_rect_t video; /* with video_shown: the video's part of this frame, 0..1 */
+ 	} buffers[NUM_BUFFERS];
++	int buffer_width, buffer_height;
++	gint video_behind; /* atl_egl_video_begin; set from the codec's thread */
++	int video_viewport[4]; /* the rest belongs to the thread that draws */
++	int video_checks;
++	gboolean video_shown;
+ 	struct atl_surface_buffer *back_buffer;
+ 	GAsyncQueue *vsync;
+ 	GAsyncQueue *unused_buffers;
+@@ -697,6 +705,128 @@ EGLBoolean bionic_eglDestroySurface(EGLDisplay display, EGLSurface surface)
+ 	return ret;
+ }
+ 
++/* the drawing thread, its context current */
++static void surface_buffer_create(ATLSurface *atl_surface, struct atl_surface_buffer *buffer, int32_t format)
++{
++	GLint previous_texture;
++	glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
++	buffer->format = format;
++	glGenTextures(1, &buffer->gl_texture);
++	glBindTexture(GL_TEXTURE_2D, buffer->gl_texture);
++	glTexImage2D(GL_TEXTURE_2D, 0, format, atl_surface->buffer_width, atl_surface->buffer_height, 0, format, GL_UNSIGNED_BYTE, NULL);
++
++	// Create EGLImage from texture
++	buffer->egl_image = eglCreateImage(eglGetCurrentDisplay(),
++	                                   eglGetCurrentContext(), // The current context
++	                                   EGL_GL_TEXTURE_2D,
++	                                   (EGLClientBuffer)(uintptr_t)buffer->gl_texture,
++	                                   NULL);
++
++	glGenFramebuffers(1, &buffer->gl_framebuffer);
++	glBindFramebuffer(GL_FRAMEBUFFER, buffer->gl_framebuffer);
++	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, buffer->gl_texture, 0);
++	if (atl_surface->renderbuffer)
++		glFramebufferRenderbuffer(GL_FRAMEBUFFER, atl_surface->renderbuffer_attachment, GL_RENDERBUFFER, atl_surface->renderbuffer);
++	glBindTexture(GL_TEXTURE_2D, previous_texture);
++}
++
++/* An app that asked for no alpha draws into buffers without it, and they cannot be see-through. With video
++ * behind them they are replaced, each when the app is about to draw into it. */
++static void back_buffer_with_alpha(ATLSurface *atl_surface)
++{
++	struct atl_surface_buffer *buffer = atl_surface->back_buffer;
++	if (!buffer || buffer->format != GL_RGB || !g_atomic_int_get(&atl_surface->video_behind))
++		return;
++	if (buffer->egl_image)
++		eglDestroyImage(eglGetCurrentDisplay(), buffer->egl_image);
++	glDeleteFramebuffers(1, &buffer->gl_framebuffer);
++	glDeleteTextures(1, &buffer->gl_texture);
++	if (buffer->texture_builder) {
++		struct atl_surface_gtk_part *part = g_new0(struct atl_surface_gtk_part, 1);
++		part->texture_builders[0] = buffer->texture_builder;
++		buffer->texture_builder = NULL;
++		g_idle_add_full(G_PRIORITY_DEFAULT, atl_surface_gtk_part_free, part, NULL);
++	}
++	surface_buffer_create(atl_surface, buffer, GL_RGBA);
++}
++
++void *atl_egl_video_begin(EGLSurface surface, GtkWidget **widget)
++{
++	ATLSurface *atl_surface = NULL;
++	if (getenv("ATL_DIRECT_EGL"))
++		return NULL;
++	/* the view goes on the main thread after the surface left the table: it is there as long as the surface is in it */
++	g_mutex_lock(&surface_tables_lock);
++	if (surface && egl_surface_hashtable && g_hash_table_contains(egl_surface_hashtable, surface)) {
++		atl_surface = g_object_ref(surface);
++		*widget = g_object_ref(GTK_WIDGET(atl_surface->surface_view_widget));
++	}
++	g_mutex_unlock(&surface_tables_lock);
++	if (atl_surface)
++		g_atomic_int_inc(&atl_surface->video_behind);
++	return atl_surface;
++}
++
++void atl_egl_video_end(void *session)
++{
++	if (!session)
++		return;
++	g_atomic_int_add(&((ATLSurface *)session)->video_behind, -1);
++	g_object_unref(session);
++}
++
++/* The app has drawn a frame, with video behind the surface: is it see-through where the video goes? That place is the
++ * viewport, where a player draws the picture (often in the picture's shape, with black around it). Looks again when
++ * the viewport changes, and until the first see-through frame: an app that mixes the video into an opaque picture keeps
++ * its own frames, without a hole. */
++static void find_video_place(ATLSurface *atl_surface)
++{
++	struct atl_surface_buffer *buffer = atl_surface->back_buffer;
++	int v[4], w = atl_surface->width, h = atl_surface->height;
++	if (!g_atomic_int_get(&atl_surface->video_behind)) {
++		atl_surface->video_shown = buffer->video_shown = FALSE;
++		atl_surface->video_checks = 0;
++		return;
++	}
++	glGetIntegerv(GL_VIEWPORT, v);
++	gboolean moved = memcmp(v, atl_surface->video_viewport, sizeof(v)) != 0;
++	if (moved)
++		atl_surface->video_checks = 0;
++	/* each look waits for the GPU: every frame at first, then now and then */
++	if (v[2] > 0 && v[3] > 0 && (moved || !atl_surface->video_shown) &&
++	    (atl_surface->video_checks++ < 50 || atl_surface->video_checks % 50 == 0)) {
++		static const int at[5][2] = {{2, 2}, {1, 1}, {3, 1}, {1, 3}, {3, 3}}; /* quarters of the place */
++		GLint previous_framebuffer = 0, pack_buffer = 0;
++		int clear = 0, seen = 0;
++		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous_framebuffer);
++		glGetIntegerv(0x88ED /* GL_PIXEL_PACK_BUFFER_BINDING, ES 3 only */, &pack_buffer);
++		while (glGetError() != GL_NO_ERROR)
++			;
++		if (!pack_buffer) {
++			glBindFramebuffer(GL_FRAMEBUFFER, buffer->gl_framebuffer);
++			for (int i = 0; i < 5; i++) {
++				int x = v[0] + v[2] * at[i][0] / 4, y = v[1] + v[3] * at[i][1] / 4;
++				unsigned char px[4] = {0, 0, 0, 255};
++				if (x < 0 || y < 0 || x >= w || y >= h)
++					continue;
++				glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
++				seen++;
++				clear += px[3] == 0;
++			}
++			glBindFramebuffer(GL_FRAMEBUFFER, previous_framebuffer);
++		}
++		gboolean shown = seen && clear * 2 > seen; /* subtitles or controls may cover some of it */
++		if (shown != atl_surface->video_shown || (shown && moved) || atl_surface->video_checks == 50)
++			fprintf(stderr, "eglSwapBuffers: video behind the frames: %s, viewport %d,%d %dx%d of %dx%d (%d of %d points see-through)\n",
++			        shown ? "shown" : "covered by the app's own drawing", v[0], v[1], v[2], v[3], w, h, clear, seen);
++		atl_surface->video_shown = shown;
++		memcpy(atl_surface->video_viewport, v, sizeof(v));
++	}
++	buffer->video_shown = atl_surface->video_shown;
++	v[1] = h - v[1] - v[3]; /* OpenGL counts from the bottom */
++	buffer->video = GRAPHENE_RECT_INIT((float)v[0] / w, (float)v[1] / h, (float)v[2] / w, (float)v[3] / h);
++}
++
+ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
+ {
+ 	if (getenv("ATL_DIRECT_EGL"))
+@@ -716,8 +846,8 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
+ 		g_async_queue_push(atl_surface->vsync, GINT_TO_POINTER(1));
+ 		atl_surface->unused_buffers = g_async_queue_new();
+ 		atl_surface->fallback_frames = g_async_queue_new();
+-		GLint previousTexture;
+-		glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture); // Save current binding
++		atl_surface->buffer_width = native_window->width;
++		atl_surface->buffer_height = native_window->height;
+ 		if (atl_surface->renderbuffer_format) {
+ 			GLint previous_renderbuffer;
+ 			glGetIntegerv(GL_RENDERBUFFER_BINDING, &previous_renderbuffer);
+@@ -729,31 +859,17 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
+ 
+ 		for (int i = 0; i < NUM_BUFFERS; i++) {
+ 			atl_surface->buffers[i].surface = atl_surface;
+-			glGenTextures(1, &atl_surface->buffers[i].gl_texture);
+-			glBindTexture(GL_TEXTURE_2D, atl_surface->buffers[i].gl_texture);
+-			glTexImage2D(GL_TEXTURE_2D, 0, atl_surface->framebuffer_format, native_window->width, native_window->height, 0, atl_surface->framebuffer_format, GL_UNSIGNED_BYTE, NULL);
+-
+-			// Create EGLImage from texture
+-			atl_surface->buffers[i].egl_image = eglCreateImage(eglGetCurrentDisplay(),
+-			                                                   eglGetCurrentContext(), // The current context
+-			                                                   EGL_GL_TEXTURE_2D,
+-			                                                   (EGLClientBuffer)(uintptr_t)atl_surface->buffers[i].gl_texture,
+-			                                                   NULL);
+-
+-			glGenFramebuffers(1, &atl_surface->buffers[i].gl_framebuffer);
+-			glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->buffers[i].gl_framebuffer);
+-			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, atl_surface->buffers[i].gl_texture, 0);
+-			if (atl_surface->renderbuffer)
+-				glFramebufferRenderbuffer(GL_FRAMEBUFFER, atl_surface->renderbuffer_attachment, GL_RENDERBUFFER, atl_surface->renderbuffer);
++			surface_buffer_create(atl_surface, &atl_surface->buffers[i], atl_surface->framebuffer_format);
+ 			g_async_queue_push(atl_surface->unused_buffers, &atl_surface->buffers[i]);
+ 		}
+-		glBindTexture(GL_TEXTURE_2D, previousTexture);
+ 	}
+ 	/* Buffers come back on the main thread. An app which stops its render thread from there (surfaceDestroyed, a player's
+ 	 * stop()) waits for this thread, so an endless wait here froze both. Without a buffer the frame is dropped, as in
+ 	 * eglSwapBuffers, and the next swap or eglMakeCurrent looks again. */
+-	if (!atl_surface->back_buffer)
++	if (!atl_surface->back_buffer) {
+ 		atl_surface->back_buffer = g_async_queue_timeout_pop(atl_surface->unused_buffers, 100000); // 100ms
++		back_buffer_with_alpha(atl_surface);
++	}
+ 	glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0);
+ 	g_object_unref(atl_surface);
+ 	return ret;
+@@ -950,6 +1066,8 @@ static gboolean queue_texture(gpointer data)
+ 	}
+ 	g_object_set_data(G_OBJECT(texture), "atl-egl-frame", atl_surface); /* see atl_surface_ended */
+ 	g_atomic_int_inc(&atl_queued_count);
++	if (surface_view_widget_set_frame_above(atl_surface->surface_view_widget, buffer->video_shown ? &buffer->video : NULL))
++		atl_ndk_hwdec_place(atl_surface->surface_view_widget);
+ 	surface_view_widget_set_texture(atl_surface->surface_view_widget, texture, TRUE);
+ 	// atl_surface reference will be dropped in destroy_texture
+ 	return G_SOURCE_REMOVE;
+@@ -1041,6 +1159,9 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ 		}
+ 	}
+ 
++	if (atl_surface->back_buffer)
++		find_video_place(atl_surface);
++
+ 	glFlush();
+ 	if (atl_surface->back_buffer) {
+ 		g_async_queue_timeout_pop(atl_surface->vsync, 50000); // 50ms
+@@ -1086,6 +1207,7 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ 		g_idle_add_full(G_PRIORITY_DEFAULT, queue_texture, posted, NULL);
+ 	}
+ 	atl_surface->back_buffer = g_async_queue_timeout_pop(atl_surface->unused_buffers, 100000); // 100ms
++	back_buffer_with_alpha(atl_surface);
+ 	if (atl_surface->back_buffer)
+ 		glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer->gl_framebuffer);
+ 	else
+diff --git a/src/libandroid/media.c b/src/libandroid/media.c
+index 3ed1e91..2ddf55b 100644
+--- a/src/libandroid/media.c
++++ b/src/libandroid/media.c
+@@ -21,6 +21,7 @@
+  * the SurfaceView widget (native_window.h); the hole-punch field lives in the
+  * SurfaceView widget struct. libandroid.so already links gtk4/glib. */
+ #include "native_window.h"
++#include "../api-impl-jni/graphics/android_graphics_SurfaceTexture.h"
+ #include "../api-impl-jni/widgets/android_view_SurfaceView.h"
+ 
+ /* NDK-style name for ATL's native window struct (replaces the old
+@@ -554,6 +555,8 @@ struct ndk_hwdec {
+ 	uint8_t *prefix; /* non-VCL input (config) waiting for the next picture */
+ 	size_t prefix_len;
+ 	SurfaceViewWidget *widget;
++	void *egl_video; /* the app draws the video itself (ndk_output): its OpenGL surface, see atl_egl_video_begin */
++	jobject surface_texture; /* with egl_video: gets a see-through frame for each picture; global reference */
+ 	int area[4];
+ 	gint64 last_area;
+ 	unsigned long fed;
+@@ -595,6 +598,7 @@ static void ndk_hwdec_unref(struct ndk_hwdec *hw)
+ 	free(hw->prefix);
+ 	if (hw->widget)
+ 		g_object_unref(hw->widget);
++	atl_surface_texture_unref(hw->surface_texture);
+ 	g_mutex_clear(&hw->lock);
+ 	g_cond_clear(&hw->cond);
+ 	free(hw);
+@@ -649,8 +653,10 @@ static gboolean ndk_hw_has_vcl(const uint8_t *b, size_t n, gboolean hevc)
+ static gboolean ndk_hwdec_area_idle(gpointer p)
+ {
+ 	struct ndk_hwdec *hw = p;
+-	if (!hw->closed && !hw->dead && hw->widget) {
++	/* an app that draws the video itself: nothing to see before its first see-through frame, which comes back here */
++	if (!hw->closed && !hw->dead && hw->widget && (!hw->egl_video || hw->widget->frame_above)) {
+ 		GtkWidget *w = GTK_WIDGET(hw->widget);
++		graphene_rect_t v = hw->egl_video ? hw->widget->video : GRAPHENE_RECT_INIT(0, 0, 1, 1);
+ 		/* only punch the hole while the SurfaceView is actually mapped: a
+ 		 * stale area update after the view went away must not re-open a hole
+ 		 * the detach path just closed (vlc-fix-b1) */
+@@ -662,8 +668,9 @@ static gboolean ndk_hwdec_area_idle(gpointer p)
+ 			int ww = gtk_widget_get_width(GTK_WIDGET(native)), wh = gtk_widget_get_height(GTK_WIDGET(native));
+ 			if (ww > 0 && wh > 0) {
+ 				int r[4] = {
+-				    (int)(pos.x * 1920 / ww), (int)(pos.y * 1080 / wh),
+-				    (int)(gtk_widget_get_width(w) * 1920.0 / ww), (int)(gtk_widget_get_height(w) * 1080.0 / wh)};
++				    (int)((pos.x + v.origin.x * gtk_widget_get_width(w)) * 1920 / ww),
++				    (int)((pos.y + v.origin.y * gtk_widget_get_height(w)) * 1080 / wh),
++				    (int)(gtk_widget_get_width(w) * v.size.width * 1920.0 / ww), (int)(gtk_widget_get_height(w) * v.size.height * 1080.0 / wh)};
+ 				if (r[2] > 0 && r[3] > 0 && memcmp(r, hw->area, sizeof(r))) {
+ 					memcpy(hw->area, r, sizeof(r));
+ 					int32_t a[4] = {r[0], r[1], r[2], r[3]};
+@@ -683,12 +690,31 @@ static gboolean ndk_hwdec_area_idle(gpointer p)
+ static gboolean ndk_hwdec_close_idle(gpointer p)
+ {
+ 	struct ndk_hwdec *hw = p;
+-	if (hw->widget)
++	if (hw->widget) {
+ 		surface_view_widget_set_video_hole(hw->widget, FALSE);
++		surface_view_widget_set_frame_above(hw->widget, NULL);
++	}
+ 	ndk_hwdec_unref(hw);
+ 	return G_SOURCE_REMOVE;
+ }
+ 
++void atl_ndk_hwdec_place(SurfaceViewWidget *widget)
++{
++	GList *targets = NULL;
++	g_mutex_lock(&ndk_hwdec_live_lock);
++	for (GList *l = ndk_hwdec_live; l; l = l->next) {
++		struct ndk_hwdec *hw = l->data;
++		if (hw->widget == widget && hw->egl_video) {
++			g_atomic_int_inc(&hw->refs);
++			targets = g_list_prepend(targets, hw);
++		}
++	}
++	g_mutex_unlock(&ndk_hwdec_live_lock);
++	for (GList *l = targets; l; l = l->next)
++		ndk_hwdec_area_idle(l->data); /* drops the reference */
++	g_list_free(targets);
++}
++
+ /* close every live NDK session bound to a SurfaceView that
+  * is going away, and close its video hole. Called on the main thread from the
+  * SurfaceView widget's unrealize path (android_view_SurfaceView.c); the Java
+@@ -738,6 +764,7 @@ void atl_ndk_hwdec_close_for_widget(SurfaceViewWidget *widget)
+ 		g_mutex_unlock(&hw->lock);
+ 		if (hw->widget == widget) {
+ 			surface_view_widget_set_video_hole(hw->widget, FALSE);
++			surface_view_widget_set_frame_above(hw->widget, NULL);
+ 			g_object_unref(hw->widget);
+ 			hw->widget = NULL;
+ 		}
+@@ -868,8 +895,39 @@ static int ndk_codec_for_mime(const char *mime)
+ 	return 0;
+ }
+ 
+-/* open the helper session for a configured codec; 0 ok, -1 no hardware path */
+-static int ndk_hwdec_open(struct AMediaCodec *c, SurfaceViewWidget *widget)
++/* The view a codec's output window is on (a reference), NULL if there is none.
++ * An app can also give the codec a SurfaceTexture of its own and draw the picture with OpenGL, as native players do that
++ * put subtitles on it. The TV's decoder gives no picture back, it goes to the video plane behind the window. So
++ * the view is the one that the app draws the texture to, and the app gets a see-through frame for each picture: the
++ * video shows through at that place, and what the app draws on it (subtitles) stays above. This works when the texture
++ * is attached to the app's OpenGL context before the codec is configured; else the app decodes itself, as before. */
++static SurfaceViewWidget *ndk_output(ANativeWindow *window, void **egl_video)
++{
++	GtkWidget *widget = window ? window->surface_view_widget : NULL;
++	*egl_video = NULL;
++	if (widget)
++		return SURFACE_VIEW_IS_WIDGET(widget) ? g_object_ref(SURFACE_VIEW_WIDGET(widget)) : NULL;
++	if (window && window->surface_texture)
++		*egl_video = atl_egl_video_begin(atl_surface_texture_drawn_to(window->surface_texture), &widget);
++	return *egl_video ? SURFACE_VIEW_WIDGET(widget) : NULL;
++}
++
++static gboolean ndk_output_drop_idle(gpointer widget)
++{
++	g_object_unref(widget);
++	return G_SOURCE_REMOVE;
++}
++
++/* ndk_output's references when no session took them; a view belongs to the main thread */
++static void ndk_output_drop(SurfaceViewWidget *widget, void *egl_video)
++{
++	atl_egl_video_end(egl_video);
++	if (widget)
++		g_idle_add(ndk_output_drop_idle, widget);
++}
++
++/* open the helper session for a configured codec; 0 ok, -1 no hardware path. Takes the output's references if ok */
++static int ndk_hwdec_open(struct AMediaCodec *c, SurfaceViewWidget *widget, void *egl_video)
+ {
+ 	const char *gate = getenv("ATL_HWDEC");
+ 	if (!gate || strcmp(gate, "1"))
+@@ -946,11 +1004,14 @@ static int ndk_hwdec_open(struct AMediaCodec *c, SurfaceViewWidget *widget)
+ 			hw->need_csd = TRUE;
+ 		}
+ 	}
+-	hw->widget = g_object_ref(widget);
++	hw->widget = widget;
++	hw->egl_video = egl_video;
++	hw->surface_texture = egl_video ? atl_surface_texture_ref(c->window->surface_texture) : NULL;
+ 	hw->last_area = -1000000000;
+ 	c->hw = hw;
+-	fprintf(stderr, "ATL_HWDEC_NDK: hardware decode active: %s %dx%d %.3f fps via %s (%s: %s)\n", ndk_codec_name(c->codec_id),
+-	        c->width, c->height, c->fps_milli / 1000.0, path, hw->ahead ? "AUs at queue time" : "AUs at release time", rmsg);
++	fprintf(stderr, "ATL_HWDEC_NDK: hardware decode active: %s %dx%d %.3f fps via %s (%s: %s)%s\n", ndk_codec_name(c->codec_id),
++	        c->width, c->height, c->fps_milli / 1000.0, path, hw->ahead ? "AUs at queue time" : "AUs at release time", rmsg,
++	        egl_video ? ", behind the app's own OpenGL frames" : "");
+ 	ndk_hwdec_check_area(hw);
+ 	return 0;
+ }
+@@ -972,6 +1033,7 @@ static void ndk_hwdec_shutdown(struct AMediaCodec *c)
+ 	}
+ 	g_cond_broadcast(&hw->cond);
+ 	g_mutex_unlock(&hw->lock);
++	atl_egl_video_end(hw->egl_video);
+ 	fprintf(stderr, "ATL_HWDEC_NDK: released (%lu AUs fed)\n", hw->fed);
+ 	g_idle_add(ndk_hwdec_close_idle, hw); /* consumes the codec's reference */
+ }
+@@ -1092,14 +1154,15 @@ static int ndk_hwdec_pop_token_locked(struct ndk_hwdec *hw, AMediaCodecBufferInf
+ }
+ 
+ /* lock must be held; release one output token: feed due AUs and tell the
+- * helper when to show the frame. due_ns 0 = now. */
++ * helper when to show the frame. due_ns 0 = now: that time is sent, as 0 tells the helper that the frame is not shown
++ * (its clock never started for an app that gives no times). */
+ static void ndk_hwdec_release_locked(struct ndk_hwdec *hw, int64_t token, int64_t tok_pts, int render, int64_t due_ns)
+ {
+-	int64_t due = render && due_ns > 0 ? due_ns : 0;
++	int64_t due = render ? (due_ns > 0 ? due_ns : g_get_monotonic_time() * 1000) : 0;
+ 	hw->n_rel++;
+ 	if (!render)
+ 		hw->n_drop++;
+-	if (due) {
++	if (render && due_ns > 0) {
+ 		int64_t e = due - g_get_monotonic_time() * 1000;
+ 		hw->n_timed++;
+ 		hw->early_sum += e;
+@@ -1149,6 +1212,7 @@ static gboolean ndk_hwdec_retarget_idle(gpointer p)
+ 	if (hw->widget != rt->widget) {
+ 		if (hw->widget) {
+ 			surface_view_widget_set_video_hole(hw->widget, FALSE);
++			surface_view_widget_set_frame_above(hw->widget, NULL);
+ 			g_object_unref(hw->widget);
+ 		}
+ 		hw->widget = rt->widget; /* takes the reference */
+@@ -1252,7 +1316,8 @@ media_status_t AMediaCodec_configure(
+     uint32_t flags)
+ {
+ 	const char *mime = NULL;
+-	SurfaceViewWidget *widget = NULL;
++	SurfaceViewWidget *widget;
++	void *egl_video;
+ 	int32_t v;
+ 	void *hdr = NULL;
+ 	size_t hdr_len = 0;
+@@ -1284,8 +1349,6 @@ media_status_t AMediaCodec_configure(
+ 			return AMEDIA_ERROR_INVALID_PARAMETER;
+ 		}
+ 	}
+-	if (surface && surface->surface_view_widget && SURFACE_VIEW_IS_WIDGET(surface->surface_view_widget))
+-		widget = SURFACE_VIEW_WIDGET(surface->surface_view_widget);
+ 	/* a previous session (re-configure after stop) goes away first */
+ 	ndk_hwdec_shutdown(c);
+ 	AMediaFormat_delete(c->format);
+@@ -1312,7 +1375,9 @@ media_status_t AMediaCodec_configure(
+ 		c->hdr_len = 25;
+ 	}
+ 	c->window = surface;
+-	if (ndk_hwdec_open(c, widget) != 0) {
++	widget = ndk_output(surface, &egl_video);
++	if (ndk_hwdec_open(c, widget, egl_video) != 0) {
++		ndk_output_drop(widget, egl_video);
+ 		/* no SurfaceView, no helper, or OPEN failed (reason already logged
+ 		 * by ndk_hwdec_open): the app falls back to its own software decoder,
+ 		 * exactly as it did when this was a stub */
+@@ -1340,10 +1405,10 @@ media_status_t AMediaCodec_start(AMediaCodec *c)
+ 	}
+ 	if (!c->hw) {
+ 		/* defensive: a stop that shut the session down; re-open from the stored format/surface */
+-		SurfaceViewWidget *widget = NULL;
+-		if (c->window && c->window->surface_view_widget && SURFACE_VIEW_IS_WIDGET(c->window->surface_view_widget))
+-			widget = SURFACE_VIEW_WIDGET(c->window->surface_view_widget);
+-		if (ndk_hwdec_open(c, widget) != 0) {
++		void *egl_video;
++		SurfaceViewWidget *widget = ndk_output(c->window, &egl_video);
++		if (ndk_hwdec_open(c, widget, egl_video) != 0) {
++			ndk_output_drop(widget, egl_video);
+ 			fprintf(stderr, "ATL_HWDEC_NDK: start(%s): re-open failed, no hardware path\n", c->name ? c->name : "?");
+ 			return AMEDIA_ERROR_UNSUPPORTED;
+ 		}
+@@ -1650,6 +1715,8 @@ static media_status_t ndk_release(AMediaCodec *c, size_t idx, int render, int64_
+ 	memcpy(&tok_pts, hw->out[idx].tok + 8, sizeof(tok_pts));
+ 	hw->out[idx].in_use = 0;
+ 	ndk_hwdec_release_locked(hw, token, tok_pts, render, timestampNs);
++	if (render && token != INT64_MAX && hw->surface_texture) /* only posts to the app's Handler: fine under the lock */
++		atl_surface_texture_see_through(hw->surface_texture, timestampNs > 0 ? timestampNs : tok_pts * 1000);
+ 	g_cond_broadcast(&hw->cond);
+ 	g_mutex_unlock(&hw->lock);
+ 	return AMEDIA_OK;
+@@ -1677,16 +1744,23 @@ media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec *c, size_t idx, bool
+  */
+ media_status_t AMediaCodec_setOutputSurface(AMediaCodec *c, ANativeWindow *surface)
+ {
+-	SurfaceViewWidget *widget = NULL;
+ 	if (!c)
+ 		return AMEDIA_ERROR_INVALID_OBJECT;
+-	if (surface && surface->surface_view_widget && SURFACE_VIEW_IS_WIDGET(surface->surface_view_widget))
+-		widget = SURFACE_VIEW_WIDGET(surface->surface_view_widget);
+ 	c->window = surface;
+ 	if (c->hw) {
+-		if (widget)
+-			g_object_ref(widget); /* retarget takes the reference */
+-		ndk_hwdec_retarget(c->hw, widget);
++		struct ndk_hwdec *hw = c->hw;
++		void *egl_video, *old_video;
++		SurfaceViewWidget *widget = ndk_output(surface, &egl_video);
++		jobject old_texture, surface_texture = egl_video ? atl_surface_texture_ref(surface->surface_texture) : NULL;
++		g_mutex_lock(&hw->lock);
++		old_video = hw->egl_video;
++		old_texture = hw->surface_texture;
++		hw->egl_video = egl_video;
++		hw->surface_texture = surface_texture;
++		g_mutex_unlock(&hw->lock);
++		atl_egl_video_end(old_video);
++		atl_surface_texture_unref(old_texture);
++		ndk_hwdec_retarget(hw, widget); /* takes the reference */
+ 	}
+ 	return AMEDIA_OK;
+ }
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index 094e48a..b8aa2df 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -52,6 +52,7 @@
+ 
+ // FIXME: put the header in a common place
+ #include "../api-impl-jni/defines.h"
++#include "../api-impl-jni/graphics/android_graphics_SurfaceTexture.h"
+ #include "../api-impl-jni/widgets/android_view_SurfaceView.h"
+ 
+ #include <string.h>
+@@ -134,6 +135,7 @@ void ANativeWindow_release(struct ANativeWindow *native_window)
+ 		} else if (native_window->x11_display) {
+ 			XDestroyWindow(native_window->x11_display, native_window->egl_window);
+ 		}
++		atl_surface_texture_unref(native_window->surface_texture);
+ 		free(native_window);
+ 	}
+ }
+@@ -458,23 +460,24 @@ static void on_resize(GtkWidget *self, gint width, gint height, ANativeWindow *n
+ 
+ extern GThread *main_thread_id;
+ 
+-/* A Surface of a SurfaceTexture the app made for its own GL texture is on no view, but its window is valid. Nothing can
+- * be drawn into it here: AMediaCodec_configure, eglCreateWindowSurface and ANativeWindow_lock report an error, and the
+- * app goes on with its own decoder. 1x1 is the size of a SurfaceTexture before setDefaultBufferSize. */
++/* A Surface of a SurfaceTexture the app made for its own GL texture is on no view, but its window is valid.
++ * AMediaCodec_configure takes it (ndk_output in media.c). Nothing else can be drawn into it here: eglCreateWindowSurface
++ * and ANativeWindow_lock report an error. 1x1 is the size of a SurfaceTexture before setDefaultBufferSize. */
+ static ANativeWindow *window_without_widget(JNIEnv *env, jobject surface)
+ {
+ 	jobject surface_texture = _GET_OBJ_FIELD(surface, "surfaceTexture", "Landroid/graphics/SurfaceTexture;");
+ 	gboolean usable = surface_texture && !_GET_BOOL_FIELD(surface_texture, "released");
+-	(*env)->DeleteLocalRef(env, surface_texture);
+ 	fprintf(stderr, "ANativeWindow_fromSurface: %s\n",
+ 	        usable ? "the app's own SurfaceTexture, a window without a view" : "the Surface has no view, returning NULL");
+-	if (!usable)
+-		return NULL;
+-
+-	struct ANativeWindow *native_window = calloc(1, sizeof(struct ANativeWindow));
+-	native_window->refcount = 1;
+-	native_window->width = 1;
+-	native_window->height = 1;
++	struct ANativeWindow *native_window = NULL;
++	if (usable) {
++		native_window = calloc(1, sizeof(struct ANativeWindow));
++		native_window->refcount = 1;
++		native_window->width = 1;
++		native_window->height = 1;
++		native_window->surface_texture = (*env)->NewGlobalRef(env, surface_texture);
++	}
++	(*env)->DeleteLocalRef(env, surface_texture);
+ 	return native_window;
+ }
+ 
+diff --git a/src/libandroid/native_window.h b/src/libandroid/native_window.h
+index 88a50b3..72b9e77 100644
+--- a/src/libandroid/native_window.h
++++ b/src/libandroid/native_window.h
+@@ -26,6 +26,7 @@ struct ANativeWindow {
+ 	int32_t lock_buf_format; /* 1 RGBA_8888, 2 RGBX_8888, 4 RGB_565 */
+ 	int locked;
+ 	int format; /* last ANativeWindow_setBuffersGeometry format, 0 = unset */
++	jobject surface_texture; /* global reference; only a window without a view, see ANativeWindow_fromSurface */
+ };
+ 
+ struct ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface);
+@@ -35,5 +36,11 @@ EGLDisplay bionic_eglGetDisplay(NativeDisplayType native_display);
+ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context);
+ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface);
+ void bionic_glBindFramebuffer(GLenum target, GLuint framebuffer);
++
++/* Hardware video behind what an app draws with OpenGL (egl.c): from the first frame that is see-through where the app
++ * draws the video, the view of the app's surface has a hole below its frames. The view (*widget, a reference) and the
++ * session, or NULL when the surface is gone or not ATL's. */
++void *atl_egl_video_begin(EGLSurface surface, GtkWidget **widget);
++void atl_egl_video_end(void *session);
+ void ANativeWindow_acquire(struct ANativeWindow *native_window);
+ void ANativeWindow_release(struct ANativeWindow *native_window);

@@ -1761,6 +1761,7 @@ void n_node_discard(JNIEnv *, jclass, jlong n)
  * such a view in the recording (SkiaCanvas.atlMarkVideo); when the recording is drawn, the mark asks ATL whether the
  * view's video plays in a hole now and, if so, clears its area there, in the drawing order (what is drawn above it
  * stays). Without a hole the view's frames are textures (software-decoded video, OpenGL): the mark draws the current one.
+ * An app that draws hardware video itself has both: a hole, and above it its frame, see-through where the video is.
  * ATL also hands the window's drawing those holes (atlskia_root_video_holes), so the window keeps its alpha and
  * GTK clears below it. */
 int (*g_video_hole_fn)(void *view_widget) = nullptr; /* android_view_SurfaceView.c atl_video_view_hole, main thread */
@@ -1789,13 +1790,14 @@ private:
 
 	void onDraw(SkCanvas *k) override
 	{
-		if (!g_video_hole_fn || !g_video_hole_fn(widget)) {
-			draw_frame(k);
-			return;
+		int hole = g_video_hole_fn ? g_video_hole_fn(widget) : 0;
+		if (hole) {
+			SkPaint p;
+			p.setBlendMode(SkBlendMode::kClear);
+			k->drawRect(SkRect::MakeWH(w, h), p);
 		}
-		SkPaint p;
-		p.setBlendMode(SkBlendMode::kClear);
-		k->drawRect(SkRect::MakeWH(w, h), p);
+		if (hole != 1) /* 2: what the app draws on the video goes above the hole */
+			draw_frame(k);
 	}
 
 	void draw_frame(SkCanvas *k)

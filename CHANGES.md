@@ -2,6 +2,11 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.250
+
+- **Players with their own video engine use the TV's decoder.** They decoded on the CPU: full HD stuttered, and 4K played sound without a picture. The TV now shows the video, with the player's subtitles on top.
+- **No skipped pictures in native players.** Pictures that a player shows without giving a time were treated as not shown.
+
 ## 0.2.249
 
 - **Closing a video no longer freezes the app.** Players that bring their own video engine could lock up together with their screen when a video was closed.

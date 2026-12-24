@@ -27,6 +27,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1220 | Closed OpenGL surfaces are freed, no endless wait for a buffer, `eglTerminate` keeps GTK's display |
 | 1230 | `AudioTrack` without a sound device: a write larger than the buffer returns |
 | 1240 | A valid native window for an app's own `SurfaceTexture` |
+| 1250 | The TV's decoder also for an app that draws the video itself with OpenGL |
 
 ## Read or compare the source
 
