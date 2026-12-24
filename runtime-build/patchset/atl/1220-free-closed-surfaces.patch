@@ -1,0 +1,470 @@
+From be1f636a3ed5fc6f200ff118894c26506d96ab4d Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:59:08 +0530
+Subject: [PATCH] OpenGL surfaces: free closed ones, no endless wait, keep
+ GTK's display
+
+- eglMakeCurrent waited without a limit for a free buffer. Buffers come back on the main thread, and an app that stops
+  its render thread from there waits for that thread: both froze. It now waits 100 ms and drops the frame, as
+  eglSwapBuffers already did.
+- A destroyed surface was never freed: it held its view, the view its last frame, the frame the surface. Each one kept
+  about 60 MB at 1080p. The view now drops the last frame when it leaves the screen, and GTK's part is freed on the main
+  thread. The tables of surfaces are locked and forget a destroyed one, and a view no longer calls back into it.
+- eglTerminate reached the display that apps share with GTK and destroyed GTK's contexts too. Android counts
+  eglInitialize and eglTerminate; for this display it now does nothing, as on the Java side.
+---
+ src/libandroid/egl.c | 263 +++++++++++++++++++++++++++----------------
+ 1 file changed, 169 insertions(+), 94 deletions(-)
+
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index a698fd3..432a844 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -18,7 +18,46 @@
+ 
+ extern GtkWindow *window; // TODO: how do we get rid of this? the app won't pass anything useful to eglGetDisplay
+ 
+-static GHashTable *egl_surface_hashtable;
++/* The app's surfaces and the ones that are current in its contexts. Render threads of different surfaces share the
++ * tables, and a surface leaves all three when it is destroyed: from then on it can be freed at any time. */
++static GMutex surface_tables_lock;
++static GHashTable *egl_surface_hashtable; /* EGLSurface -> ANativeWindow */
++static GHashTable *draw_surface_hashtable; /* EGLContext -> EGLSurface */
++static GHashTable *read_surface_hashtable;
++
++static gpointer surface_table_get(GHashTable **table, gconstpointer key)
++{
++	g_mutex_lock(&surface_tables_lock);
++	gpointer value = *table ? g_hash_table_lookup(*table, key) : NULL;
++	g_mutex_unlock(&surface_tables_lock);
++	return value;
++}
++
++static void surface_table_set(GHashTable **table, gpointer key, gpointer value)
++{
++	g_mutex_lock(&surface_tables_lock);
++	if (!*table)
++		*table = g_hash_table_new(NULL, NULL);
++	g_hash_table_insert(*table, key, value);
++	g_mutex_unlock(&surface_tables_lock);
++}
++
++static gboolean surface_is_value(gpointer key, gpointer value, gpointer surface)
++{
++	(void)key;
++	return value == surface;
++}
++
++static void surface_tables_forget(EGLSurface surface)
++{
++	g_mutex_lock(&surface_tables_lock);
++	g_hash_table_remove(egl_surface_hashtable, surface);
++	if (draw_surface_hashtable)
++		g_hash_table_foreach_remove(draw_surface_hashtable, surface_is_value, surface);
++	if (read_surface_hashtable)
++		g_hash_table_foreach_remove(read_surface_hashtable, surface_is_value, surface);
++	g_mutex_unlock(&surface_tables_lock);
++}
+ 
+ // temporary for debugging
+ static void PrintConfigAttributes(EGLDisplay display, EGLConfig config)
+@@ -93,6 +132,7 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
+ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface);
+ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint attribute, EGLint *value);
+ EGLSurface bionic_eglGetCurrentSurface(EGLint readdraw);
++EGLBoolean bionic_eglTerminate(EGLDisplay display);
+ void bionic_glBindFramebuffer(GLenum target, GLuint framebuffer);
+ void bionic_glTexParameteriv(GLenum target, GLenum pname, const GLint *params);
+ void bionic_glDrawTexiOES(GLint x, GLint y, GLint z, GLint w, GLint h);
+@@ -107,7 +147,7 @@ void bionic_glDrawTexxvOES(const GLint *coords);
+ /* webosATL fix64 g3 round 5: the damage variants must not reach Mesa with an ATLSurface (not a Mesa EGLSurface) */
+ static bool is_atl_surface(EGLSurface surface)
+ {
+-	return !getenv("ATL_DIRECT_EGL") && egl_surface_hashtable && g_hash_table_lookup(egl_surface_hashtable, surface);
++	return !getenv("ATL_DIRECT_EGL") && surface_table_get(&egl_surface_hashtable, surface);
+ }
+ 
+ static EGLBoolean bionic_eglSwapBuffersWithDamage(EGLDisplay display, EGLSurface surface, const EGLint *rects, EGLint n_rects)
+@@ -267,6 +307,7 @@ void (*bionic_eglGetProcAddress(char const *procname))(void)
+ 		{"glGetFramebufferAttachmentParameterivOES", (void (*)(void))bionic_glGetFramebufferAttachmentParameterivOES},
+ 		{"glDiscardFramebufferEXT", (void (*)(void))bionic_glDiscardFramebufferEXT},
+ 		{"eglGetDisplay", (void (*)(void))bionic_eglGetDisplay},
++		{"eglTerminate", (void (*)(void))bionic_eglTerminate},
+ 		{"eglChooseConfig", (void (*)(void))bionic_eglChooseConfig},
+ 		{"eglCreatePbufferSurface", (void (*)(void))bionic_eglCreatePbufferSurface},
+ 		{"eglCreateWindowSurface", (void (*)(void))bionic_eglCreateWindowSurface},
+@@ -329,6 +370,13 @@ EGLDisplay bionic_eglGetDisplay(EGLNativeDisplayType native_display)
+ 	}
+ }
+ 
++/* The app's display is GTK's own (see above). Android counts eglInitialize and eglTerminate, so an app never ends the
++ * display for others; the real call destroyed GTK's contexts with it. Same as EGLImpl.eglTerminate on the Java side. */
++EGLBoolean bionic_eglTerminate(EGLDisplay display)
++{
++	return display == bionic_eglGetDisplay(EGL_DEFAULT_DISPLAY) ? EGL_TRUE : eglTerminate(display);
++}
++
+ EGLBoolean bionic_eglChooseConfig(EGLDisplay display, EGLint *attrib_list, EGLConfig *configs, EGLint config_size, EGLint *num_config)
+ {
+ 	GdkDisplay *gdk_display = gtk_root_get_display(GTK_ROOT(window));
+@@ -438,66 +486,51 @@ struct _ATLSurface {
+ 	gboolean destroyed;
+ };
+ G_DECLARE_FINAL_TYPE(ATLSurface, atl_surface, ATL, SURFACE, GObject);
+-/* free the GDK textures of a destroyed surface without
+- * breaking the caller's EGL state. The last unref usually happens inside the
+- * app's eglDestroySurface on the app's GL thread. Before, dispose created a
+- * fresh GdkGLContext there and made it current: when the SurfaceView widget
+- * was already unrealized (no GtkNative), the context was NULL, nothing was
+- * current and glDeleteTextures aborted in libepoxy ("Couldn't find current
+- * GLX or EGL context"); when it worked, the app's own context was left
+- * un-current on its thread. Now: realize-checked context, GL only while it is
+- * current, the context is released, and the app's context/surfaces are
+- * restored. The textures leak only when no GL context can be had at all. */
+-static void atl_surface_release_textures(ATLSurface *atl_surface)
++G_DEFINE_TYPE(ATLSurface, atl_surface, G_TYPE_OBJECT)
++
++/* GTK's part of a surface. The last reference to a surface may go on the app's render thread, GTK's contexts and
++ * widgets belong to the main thread, so they are given back there. */
++struct atl_surface_gtk_part {
++	GdkGLTextureBuilder *texture_builders[NUM_BUFFERS];
++	SurfaceViewWidget *surface_view_widget;
++};
++
++static gboolean atl_surface_gtk_part_free(gpointer data)
+ {
+-	gboolean have_textures = FALSE;
+-	for (int i = 0; i < NUM_BUFFERS; i++)
+-		if (atl_surface->buffers[i].texture_builder)
+-			have_textures = TRUE;
+-	if (!have_textures)
+-		return;
++	struct atl_surface_gtk_part *part = data;
++	/* the app may have a context of its own on the main thread */
+ 	EGLDisplay prev_display = eglGetCurrentDisplay();
+ 	EGLContext prev_context = eglGetCurrentContext();
+ 	EGLSurface prev_draw = eglGetCurrentSurface(EGL_DRAW);
+ 	EGLSurface prev_read = eglGetCurrentSurface(EGL_READ);
+-	GtkNative *native = atl_surface->surface_view_widget ? gtk_widget_get_native(GTK_WIDGET(atl_surface->surface_view_widget)) : NULL;
+-	GdkSurface *gdk_surface = native ? gtk_native_get_surface(native) : NULL;
+-	GdkGLContext *gl_context = gdk_surface ? gdk_surface_create_gl_context(gdk_surface, NULL) : NULL;
+-	gboolean current = FALSE;
+-	if (gl_context && gdk_gl_context_realize(gl_context, NULL)) {
+-		gdk_gl_context_make_current(gl_context);
+-		current = gdk_gl_context_get_current() == gl_context;
+-	}
+ 	for (int i = 0; i < NUM_BUFFERS; i++) {
+-		if (atl_surface->buffers[i].texture_builder) {
+-			if (current) {
+-				GLuint texture_id = gdk_gl_texture_builder_get_id(atl_surface->buffers[i].texture_builder);
+-				glDeleteTextures(1, &texture_id);
+-			}
+-			g_object_unref(atl_surface->buffers[i].texture_builder);
+-			atl_surface->buffers[i].texture_builder = NULL;
+-		}
+-	}
+-	if (gl_context) {
+-		if (current)
++		if (!part->texture_builders[i])
++			continue;
++		GdkGLContext *context = gdk_gl_texture_builder_get_context(part->texture_builders[i]);
++		gdk_gl_context_make_current(context);
++		/* without a current context glDeleteTextures aborts in libepoxy */
++		if (gdk_gl_context_get_current() == context) {
++			GLuint texture_id = gdk_gl_texture_builder_get_id(part->texture_builders[i]);
++			glDeleteTextures(1, &texture_id);
+ 			gdk_gl_context_clear_current();
+-		g_object_unref(gl_context);
++		}
++		g_object_unref(part->texture_builders[i]);
+ 	}
+ 	if (prev_context != EGL_NO_CONTEXT)
+ 		eglMakeCurrent(prev_display, prev_draw, prev_read, prev_context);
++	g_clear_object(&part->surface_view_widget);
++	g_free(part);
++	return G_SOURCE_REMOVE;
+ }
+ 
+-static void atl_surface_dispose(GObject *object)
++static void atl_surface_finalize(GObject *object)
+ {
+-	ATLSurface *atl_surface = ATL_SURFACE(object);
+-	atl_surface_release_textures(atl_surface);
+-	for (int i = 0; i < NUM_BUFFERS; i++) {
+-		if (atl_surface->buffers[i].texture_builder) {
+-			GLuint texture_id = gdk_gl_texture_builder_get_id(atl_surface->buffers[i].texture_builder);
+-			glDeleteTextures(1, &texture_id);
+-			g_object_unref(atl_surface->buffers[i].texture_builder);
+-		}
+-	}
++	ATLSurface *atl_surface = (ATLSurface *)object;
++	struct atl_surface_gtk_part *part = g_new0(struct atl_surface_gtk_part, 1);
++	for (int i = 0; i < NUM_BUFFERS; i++)
++		part->texture_builders[i] = atl_surface->buffers[i].texture_builder;
++	part->surface_view_widget = atl_surface->surface_view_widget;
++	g_idle_add_full(G_PRIORITY_DEFAULT, atl_surface_gtk_part_free, part, NULL);
+ 	if (atl_surface->fallback_frames) {
+ 		struct atl_fallback_frame *frame;
+ 		while ((frame = g_async_queue_try_pop(atl_surface->fallback_frames))) {
+@@ -506,16 +539,61 @@ static void atl_surface_dispose(GObject *object)
+ 		}
+ 		g_async_queue_unref(atl_surface->fallback_frames);
+ 	}
+-	g_async_queue_unref(atl_surface->unused_buffers);
+-	g_async_queue_unref(atl_surface->vsync);
+-	g_object_unref(atl_surface->surface_view_widget);
++	g_clear_pointer(&atl_surface->unused_buffers, g_async_queue_unref);
++	g_clear_pointer(&atl_surface->vsync, g_async_queue_unref);
++	G_OBJECT_CLASS(atl_surface_parent_class)->finalize(object);
+ }
+ static void atl_surface_class_init(ATLSurfaceClass *class)
+ {
+-	G_OBJECT_CLASS(class)->dispose = atl_surface_dispose;
++	G_OBJECT_CLASS(class)->finalize = atl_surface_finalize;
+ }
+ static void atl_surface_init(ATLSurface *self) {}
+-G_DEFINE_TYPE(ATLSurface, atl_surface, G_TYPE_OBJECT)
++
++/* An app's surface with a reference, as another thread may destroy it meanwhile; NULL if it is destroyed already. */
++static ATLSurface *atl_surface_get(EGLSurface surface)
++{
++	g_mutex_lock(&surface_tables_lock);
++	ATLSurface *atl_surface = egl_surface_hashtable && g_hash_table_contains(egl_surface_hashtable, surface) ? g_object_ref(surface) : NULL;
++	g_mutex_unlock(&surface_tables_lock);
++	return atl_surface;
++}
++
++/* the surface the calling thread draws to */
++static ATLSurface *atl_surface_get_current(void)
++{
++	return atl_surface_get(surface_table_get(&draw_surface_hashtable, eglGetCurrentContext()));
++}
++
++static void drop_last_frame(SurfaceViewWidget *surface_view_widget, GdkTexture *texture)
++{
++	if (surface_view_widget->texture == texture) {
++		surface_view_widget->texture = NULL;
++		g_object_unref(texture);
++	}
++}
++
++/* Main thread, after the app destroyed the surface; takes the app's reference. The view keeps showing the last frame
++ * while it is on the screen, as on Android. But the frame holds the surface and the surface held the view, so nothing
++ * of a closed video or game was ever freed (about 60 MB for 1080p). */
++static gboolean atl_surface_ended(gpointer data)
++{
++	ATLSurface *atl_surface = data;
++	SurfaceViewWidget *surface_view_widget = atl_surface->surface_view_widget;
++	GdkTexture *texture = surface_view_widget->texture;
++	if (surface_view_widget->frame_callback_data == atl_surface->vsync) {
++		surface_view_widget->frame_callback = NULL;
++		surface_view_widget->frame_callback_data = NULL;
++	}
++	if (texture && g_object_get_data(G_OBJECT(texture), "atl-egl-frame") == atl_surface) {
++		if (gtk_widget_get_realized(GTK_WIDGET(surface_view_widget)))
++			g_signal_connect_object(surface_view_widget, "unrealize", G_CALLBACK(drop_last_frame), texture, 0);
++		else
++			drop_last_frame(surface_view_widget, texture);
++	}
++	g_clear_object(&atl_surface->surface_view_widget);
++	g_object_unref(atl_surface);
++	return G_SOURCE_REMOVE;
++}
+ 
+ /*
+  * Android exports eglCreateImageKHR (with EGLAttrib) as a direct libEGL.so symbol,
+@@ -538,9 +616,6 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, s
+ 	if (!native_window)
+ 		return NULL;
+ 
+-	if (!egl_surface_hashtable)
+-		egl_surface_hashtable = g_hash_table_new(NULL, NULL);
+-
+ 	ANativeWindow_acquire(native_window);
+ 
+ 	PrintConfigAttributes(display, config);
+@@ -581,9 +656,9 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, s
+ 
+ 	printf("EGL::: ret: %p\n", surface);
+ 
+-	g_hash_table_insert(egl_surface_hashtable, surface, native_window);
+-
+-	if (!surface)
++	if (surface)
++		surface_table_set(&egl_surface_hashtable, surface, native_window);
++	else
+ 		ANativeWindow_release(native_window);
+ 
+ 	return surface;
+@@ -591,7 +666,7 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, s
+ 
+ EGLBoolean bionic_eglDestroySurface(EGLDisplay display, EGLSurface surface)
+ {
+-	struct ANativeWindow *native_window = g_hash_table_lookup(egl_surface_hashtable, surface);
++	struct ANativeWindow *native_window = surface_table_get(&egl_surface_hashtable, surface);
+ 
+ 	if (!native_window)
+ 		return eglDestroySurface(display, surface);
+@@ -599,8 +674,11 @@ EGLBoolean bionic_eglDestroySurface(EGLDisplay display, EGLSurface surface)
+ 	EGLBoolean ret = EGL_TRUE;
+ 	if (getenv("ATL_DIRECT_EGL")) {
+ 		ret = eglDestroySurface(display, surface);
++		if (ret)
++			surface_tables_forget(surface);
+ 	} else {
+ 		ATLSurface *atl_surface = surface;
++		surface_tables_forget(surface);
+ 		atl_surface->destroyed = TRUE;
+ 		for (int i = 0; i < NUM_BUFFERS; i++) {
+ 			if (atl_surface->buffers[i].egl_image)
+@@ -611,35 +689,28 @@ EGLBoolean bionic_eglDestroySurface(EGLDisplay display, EGLSurface surface)
+ 			if (atl_surface->buffers[i].gl_texture)
+ 				glDeleteTextures(1, &atl_surface->buffers[i].gl_texture);
+ 		}
+-		g_object_unref(atl_surface);
++		g_idle_add_full(G_PRIORITY_DEFAULT, atl_surface_ended, atl_surface, NULL);
+ 	}
+-	if (ret) {
+-		g_hash_table_remove(egl_surface_hashtable, surface);
++	if (ret)
+ 		ANativeWindow_release(native_window);
+-	}
+ 
+ 	return ret;
+ }
+ 
+-static GHashTable *draw_surface_hashtable = NULL;
+-static GHashTable *read_surface_hashtable = NULL;
+-
+ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
+ {
+ 	if (getenv("ATL_DIRECT_EGL"))
+ 		return eglMakeCurrent(display, draw, read, context);
+-	struct ANativeWindow *native_window = g_hash_table_lookup(egl_surface_hashtable, draw);
++	struct ANativeWindow *native_window = surface_table_get(&egl_surface_hashtable, draw);
+ 	if (!native_window) {
+ 		return eglMakeCurrent(display, draw, read, context);
+ 	}
+-	if (!draw_surface_hashtable)
+-		draw_surface_hashtable = g_hash_table_new(NULL, NULL);
+-	g_hash_table_insert(draw_surface_hashtable, context, draw);
+-	if (!read_surface_hashtable)
+-		read_surface_hashtable = g_hash_table_new(NULL, NULL);
+-	g_hash_table_insert(read_surface_hashtable, context, read);
++	surface_table_set(&draw_surface_hashtable, context, draw);
++	surface_table_set(&read_surface_hashtable, context, read);
+ 	EGLBoolean ret = eglMakeCurrent(display, NULL, NULL, context);
+-	ATLSurface *atl_surface = draw;
++	ATLSurface *atl_surface = atl_surface_get(draw);
++	if (!atl_surface)
++		return ret;
+ 	if (!atl_surface->unused_buffers) {
+ 		atl_surface->vsync = g_async_queue_new();
+ 		g_async_queue_push(atl_surface->vsync, GINT_TO_POINTER(1));
+@@ -678,10 +749,13 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
+ 		}
+ 		glBindTexture(GL_TEXTURE_2D, previousTexture);
+ 	}
+-	if (!atl_surface->back_buffer) {
+-		atl_surface->back_buffer = g_async_queue_pop(atl_surface->unused_buffers);
+-	}
+-	glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer->gl_framebuffer);
++	/* Buffers come back on the main thread. An app which stops its render thread from there (surfaceDestroyed, a player's
++	 * stop()) waits for this thread, so an endless wait here froze both. Without a buffer the frame is dropped, as in
++	 * eglSwapBuffers, and the next swap or eglMakeCurrent looks again. */
++	if (!atl_surface->back_buffer)
++		atl_surface->back_buffer = g_async_queue_timeout_pop(atl_surface->unused_buffers, 100000); // 100ms
++	glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0);
++	g_object_unref(atl_surface);
+ 	return ret;
+ }
+ 
+@@ -693,19 +767,20 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
+ void bionic_glGetIntegerv(GLenum pname, GLint *data)
+ {
+ 	glGetIntegerv(pname, data);
+-	if (!data || getenv("ATL_DIRECT_EGL") || !draw_surface_hashtable)
++	if (!data || getenv("ATL_DIRECT_EGL"))
+ 		return;
+ 	if (pname != GL_FRAMEBUFFER_BINDING && pname != 0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */)
+ 		return;
+-	ATLSurface *atl_surface = g_hash_table_lookup(draw_surface_hashtable, eglGetCurrentContext());
+-	if (!atl_surface || *data == 0)
++	ATLSurface *atl_surface = *data ? atl_surface_get_current() : NULL;
++	if (!atl_surface)
+ 		return;
+ 	for (int i = 0; i < NUM_BUFFERS; i++) {
+ 		if (atl_surface->buffers[i].gl_framebuffer && (GLuint)*data == atl_surface->buffers[i].gl_framebuffer) {
+ 			*data = 0;
+-			return;
++			break;
+ 		}
+ 	}
++	g_object_unref(atl_surface);
+ }
+ 
+ /* runs on main thread */
+@@ -873,7 +948,7 @@ static gboolean queue_texture(gpointer data)
+ 		        queue_logged == 2 ? "" : " (read on #2 only)");
+ 		g_string_free(chain, TRUE);
+ 	}
+-	g_object_set_data(G_OBJECT(texture), "atl-egl-frame", GINT_TO_POINTER(1));
++	g_object_set_data(G_OBJECT(texture), "atl-egl-frame", atl_surface); /* see atl_surface_ended */
+ 	g_atomic_int_inc(&atl_queued_count);
+ 	surface_view_widget_set_texture(atl_surface->surface_view_widget, texture, TRUE);
+ 	// atl_surface reference will be dropped in destroy_texture
+@@ -884,11 +959,9 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ {
+ 	if (getenv("ATL_DIRECT_EGL"))
+ 		return eglSwapBuffers(display, surface);
+-	struct ANativeWindow *native_window = g_hash_table_lookup(egl_surface_hashtable, surface);
+-	if (!native_window) {
++	ATLSurface *atl_surface = atl_surface_get(surface);
++	if (!atl_surface)
+ 		return eglSwapBuffers(display, surface);
+-	}
+-	ATLSurface *atl_surface = surface;
+ 
+ 	/* webosATL fix64 g3 round 3: one line per process, so a black window shows whether frames are posted at all */
+ 	static int swap_logged;
+@@ -1018,6 +1091,7 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ 	else
+ 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+ 
++	g_object_unref(atl_surface);
+ 	return EGL_TRUE;
+ }
+ 
+@@ -1025,7 +1099,7 @@ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint
+ {
+ 	if (getenv("ATL_DIRECT_EGL"))
+ 		return eglQuerySurface(display, surface, attribute, value);
+-	struct ANativeWindow *native_window = g_hash_table_lookup(egl_surface_hashtable, surface);
++	struct ANativeWindow *native_window = surface_table_get(&egl_surface_hashtable, surface);
+ 	if (!native_window)
+ 		return eglQuerySurface(display, surface, attribute, value);
+ 	if (attribute == EGL_WIDTH) {
+@@ -1047,9 +1121,9 @@ EGLSurface bionic_eglGetCurrentSurface(EGLint readdraw)
+ 		return eglGetCurrentSurface(readdraw);
+ 	EGLContext current_context = eglGetCurrentContext();
+ 	if (readdraw == EGL_READ)
+-		return g_hash_table_lookup(read_surface_hashtable, current_context);
++		return surface_table_get(&read_surface_hashtable, current_context);
+ 	else if (readdraw == EGL_DRAW)
+-		return g_hash_table_lookup(draw_surface_hashtable, current_context);
++		return surface_table_get(&draw_surface_hashtable, current_context);
+ 
+ 	return NULL;
+ }
+@@ -1058,8 +1132,9 @@ void bionic_glBindFramebuffer(GLenum target, GLuint framebuffer)
+ {
+ 	if (getenv("ATL_DIRECT_EGL") || framebuffer != 0)
+ 		return glBindFramebuffer(target, framebuffer);
+-	ATLSurface *atl_surface = g_hash_table_lookup(draw_surface_hashtable, eglGetCurrentContext());
+-	return glBindFramebuffer(target, atl_surface && atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0);
++	ATLSurface *atl_surface = atl_surface_get_current();
++	glBindFramebuffer(target, atl_surface && atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0);
++	g_clear_object(&atl_surface);
+ }
+ 
+ /* native glDrawTex*OES emulation.
