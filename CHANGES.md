@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.249
+
+- **Closing a video no longer freezes the app.** Players that bring their own video engine could lock up together with their screen when a video was closed.
+
 ## 0.2.248
 
 - **Video shows without the hardware decoder.** In some apps, video that the TV decodes in software, and OpenGL content, stayed black. It is now drawn.

@@ -23,6 +23,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1180 | Software-decoded video, OpenGL and canvas frames of surfaces inside a RenderNode |
 | 1190 | Aligned native window buffers in the format the app asked for |
 | 1200 | Java heap without its spare copy on TVs that give a process 2 GB of addresses |
+| 1210 | `pthread_exit` runs the cleanup handlers the thread registered |
 
 ## Read or compare the source
 

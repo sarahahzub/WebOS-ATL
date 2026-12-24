@@ -1,0 +1,60 @@
+From f91dbd1bb72bc4b0ed9c280d5c7246dd9c5be7e4 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:59:08 +0530
+Subject: [PATCH] pthread_exit runs the thread's cleanup handlers
+
+bionic_pthread_exit() jumped back to the thread's start without running what the thread had registered with
+pthread_cleanup_push(). Players that report the end of a decoder thread and unlock its mutexes in those handlers waited
+forever for a thread that was already gone. The handlers now form a list per thread, as in bionic, and pthread_exit()
+runs it.
+
+libpthread_bio's own push and pop are no longer used. They called sigsetjmp in a function that returns, so the jump went
+to a dead stack frame, and each push and pop cost an mmap and a munmap.
+---
+ src/main-executable/bionic_pthread_exit.c | 31 +++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/src/main-executable/bionic_pthread_exit.c b/src/main-executable/bionic_pthread_exit.c
+index fcea4eb..e036aff 100644
+--- a/src/main-executable/bionic_pthread_exit.c
++++ b/src/main-executable/bionic_pthread_exit.c
+@@ -106,8 +106,39 @@ int bionic_pthread_create(void *thread, const void *attr, void *(*start)(void *)
+ 	return ret;
+ }
+ 
++/* pthread_cleanup_push/pop: the records live in the caller's stack frames and form a list per thread, as in bionic;
++ * bionic_pthread_exit() runs what is left of it while those frames still exist. libpthread_bio's version is not used:
++ * it calls sigsetjmp in a function that returns, so its jump buffer points to a dead frame. */
++struct atl_thread_cleanup {
++	struct atl_thread_cleanup *prev;
++	void (*routine)(void *);
++	void *arg;
++};
++
++static __thread struct atl_thread_cleanup *atl_thread_cleanups;
++
++void bionic___pthread_cleanup_push(struct atl_thread_cleanup *c, void (*routine)(void *), void *arg)
++{
++	c->routine = routine;
++	c->arg = arg;
++	c->prev = atl_thread_cleanups;
++	atl_thread_cleanups = c;
++}
++
++void bionic___pthread_cleanup_pop(struct atl_thread_cleanup *c, int execute)
++{
++	atl_thread_cleanups = c->prev;
++	if (execute)
++		c->routine(c->arg);
++}
++
+ void bionic_pthread_exit(void *value)
+ {
++	while (atl_thread_cleanups) {
++		struct atl_thread_cleanup *c = atl_thread_cleanups;
++		atl_thread_cleanups = c->prev;
++		c->routine(c->arg);
++	}
+ 	if (atl_thread_exit_buf) {
+ 		atl_thread_exit_value = value;
+ 		longjmp(*atl_thread_exit_buf, 1);
