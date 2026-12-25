@@ -620,7 +620,12 @@ struct Ctx {
 	 * stay alive the whole draw, so a picture started after a flush begins with the canvas' matrix, clips and saves */
 	bool pic = false;
 	std::unique_ptr<SkPictureRecorder> prec;
+	bool live = false; /* it recorded live references: the picture can change without being recorded again */
 };
+
+/* changes of live content (render nodes' properties and recordings); video marks change without notice */
+unsigned long g_live_gen = 0;
+bool g_live_video = false;
 
 int g_root_depth = 0; /* inside a window that Skia draws whole (atlroot.inc): views record pictures */
 void root_trim();
@@ -672,6 +677,10 @@ struct Gpu {
 	void (*b_format)(void *, int) = nullptr;
 	void (*b_sync)(void *, void *) = nullptr;
 	void *(*b_build)(void *, GDestroy, void *) = nullptr;
+	void (*b_update_texture)(void *, void *) = nullptr; /* optional, with b_update_region and the two of cairo */
+	void (*b_update_region)(void *, void *) = nullptr;
+	void *(*region_new)(const int *, int) = nullptr;
+	void (*region_free)(void *) = nullptr;
 	void (*push_clip)(void *, const GRect *) = nullptr;
 	void (*pop)(void *) = nullptr;
 	/* textures GTK gave back: their image and fence are dropped when our context is current again (GTK frees a
@@ -861,6 +870,10 @@ bool gpu_ready()
 	GSYM(b_format, "gdk_gl_texture_builder_set_format");
 	GSYM(b_sync, "gdk_gl_texture_builder_set_sync");
 	GSYM(b_build, "gdk_gl_texture_builder_build");
+	GSYM(b_update_texture, "gdk_gl_texture_builder_set_update_texture");
+	GSYM(b_update_region, "gdk_gl_texture_builder_set_update_region");
+	GSYM(region_new, "cairo_region_create_rectangles");
+	GSYM(region_free, "cairo_region_destroy");
 	GSYM(push_clip, "gtk_snapshot_push_clip");
 	GSYM(pop, "gtk_snapshot_pop");
 #undef GSYM
@@ -1557,6 +1570,7 @@ jlong n_rec_create(JNIEnv *, jclass, jint w, jint h)
 	c->rec = std::make_unique<SkPictureRecorder>();
 	c->canvas = c->rec->beginRecording(SkRect::MakeWH(w, h));
 	c->active = true;
+	c->live = false;
 	return (jlong)(intptr_t)c;
 }
 
@@ -1592,6 +1606,7 @@ void n_draw_picture(JNIEnv *, jclass, jlong p, jlong pic)
 		return;
 	SkPicture *pc = (SkPicture *)(intptr_t)pic;
 	c->canvas->drawPicture(pc);
+	c->live = true; /* it may hold live references */
 	mark_dev_rect(c, pc->cullRect());
 }
 
@@ -1725,6 +1740,7 @@ void n_node_props(JNIEnv *env, jclass, jlong n, jfloatArray fa, jintArray ia, jl
 	AtlNode *node = N(n);
 	if (!node || env->GetArrayLength(fa) < NP_LEN || env->GetArrayLength(ia) < 3)
 		return;
+	g_live_gen++;
 	env->GetFloatArrayRegion(fa, 0, NP_LEN, node->f);
 	jint ip[3];
 	env->GetIntArrayRegion(ia, 0, 3, ip);
@@ -1744,6 +1760,7 @@ void n_node_end(JNIEnv *, jclass, jlong p, jlong n)
 	if (!c || !c->rec || !c->canvas || !node)
 		return;
 	node->content = c->rec->finishRecordingAsDrawable();
+	g_live_gen++;
 	c->canvas = nullptr;
 	c->active = false;
 	c->stack.clear();
@@ -1751,8 +1768,10 @@ void n_node_end(JNIEnv *, jclass, jlong p, jlong n)
 
 void n_node_discard(JNIEnv *, jclass, jlong n)
 {
-	if (n)
+	if (n) {
 		N(n)->content.reset();
+		g_live_gen++;
+	}
 }
 
 /* ---- video views in recordings. A view that Compose embeds (AndroidView: a player's TextureView or SurfaceView) is
@@ -1823,6 +1842,7 @@ void n_mark_video(JNIEnv *, jclass, jlong p, jfloat w, jfloat h, jlong widget)
 		return;
 	sk_sp<VideoMark> m = sk_make_sp<VideoMark>((void *)(intptr_t)widget, w, h);
 	c->canvas->drawDrawable(m.get());
+	c->live = g_live_video = true;
 	mark_clip(c);
 }
 
@@ -1833,6 +1853,7 @@ void n_draw_node(JNIEnv *, jclass, jlong p, jlong n)
 	if (!c || !n || !cv(c))
 		return;
 	c->canvas->drawDrawable(N(n));
+	c->live = true;
 	mark_clip(c);
 }
 
@@ -1875,6 +1896,7 @@ jboolean n_begin(JNIEnv *, jclass, jlong p, jint w, jint h)
 	c->height = h;
 	c->state = std::make_unique<SkCanvas>(w, h);
 	c->active = true;
+	c->live = false;
 	return JNI_TRUE;
 }
 
