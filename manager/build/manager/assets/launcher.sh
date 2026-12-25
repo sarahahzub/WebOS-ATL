@@ -33,6 +33,16 @@ cbetrim() { for f in "$R/cbe/cbe.log" "$R/cbe/atlcbe.log"; do
 	[ -f "$f" ] && [ "$(wc -c < "$f")" -gt 262144 ] && tail -c 262144 "$f" > "$f.t" && cat "$f.t" > "$f"
 	rm -f "$f.t"
 done; }
+# Some TVs do not let the manager write into this app's folder. What its page sets then waits in the manager's own
+# folder and is taken over here; the folder is opened for the next time where it is this app's to open.
+W=$M/run/apps/$ID
+if [ -d "$W" ]; then
+	[ -O "$R" ] && chmod 777 "$R" 2>/dev/null
+	[ -f "$W/settings.conf" ] && cp "$W/settings.conf" "$R/settings.conf.new" && mv -f "$R/settings.conf.new" "$R/settings.conf"
+	[ -f "$W/extra-logging-on" ] && touch "$R/extra-logging-on" 2>/dev/null
+	[ -f "$W/extra-logging-off" ] && rm -f "$R/extra-logging-on" "$R/extra-logging-next"
+	[ -f "$W/gpu-again" ] && rm -f "$W/gpu-again" 2>/dev/null && rm -f "$R/gpu-off" "$R/gpu-failed"
+fi
 up() { cut -d' ' -f1 /proc/uptime; }
 rec() { [ -f "$R/runs.log" ] && tail -n 29 "$R/runs.log" > "$R/runs.log.tmp" && mv -f "$R/runs.log.tmp" "$R/runs.log"; echo "$1" >> "$R/runs.log"; }
 # extra logging (the page's switch: extra-logging-on stays until it is turned off; extra-logging-next is an older

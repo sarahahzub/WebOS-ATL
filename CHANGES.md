@@ -2,6 +2,11 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.255
+
+- **Settings can be saved on every TV.** On a TV with webOS 4.10, changing an app's setting failed with "Permission denied", because ATL WebOS may not write into the app's folder there. The setting is now kept in its own folder, and the app takes it over at its next start. The same goes for Extra logging and for another try with the GPU. If the page asks for it, tap Reinstall on the app once.
+- **Reports show more.** A report names the owner and the permissions of an app's folders, which such a problem needs.
+
 ## 0.2.254
 
 - **Less memory in apps that draw their own pictures.** Pictures an app had already dropped stayed in memory, up to 256 of them. A music visualiser grew to 690 MB within a minute; it now stays below 450 MB.

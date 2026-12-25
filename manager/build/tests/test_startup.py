@@ -21,6 +21,8 @@ with tempfile.TemporaryDirectory() as td:
                                         b'# a crash or failure within a minute on the GPU\n: > "$R/gpu-off"\n')):
         old, n = m.re.subn(part, lambda _m: text, old)
         assert n == 1
+    assert old.count(m.WAIT_RUN) == 1
+    old = old.replace(m.WAIT_RUN, b'')
     launcher.write_bytes(old)
     assert m.upgrade_launcher_stamp(app) and launcher.read_bytes() == m.RUN_SH.encode()
     assert not m.upgrade_launcher_stamp(app)

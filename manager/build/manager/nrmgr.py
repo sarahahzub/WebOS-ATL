@@ -9,6 +9,7 @@ runtime (<manager>/rt). The IPK is built here and installed with appInstallServi
 Problem reports (report.py): each app's card has "Get report" (a zip of its last 3 runs' logs, private details
 blanked), "Copy summary" and an "Extra logging" switch (stays on until turned off); the TV window shows a QR code of the page (run/qr.png).
 """
+import errno
 import hashlib
 import http.client
 import http.server
@@ -277,7 +278,7 @@ def installed():
                     "av": "old" if st.get("ENV_ATL_AV_MODE", "B").upper() != "B" else "new",
                     "mb": round(size / 1048576.0, 1),
                     "ver": app_version(d) or "",
-                    "xl": report.extra_requested(os.path.join(APPS, d, "run")),
+                    "xl": extra_requested(d),
                     "xl_once": not launcher_keeps_extra(d),
                     "usb": app_usb_state(d),
                     "usb_cache_bad": storage_files.usb_cache_has_zero_bytes(os.path.join(APPS, d))})
@@ -291,10 +292,68 @@ def app_version(appid):
         return None
 
 
+# Some TVs do not let the manager write into an app's folder (seen on webOS 4.10). What the page sets for the app then
+# waits in run/apps/<app>/, and the app's launcher takes it over at its next start: settings.conf, extra-logging-on or
+# -off, gpu-again. A write that works again removes what waited.
+def _waiting(appid, name=""):
+    return os.path.join(RUN, "apps", appid, name)
+
+
+def _refused(e):
+    return e.errno in (errno.EACCES, errno.EPERM, errno.EROFS)
+
+
+def folder_facts(path):
+    """owner and mode of a folder, for the log and the report"""
+    try:
+        st = os.stat(path)
+        return "%o uid %d gid %d" % (st.st_mode & 0o7777, st.st_uid, st.st_gid)
+    except OSError as e:
+        return e.strerror or str(e)
+
+
+def app_folder_facts(appid):
+    d = os.path.join(APPS, appid)
+    return "%s; run %s; bin %s; manager uid %d" % (folder_facts(d), folder_facts(os.path.join(d, "run")),
+                                                   folder_facts(os.path.join(d, "bin")), os.getuid())
+
+
+def _wait(appid, name, data, e):
+    """keep what the app's folder refused (e)"""
+    log("%s: %s not written (%s), it waits for the app's next start. Folder: %s" % (appid, name, e, app_folder_facts(appid)))
+    d = _waiting(appid)
+    if not os.path.isdir(d):
+        os.makedirs(d)
+        os.chmod(d, 0o777)  # the app, another uid, removes gpu-again
+    _publish(_waiting(appid, name), data, 0o644)
+
+
+def _waited(appid, *names):
+    """these no longer wait; without names: nothing does"""
+    if not names:
+        shutil.rmtree(_waiting(appid), ignore_errors=True)
+    for name in names:
+        try:
+            os.remove(_waiting(appid, name))
+            os.rmdir(_waiting(appid))
+        except OSError:  # it did not wait, or something else still does
+            pass
+
+
+def _saved(appid, text):
+    """the page's message for something saved. An app whose launcher does not look into run/apps needs a new one"""
+    if os.path.isdir(_waiting(appid)) and not launcher_takes_over(appid):
+        upgrade_launcher_stamp(appid)
+        if not launcher_takes_over(appid):
+            return "saved. This TV does not let ATL WebOS change the app's files: tap Reinstall on the app once, then it applies"
+    return text
+
+
 def read_settings(appid):
     st = {}
+    p = _waiting(appid, "settings.conf")
     try:
-        for line in open(os.path.join(APPS, appid, "run", "settings.conf")):
+        for line in open(p if os.path.exists(p) else os.path.join(APPS, appid, "run", "settings.conf")):
             if "=" in line:
                 k, v = line.rstrip("\n").split("=", 1)
                 st[k] = v
@@ -329,19 +388,25 @@ def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None, sta
     elif av == "old":
         st["ENV_ATL_AV_MODE"] = "A"
     st.pop("WEBVIEW", None)  # the old per-app WebView setting: WebViews always run on the TV's engine now
-    p = os.path.join(APPS, appid, "run", "settings.conf")
+    text = "".join("%s=%s\n" % kv for kv in sorted(st.items()))
     try:
-        _publish(p, "".join("%s=%s\n" % kv for kv in sorted(st.items())), 0o644)
+        try:
+            _publish(os.path.join(APPS, appid, "run", "settings.conf"), text, 0o644)
+            _waited(appid, "settings.conf")
+        except OSError as e:
+            if not _refused(e):
+                raise
+            _wait(appid, "settings.conf", text, e)
     except OSError as e:
         return False, "cannot save (%s)" % e
     if skia == "gpu":
         # An explicit GPU selection retries a previous per-app crash fallback.
         try:
             if gpu_again(appid):
-                return True, "GPU drawing will retry on the next launch"
+                return True, _saved(appid, "GPU drawing will retry on the next launch")
         except OSError:
             return False, "Cannot clear the previous GPU failure"
-    return True, "saved: applies the next time the app starts"
+    return True, _saved(appid, "saved: applies the next time the app starts")
 
 
 # ---------------------------------------------------------------- general settings (all apps)
@@ -1455,6 +1520,7 @@ def problem_report(appid):
     fields = [("Build", "ATL WebOS Non-Rooted, manager %s" % mv), ("Runtime", rtv)] + gpu_fields()
     if appid == "all":
         apps = [(a["id"], os.path.join(APPS, a["id"])) for a in installed()]
+        fields += [("App folder", "%s: %s" % (i, app_folder_facts(i))) for i, _d in apps]
         files = [("manager/%s" % n, os.path.join(RUN, n))
                  for n in ("manager.log", "nrmgr.log", "nrmgr.out", "nrui.log", "shim.log")]
         files.append(("manager/gpu.txt", gpu_check().get("_raw", "").encode()))
@@ -1482,6 +1548,7 @@ def problem_report(appid):
     # the manager's own last two starts: how its window ended ("ATL closed" while the app kept running)
     files += [("manager/%s.log%s" % (n, prev), os.path.join(RUN, "%s.log%s" % (n, prev)))
               for n in ("manager", "nrui", "shim") for prev in ("", ".prev")]
+    fields.append(("App folder", app_folder_facts(appid)))
     return report.app_report(appid, d, logs, fields, files, settings=read_settings(appid))
 
 
@@ -1587,6 +1654,17 @@ GPU_PARTS = (rb'(?s)(?<=\nGPUENV=ATL_GPU_WL=1\n).*?(?=# ATL accepts multiple APK
              rb'(?s)(?<=\n)# a crash or failure within a minute on the GPU.*')
 
 
+# launchers made before 0.2.255 do not look for what waits in run/apps/<app>/: RUN_SH's lines for it go before the same
+# line of theirs
+UP_RUN = b"up() { cut -d' ' -f1 /proc/uptime; }\n"
+WAIT_DIR = b"W=$M/run/apps/$ID\n"
+WAIT_RUN = RUN_SH.encode()[RUN_SH.encode().index(b"# Some TVs do not let the manager write"):RUN_SH.encode().index(UP_RUN)]
+
+
+def launcher_takes_over(appid):
+    return WAIT_DIR in _launcher(appid)[1]
+
+
 def _gpu_rule(script):
     """an app's launcher with the GPU rule of RUN_SH"""
     now = [re.findall(part, RUN_SH.encode()) for part in GPU_PARTS]
@@ -1606,6 +1684,11 @@ def gpu_again(appid):
             off = name == "gpu-off"
         except FileNotFoundError:
             pass
+        except OSError as e:
+            if not _refused(e):
+                raise
+            _wait(appid, "gpu-again", "", e)
+            off = name == "gpu-off"
     return off
 
 
@@ -1626,6 +1709,8 @@ def upgrade_launcher_stamp(appid):
     for old, changed in INPUT_RUN + SOCKET_RUN:
         if old in new and changed not in new and changed.decode() in RUN_SH:
             new = new.replace(old, changed, 1)
+    if WAIT_DIR not in new and new.count(UP_RUN) == 1:
+        new = new.replace(UP_RUN, WAIT_RUN + UP_RUN)
     new = _gpu_rule(new)
     # Upgrade both the legacy launcher and the first private launcher,
     # which refused to start after the developer-mode boot permission reset.
@@ -1679,17 +1764,34 @@ def upgrade_app_helpers(appid):
     return done
 
 
+def extra_requested(appid):
+    for name, on in (("extra-logging-on", True), ("extra-logging-off", False)):
+        if os.path.exists(_waiting(appid, name)):
+            return on
+    return report.extra_requested(os.path.join(APPS, appid, "run"))
+
+
 def extra_logging(appid, on=True):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid, "run")):
         return False, "unknown app"
+    names = ("extra-logging-on", "extra-logging-off")
     try:
-        report.request_extra(os.path.join(APPS, appid, "run"), on)
+        try:
+            report.request_extra(os.path.join(APPS, appid, "run"), on)
+            _waited(appid, *names)
+        except OSError as e:
+            if not _refused(e):
+                raise
+            _waited(appid, names[on])
+            _wait(appid, names[not on], "", e)
     except OSError as e:
         return False, "cannot save (%s)" % e
     if not on:
-        return True, "extra logging is off from the next start of the app"
+        return True, _saved(appid, "extra logging is off from the next start of the app")
     if not helper_moved(appid) and not launcher_keeps_extra(appid):
         upgrade_launcher_extra(appid)
+    if os.path.exists(_waiting(appid, names[0])) and not launcher_takes_over(appid):
+        return True, _saved(appid, "")
     if not launcher_keeps_extra(appid):
         return True, ("extra logging is on for the next start only: this app was installed by an older ATL WebOS, "
                       "tap Reinstall once so it stays on. Open the app on the TV, make the problem happen, then tap Get report")
@@ -1954,6 +2056,8 @@ def install_apk(apk_path, src, resources=None):
             log("install %s: GPU on again (run/gpu-off removed)" % appid)
     except OSError:
         pass
+    if not os.path.isdir(os.path.join(APPS, appid)):
+        _waited(appid)  # of an earlier install that was removed on the TV's home screen
     if helper_moved(appid):
         return queue_usb_apk(appid, apk_path, resources)
     full = room_for(apk_path, len(resources) if resources else 0)
@@ -2087,6 +2191,7 @@ def remove_app(appid, allow_legacy=False):
     log("dev/remove", appid, out.replace("\n", " ")[-400:])
     for _ in range(20):
         if not os.path.isdir(os.path.join(APPS, appid)):
+            _waited(appid)
             _rm, left = _remove_usb_trees(appid)
             cleanup_helper_sync()
             status("removed %s" % appid)
