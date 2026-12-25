@@ -18,6 +18,9 @@ green on success. Run this case with the D-pad enabled, with either outline sett
 Use `UITEST_CASE=hiddenviews` to check views that ask for frames while they are hidden: the window must not be drawn
 for them, and they must show their latest content once they are visible again.
 
+Use `UITEST_CASE=reusedbitmap` to check bitmaps that get a new, smaller size (`Bitmap.reconfigure`, `inBitmap`), as image
+loaders do with the bitmaps they keep: the picture must fill its view.
+
 Use `UITEST_CASE=recordedsurface` to check surfaces inside a RenderNode, where Compose puts a player's view: a
 locked canvas, without hardware video. The second frame must replace the first, and what the app draws above the
 surface must stay above it. `UITEST_CASE=recordedopengl` does the same with OpenGL, which must be the right way up; it

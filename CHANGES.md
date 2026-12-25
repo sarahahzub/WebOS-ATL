@@ -5,6 +5,7 @@ Release notes: the section of a version is the text of its GitHub release.
 ## 0.2.253
 
 - **Hidden animations no longer slow an app down.** A loading animation that went on behind the finished page redrew the whole screen about 70 times a second and kept one CPU core busy.
+- **Pictures fill their cards.** In apps that reuse the memory of earlier pictures, some covers filled only a corner of their card or did not appear.
 
 ## 0.2.252
 

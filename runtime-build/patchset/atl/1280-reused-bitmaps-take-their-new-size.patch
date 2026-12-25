@@ -1,0 +1,131 @@
+From 8a16ac8c3c5ed99e6a8425ea4db7f256d2e8830d Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:13:34 +0530
+Subject: [PATCH] Bitmap: a reused bitmap takes its new size
+
+Image loaders keep the bitmaps of pictures that went away and give one a new size
+for the next picture: Bitmap.reconfigure(). It was a stub, so the bitmap kept its first, larger size: the new picture
+filled only its top left part, the rest of the card stayed empty, and some pictures did not appear at all. Which ones
+depended on the order in which they were loaded.
+
+reconfigure() now sets the size, as on Android: the allocated size stays (the pools count with it), more than that is
+refused. setWidth(), setHeight() and setConfig() are there too. A picture decoded into a kept bitmap (inBitmap) leaves
+its allocated size as it is as well.
+---
+ src/api-impl/android/graphics/Bitmap.java | 55 +++++++++++++++++++++--
+ 1 file changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl/android/graphics/Bitmap.java b/src/api-impl/android/graphics/Bitmap.java
+index fc4e971..adddc11 100644
+--- a/src/api-impl/android/graphics/Bitmap.java
++++ b/src/api-impl/android/graphics/Bitmap.java
+@@ -47,6 +47,8 @@ public final class Bitmap implements Parcelable {
+ 	private int width;
+ 	private int height;
+ 	private int stride;
++	/* the bytes it was made with: a smaller size (reconfigure) or picture (Options.inBitmap) in it does not change them */
++	private int allocated;
+ 	private long texture;
+ 	private long snapshot;
+ 	private Config config = Config.ARGB_8888;
+@@ -99,6 +101,7 @@ public final class Bitmap implements Parcelable {
+ 		this.height = height;
+ 		int stride = width * this.config.bytes_per_pixel;
+ 		this.stride = (stride + 3) & ~3; // 4-byte alignment
++		allocated = height * this.stride;
+ 		accountNative();
+ 	}
+ 
+@@ -261,6 +264,7 @@ public final class Bitmap implements Parcelable {
+ 		this.width = src.width;
+ 		this.height = src.height;
+ 		this.stride = src.stride;
++		this.allocated = Math.max(allocated, src.allocated);
+ 		this.config = src.config;
+ 		this.hasAlpha = src.hasAlpha;
+ 		this.mutable = src.mutable;
+@@ -268,6 +272,9 @@ public final class Bitmap implements Parcelable {
+ 		src.texture = 0;
+ 		src.snapshot = 0;
+ 		src.recycled = true;
++		src.unaccountNative();
++		unaccountNative();
++		accountNative();
+ 		notifyPixelsChanged();
+ 	}
+ 
+@@ -280,7 +287,7 @@ public final class Bitmap implements Parcelable {
+ 	}
+ 
+ 	public int getAllocationByteCount() {
+-		return height * getRowBytes();
++		return allocated;
+ 	}
+ 
+ 	public void prepareToDraw() {
+@@ -362,11 +369,11 @@ public final class Bitmap implements Parcelable {
+ 			System.exit(1);
+ 		}
+ 		native_copy_to_buffer(getTexture(), buffer, c.gdk_memory_format, getRowBytes());
+-		buffer.position(buffer.position() + getAllocationByteCount());
++		buffer.position(buffer.position() + getByteCount());
+ 	}
+ 
+ 	public int getByteCount() {
+-		return getAllocationByteCount();
++		return height * getRowBytes();
+ 	}
+ 
+ 	public boolean isMutable() {
+@@ -392,7 +399,47 @@ public final class Bitmap implements Parcelable {
+ 		native_set_pixels(getSnapshot(), pixels, 0, 1, x, y, 1, 1);
+ 	}
+ 
+-	public void reconfigure(int width, int height, Bitmap.Config config) {}
++	/* Image loaders keep the bitmaps of pictures that went away and give one a new size for the next picture. This was a
++	 * stub: the bitmap kept its first, larger size, and the picture filled only its top left part. */
++	public void reconfigure(int width, int height, Bitmap.Config config) {
++		if (recycled)
++			throw new IllegalStateException("Can't call reconfigure() on a recycled bitmap");
++		if (width <= 0 || height <= 0)
++			throw new IllegalArgumentException("width and height must be > 0");
++		if (!mutable)
++			throw new IllegalStateException("only mutable bitmaps may be reconfigured");
++		if (config == null)
++			config = Config.ARGB_8888;
++		if ((long)width * config.bytes_per_pixel * height > allocated)
++			throw new IllegalArgumentException("Bitmap not large enough to support new configuration");
++		synchronized (this) {
++			if (width == this.width && height == this.height && config == this.config)
++				return;
++			/* pixels of another size say nothing: it starts empty */
++			native_recycle(texture, snapshot);
++			texture = 0;
++			snapshot = 0;
++			this.width = width;
++			this.height = height;
++			this.config = config;
++			this.stride = (width * config.bytes_per_pixel + 3) & ~3;
++			notifyPixelsChanged();
++		}
++		unaccountNative();
++		accountNative();
++	}
++
++	public void setWidth(int width) {
++		reconfigure(width, getHeight(), getConfig());
++	}
++
++	public void setHeight(int height) {
++		reconfigure(getWidth(), height, getConfig());
++	}
++
++	public void setConfig(Config config) {
++		reconfigure(getWidth(), getHeight(), config);
++	}
+ 
+ 	public void setPremultiplied(boolean premultiplied) {}
+ 
+-- 
+2.43.0
+
