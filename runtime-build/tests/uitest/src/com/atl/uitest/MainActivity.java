@@ -141,6 +141,15 @@ public class MainActivity extends Activity {
 			h.postDelayed(new Step(this, 99), 1500);
 			return;
 		}
+		if ("pixelbuffer".equals(System.getenv("UITEST_CASE"))) {
+			new PixelBuffer(this).start();
+			h.postDelayed(new Step(this, 99), 1500);
+			return;
+		}
+		if ("refilledbitmap".equals(System.getenv("UITEST_CASE"))) {
+			RefilledBitmap.start(this, h, new Step(this, 99));
+			return;
+		}
 		if ("recordedsurface".equals(System.getenv("UITEST_CASE"))) {
 			new RecordedSurface(this).start(h);
 			return;

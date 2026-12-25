@@ -1,0 +1,392 @@
+From 658f06b5e3c6a9445a541e074e899ec46ee9a385 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:28:10 +0530
+Subject: [PATCH] Bitmap: pixels copied from and to a buffer
+
+Apps that render frames themselves (visualisers, emulators, camera and video filters) copy them into a Bitmap that an
+ImageView shows. Bitmap.copyPixelsFromBuffer() was a stub, so the picture stayed empty. copyPixelsToBuffer() did not
+look at the room in the buffer, moved the position of an int or short buffer by bytes (which throws), and ended the app
+for a format such as RGB_565.
+
+Both now take byte, short and int buffers from their position on, move the position, refuse a buffer that is too small,
+and use Android's layout: ARGB_8888 as R, G, B, A bytes with the colours multiplied by alpha, RGB_565, ALPHA_8 and
+RGBA_F16. A row has the width of the bitmap without padding, as apps size their buffers by it. An ImageView shows the new
+pixels after invalidate(). The bitmap is locked while Skia takes its picture, so another thread can fill it again.
+---
+ .../graphics/android_graphics_Bitmap.c        | 91 ++++++++++++++++++-
+ src/api-impl/android/atl/SkiaCanvas.java      | 20 ++++
+ src/api-impl/android/graphics/Bitmap.java     | 65 ++++++++++---
+ src/api-impl/android/graphics/SkiaPaint.java  |  6 ++
+ src/api-impl/android/widget/ImageView.java    | 37 +++++++-
+ 5 files changed, 201 insertions(+), 18 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_Bitmap.c b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+index b993b4c..612f436 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Bitmap.c
++++ b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+@@ -482,17 +482,102 @@ JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1get_1pixels(JNIEnv *
+ 	g_free(full);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1copy_1to_1buffer(JNIEnv *env, jclass class, jlong texture_ptr, jobject buffer, jint memory_format, jint stride)
++/* ANDROID_BITMAP_FORMAT_* of a Bitmap's Config; its pixels in memory have their colours multiplied by alpha */
++#define ATL_FORMAT_RGBA_8888 1
++#define ATL_FORMAT_RGB_565 4
++#define ATL_FORMAT_A_8 8
++#define ATL_FORMAT_RGBA_F16 9
++
++/* GDK's format with the same bytes, -1 if there is none */
++static int gdk_format_of(int android_format)
++{
++	switch (android_format) {
++		case ATL_FORMAT_RGBA_8888:
++			return GDK_MEMORY_R8G8B8A8_PREMULTIPLIED;
++		case ATL_FORMAT_A_8:
++			return GDK_MEMORY_A8;
++		case ATL_FORMAT_RGBA_F16:
++			return GDK_MEMORY_R16G16B16A16_FLOAT_PREMULTIPLIED;
++		default:
++			return -1;
++	}
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1copy_1to_1buffer(JNIEnv *env, jclass class, jlong texture_ptr, jobject buffer, jint android_format, jint stride)
+ {
+ 	GdkTexture *texture = GDK_TEXTURE(_PTR(texture_ptr));
++	int width = gdk_texture_get_width(texture), height = gdk_texture_get_height(texture);
++	int format = gdk_format_of(android_format);
++	guchar *rgb = NULL;
++	if (format < 0 && android_format != ATL_FORMAT_RGB_565) {
++		fprintf(stderr, "Bitmap.copyPixelsToBuffer: format %d not implemented\n", android_format);
++		return;
++	}
+ 	GdkTextureDownloader *downloader = gdk_texture_downloader_new(texture);
+-	gdk_texture_downloader_set_format(downloader, memory_format);
++	if (format < 0) {
++		rgb = g_malloc((gsize)width * height * 3);
++		gdk_texture_downloader_set_format(downloader, GDK_MEMORY_R8G8B8);
++		gdk_texture_downloader_download_into(downloader, rgb, (gsize)width * 3);
++	} else {
++		gdk_texture_downloader_set_format(downloader, format);
++	}
+ 	jarray array_ref;
+ 	jbyte *array;
+ 	guchar *data = get_nio_buffer(env, buffer, &array_ref, &array);
+-	gdk_texture_downloader_download_into(downloader, data, stride);
++	if (rgb) {
++		for (int y = 0; y < height; y++) {
++			const guchar *src = rgb + (gsize)y * width * 3;
++			guint16 *dst = (guint16 *)(data + (gsize)y * stride);
++			for (int x = 0; x < width; x++, src += 3)
++				dst[x] = (src[0] >> 3) << 11 | (src[1] >> 2) << 5 | src[2] >> 3;
++		}
++	} else {
++		gdk_texture_downloader_download_into(downloader, data, stride);
++	}
+ 	release_nio_buffer(env, array_ref, array);
+ 	gdk_texture_downloader_free(downloader);
++	g_free(rgb);
++}
++
++/* a texture with the pixels at the buffer's position, 0 if the format is not supported */
++JNIEXPORT jlong JNICALL Java_android_graphics_Bitmap_native_1create_1texture_1from_1buffer(JNIEnv *env, jclass class, jobject buffer, jint width, jint height, jint stride, jint android_format, jboolean has_alpha)
++{
++	int format = gdk_format_of(android_format);
++	gsize out_stride = stride;
++	if (android_format == ATL_FORMAT_RGB_565) {
++		format = GDK_MEMORY_R8G8B8;
++		out_stride = (gsize)width * 3;
++	} else if (format < 0) {
++		fprintf(stderr, "Bitmap.copyPixelsFromBuffer: format %d not implemented\n", android_format);
++		return 0;
++	} else if (android_format == ATL_FORMAT_RGBA_8888 && !has_alpha) {
++		format = GDK_MEMORY_R8G8B8X8;
++	}
++	guchar *pixels = g_try_malloc(out_stride * height);
++	if (!pixels)
++		return 0;
++	jarray array_ref;
++	jbyte *array;
++	const guchar *data = get_nio_buffer(env, buffer, &array_ref, &array);
++	if (android_format == ATL_FORMAT_RGB_565) {
++		for (int y = 0; y < height; y++) {
++			const guint16 *src = (const guint16 *)(data + (gsize)y * stride);
++			guchar *dst = pixels + (gsize)y * out_stride;
++			for (int x = 0; x < width; x++, dst += 3) {
++				guint r = src[x] >> 11, g = src[x] >> 5 & 63, b = src[x] & 31;
++				dst[0] = r << 3 | r >> 2;
++				dst[1] = g << 2 | g >> 4;
++				dst[2] = b << 3 | b >> 2;
++			}
++		}
++	} else {
++		memcpy(pixels, data, out_stride * height);
++	}
++	release_nio_buffer(env, array_ref, array);
++	GBytes *bytes = g_bytes_new_take(pixels, out_stride * height);
++	GdkTexture *texture = gdk_memory_texture_new(width, height, format, bytes, out_stride);
++	g_bytes_unref(bytes);
++	return _INTPTR(texture);
+ }
+ 
+ JNIEXPORT jbyteArray JNICALL Java_android_graphics_Bitmap_native_1save_1to_1png(JNIEnv *env, jclass class, jlong texture_ptr)
+diff --git a/src/api-impl/android/atl/SkiaCanvas.java b/src/api-impl/android/atl/SkiaCanvas.java
+index 347d95b..8365714 100644
+--- a/src/api-impl/android/atl/SkiaCanvas.java
++++ b/src/api-impl/android/atl/SkiaCanvas.java
+@@ -620,7 +620,19 @@ public class SkiaCanvas extends android.graphics.RecordingCanvas {
+ 	/* ---- drawing ---- */
+ 
+ 	/* the paint to the native canvas; the default paint when null */
++	/* The bitmap of the paint's shader is locked meanwhile, see bitmapOp(). */
+ 	private void paint(Paint paint, boolean nullIsNone) {
++		Bitmap pattern = paint != null ? SkiaPaint.shaderBitmap(paint) : null;
++		if (pattern == null) {
++			setPaint(paint, nullIsNone);
++			return;
++		}
++		synchronized (pattern) {
++			setPaint(paint, nullIsNone);
++		}
++	}
++
++	private void setPaint(Paint paint, boolean nullIsNone) {
+ 		if (nullIsNone && paint == null) {
+ 			SkiaPaint.pack(null, fp, ip);
+ 			nPaint(ctx, fp, ip, 0);
+@@ -785,7 +797,15 @@ public class SkiaCanvas extends android.graphics.RecordingCanvas {
+ 		return String.valueOf(cf);
+ 	}
+ 
++	/* The bitmap is locked from asking for its texture until Skia has it: a thread that fills the bitmap again
++	 * (copyPixelsFromBuffer) gives it a new texture and frees this one. */
+ 	private void bitmapOp(Bitmap bitmap, Rect src, float dl, float dt, float dr, float db, Paint paint) {
++		synchronized (bitmap) {
++			drawTexture(bitmap, src, dl, dt, dr, db, paint);
++		}
++	}
++
++	private void drawTexture(Bitmap bitmap, Rect src, float dl, float dt, float dr, float db, Paint paint) {
+ 		long tex = bitmap.getTexture();
+ 		if (TRACE)
+ 			Log.i(TAG, "    bitmap " + bitmap.getWidth() + "x" + bitmap.getHeight() + " " + bitmap.getConfig() + " alpha=" + bitmap.hasAlpha()
+diff --git a/src/api-impl/android/graphics/Bitmap.java b/src/api-impl/android/graphics/Bitmap.java
+index adddc11..10d8177 100644
+--- a/src/api-impl/android/graphics/Bitmap.java
++++ b/src/api-impl/android/graphics/Bitmap.java
+@@ -6,6 +6,9 @@ import android.util.DisplayMetrics;
+ import java.io.IOException;
+ import java.io.OutputStream;
+ import java.nio.Buffer;
++import java.nio.ByteBuffer;
++import java.nio.IntBuffer;
++import java.nio.ShortBuffer;
+ import java.util.concurrent.atomic.AtomicLong;
+ import dalvik.system.VMRuntime;
+ import java.util.concurrent.atomic.AtomicInteger;
+@@ -99,8 +102,7 @@ public final class Bitmap implements Parcelable {
+ 		this.config = config != null ? config : Config.ARGB_8888;
+ 		this.width = width;
+ 		this.height = height;
+-		int stride = width * this.config.bytes_per_pixel;
+-		this.stride = (stride + 3) & ~3; // 4-byte alignment
++		stride = width * this.config.bytes_per_pixel; // no padding, as on Android: apps size their buffers by it
+ 		allocated = height * this.stride;
+ 		accountNative();
+ 	}
+@@ -221,6 +223,11 @@ public final class Bitmap implements Parcelable {
+ 		return texture;
+ 	}
+ 
++	/** false while a Canvas draws on the bitmap: getTexture() would end that drawing */
++	public synchronized boolean atlHasTexture() {
++		return texture != 0;
++	}
++
+ 	synchronized long getSnapshot() {
+ 		notifyPixelsChanged();
+ 		if (snapshot == 0) {
+@@ -230,7 +237,7 @@ public final class Bitmap implements Parcelable {
+ 		return snapshot;
+ 	}
+ 
+-	public void eraseColor(int color) {
++	public synchronized void eraseColor(int color) {
+ 		if (color == Color.TRANSPARENT) {
+ 			native_recycle(texture, snapshot);
+ 			snapshot = native_erase_color(color, width, height);
+@@ -362,14 +369,45 @@ public final class Bitmap implements Parcelable {
+ 		return pixels[0];
+ 	}
+ 
++	/* the bytes of a pixel buffer's element as a shift (AOSP: byte, short and int buffers) */
++	private static int elementShift(Buffer buffer) {
++		if (buffer instanceof ByteBuffer)
++			return 0;
++		if (buffer instanceof ShortBuffer)
++			return 1;
++		if (buffer instanceof IntBuffer)
++			return 2;
++		throw new RuntimeException("unsupported Buffer subclass");
++	}
++
++	/* Both copy the pixels as they are in memory on Android: rows of getRowBytes(), colours multiplied by alpha. The
++	 * buffer's position moves behind them. */
+ 	public void copyPixelsToBuffer(Buffer buffer) {
+-		Config c = config != null ? config : Config.ARGB_8888;
+-		if (c.gdk_memory_format == -1) {
+-			System.out.println("copyPixelsToBuffer: format " + c.name() + " not implemented");
+-			System.exit(1);
++		int shift = elementShift(buffer);
++		if (((long)buffer.remaining() << shift) < getByteCount())
++			throw new RuntimeException("Buffer not large enough for pixels");
++		native_copy_to_buffer(getTexture(), buffer, config.android_memory_format, getRowBytes());
++		buffer.position(buffer.position() + (getByteCount() >> shift));
++	}
++
++	/* Was missing (a stub that did nothing): a view fed with rendered frames stayed empty. The bitmap is locked only to swap
++	 * the textures: a thread that fills one frame after the other would keep the view that draws them waiting. */
++	public void copyPixelsFromBuffer(Buffer buffer) {
++		if (recycled)
++			throw new IllegalStateException("called copyPixelsFromBuffer on a recycled bitmap");
++		int shift = elementShift(buffer), bytes = getByteCount();
++		if (((long)buffer.remaining() << shift) < bytes)
++			throw new RuntimeException("Buffer not large enough for pixels");
++		long pixels = native_create_texture_from_buffer(buffer, width, height, getRowBytes(), config.android_memory_format, hasAlpha);
++		if (pixels != 0) {
++			synchronized (this) {
++				native_recycle(texture, snapshot);
++				texture = pixels;
++				snapshot = 0;
++				notifyPixelsChanged();
++			}
+ 		}
+-		native_copy_to_buffer(getTexture(), buffer, c.gdk_memory_format, getRowBytes());
+-		buffer.position(buffer.position() + getByteCount());
++		buffer.position(buffer.position() + (bytes >> shift));
+ 	}
+ 
+ 	public int getByteCount() {
+@@ -390,11 +428,11 @@ public final class Bitmap implements Parcelable {
+ 		}
+ 	}
+ 
+-	public void setPixels(int[] pixels, int offset, int stride, int x, int y, int width, int height) {
++	public synchronized void setPixels(int[] pixels, int offset, int stride, int x, int y, int width, int height) {
+ 		native_set_pixels(getSnapshot(), pixels, offset, stride, x, y, width, height);
+ 	}
+ 
+-	public void setPixel(int x, int y, int color) {
++	public synchronized void setPixel(int x, int y, int color) {
+ 		int[] pixels = new int[] {color};
+ 		native_set_pixels(getSnapshot(), pixels, 0, 1, x, y, 1, 1);
+ 	}
+@@ -422,7 +460,7 @@ public final class Bitmap implements Parcelable {
+ 			this.width = width;
+ 			this.height = height;
+ 			this.config = config;
+-			this.stride = (width * config.bytes_per_pixel + 3) & ~3;
++			this.stride = width * config.bytes_per_pixel;
+ 			notifyPixelsChanged();
+ 		}
+ 		unaccountNative();
+@@ -465,7 +503,8 @@ public final class Bitmap implements Parcelable {
+ 	private static native void native_recycle(long texture, long snapshot);
+ 	private static native long native_ref_texture(long texture);
+ 	private static native void native_get_pixels(long texture, int[] pixels, int offset, int stride, int x, int y, int width, int height);
+-	private static native void native_copy_to_buffer(long texture, Buffer buffer, int memory_format, int stride);
++	private static native void native_copy_to_buffer(long texture, Buffer buffer, int android_format, int stride);
++	private static native long native_create_texture_from_buffer(Buffer buffer, int width, int height, int stride, int android_format, boolean has_alpha);
+ 	private static native byte[] native_save_to_png(long texture);
+ 	private static native void native_set_pixels(long snapshot, int[] pixels, int offset, int stride, int x, int y, int width, int height);
+ }
+diff --git a/src/api-impl/android/graphics/SkiaPaint.java b/src/api-impl/android/graphics/SkiaPaint.java
+index aebe4db..ac4748f 100644
+--- a/src/api-impl/android/graphics/SkiaPaint.java
++++ b/src/api-impl/android/graphics/SkiaPaint.java
+@@ -124,6 +124,12 @@ public final class SkiaPaint {
+ 		return true;
+ 	}
+ 
++	/** the bitmap a paint fills with, or null */
++	public static Bitmap shaderBitmap(Paint p) {
++		Shader s = p.getShader();
++		return s instanceof BitmapShader ? ((BitmapShader)s).getBitmap() : null;
++	}
++
+ 	private static long packShader(Shader s, float[] fp, int[] ip) {
+ 		if (s instanceof LinearGradient) {
+ 			LinearGradient g = (LinearGradient)s;
+diff --git a/src/api-impl/android/widget/ImageView.java b/src/api-impl/android/widget/ImageView.java
+index b6ad2b3..8584882 100644
+--- a/src/api-impl/android/widget/ImageView.java
++++ b/src/api-impl/android/widget/ImageView.java
+@@ -10,6 +10,7 @@ import android.graphics.Matrix;
+ import android.graphics.PorterDuff;
+ import android.graphics.PorterDuffColorFilter;
+ import android.graphics.drawable.Drawable;
++import android.os.Looper;
+ import android.util.AttributeSet;
+ import android.view.View;
+ 
+@@ -83,8 +84,37 @@ public class ImageView extends View {
+ 		} catch (RuntimeException e) {
+ 			bitmap = null;
+ 		}
+-		native_setDrawable(widget, bitmap != null ? bitmap.getTexture() : 0);
++		showBitmap();
+ 	}
++
++	/* A bitmap with new pixels has a new texture. An app that fills the bitmap of its view again calls invalidate(). */
++	private void showBitmap() {
++		if (bitmap == null) {
++			shownTexture = 0;
++			native_setDrawable(widget, 0);
++			return;
++		}
++		synchronized (bitmap) {
++			long texture = bitmap.getTexture();
++			if (texture != shownTexture)
++				native_setDrawable(widget, texture);
++			shownTexture = texture; /* the widget holds a reference: no other texture gets this address */
++		}
++	}
++
++	private long shownTexture;
++
++	@Override
++	public void invalidate() {
++		if (bitmap != null && Looper.myLooper() == Looper.getMainLooper()) {
++			synchronized (bitmap) {
++				if (bitmap.atlHasTexture())
++					showBitmap();
++			}
++		}
++		super.invalidate();
++	}
++
+ 	public void setAdjustViewBounds(boolean adjustViewBounds) {}
+ 
+ 	public void setScaleType(ScaleType scaleType) {
+@@ -135,6 +165,8 @@ public class ImageView extends View {
+ 		if (shown != null && shown != drawable) {
+ 			shown.setCallback(this);
+ 		}
++		bitmap = null;
++		shownTexture = 0;
+ 		native_setDrawable(widget, shown != null ? shown.paintable : 0);
+ 	}
+ 
+@@ -150,7 +182,8 @@ public class ImageView extends View {
+ 	public void setImageMatrix(Matrix matrix) {}
+ 
+ 	public void setImageBitmap(Bitmap bitmap) {
+-		native_setDrawable(widget, bitmap != null ? bitmap.getTexture() : 0);
++		this.bitmap = bitmap;
++		showBitmap();
+ 	}
+ 
+ 	public void setImageIcon(android.graphics.drawable.Icon icon) {
+-- 
+2.43.0
+

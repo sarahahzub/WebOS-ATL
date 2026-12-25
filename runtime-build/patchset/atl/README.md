@@ -31,6 +31,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1260 | `MediaCodec`: Dolby Vision video, profiles 5 and 8 through the TV's player, 7 as HDR10 (`ATL_HWDEC_DV=0` off) |
 | 1270 | A hidden view asks for no frame: an animation that goes on in it no longer redraws the window |
 | 1280 | A reused bitmap takes its new size: pictures from an image loader's pool fill their view |
+| 1290 | `Bitmap`: pixels copied from and to a buffer (visualisers, emulators and filters showed no picture) |
 | 1350 | The buffers of an EGL surface follow the size of its view, and video behind them stays in its place |
 
 ## Read or compare the source

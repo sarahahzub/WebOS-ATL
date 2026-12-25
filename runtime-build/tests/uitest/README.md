@@ -28,3 +28,9 @@ needs a display with EGL. Run both with `ATL_SKIA=1`.
 
 Use `UITEST_CASE=growingopengl` to check a view that grows while the app draws into its EGL surface, as a player going to
 full screen: the picture must fill the view.
+
+Use `UITEST_CASE=pixelbuffer` to check frames an app renders itself and copies into a bitmap (`copyPixelsFromBuffer`):
+shown in an ImageView, copied again for the next frame, read back, and with rows of an odd width.
+
+Use `UITEST_CASE=refilledbitmap` to check a bitmap that a thread fills for every frame while a view draws it: no crash,
+and the view is drawn meanwhile. A crash can need more than one run.
