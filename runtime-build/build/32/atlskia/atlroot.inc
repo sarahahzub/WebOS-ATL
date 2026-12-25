@@ -678,33 +678,28 @@ void draw_inset_shadow(Frame &f, P node)
 	f.k->restore();
 }
 
-void draw_text(Frame &f, P node)
+/* glyphs of a Pango font, placed as Pango placed them from (0, 0) on */
+sk_sp<SkTextBlob> glyph_blob(P pfont, const PGlyph *g, unsigned n)
 {
-	unsigned n = 0;
-	const PGlyph *g = gsk.text_glyphs(node, &n);
-	P pfont = gsk.text_font(node);
-	if (!g || !n || !pfont)
-		return;
 	FontInfo *fi = font_info(pfont);
 	if (!fi->tf || fi->size <= 0)
-		return;
-	const GPoint *off = gsk.text_offset(node);
+		return nullptr;
 	static thread_local std::vector<SkGlyphID> ids;
 	static thread_local std::vector<SkPoint> pos;
 	ids.clear();
 	pos.clear();
-	float x = off->x;
+	float x = 0;
 	for (unsigned i = 0; i < n; i++) {
 		uint32_t id = g[i].glyph;
 		/* PANGO_GLYPH_EMPTY and PANGO_GLYPH_UNKNOWN_FLAG glyphs (hex boxes) draw nothing here */
 		if (id != 0x0FFFFFFF && !(id & 0x10000000) && id <= 0xFFFF) {
 			ids.push_back((SkGlyphID)id);
-			pos.push_back({x + g[i].x_offset / 1024.0f, off->y + g[i].y_offset / 1024.0f});
+			pos.push_back({x + g[i].x_offset / 1024.0f, g[i].y_offset / 1024.0f});
 		}
 		x += g[i].width / 1024.0f;
 	}
 	if (ids.empty())
-		return;
+		return nullptr;
 	SkFont font(fi->tf, fi->size);
 	font.setSubpixel(true);
 	font.setEdging(SkFont::Edging::kAntiAlias);
@@ -713,10 +708,24 @@ void draw_text(Frame &f, P node)
 	const auto &run = b.allocRunPos(font, (int)ids.size());
 	memcpy(run.glyphs, ids.data(), ids.size() * sizeof(SkGlyphID));
 	memcpy(run.points(), pos.data(), pos.size() * sizeof(SkPoint));
+	return b.make();
+}
+
+void draw_text(Frame &f, P node)
+{
+	unsigned n = 0;
+	const PGlyph *g = gsk.text_glyphs(node, &n);
+	P pfont = gsk.text_font(node);
+	if (!g || !n || !pfont)
+		return;
+	sk_sp<SkTextBlob> blob = glyph_blob(pfont, g, n);
+	if (!blob)
+		return;
+	const GPoint *off = gsk.text_offset(node);
 	SkPaint p;
 	p.setAntiAlias(true);
 	p.setColor4f(col(gsk.text_color(node)));
-	f.k->drawTextBlob(b.make(), 0, 0, p);
+	f.k->drawTextBlob(blob, off->x, off->y, p);
 }
 
 bool is_color(P node, SkColor4f *c)

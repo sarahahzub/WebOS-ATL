@@ -1,0 +1,554 @@
+From 78f87b06d31b46c454e1f7d91c1f3ba42a4899fc Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:28:11 +0530
+Subject: [PATCH] Text: drawn as it was measured, with the colours and
+ sizes of its spans
+
+ATL measures text with Pango, but Skia drew it letter by letter: without kerning, so a text was wider than the space
+measured for it ("Test", "To": the last letter was cut off where a view or layer clips), and without joined scripts such
+as Arabic in Compose. A layout passes only the text of a line to Compose's Canvas, so spans (colour, size, bold,
+underline) were lost there. Paint.measureText() was a guess of 0.6 em per char, getTextWidths(), breakText(),
+getRunAdvance() and getOffsetForAdvance() returned nothing useful, and new TextPaint(paint) and TextPaint.set() did not
+copy the size and the colour.
+
+Skia now draws the glyphs of Pango's own line, run by run, with the canvas' paint and the spans' colours, for a layout
+as well as for Canvas.drawText(); off the main thread it draws as before. The measuring functions use the same layout, in
+one walk over a line, and breakText() lays out no more of a long text than can fit. A line break in a text for drawText()
+has no width and starts no other line. The colour of a span replaces the paint's, with its alpha.
+Short texts stay laid out for the next call. drawText() of a repeated text went from 5.5 to 2.4 microseconds on the
+build host, a layout of two lines from 24 to 9.
+---
+ src/api-impl-jni/graphics/AndroidPaint.h      |   5 +
+ .../graphics/android_atl_GskCanvas.c          |   1 +
+ .../graphics/android_graphics_Paint.c         |  52 ++++-
+ src/api-impl-jni/text/android_text_Layout.c   | 196 ++++++++++++++++++
+ src/api-impl/android/atl/SkiaCanvas.java      |   5 +
+ src/api-impl/android/graphics/Paint.java      | 101 ++++++++-
+ src/api-impl/android/text/Layout.java         |   6 +
+ src/api-impl/android/text/TextPaint.java      |   6 +-
+ 8 files changed, 358 insertions(+), 14 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/AndroidPaint.h b/src/api-impl-jni/graphics/AndroidPaint.h
+index 1076d25..457294e 100644
+--- a/src/api-impl-jni/graphics/AndroidPaint.h
++++ b/src/api-impl-jni/graphics/AndroidPaint.h
+@@ -1,6 +1,7 @@
+ #include "pango/pango-layout.h"
+ #include <gdk/gdk.h>
+ #include <gsk/gsk.h>
++#include <jni.h>
+ #include <pango/pango.h>
+ 
+ /* gradient shader carried from Paint.setShader (LinearGradient /
+@@ -27,3 +28,7 @@ struct AndroidPaint {
+ 	GskColorStop shader_stops[ATL_MAX_GRADIENT_STOPS];
+ 	int shader_nstops;
+ };
++
++/* android_text_Layout.c: a text in the paint's font, kept for the next call; read only, unref after use */
++PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring text);
++void atl_join_lines(PangoLayout *layout);
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index d182c88..71e3e01 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -239,6 +239,7 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawText(JNIEnv *env,
+ 	PangoLayout *layout = pango_layout_new(gtk_widget_get_pango_context(window));
+ 	pango_layout_set_font_description(layout, paint->font);
+ 	atl_pango_layout_set_jstring(env, layout, text);
++	atl_join_lines(layout);
+ 	PangoRectangle rect;
+ 	pango_layout_get_pixel_extents(layout, NULL, &rect);
+ 	y -= (float)pango_layout_get_baseline(layout) / PANGO_SCALE;
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index 4a5ff8f..9d6ba3e 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -219,9 +219,7 @@ extern GtkWidget *window;
+ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1get_1text_1bounds(JNIEnv *env, jclass clazz, jlong paint_ptr, jstring text_ptr, jobject bounds)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+-	PangoLayout *layout = pango_layout_new(atl_pango_context());
+-	pango_layout_set_font_description(layout, paint->font);
+-	atl_pango_layout_set_jstring(env, layout, text_ptr);
++	PangoLayout *layout = atl_text_layout(env, paint, text_ptr);
+ 	PangoRectangle rect;
+ 	pango_layout_get_pixel_extents(layout, NULL, &rect);
+ 	rect.y -= (float)pango_layout_get_baseline(layout) / PANGO_SCALE;
+@@ -236,6 +234,54 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1get_1text_1bounds(JNI
+ 	g_object_unref(layout);
+ }
+ 
++JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1measure_1text(JNIEnv *env, jclass clazz, jlong paint_ptr, jstring text)
++{
++	PangoLayout *layout = atl_text_layout(env, _PTR(paint_ptr), text);
++	int width;
++	pango_layout_get_size(layout, &width, NULL);
++	g_object_unref(layout);
++	return (jfloat)width / PANGO_SCALE;
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1get_1text_1widths(JNIEnv *env, jclass clazz, jlong paint_ptr, jstring text, jfloatArray widths)
++{
++	PangoLayout *layout = atl_text_layout(env, _PTR(paint_ptr), text);
++	jsize n = (*env)->GetArrayLength(env, widths);
++	jfloat *w = (*env)->GetFloatArrayElements(env, widths, NULL);
++	int count = 0;
++	const PangoLogAttr *attrs = pango_layout_get_log_attrs_readonly(layout, &count);
++	const char *start = pango_layout_get_text(layout), *p = start;
++	/* the width of every char by its byte in the text, in one walk (pango_layout_index_to_pos() walks the line for each) */
++	int *at = g_new0(int, strlen(start) + 1);
++	PangoLayoutIter *iter = pango_layout_get_iter(layout);
++	do {
++		PangoLayoutRun *run = pango_layout_iter_get_run_readonly(iter);
++		if (!run)
++			continue;
++		int *logical = g_new(int, run->item->num_chars);
++		pango_glyph_item_get_logical_widths(run, start, logical);
++		const char *q = start + run->item->offset;
++		for (int k = 0; k < run->item->num_chars; k++, q = g_utf8_next_char(q))
++			at[q - start] = logical[k];
++		g_free(logical);
++	} while (pango_layout_iter_next_run(iter));
++	pango_layout_iter_free(iter);
++	int i = 0, letter = 0; /* UTF-16; the char that gets the width: marks belong to the letter before them */
++	for (int c = 0; *p && i < n; c++) {
++		if (c >= count || attrs[c].is_cursor_position)
++			letter = i;
++		w[i] = 0;
++		w[letter] += (float)at[p - start] / PANGO_SCALE;
++		if (g_utf8_get_char(p) >= 0x10000 && i + 1 < n)
++			w[++i] = 0;
++		i++;
++		p = g_utf8_next_char(p);
++	}
++	g_free(at);
++	(*env)->ReleaseFloatArrayElements(env, widths, w, 0);
++	g_object_unref(layout);
++}
++
+ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1text_1align(JNIEnv *env, jclass clazz, jlong paint_ptr, jint align)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index 0109729..3c1f8f9 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -1,3 +1,4 @@
++#include <dlfcn.h>
+ #include <gtk/gtk.h>
+ #include <pango/pango.h>
+ 
+@@ -320,6 +321,195 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw(JNIEnv *env, jobjec
+ 	gtk_snapshot_append_layout(snapshot, pango_layout, &android_paint->color);
+ }
+ 
++/* Short texts laid out lately on the main thread: an app measures a text and draws it, often the same ones every frame.
++ * Two halves: a text found in the older one moves to the newer, a full newer one becomes the older. */
++struct text_key {
++	char *text;
++	PangoFontDescription *font;
++};
++
++static guint text_key_hash(gconstpointer p)
++{
++	const struct text_key *k = p;
++	return g_str_hash(k->text) * 31 + pango_font_description_hash(k->font);
++}
++
++static gboolean text_key_equal(gconstpointer a, gconstpointer b)
++{
++	const struct text_key *x = a, *y = b;
++	return !strcmp(x->text, y->text) && pango_font_description_equal(x->font, y->font);
++}
++
++static void text_key_free(gpointer p)
++{
++	struct text_key *k = p;
++	g_free(k->text);
++	pango_font_description_free(k->font);
++	g_free(k);
++}
++
++/* Canvas.drawText() and Paint know one line only: a line break in the text has no width and starts no other line */
++void atl_join_lines(PangoLayout *layout)
++{
++	if (pango_layout_get_line_count(layout) < 2)
++		return;
++	GString *line = g_string_new(NULL);
++	for (const char *p = pango_layout_get_text(layout); *p; p = g_utf8_next_char(p)) {
++		gunichar c = g_utf8_get_char(p);
++		g_string_append_unichar(line, c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029 ? 0x200B : c);
++	}
++	pango_layout_set_text(layout, line->str, line->len);
++	g_string_free(line, TRUE);
++}
++
++/* the text in the paint's font, on one line; the caller gets a reference and may not change it */
++PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring text)
++{
++	enum { TEXTS = 128, LONGEST = 200 };
++	extern GThread *main_thread_id;
++	static GHashTable *newer, *older;
++	const gboolean cached = g_thread_self() == main_thread_id && (*env)->GetStringLength(env, text) <= LONGEST;
++	const char *str = NULL;
++	if (cached) {
++		if (!newer) {
++			newer = g_hash_table_new_full(text_key_hash, text_key_equal, text_key_free, g_object_unref);
++			older = g_hash_table_new_full(text_key_hash, text_key_equal, text_key_free, g_object_unref);
++		}
++		str = (*env)->GetStringUTFChars(env, text, NULL);
++		struct text_key key = {(char *)str, paint->font};
++		PangoLayout *found = g_hash_table_lookup(newer, &key);
++		if (!found) {
++			gpointer old_key, value;
++			if (g_hash_table_steal_extended(older, &key, &old_key, &value)) {
++				g_hash_table_insert(newer, old_key, value);
++				found = value;
++			}
++		}
++		if (found) {
++			(*env)->ReleaseStringUTFChars(env, text, str);
++			return g_object_ref(found);
++		}
++	}
++	PangoLayout *layout = pango_layout_new(atl_pango_context());
++	pango_layout_set_font_description(layout, paint->font);
++	atl_pango_layout_set_jstring(env, layout, text);
++	atl_join_lines(layout);
++	if (cached) {
++		if (g_hash_table_size(newer) >= TEXTS) {
++			GHashTable *t = older;
++			older = newer;
++			newer = t;
++			g_hash_table_remove_all(newer);
++		}
++		struct text_key *key = g_new(struct text_key, 1);
++		key->text = g_strdup(str);
++		key->font = pango_font_description_copy(paint->font);
++		g_hash_table_insert(newer, key, g_object_ref(layout));
++		(*env)->ReleaseStringUTFChars(env, text, str);
++	}
++	return layout;
++}
++
++/* The line a layout draws just now. Its canvas gets the line's text (Compose passes a Canvas of its own that hands
++ * everything on); a SkiaCanvas at the end draws the line itself: Pango's glyphs, fonts and the colours of the spans. */
++static PangoLayoutLine *drawn_line;
++static jint drawn_line_length;
++
++static void (*skia_draw_glyphs)(jlong ctx, void *font, const void *glyphs, int n, float x, float y, const float *rgba);
++static void (*skia_draw_text_line)(jlong ctx, float x, float y, float w, float h, const float *rgba);
++
++static gboolean skia_text_ready(void)
++{
++	static int state = 0; /* 1 found, -1 not */
++	if (!state) {
++		void *lib = dlopen("libatlskia.so", RTLD_NOW | RTLD_NOLOAD);
++		if (lib) {
++			skia_draw_glyphs = dlsym(lib, "atlskia_draw_glyphs");
++			skia_draw_text_line = dlsym(lib, "atlskia_draw_text_line");
++			dlclose(lib); /* NOLOAD took a reference; Java keeps the library loaded */
++		}
++		state = skia_draw_glyphs && skia_draw_text_line ? 1 : -1;
++	}
++	return state > 0;
++}
++
++/* draws the runs of a line from x on, y is the baseline */
++static void atl_draw_line(jlong ctx, PangoLayoutLine *line, float x, float y)
++{
++	for (GSList *l = line->runs; l; l = l->next) {
++		PangoLayoutRun *run = l->data;
++		PangoFont *font = run->item->analysis.font;
++		float width = (float)pango_glyph_string_get_width(run->glyphs) / PANGO_SCALE;
++		x += (float)run->start_x_offset / PANGO_SCALE;
++		if (font && !atl_run_is_shape(run)) {
++			float base = y - (float)run->y_offset / PANGO_SCALE;
++			float rgba[4] = {0, 0, 0, 1};
++			gboolean color = FALSE, underline = FALSE, strike = FALSE;
++			for (GSList *a = run->item->analysis.extra_attrs; a; a = a->next) {
++				PangoAttribute *attr = a->data;
++				switch (attr->klass->type) {
++					case PANGO_ATTR_FOREGROUND: {
++						PangoColor *c = &((PangoAttrColor *)attr)->color;
++						rgba[0] = c->red / 65535.f;
++						rgba[1] = c->green / 65535.f;
++						rgba[2] = c->blue / 65535.f;
++						color = TRUE;
++						break;
++					}
++					case PANGO_ATTR_FOREGROUND_ALPHA:
++						rgba[3] = ((PangoAttrInt *)attr)->value / 65535.f;
++						break;
++					case PANGO_ATTR_UNDERLINE:
++						underline = ((PangoAttrInt *)attr)->value != PANGO_UNDERLINE_NONE;
++						break;
++					case PANGO_ATTR_STRIKETHROUGH:
++						strike = ((PangoAttrInt *)attr)->value != 0;
++						break;
++					default:
++						break;
++				}
++			}
++			skia_draw_glyphs(ctx, font, run->glyphs->glyphs, run->glyphs->num_glyphs, x, base, color ? rgba : NULL);
++			if (underline || strike) {
++				PangoFontMetrics *m = pango_font_get_metrics(font, run->item->analysis.language);
++				if (underline)
++					skia_draw_text_line(ctx, x, base - (float)pango_font_metrics_get_underline_position(m) / PANGO_SCALE, width,
++					                    (float)pango_font_metrics_get_underline_thickness(m) / PANGO_SCALE, color ? rgba : NULL);
++				if (strike)
++					skia_draw_text_line(ctx, x, base - (float)pango_font_metrics_get_strikethrough_position(m) / PANGO_SCALE, width,
++					                    (float)pango_font_metrics_get_strikethrough_thickness(m) / PANGO_SCALE, color ? rgba : NULL);
++				pango_font_metrics_unref(m);
++			}
++		}
++		x += width + (float)run->end_x_offset / PANGO_SCALE;
++	}
++}
++
++/* Canvas.drawText on a SkiaCanvas: the line a layout is drawing, or the text laid out here. False when Skia has to draw
++ * the text by itself (off the main thread: the fonts are not shared between threads). */
++JNIEXPORT jboolean JNICALL Java_android_text_Layout_native_1draw_1text_1line(JNIEnv *env, jclass class, jlong ctx, jstring text, jfloat x, jfloat y, jlong paint_ptr)
++{
++	extern GThread *main_thread_id;
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	if (g_thread_self() != main_thread_id || !skia_text_ready())
++		return JNI_FALSE;
++	PangoLayout *own = NULL;
++	PangoLayoutLine *line = drawn_line;
++	if (!line || (*env)->GetStringLength(env, text) != drawn_line_length) {
++		own = atl_text_layout(env, paint, text);
++		line = pango_layout_get_line_readonly(own, 0);
++	}
++	if (paint->alignment != PANGO_ALIGN_LEFT) {
++		PangoRectangle rect;
++		pango_layout_line_get_extents(line, NULL, &rect);
++		x -= (float)rect.width / PANGO_SCALE / (paint->alignment == PANGO_ALIGN_CENTER ? 2 : 1);
++	}
++	atl_draw_line(ctx, line, x, y);
++	if (own)
++		g_object_unref(own);
++	return JNI_TRUE;
++}
++
+ JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw_1custom_1canvas(JNIEnv *env, jobject object, jlong layout, jobject canvas, jobject paint)
+ {
+ 	PangoLayout *pango_layout = PANGO_LAYOUT(_PTR(layout));
+@@ -345,7 +535,13 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw_1custom_1canvas(JNI
+ 			if (atl_run_is_shape(l->data))
+ 				shaped = TRUE;
+ 		if (!shaped) {
++			extern GThread *main_thread_id;
++			if (g_thread_self() == main_thread_id) {
++				drawn_line = pango_line;
++				drawn_line_length = end;
++			}
+ 			(*env)->CallVoidMethod(env, canvas, handle_cache.canvas.drawText, text_jstr, (jint)0, end, x, y, paint);
++			drawn_line = NULL;
+ 		} else {
+ 			/* a line with a ReplacementSpan box is drawn run by run, without the replaced text */
+ 			PangoLayoutIter *run_iter = pango_layout_get_iter(pango_layout);
+diff --git a/src/api-impl/android/atl/SkiaCanvas.java b/src/api-impl/android/atl/SkiaCanvas.java
+index 10af09d..c4724cb 100644
+--- a/src/api-impl/android/atl/SkiaCanvas.java
++++ b/src/api-impl/android/atl/SkiaCanvas.java
+@@ -852,6 +852,11 @@ public class SkiaCanvas extends android.graphics.RecordingCanvas {
+ 		}
+ 		if (text.length() == 0)
+ 			return;
++		if (skia()) {
++			paint(paint, false);
++			if (android.text.Layout.atlDrawText(ctx, text, x, y, paint != null ? paint : DEFAULT_PAINT))
++				return;
++		}
+ 		if (!recorder && needsShaping(text)) {
+ 			/* Pango shapes it: through GTK, in the right place of the drawing order */
+ 			atlSnapshot();
+diff --git a/src/api-impl/android/graphics/Paint.java b/src/api-impl/android/graphics/Paint.java
+index 5250048..e94e263 100644
+--- a/src/api-impl/android/graphics/Paint.java
++++ b/src/api-impl/android/graphics/Paint.java
+@@ -130,10 +130,59 @@ public class Paint {
+ 	public void getTextBounds(char[] text, int index, int count, Rect bounds) {
+ 		native_get_text_bounds(paint, new String(text, index, count), bounds);
+ 	}
++	/* the advance of every char, as Pango lays the text out (what Canvas.drawText draws): the first char of a surrogate
++	 * pair or of a letter with marks has the whole width, the others 0 */
++	private float[] atlWidths(String text) {
++		float[] w = new float[text.length()];
++		if (w.length > 0)
++			native_get_text_widths(paint, text, w);
++		return w;
++	}
++
+ 	public int getTextWidths(String text, int start, int end, float[] widths) {
+-		Rect bounds = new Rect();
+-		native_get_text_bounds(paint, text.substring(start, end), bounds);
+-		return bounds.width();
++		if ((start | end | (end - start) | (text.length() - end)) < 0)
++			throw new IndexOutOfBoundsException();
++		if (widths == null)
++			return end - start;
++		if (end - start > widths.length)
++			throw new ArrayIndexOutOfBoundsException();
++		System.arraycopy(atlWidths(text.substring(start, end)), 0, widths, 0, end - start);
++		return end - start;
++	}
++	public int getTextWidths(String text, float[] widths) {
++		return getTextWidths(text, 0, text.length(), widths);
++	}
++	public int getTextWidths(CharSequence text, int start, int end, float[] widths) {
++		return getTextWidths(text.toString(), start, end, widths);
++	}
++	public int getTextWidths(char[] text, int index, int count, float[] widths) {
++		return getTextWidths(new String(text, index, count), 0, count, widths);
++	}
++
++	public float getRunAdvance(CharSequence text, int start, int end, int contextStart, int contextEnd, boolean isRtl, int offset) {
++		float[] w = atlWidths(text.subSequence(start, end).toString());
++		float sum = 0;
++		for (int i = 0; i < offset - start && i < w.length; i++)
++			sum += w[i];
++		return sum;
++	}
++	public float getRunAdvance(char[] text, int start, int end, int contextStart, int contextEnd, boolean isRtl, int offset) {
++		return getRunAdvance(new String(text), start, end, contextStart, contextEnd, isRtl, offset);
++	}
++
++	/** the offset whose position is nearest to the advance */
++	public int getOffsetForAdvance(CharSequence text, int start, int end, int contextStart, int contextEnd, boolean isRtl, float advance) {
++		float[] w = atlWidths(text.subSequence(start, end).toString());
++		float x = 0;
++		for (int i = 0; i < w.length; i++) {
++			if (w[i] > 0 && advance < x + w[i] / 2)
++				return start + i;
++			x += w[i];
++		}
++		return end;
++	}
++	public int getOffsetForAdvance(char[] text, int start, int end, int contextStart, int contextEnd, boolean isRtl, float advance) {
++		return getOffsetForAdvance(new String(text), start, end, contextStart, contextEnd, isRtl, advance);
+ 	}
+ 	public void setFilterBitmap(boolean filter) {}
+ 
+@@ -150,9 +199,13 @@ public class Paint {
+ 		return -getTextSize();
+ 	}
+ 
+-	public float measureText(char[] text, int index, int count) { return 10; }
++	public float measureText(char[] text, int index, int count) {
++		return measureText(new String(text, index, count));
++	}
+ 	public float measureText(String text, int start, int end) {
+-		return (end - start) * getTextSize() * .6f;
++		if ((start | end | (end - start) | (text.length() - end)) < 0)
++			throw new IndexOutOfBoundsException();
++		return start == end ? 0 : native_measure_text(paint, text.substring(start, end));
+ 	}
+ 	public float measureText(String text) {
+ 		return measureText(text, 0, text.length());
+@@ -390,9 +443,37 @@ public class Paint {
+ 		return effect;
+ 	}
+ 
+-	public int breakText(char[] text, int index, int count, float maxWidth, float[] measuredWidth) { return 10; }
+-	public int breakText(String text, boolean measureForwards, float maxWidth, float[] measuredWidth) { return 10; }
+-	public int breakText(CharSequence text, int start, int end, boolean measureForwards, float maxWidth, float[] measuredWidth) { return 10; }
++	/** how many chars fit into maxWidth; a negative count measures from the end of the chars */
++	public int breakText(char[] text, int index, int count, float maxWidth, float[] measuredWidth) {
++		return breakText(new String(text, index, Math.abs(count)), count >= 0, maxWidth, measuredWidth);
++	}
++	public int breakText(CharSequence text, int start, int end, boolean measureForwards, float maxWidth, float[] measuredWidth) {
++		return breakText(text.subSequence(start, end).toString(), measureForwards, maxWidth, measuredWidth);
++	}
++	public int breakText(String text, boolean measureForwards, float maxWidth, float[] measuredWidth) {
++		/* an app that wraps a long text passes all that is left of it for every line: no more is laid out than can fit */
++		for (int part = 256; measureForwards && part < text.length(); part *= 4) {
++			int end = Character.isHighSurrogate(text.charAt(part - 1)) ? part - 1 : part;
++			int n = breakText(text.substring(0, end), true, maxWidth, measuredWidth);
++			if (n < end - 32)
++				return n;
++		}
++		float[] w = atlWidths(text);
++		int n = 0, len = w.length;
++		float sum = 0;
++		for (int i = 0; i < len; i++) {
++			float next = w[measureForwards ? i : len - 1 - i];
++			if (sum + next > maxWidth)
++				break;
++			sum += next;
++			/* a char without a width of its own belongs to the one before it */
++			if (measureForwards ? i + 1 == len || w[i + 1] > 0 : next > 0 || i + 1 == len)
++				n = i + 1;
++		}
++		if (measuredWidth != null && measuredWidth.length > 0)
++			measuredWidth[0] = sum;
++		return n;
++	}
+ 
+ 	public void clearShadowLayer() {}
+ 
+@@ -415,6 +496,8 @@ public class Paint {
+ 	}
+ 
+ 	public void set(Paint paint) {
++		if (paint == this)
++			return;
+ 		native_recycle(this.paint);
+ 		this.paint = native_clone(paint.paint);
+ 		this.textLocales = paint.textLocales;
+@@ -511,6 +594,8 @@ public class Paint {
+ 	private static native void native_set_shader_radial(long paint, float cx, float cy, float radius, int[] colors, float[] positions);
+ 	private static native void native_clear_shader(long paint);
+ 	private static native void native_get_text_bounds(long paint, String text, Rect bounds);
++	private static native float native_measure_text(long paint, String text);
++	private static native void native_get_text_widths(long paint, String text, float[] widths);
+ 	private static native void native_set_text_align(long paint, int align);
+ 	private static native float native_get_font_metrics(long paint, FontMetrics metrics);
+ 	private static native int native_get_font_metrics_int(long paint, FontMetricsInt metrics);
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index 21fa79a..b1c4c33 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -410,4 +410,10 @@ public class Layout {
+ 	protected native int native_get_offset_for_horizontal(long layout, int line, float x);
+ 	protected static native float native_get_desired_width(long layout);
+ 	protected static native void native_free(long layout);
++	private static native boolean native_draw_text_line(long ctx, String text, float x, float y, long paint);
++
++	/** ATL: text on a SkiaCanvas (its native context, with the paint set), y is the baseline; false: not drawn */
++	public static boolean atlDrawText(long ctx, String text, float x, float y, Paint paint) {
++		return native_draw_text_line(ctx, text, x, y, paint.paint);
++	}
+ }
+diff --git a/src/api-impl/android/text/TextPaint.java b/src/api-impl/android/text/TextPaint.java
+index c8e094f..7cee5e3 100644
+--- a/src/api-impl/android/text/TextPaint.java
++++ b/src/api-impl/android/text/TextPaint.java
+@@ -46,11 +46,11 @@ public class TextPaint extends Paint {
+ 	}
+ 
+ 	public TextPaint(int flags) {
+-		super(/*flags*/);
++		super(flags);
+ 	}
+ 
+ 	public TextPaint(Paint p) {
+-		super(/*p*/);
++		super(p);
+ 	}
+ 
+ 	/**
+@@ -58,7 +58,7 @@ public class TextPaint extends Paint {
+ 	 * fields inherited from Paint.
+ 	 */
+ 	public void set(TextPaint tp) {
+-		//super.set(tp);
++		super.set(tp);
+ 
+ 		bgColor = tp.bgColor;
+ 		baselineShift = tp.baselineShift;
+-- 
+2.43.0
+

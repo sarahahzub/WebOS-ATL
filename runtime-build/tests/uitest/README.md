@@ -41,3 +41,7 @@ text, must look that way.
 
 Use `UITEST_CASE=layers` with `ATL_SKIA=1` to check layers: a mask drawn with a blend mode (fading edge, shimmer) must
 work on the layer's content only, and a layer's paint must take effect, for render nodes and for views.
+
+Use `UITEST_CASE=text` with `ATL_SKIA=1` to check text on a canvas: it must be as wide as it was measured, down to the
+last letter, also with line breaks in it, keep the colours of its spans, and leave the background colour of the view
+alone. A long text wrapped with `Paint.breakText` must take no more than a moment.

@@ -2414,6 +2414,47 @@ void n_draw_text(JNIEnv *env, jclass, jlong p, jstring text, jfloat x, jfloat y)
 	}
 }
 
+/* a colour of the text's spans (r, g, b, a: 0..1) instead of the paint's, with its own alpha as on Android */
+SkPaint span_paint(const Ctx *c, const float *rgba)
+{
+	SkPaint p = c->paint;
+	if (rgba) {
+		p.setShader(nullptr);
+		p.setColor4f({rgba[0], rgba[1], rgba[2], rgba[3]});
+	}
+	return p;
+}
+
+} /* namespace */
+
+/* text a view draws, from ATL's Layout and Canvas.drawText (android_text_Layout.c atl_draw_line): a run of glyphs of a
+ * PangoFont as Pango placed them, with the canvas' current paint. The same Pango layout measured the text, so it is as
+ * wide as the space measured for it, with kerning and joined scripts. */
+EXPORT void atlskia_draw_glyphs(jlong p, void *font, const void *glyphs, int n, float x, float y, const float *rgba)
+{
+	DRAW_PROLOGUE;
+	if (!font || !glyphs || n <= 0 || !gsk_ready())
+		return;
+	sk_sp<SkTextBlob> blob = glyph_blob(font, (const PGlyph *)glyphs, (unsigned)n);
+	if (!blob)
+		return;
+	c->canvas->drawTextBlob(blob, x, y, span_paint(c, rgba));
+	mark(c, blob->bounds().makeOffset(x, y));
+}
+
+/* a line under or through text */
+EXPORT void atlskia_draw_text_line(jlong p, float x, float y, float w, float h, const float *rgba)
+{
+	DRAW_PROLOGUE;
+	SkRect r = SkRect::MakeXYWH(x, y, w, h);
+	SkPaint paint = span_paint(c, rgba);
+	paint.setStyle(SkPaint::kFill_Style);
+	c->canvas->drawRect(r, paint);
+	mark(c, r);
+}
+
+namespace {
+
 void n_draw_bitmap(JNIEnv *, jclass, jlong p, jlong tex, jint sl, jint st, jint sr, jint sb, jfloat dl, jfloat dt, jfloat dr, jfloat db)
 {
 	DRAW_PROLOGUE;
