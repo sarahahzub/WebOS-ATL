@@ -1,0 +1,318 @@
+From 3e8790d186f345149e7d910d1df74ac09013151d Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:28:10 +0530
+Subject: [PATCH] Layers: RenderNode.setUseCompositingLayer and
+ View.setLayerType
+
+A fading edge or a shimmering placeholder draws its content and then a mask over it (DST_IN, CLEAR), in a layer of its
+own. ATL ignored the request for the layer, so the mask worked on the whole window: it became see-through there and
+GTK's grey showed. A layer's paint (alpha, blend mode, colour filter) had no effect either.
+
+A render node with a layer (Compose's CompositingStrategy.Offscreen, blend modes and colour filters of a graphics layer)
+is drawn into one of its size. A view with a layer gets one when the layer's paint has an effect or something in it was
+drawn with a blend mode; without either it looks the same and is drawn as before, as apps set a layer for the length of
+an animation. Where a hardware video plays below, the content is drawn without the layer: the video's hole has to be cut
+in the window itself. getLayerType() returns the type that was set.
+---
+ src/api-impl-jni/views/android_view_View.c    |  7 +++
+ src/api-impl-jni/widgets/WrapperWidget.c      | 58 ++++++++++++++++++-
+ src/api-impl-jni/widgets/WrapperWidget.h      |  2 +
+ src/api-impl/android/atl/SkiaCanvas.java      | 16 +++++
+ src/api-impl/android/graphics/RenderNode.java |  5 +-
+ src/api-impl/android/view/RenderNode.java     | 12 +++-
+ src/api-impl/android/view/View.java           | 41 ++++++++++++-
+ 7 files changed, 134 insertions(+), 7 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index e3de02f..d300c58 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1514,6 +1514,13 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1queueAllocate(JNIEnv *env,
+ 	atl_safe_gtk_widget_queue_allocate(GTK_WIDGET(_PTR(widget_ptr)));
+ }
+ 
++JNIEXPORT void JNICALL Java_android_view_View_native_1setLayer(JNIEnv *env, jclass this, jlong widget_ptr, jboolean layer)
++{
++	GtkWidget *wrapper = widget_ptr ? gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))) : NULL;
++	if (WRAPPER_IS_WIDGET(wrapper))
++		WRAPPER_WIDGET(wrapper)->layer = layer;
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_native_1drawBackground(JNIEnv *env, jobject this, jlong widget_ptr, jlong snapshot_ptr)
+ {
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))));
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index cd4b03c..2598be7 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -245,6 +245,7 @@ static jobject atl_wrapper_gsk_canvas(JNIEnv *env, WrapperWidget *wrapper)
+ /* this is used to avoid queing layout changes in the middle of snapshotting */
+ int snapshot_in_progress = 0;
+ static void wrapper_widget_snapshot_view(GtkWidget *widget, GdkSnapshot *snapshot);
++static void wrapper_widget_snapshot_layer(GtkWidget *widget, GdkSnapshot *snapshot);
+ 
+ /* ATL_SKIA=1: a window's views are drawn whole by Skia, as Android draws a window into one buffer. The outermost view
+  * of a window (a decor view, a dialog's or a popup's content) snapshots its tree as usual into a snapshot of its own;
+@@ -260,6 +261,10 @@ static void *(*skia_render_texture)(void *node, int w, int h);
+  * draws the view's current frame if it is not, and
+  * gets the open holes under the window's outermost view before it draws the window */
+ static void (*skia_root_video_holes)(const int *xywh, int n);
++/* a view with a layer (View.setLayerType): its render node goes into the snapshot with the layer's paint; the number of
++ * times a blend mode was used, to know which views need the layer */
++static void (*skia_append_layer)(void *snapshot, void *node, int w, int h, const float *fp, const int *ip);
++static unsigned (*skia_blends)(void);
+ 
+ static gboolean skia_root_ready(void)
+ {
+@@ -284,6 +289,8 @@ static gboolean skia_root_ready(void)
+ 	skia_root_render = dlsym(lib, "atlskia_root_render");
+ 	skia_render_texture = dlsym(lib, "atlskia_render_texture");
+ 	skia_root_video_holes = dlsym(lib, "atlskia_root_video_holes");
++	skia_append_layer = dlsym(lib, "atlskia_append_layer");
++	skia_blends = dlsym(lib, "atlskia_blends");
+ 	void (*set_video_hole_fn)(int (*)(void *)) = dlsym(lib, "atlskia_set_video_hole_fn");
+ 	if (set_video_hole_fn)
+ 		set_video_hole_fn(atl_video_view_hole);
+@@ -312,7 +319,7 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 	if (skia_root_active == 0 && w > 0 && h > 0 && skia_root_ready() && skia_root_begin()) {
+ 		GtkSnapshot *inner = gtk_snapshot_new();
+ 		skia_root_active++;
+-		wrapper_widget_snapshot_view(widget, inner);
++		wrapper_widget_snapshot_layer(widget, inner);
+ 		skia_root_active--;
+ 		skia_root_end();
+ 		GskRenderNode *node = gtk_snapshot_free_to_node(inner);
+@@ -327,7 +334,54 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 		}
+ 		return;
+ 	}
+-	wrapper_widget_snapshot_view(widget, snapshot);
++	wrapper_widget_snapshot_layer(widget, snapshot);
++}
++
++/* A view with a layer whose paint has an effect, or in which a blend mode was used, is drawn into a layer of its own:
++ * without it the blending reached the window (CLEAR and DST_IN made the window see-through). Other views with a layer
++ * (apps set one for the length of an animation) look the same without it and are drawn as before. */
++static void wrapper_widget_snapshot_layer(GtkWidget *widget, GdkSnapshot *snapshot)
++{
++	WrapperWidget *wrapper = WRAPPER_WIDGET(widget);
++	if (!wrapper->layer || !skia_root_active || !skia_append_layer || !skia_blends || !wrapper->jobj
++	    || wrapper->real_width <= 0 || wrapper->real_height <= 0) {
++		wrapper_widget_snapshot_view(widget, snapshot);
++		return;
++	}
++	enum { FP_LEN = 76, IP_LEN = 40 }; /* android.graphics.SkiaPaint */
++	unsigned blends = skia_blends();
++	GtkSnapshot *inner = gtk_snapshot_new();
++	wrapper_widget_snapshot_view(widget, inner);
++	GskRenderNode *node = gtk_snapshot_free_to_node(inner);
++	if (!node)
++		return;
++	if (skia_blends() != blends)
++		wrapper->layer_blends = TRUE; /* for good: next time GTK may take a child's node from its cache */
++	JNIEnv *env = get_jni_env();
++	static jmethodID layer_method;
++	if (!layer_method)
++		layer_method = _METHOD(_CLASS(wrapper->jobj), "atlLayer", "([F[I)I");
++	jfloatArray fa = (*env)->NewFloatArray(env, FP_LEN);
++	jintArray ia = (*env)->NewIntArray(env, IP_LEN);
++	jint layer = fa && ia ? (*env)->CallIntMethod(env, wrapper->jobj, layer_method, fa, ia) : 0;
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		layer = 0;
++	}
++	if (layer == 2 || (layer == 1 && wrapper->layer_blends)) {
++		float fp[FP_LEN];
++		int ip[IP_LEN];
++		if (layer == 2) {
++			(*env)->GetFloatArrayRegion(env, fa, 0, FP_LEN, fp);
++			(*env)->GetIntArrayRegion(env, ia, 0, IP_LEN, ip);
++		}
++		skia_append_layer(snapshot, node, wrapper->real_width, wrapper->real_height, layer == 2 ? fp : NULL, layer == 2 ? ip : NULL);
++	} else {
++		gtk_snapshot_append_node(snapshot, node);
++	}
++	(*env)->DeleteLocalRef(env, fa);
++	(*env)->DeleteLocalRef(env, ia);
++	gsk_render_node_unref(node);
+ }
+ 
+ static void wrapper_widget_snapshot_view(GtkWidget *widget, GdkSnapshot *snapshot)
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 5ed0b20..ee3c82d 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -33,6 +33,8 @@ struct _WrapperWidget {
+ 	gboolean hover_exit_pending;
+ 	int hover_x;
+ 	int hover_y;
++	gboolean layer;        /* View.setLayerType: the view has a layer */
++	gboolean layer_blends; /* something in it was drawn with a blend mode */
+ };
+ 
+ struct _WrapperWidgetClass {
+diff --git a/src/api-impl/android/atl/SkiaCanvas.java b/src/api-impl/android/atl/SkiaCanvas.java
+index 1fe7dbc..292c8a0 100644
+--- a/src/api-impl/android/atl/SkiaCanvas.java
++++ b/src/api-impl/android/atl/SkiaCanvas.java
+@@ -164,6 +164,21 @@ public class SkiaCanvas extends android.graphics.RecordingCanvas {
+ 		nNodeProps(node, f, ip, gskPath, fillRule);
+ 	}
+ 
++	/** the node is drawn into a layer of its own, which goes onto the window with the paint's alpha, blend mode and
++	 *  colour filter (RenderNode.setUseCompositingLayer) */
++	public static void atlNodeLayer(long node, boolean layer, Paint paint) {
++		if (node == 0)
++			return;
++		if (!layer || paint == null) {
++			nNodeLayer(node, layer, null, null);
++			return;
++		}
++		float[] fp = new float[SkiaPaint.FP_LEN];
++		int[] ip = new int[SkiaPaint.IP_LEN];
++		SkiaPaint.pack(paint, fp, ip);
++		nNodeLayer(node, true, fp, ip);
++	}
++
+ 	public static void atlNodeUnref(long node) {
+ 		nNodeUnref(node);
+ 	}
+@@ -897,6 +912,7 @@ public class SkiaCanvas extends android.graphics.RecordingCanvas {
+ 	private static native long nNodeCreate();
+ 	private static native void nNodeUnref(long node);
+ 	private static native void nNodeProps(long node, float[] fp, int[] ip, long gskPath, int fillRule);
++	private static native void nNodeLayer(long node, boolean layer, float[] fp, int[] ip);
+ 	private static native void nNodeEnd(long ctx, long node);
+ 	private static native void nNodeDiscard(long node);
+ 	private static native void nDrawNode(long ctx, long node);
+diff --git a/src/api-impl/android/graphics/RenderNode.java b/src/api-impl/android/graphics/RenderNode.java
+index 77f2cea..dfdd20b 100644
+--- a/src/api-impl/android/graphics/RenderNode.java
++++ b/src/api-impl/android/graphics/RenderNode.java
+@@ -36,6 +36,7 @@ public final class RenderNode implements android.atl.SkiaCanvas.NodeOwner {
+ 	private Rect clip_rect = null;
+ 	private Outline outline = null;
+ 	private boolean useCompositingLayer = false;
++	private Paint layerPaint = null;
+ 	private boolean hasOverlappingRendering = true;
+ 	private boolean projectBackwards = false;
+ 	private boolean projectionReceiver = false;
+@@ -141,8 +142,9 @@ public final class RenderNode implements android.atl.SkiaCanvas.NodeOwner {
+ 	}
+ 
+ 	public boolean setUseCompositingLayer(boolean forceToLayer, Paint paint) {
+-		boolean changed = useCompositingLayer != forceToLayer;
++		boolean changed = useCompositingLayer != forceToLayer || paint != null || layerPaint != null;
+ 		useCompositingLayer = forceToLayer;
++		layerPaint = paint != null ? new Paint(paint) : null;
+ 		return skDirty(changed);
+ 	}
+ 
+@@ -481,6 +483,7 @@ public final class RenderNode implements android.atl.SkiaCanvas.NodeOwner {
+ 			f[17] = getHeight();
+ 		}
+ 		android.atl.SkiaCanvas.atlPushNode(sk_node, f, sk_ip, clip, outline, clipToOutline, ambientShadowColor, spotShadowColor);
++		android.atl.SkiaCanvas.atlNodeLayer(sk_node, useCompositingLayer, layerPaint);
+ 	}
+ 
+ 	/** a Skia node drawn by a GSK canvas (a Bitmap's Canvas, a GSK-recorded node): its content as an image */
+diff --git a/src/api-impl/android/view/RenderNode.java b/src/api-impl/android/view/RenderNode.java
+index 9675926..c7352bc 100644
+--- a/src/api-impl/android/view/RenderNode.java
++++ b/src/api-impl/android/view/RenderNode.java
+@@ -333,8 +333,13 @@ public class RenderNode implements android.atl.SkiaCanvas.NodeOwner {
+ 		discardDisplayList();
+ 	}
+ 
++	private int layerType = 0;
++	private Paint layerPaint = null;
++
+ 	public boolean setLayerType(int layerType) {
+-		return false;
++		boolean changed = this.layerType != layerType;
++		this.layerType = layerType;
++		return skDirty(changed);
+ 	}
+ 
+ 	public boolean hasOverlappingRendering() {
+@@ -346,7 +351,9 @@ public class RenderNode implements android.atl.SkiaCanvas.NodeOwner {
+ 	}
+ 
+ 	public boolean setLayerPaint(Paint paint) {
+-		return false;
++		boolean changed = paint != null || layerPaint != null;
++		layerPaint = paint != null ? new Paint(paint) : null;
++		return skDirty(changed);
+ 	}
+ 
+ 	public boolean setOutline(Outline outline) {
+@@ -492,6 +499,7 @@ public class RenderNode implements android.atl.SkiaCanvas.NodeOwner {
+ 		android.atl.SkiaCanvas.atlPushNode(sk_node, f, sk_ip, clipToBounds, outline, clipToOutline,
+ 		                                   ambientShadowColor != 0 ? ambientShadowColor : 0xff000000,
+ 		                                   spotShadowColor != 0 ? spotShadowColor : 0xff000000);
++		android.atl.SkiaCanvas.atlNodeLayer(sk_node, layerType == 2 /* View.LAYER_TYPE_HARDWARE */, layerPaint);
+ 	}
+ 
+ 	@Override
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 04fe201..37d097e 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -2872,7 +2872,44 @@ public class View implements Drawable.Callback {
+ 		mAttachInfo = null;
+ 	}
+ 
+-	public void setLayerType(int layerType, Paint paint) {}
++	/* LAYER_TYPE_SOFTWARE, LAYER_TYPE_HARDWARE: the view and its children are drawn into a layer, which goes onto the
++	 * window with the paint's alpha, blend mode and colour filter. What the view draws with a blend mode (CLEAR, the
++	 * DST_IN mask of a shimmering placeholder or a fading edge) stays in the layer (WrapperWidget.c, ATL_SKIA). */
++	private int layerType = 0;
++	private Paint layerPaint = null;
++
++	public void setLayerType(int layerType, Paint paint) {
++		if (layerType < 0 || layerType > 2)
++			throw new IllegalArgumentException("Layer type can only be one of: LAYER_TYPE_NONE, LAYER_TYPE_SOFTWARE or LAYER_TYPE_HARDWARE");
++		if (layerType == 0)
++			paint = null;
++		if (this.layerType == layerType && layerPaint == paint)
++			return;
++		this.layerType = layerType;
++		layerPaint = paint;
++		native_setLayer(widget, layerType != 0);
++		invalidate();
++	}
++
++	public void setLayerPaint(Paint paint) {
++		if (layerType == 0)
++			return;
++		layerPaint = paint;
++		invalidate();
++	}
++
++	private static native void native_setLayer(long widget, boolean layer);
++
++	/* called for a view with a layer when it is drawn: 0 no layer (a video view below must clear the window itself),
++	 * 1 the layer has no effect of its own, 2 its paint is in fp and ip (SkiaPaint) */
++	private int atlLayer(float[] fp, int[] ip) {
++		if (atl_has_video(this, 0))
++			return 0;
++		if (layerPaint == null)
++			return 1;
++		android.graphics.SkiaPaint.pack(layerPaint, fp, ip);
++		return 2;
++	}
+ 
+ 	/* AOSP: elevation + translation Z. setZ was a StubGen no-op and translation Z was not kept, so leanback's focus
+ 	 * zoom and shadows (setZ / setTranslationZ on the focused card) did not lift it above its neighbours */
+@@ -3638,7 +3675,7 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setAccessibilityTraversalBefore(int id) {}
+ 
+-	public int getLayerType() { return 0; /* LAYER_TYPE_NONE */ }
++	public int getLayerType() { return layerType; }
+ 
+ 	public boolean isAccessibilityFocused() { return false; }
+ 
+-- 
+2.43.0
+

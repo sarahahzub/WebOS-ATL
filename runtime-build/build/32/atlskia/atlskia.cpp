@@ -34,6 +34,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <optional>
 #include <vector>
 
 #include "include/core/SkBitmap.h"
@@ -1383,8 +1384,12 @@ sk_sp<SkShader> build_shader(const float *fp, const int *ip, void *texture)
 	return nullptr;
 }
 
+unsigned g_blends = 0; /* paints and colours with a blend mode so far, see atlskia_append_layer */
+
 void apply_paint(Ctx *c, const float *fp, const int *ip, void *texture)
 {
+	if (blend_from(ip[IP_BLEND]) != SkBlendMode::kSrcOver)
+		g_blends++;
 	SkPaint &p = c->paint;
 	p.reset();
 	p.setAntiAlias(fp[FP_AA] != 0);
@@ -1641,6 +1646,9 @@ enum { NP_LEFT, NP_TOP, NP_W, NP_H, NP_TX, NP_TY, NP_SX, NP_SY, NP_ROT, NP_PX, N
 	NP_CL, NP_CT, NP_CR, NP_CB, NP_OL, NP_OT, NP_OR, NP_OB, NP_ORAD, NP_OALPHA, NP_LEN };
 enum { NF_CLIP = 1, NF_CLIP_OUTLINE = 2, NF_OUTLINE_RRECT = 4, NF_OUTLINE_PATH = 8, NF_SHADOW = 16 };
 
+/* the node's layer reaches under a hardware video's hole in the window being drawn (atlroot.inc) */
+bool over_video_hole(const SkIRect &dev);
+
 class AtlNode final : public SkDrawable {
 public:
 	float f[NP_LEN] = {};
@@ -1648,6 +1656,7 @@ public:
 	SkColor ambient = SK_ColorBLACK, spot = SK_ColorBLACK;
 	SkPath outline_path;
 	sk_sp<SkDrawable> content;
+	std::optional<SkPaint> layer; /* RenderNode.setUseCompositingLayer: alpha, blend mode, colour filter */
 
 	AtlNode() { f[NP_SX] = f[NP_SY] = f[NP_ALPHA] = f[NP_DENSITY] = 1; }
 
@@ -1684,8 +1693,15 @@ private:
 		SkPath ol;
 		if ((flags & NF_SHADOW) && f[NP_Z] > 0 && outline(&ol) && !ol.isEmpty())
 			shadow(k, ol, alpha * f[NP_OALPHA]);
-		if (alpha < 1) {
-			SkRect b = SkRect::MakeWH(f[NP_W], f[NP_H]);
+		SkRect b = SkRect::MakeWH(f[NP_W], f[NP_H]);
+		/* what the content blends with (a mask of a fading edge: DST_IN) is only the layer, as big as the node. A video
+		 * view's mark must reach the window itself, so there the content is drawn as without a layer. */
+		if (layer && !over_video_hole(k->getTotalMatrix().mapRect(b).roundOut())) {
+			SkPaint p = *layer;
+			p.setAlphaf(p.getAlphaf() * alpha);
+			k->clipRect(b, true);
+			k->saveLayer(&b, &p);
+		} else if (alpha < 1) {
 			k->saveLayerAlphaf((flags & NF_CLIP) ? &b : nullptr, alpha);
 		}
 		if (flags & NF_CLIP)
@@ -1743,6 +1759,36 @@ void n_node_props(JNIEnv *env, jclass, jlong n, jfloatArray fa, jintArray ia, jl
 	node->outline_path.reset();
 	if ((node->flags & NF_OUTLINE_PATH) && !skpath_from_gsk((void *)(intptr_t)gsk_path, fill_rule, &node->outline_path))
 		node->flags &= ~(NF_OUTLINE_PATH | NF_CLIP_OUTLINE | NF_SHADOW);
+}
+
+/* a layer's paint, packed by SkiaPaint: only its alpha, blend mode and colour filter count */
+void layer_paint(SkPaint *out, const float *fp, const int *ip)
+{
+	Ctx c;
+	apply_paint(&c, fp, ip, nullptr);
+	out->setAlpha(c.paint.getAlpha());
+	out->setBlendMode(c.paint.getBlendMode_or(SkBlendMode::kSrcOver));
+	out->setColorFilter(c.paint.refColorFilter());
+}
+
+/* the node gets a layer (fp and ip: its paint, or null) or none */
+void n_node_layer(JNIEnv *env, jclass, jlong n, jboolean on, jfloatArray fpa, jintArray ipa)
+{
+	AtlNode *node = N(n);
+	if (!node || (!on && !node->layer))
+		return;
+	g_live_gen++;
+	node->layer.reset();
+	if (!on)
+		return;
+	node->layer.emplace();
+	if (!fpa || !ipa || env->GetArrayLength(fpa) < FP_LEN || env->GetArrayLength(ipa) < IP_LEN)
+		return;
+	float fp[FP_LEN];
+	int ip[IP_LEN];
+	env->GetFloatArrayRegion(fpa, 0, FP_LEN, fp);
+	env->GetIntArrayRegion(ipa, 0, IP_LEN, ip);
+	layer_paint(&*node->layer, fp, ip);
 }
 
 /* ends a node's recording (a canvas from nRecCreate): its content is the drawable; the recording canvas is done */
@@ -2322,6 +2368,8 @@ void n_draw_paint(JNIEnv *, jclass, jlong p)
 void n_draw_color(JNIEnv *, jclass, jlong p, jint color, jint blend)
 {
 	DRAW_PROLOGUE;
+	if (blend_from(blend) != SkBlendMode::kSrcOver)
+		g_blends++;
 	c->canvas->drawColor((SkColor)color, blend_from(blend));
 	mark_clip(c);
 }
@@ -2402,6 +2450,7 @@ JNINativeMethod METHODS[] = {
     {"nNodeCreate", "()J", (void *)n_node_create},
     {"nNodeUnref", "(J)V", (void *)n_node_unref},
     {"nNodeProps", "(J[F[IJI)V", (void *)n_node_props},
+    {"nNodeLayer", "(JZ[F[I)V", (void *)n_node_layer},
     {"nNodeEnd", "(JJ)V", (void *)n_node_end},
     {"nNodeDiscard", "(J)V", (void *)n_node_discard},
     {"nDrawNode", "(JJ)V", (void *)n_draw_node},

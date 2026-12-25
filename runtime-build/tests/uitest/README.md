@@ -38,3 +38,6 @@ and the view is drawn meanwhile. A crash can need more than one run.
 Use `UITEST_CASE=recordedviews` with `ATL_SKIA=1` to check a parent that records its children and does so again only when
 one of them changed, as a Compose layer does: a child that is hidden, faded or moved, or gets another colour, picture or
 text, must look that way.
+
+Use `UITEST_CASE=layers` with `ATL_SKIA=1` to check layers: a mask drawn with a blend mode (fading edge, shimmer) must
+work on the layer's content only, and a layer's paint must take effect, for render nodes and for views.

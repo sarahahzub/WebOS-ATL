@@ -140,7 +140,7 @@ struct Gsk {
 	void (*node_unref)(P);
 	P (*node_ref)(P);
 	int (*opaque_rect)(P, GRect *);
-	unsigned q_pic = 0, q_font = 0, q_live = 0;
+	unsigned q_pic = 0, q_font = 0, q_live = 0, q_layer = 0;
 };
 Gsk gsk;
 void *g_color_states[4]; /* GDK's color states, see col() */
@@ -289,6 +289,7 @@ bool gsk_ready()
 	}
 	gsk.q_pic = gsk.quark("atlskia-picture");
 	gsk.q_live = gsk.quark("atl-skia-live");
+	gsk.q_layer = gsk.quark("atl-skia-layer");
 	gsk.q_font = gsk.quark("atlskia-font");
 	gsk.state = 1;
 	return true;
@@ -348,6 +349,34 @@ void append_picture(Ctx *c, void *snapshot, sk_sp<SkPicture> pic, SkIRect at)
 	if (c->live)
 		gsk.set_qdata_full(tex, gsk.q_live, (P)1, nullptr);
 	GRect r = {(float)at.fLeft, (float)at.fTop, (float)at.width(), (float)at.height()};
+	gtk.snapshot_append_texture(snapshot, tex, &r);
+	gtk.object_unref(tex);
+}
+
+/* ---- a view with a layer (View.setLayerType): the same kind of texture, carrying the view's render node and the
+ * layer's paint (WrapperWidget.c wrapper_widget_snapshot_layer) ---- */
+
+struct ViewLayer { P node; SkPaint paint; };
+
+EXPORT unsigned atlskia_blends(void) { return g_blends; }
+
+EXPORT void atlskia_append_layer(void *snapshot, void *node, int w, int h, const float *fp, const int *ip)
+{
+	static const uint32_t clear = 0;
+	P bytes = gsk.bytes_new_static(&clear, 4);
+	P tex = gtk.memory_texture_new(1, 1, G_MEMORY_B8G8R8A8_PREMULTIPLIED, bytes, 4);
+	gtk.bytes_unref(bytes);
+	if (!tex)
+		return;
+	ViewLayer *l = new ViewLayer{gsk.node_ref(node), SkPaint()};
+	if (fp && ip)
+		layer_paint(&l->paint, fp, ip);
+	gsk.set_qdata_full(tex, gsk.q_layer, l, [](P p) {
+		gsk.node_unref(((ViewLayer *)p)->node);
+		delete (ViewLayer *)p;
+	});
+	gsk.set_qdata_full(tex, gsk.q_live, (P)1, nullptr); /* what is live in it is not looked for */
+	GRect r = {0, 0, (float)w, (float)h};
 	gtk.snapshot_append_texture(snapshot, tex, &r);
 	gtk.object_unref(tex);
 }
@@ -528,6 +557,15 @@ void draw_texture(Frame &f, P texture, const SkRect &dst, const SkSamplingOption
 		f.k->save();
 		f.k->clipRect(dst);
 		f.k->drawPicture(pic);
+		f.k->restore();
+		return;
+	}
+	if (ViewLayer *l = (ViewLayer *)gsk.get_qdata(texture, gsk.q_layer)) {
+		f.k->save();
+		f.k->clipRect(dst);
+		f.k->saveLayer(&dst, &l->paint);
+		draw_node(f, l->node);
+		f.k->restore();
 		f.k->restore();
 		return;
 	}
@@ -1534,6 +1572,15 @@ void gpu_dump()
 /* the open holes of video views drawn into recordings under the window being drawn (x, y, w, h in its coordinates),
  * handed over by ATL just before atlskia_root_render (see VideoMark in atlskia.cpp) */
 std::vector<SkIRect> g_root_video_holes;
+std::vector<SkIRect> g_root_hole_areas; /* the same in pixels, while the window is drawn */
+
+bool over_video_hole(const SkIRect &dev)
+{
+	for (const SkIRect &h : g_root_hole_areas)
+		if (SkIRect::Intersects(h, dev))
+			return true;
+	return false;
+}
 
 EXPORT void atlskia_root_video_holes(const int *xywh, int n)
 {
@@ -1610,6 +1657,7 @@ bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 			f.holes.push_back(dev);
 	}
 	g_root_video_holes.clear();
+	g_root_hole_areas = f.holes;
 	GRect at = {0, 0, (float)w, (float)h};
 	bool done = false;
 #ifdef ATL_SKIA_GPU
