@@ -1,0 +1,556 @@
+From 0f797430cc81cdbfe081f8d4249b38d9fb69a052 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 13:27:17 -0600
+Subject: [PATCH] Network: the cable is Ethernet, and apps learn when it goes
+ away
+
+A TV on its cable was reported as on Wi-Fi (Android TV apps are now told Ethernet; apps made for phones still Wi-Fi),
+and one on Wi-Fi as having Wi-Fi off. Network callbacks and CONNECTIVITY_CHANGE came once, when registered: an app
+started offline stayed offline, and one that lost its network was not told. The default route is now looked at every
+3 s while anything listens. getActiveNetwork() is null offline, the interface name and the address are the real ones.
+Without an IPv4 default route the IPv6 one counts. Each callback hears of a state once; receivers in the manifest get no
+CONNECTIVITY_CHANGE, as on Android 7+.
+---
+ src/api-impl/android/content/Context.java     |  69 +++---
+ .../android/net/ConnectivityManager.java      | 203 +++++++++++++++---
+ src/api-impl/android/net/LinkProperties.java  |   3 +-
+ src/api-impl/android/net/NetworkInfo.java     |   8 +-
+ src/api-impl/android/net/wifi/WifiInfo.java   |   2 +-
+ .../android/net/wifi/WifiManager.java         |  51 +++--
+ 6 files changed, 251 insertions(+), 85 deletions(-)
+
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index d4a0668..7bd9e19 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -233,30 +233,8 @@ public abstract class Context {
+ 			    .putExtra("technology", "");
+ 		}
+ 		if (filter != null && filter.hasAction("android.net.conn.CONNECTIVITY_CHANGE")) {
+-			/* CONNECTIVITY_ACTION is a sticky broadcast on Android: registering for it returns the
+-			   current state and delivers it to the receiver right away. Apps that keep their online flag from this
+-			   receiver stayed "offline" for good (438 Bandcamp 'You appear to be offline'). */
+-			boolean online = true;
+-			android.net.NetworkInfo info = null;
+-			try {
+-				info = new android.net.ConnectivityManager().getActiveNetworkInfo();
+-				online = info != null && info.isConnected();
+-			} catch (RuntimeException e) {
+-			}
+-			if (info == null)
+-				info = new android.net.NetworkInfo(online);
+-			final Intent sticky = new Intent("android.net.conn.CONNECTIVITY_CHANGE")
+-			    .putExtra("networkType", 1 /* ConnectivityManager.TYPE_WIFI */)
+-			    .putExtra("inetCondition", online ? 100 : 0)
+-			    /* AOSP's CONNECTIVITY_CHANGE
+-			     * broadcast always carries EXTRA_NETWORK_INFO ("networkInfo").
+-			     * Without it, AT&T's NetworkCheckerGatewayImpl receiver stores
+-			     * null and its handler NPEs on getState() (it6). NetworkInfo is
+-			     * Parcelable (see android.net.NetworkInfo), so it round-trips
+-			     * through the extras Bundle. */
+-			    .putExtra("networkInfo", info);
+-			if (!online)
+-				sticky.putExtra("noConnectivity", true);
++			final Intent sticky = connectivityIntent();
++			android.net.ConnectivityManager.watch();
+ 			if (receiver == null)
+ 				return sticky;
+ 			receiverMap.put(filter, receiver);
+@@ -276,6 +254,45 @@ public abstract class Context {
+ 		return new Intent();
+ 	}
+ 
++	private static Intent connectivityIntent() {
++		/* CONNECTIVITY_ACTION is a sticky broadcast on Android: registering for it returns the
++		   current state and delivers it to the receiver right away. Apps that keep their online flag from this
++		   receiver stayed "offline" for good (438 Bandcamp 'You appear to be offline'). */
++		boolean online = true;
++		android.net.NetworkInfo info = null;
++		try {
++			info = new android.net.ConnectivityManager().getActiveNetworkInfo();
++			online = info != null && info.isConnected();
++		} catch (RuntimeException e) {
++		}
++		if (info == null)
++			info = new android.net.NetworkInfo(online);
++		Intent sticky = new Intent("android.net.conn.CONNECTIVITY_CHANGE")
++		    .putExtra("networkType", online ? info.getType() : 1 /* ConnectivityManager.TYPE_WIFI */)
++		    .putExtra("inetCondition", online ? 100 : 0)
++		    /* AOSP's CONNECTIVITY_CHANGE
++		     * broadcast always carries EXTRA_NETWORK_INFO ("networkInfo").
++		     * Without it, AT&T's NetworkCheckerGatewayImpl receiver stores
++		     * null and its handler NPEs on getState() (it6). NetworkInfo is
++		     * Parcelable (see android.net.NetworkInfo), so it round-trips
++		     * through the extras Bundle. */
++		    .putExtra("networkInfo", info);
++		if (!online)
++			sticky.putExtra("noConnectivity", true);
++		return sticky;
++	}
++
++	/** the network went away, came back or changed (ConnectivityManager) */
++	public static void atlConnectivityChanged() {
++		new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
++			@Override
++			public void run() {
++				if (this_application != null)
++					this_application.sendBroadcast(connectivityIntent());
++			}
++		});
++	}
++
+ 	public Looper getMainLooper() {
+ 		return Looper.getMainLooper();
+ 	}
+@@ -686,7 +703,9 @@ public abstract class Context {
+ 				}
+ 			}
+ 		}
+-		ATLLoadedApp.getPrimaryApplication().receiveBroadcast(this, intent);
++		/* Android 7+ does not give this one to receivers in the manifest */
++		if (intent.getComponent() != null || !"android.net.conn.CONNECTIVITY_CHANGE".equals(intent.getAction()))
++			ATLLoadedApp.getPrimaryApplication().receiveBroadcast(this, intent);
+ 	}
+ 
+ 	public void sendBroadcast(Intent intent, String receiverPermission) {
+diff --git a/src/api-impl/android/net/ConnectivityManager.java b/src/api-impl/android/net/ConnectivityManager.java
+index 03f8496..b538b87 100644
+--- a/src/api-impl/android/net/ConnectivityManager.java
++++ b/src/api-impl/android/net/ConnectivityManager.java
+@@ -21,6 +21,14 @@ public class ConnectivityManager {
+ 	}
+ 
+ 	public NetworkInfo getNetworkInfo(int networkType) {
++		if (System.getenv("ATL_LEANBACK") != null) {
++			if (networkType == 9 /* TYPE_ETHERNET */)
++				return new NetworkInfo(wired());
++			if (networkType == 1 /* TYPE_WIFI */)
++				return new NetworkInfo(hostOnline() && !wired());
++			if (networkType == 0 /* TYPE_MOBILE */)
++				return new NetworkInfo(false);
++		}
+ 		return new NetworkInfo(hostOnline());
+ 	}
+ 
+@@ -39,7 +47,11 @@ public class ConnectivityManager {
+ 	}
+ 
+ 
+-	public void unregisterNetworkCallback(NetworkCallback callback) {}
++	public void unregisterNetworkCallback(NetworkCallback callback) {
++		synchronized (ConnectivityManager.class) {
++			callbacks.remove(callback);
++		}
++	}
+ 
+ 	public boolean isActiveNetworkMetered() { return false; }
+ 
+@@ -47,6 +59,12 @@ public class ConnectivityManager {
+ 
+ 	private static long onlineCheckedAt;
+ 	private static boolean onlineCached;
++	private static String iface; /* of the default route; null: none, or not known */
++
++	private static String env(String name, String def) { /* set by runtime-build/tests/hwtest */
++		String v = System.getenv(name);
++		return v == null ? def : v;
++	}
+ 
+ 	/**
+ 	 * GLib's NetworkMonitor needs NetworkManager/portal services that do not exist on a TV, so it
+@@ -54,25 +72,153 @@ public class ConnectivityManager {
+ 	 * means the host can reach the network, which is what Android's "connected" means.
+ 	 */
+ 	protected boolean hostOnline() {
+-		long now = System.currentTimeMillis();
+-		if (now - onlineCheckedAt < 2000)
+-			return onlineCached;
+-		boolean online = false;
+-		try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader("/proc/net/route"))) {
+-			String line = r.readLine(); // header
+-			while (!online && (line = r.readLine()) != null) {
++		synchronized (ConnectivityManager.class) {
++			long now = System.currentTimeMillis();
++			if (now - onlineCheckedAt < 2000 && now >= onlineCheckedAt)
++				return onlineCached;
++			String found = null;
++			boolean online = false;
++			try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(env("ATL_NET_ROUTE", "/proc/net/route")))) {
++				String line = r.readLine(); // header
++				long best = Long.MAX_VALUE;
++				while ((line = r.readLine()) != null) {
++					String[] f = line.trim().split("\\s+");
++					if (f.length > 6 && f[1].equals("00000000") && !f[0].equals("lo") && (Integer.parseInt(f[3], 16) & 0x1) != 0 /* RTF_UP */ && Long.parseLong(f[6]) < best) {
++						best = Long.parseLong(f[6]);
++						found = f[0];
++						online = true;
++					}
++				}
++				if (!online) {
++					found = ipv6Route();
++					online = found != null;
++				}
++			} catch (Exception e) {
++				online = nativeGetNetworkAvailable();
++			}
++			iface = found;
++			onlineCached = online;
++			onlineCheckedAt = now;
++			return online;
++		}
++	}
++
++	/* the interface of the IPv6 default route, null without one; the file has no header, its numbers are hexadecimal */
++	private static String ipv6Route() {
++		String v4 = System.getenv("ATL_NET_ROUTE"), found = null; /* tests: <that file>6 */
++		try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(v4 != null ? v4 + "6" : "/proc/net/ipv6_route"))) {
++			String line;
++			long best = Long.MAX_VALUE;
++			while ((line = r.readLine()) != null) {
+ 				String[] f = line.trim().split("\\s+");
+-				if (f.length > 3 && f[1].equals("00000000") && !f[0].equals("lo")) {
+-					int flags = Integer.parseInt(f[3], 16);
+-					online = (flags & 0x1) != 0; // RTF_UP
++				if (f.length < 10 || !f[0].equals("00000000000000000000000000000000") || !f[1].equals("00") || f[9].equals("lo"))
++					continue;
++				if ((Long.parseLong(f[8], 16) & 0x201) == 0x1 /* RTF_UP, not RTF_REJECT */ && Long.parseLong(f[5], 16) < best) {
++					best = Long.parseLong(f[5], 16);
++					found = f[9];
+ 				}
+ 			}
+ 		} catch (Exception e) {
+-			online = nativeGetNetworkAvailable();
++			/* no IPv6 */
++		}
++		return found;
++	}
++
++	public static String iface() {
++		new ConnectivityManager().hostOnline();
++		return iface;
++	}
++
++	/** the TV is on its cable. Apps made for phones (the launcher sets ATL_LEANBACK for the others; ATL_IS_TELEVISION is
++	 * set for all) often know only Wi-Fi and mobile networks: they are told Wi-Fi, as before */
++	public static boolean wired() {
++		String i = iface();
++		if (System.getenv("ATL_LEANBACK") == null || i == null || i.startsWith("wl"))
++			return false;
++		java.io.File d = new java.io.File(env("ATL_NET_SYSFS", "/sys/class/net"), i);
++		return d.isDirectory() && !new java.io.File(d, "wireless").exists() && !new java.io.File(d, "phy80211").exists();
++	}
++
++	/* the callbacks registered, told when the network goes away, comes back or changes from cable to Wi-Fi */
++	private static final java.util.Map<NetworkCallback, Listener> callbacks = new java.util.LinkedHashMap<>();
++	private static String watched; /* null: nothing is watched yet, "": offline */
++
++	/* a registered callback, and what it was told last (as watched): each one hears of a state once, whenever it came */
++	private static final class Listener implements Runnable {
++		private final NetworkCallback callback;
++		private final Handler handler;
++		private String told;
++
++		Listener(NetworkCallback callback, Handler handler) {
++			this.callback = callback;
++			this.handler = handler;
++		}
++
++		@Override
++		public void run() {
++			final String was, is;
++			synchronized (ConnectivityManager.class) {
++				is = current();
++				was = told;
++				if (callbacks.get(callback) != this || is.equals(was))
++					return;
++				told = is;
++			}
++			if (was != null && !was.isEmpty())
++				callback.onLost(new Network());
++			if (!is.isEmpty())
++				new ConnectivityManager().announce(callback);
++			else if (was == null)
++				callback.onUnavailable();
+ 		}
+-		onlineCached = online;
+-		onlineCheckedAt = now;
+-		return online;
++	}
++
++	/** starts watching; also for receivers of CONNECTIVITY_CHANGE */
++	public static synchronized void watch() {
++		if (watched != null)
++			return;
++		watched = current();
++		connectivityHandler().postDelayed(new Runnable() {
++			@Override
++			public void run() {
++				try {
++					check();
++				} finally {
++					connectivityHandler().postDelayed(this, 3000);
++				}
++			}
++		}, 3000);
++	}
++
++	private static String current() {
++		return new ConnectivityManager().hostOnline() ? String.valueOf(iface) : "";
++	}
++
++	private static void check() {
++		final String was, is;
++		synchronized (ConnectivityManager.class) {
++			is = current();
++			was = watched;
++			watched = is;
++			for (Listener l : callbacks.values())
++				if (!is.equals(l.told))
++					l.handler.post(l);
++		}
++		if (is.equals(was))
++			return;
++		android.util.Slog.i("ConnectivityManager", "network: " + (was.isEmpty() ? "none" : was) + " -> " + (is.isEmpty() ? "none" : is));
++		android.content.Context.atlConnectivityChanged();
++	}
++
++	private void announce(NetworkCallback callback) {
++		Network network = new Network();
++		callback.onAvailable(network);
++		NetworkCapabilities caps = getNetworkCapabilities(network);
++		if (caps != null) {
++			callback.onCapabilitiesChanged(network, caps);
++			callback.onLinkPropertiesChanged(network, new LinkProperties());
++		}
++		callback.onBlockedStatusChanged(network, false);
+ 	}
+ 
+ 	public NetworkInfo[] getAllNetworkInfo() {
+@@ -80,11 +226,11 @@ public class ConnectivityManager {
+ 	}
+ 
+ 	public Network getActiveNetwork() {
+-		return new Network();
++		return hostOnline() ? new Network() : null;
+ 	}
+ 
+ 	public Network[] getAllNetworks() {
+-		return new Network[] {getActiveNetwork()};
++		return hostOnline() ? new Network[] {new Network()} : new Network[0];
+ 	}
+ 
+ 	public NetworkCapabilities getNetworkCapabilities(Network network) {
+@@ -103,7 +249,7 @@ public class ConnectivityManager {
+ 		if (!isActiveNetworkMetered())
+ 			capabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+ 
+-		capabilities.addTransportType(NetworkCapabilities.TRANSPORT_WIFI);
++		capabilities.addTransportType(wired() ? NetworkCapabilities.TRANSPORT_ETHERNET : NetworkCapabilities.TRANSPORT_WIFI);
+ 
+ 		return capabilities;
+ 	}
+@@ -146,22 +292,11 @@ public class ConnectivityManager {
+ 	private void deliverAvailable(final NetworkCallback callback, Handler handler) {
+ 		if (callback == null)
+ 			return;
+-		final Network network = getActiveNetwork();
+-		final boolean online = hostOnline();
+-		final Runnable deliver = new Runnable() {
+-			@Override
+-			public void run() {
+-				if (online) {
+-					callback.onAvailable(network);
+-					NetworkCapabilities caps = getNetworkCapabilities(network);
+-					if (caps != null)
+-						callback.onCapabilitiesChanged(network, caps);
+-					callback.onBlockedStatusChanged(network, false);
+-				} else {
+-					callback.onUnavailable();
+-				}
+-			}
+-		};
++		final Listener deliver = new Listener(callback, handler != null ? handler : connectivityHandler());
++		synchronized (ConnectivityManager.class) {
++			callbacks.put(callback, deliver);
++		}
++		watch();
+ 		if (handler != null) {
+ 			handler.post(deliver);
+ 			return;
+diff --git a/src/api-impl/android/net/LinkProperties.java b/src/api-impl/android/net/LinkProperties.java
+index 796d619..74be235 100644
+--- a/src/api-impl/android/net/LinkProperties.java
++++ b/src/api-impl/android/net/LinkProperties.java
+@@ -10,7 +10,8 @@ public class LinkProperties {
+ 	public LinkProperties() {}
+ 
+ 	public String getInterfaceName() {
+-		return "eth0";
++		String i = ConnectivityManager.iface();
++		return i == null ? "eth0" : i;
+ 	}
+ 
+ 	public List getLinkAddresses() {
+diff --git a/src/api-impl/android/net/NetworkInfo.java b/src/api-impl/android/net/NetworkInfo.java
+index 5dfa81b..324f1c8 100644
+--- a/src/api-impl/android/net/NetworkInfo.java
++++ b/src/api-impl/android/net/NetworkInfo.java
+@@ -37,20 +37,24 @@ public class NetworkInfo implements Parcelable {
+ 	}
+ 
+ 	private State state = State.DISCONNECTED;
++	private boolean wired;
+ 
+ 	public NetworkInfo(boolean available) {
+ 		state = available ? State.CONNECTED : State.DISCONNECTED;
++		wired = available && ConnectivityManager.wired();
+ 	}
+ 
+ 	public NetworkInfo(Parcel in) {
+ 		int ord = in.readInt();
+ 		State[] values = State.values();
+ 		state = (ord >= 0 && ord < values.length) ? values[ord] : State.UNKNOWN;
++		wired = in.readInt() != 0;
+ 	}
+ 
+ 	@Override
+ 	public void writeToParcel(Parcel dest, int flags) {
+ 		dest.writeInt(state.ordinal());
++		dest.writeInt(wired ? 1 : 0);
+ 	}
+ 
+ 	public static final Parcelable.Creator<NetworkInfo> CREATOR = new Parcelable.Creator<NetworkInfo>() {
+@@ -70,7 +74,7 @@ public class NetworkInfo implements Parcelable {
+ 	}
+ 
+ 	public int getType() {
+-		return state == State.CONNECTED ? /*TYPE_WIFI*/ 0x1 : 0x0;
++		return state == State.CONNECTED ? (wired ? /*TYPE_ETHERNET*/ 9 : /*TYPE_WIFI*/ 1) : 0x0;
+ 	}
+ 
+ 	public boolean isConnected() {
+@@ -94,7 +98,7 @@ public class NetworkInfo implements Parcelable {
+ 	}
+ 
+ 	public String getTypeName() {
+-		return state == State.CONNECTED ? "WIFI" : "UNKNOWN";
++		return state == State.CONNECTED ? wired ? "Ethernet" : "WIFI" : "UNKNOWN";
+ 	}
+ 
+ 	public String getSubtypeName() {
+diff --git a/src/api-impl/android/net/wifi/WifiInfo.java b/src/api-impl/android/net/wifi/WifiInfo.java
+index dc43b59..225c1d6 100644
+--- a/src/api-impl/android/net/wifi/WifiInfo.java
++++ b/src/api-impl/android/net/wifi/WifiInfo.java
+@@ -24,7 +24,7 @@ public class WifiInfo {
+ 	}
+ 
+ 	public int getIpAddress() {
+-		return -1;
++		return WifiManager.ipAddress();
+ 	}
+ 
+ 	public String getSSID() {
+diff --git a/src/api-impl/android/net/wifi/WifiManager.java b/src/api-impl/android/net/wifi/WifiManager.java
+index a0bcc6a..c355556 100644
+--- a/src/api-impl/android/net/wifi/WifiManager.java
++++ b/src/api-impl/android/net/wifi/WifiManager.java
+@@ -110,7 +110,7 @@ public class WifiManager {
+ 			String line = r.readLine(); // header
+ 			while ((line = r.readLine()) != null) {
+ 				String[] f = line.trim().split("\\s+");
+-				if (f.length > 3 && f[1].equals("00000000") && !f[0].equals("lo")) {
++				if (f.length > 3 && f[1].equals("00000000") && f[0].equals(android.net.ConnectivityManager.iface())) {
+ 					int flags = Integer.parseInt(f[3], 16);
+ 					if ((flags & 0x1) != 0) // RTF_UP
+ 						return (int) Long.parseLong(f[2], 16);
+@@ -121,6 +121,12 @@ public class WifiManager {
+ 		return ipToInt("192.168.1.1");
+ 	}
+ 
++	/* 0 without an address, as on Android */
++	static int ipAddress() {
++		byte[] address = hostInterfaceAddress();
++		return address == null ? 0 : bytesToInt(address);
++	}
++
+ 	private static int hostAddress() {
+ 		byte[] address = hostInterfaceAddress();
+ 		return address == null ? ipToInt("192.168.1.22") : bytesToInt(address);
+@@ -150,7 +156,10 @@ public class WifiManager {
+ 		return index == 0 ? ipToInt("192.168.1.1") : ipToInt("8.8.8.8");
+ 	}
+ 
+-	private static byte[] hostInterfaceAddress() {
++	/* the IPv4 address of the default route's interface, else of the first one that is up */
++	private static java.net.InterfaceAddress hostInterface() {
++		java.net.InterfaceAddress first = null;
++		String route = android.net.ConnectivityManager.iface();
+ 		try {
+ 			java.util.Enumeration<java.net.NetworkInterface> ifs =
+ 					java.net.NetworkInterface.getNetworkInterfaces();
+@@ -159,31 +168,27 @@ public class WifiManager {
+ 				if (!ni.isUp() || ni.isLoopback())
+ 					continue;
+ 				for (java.net.InterfaceAddress ia : ni.getInterfaceAddresses()) {
+-					if (ia.getAddress() instanceof java.net.Inet4Address)
+-						return ia.getAddress().getAddress();
++					if (!(ia.getAddress() instanceof java.net.Inet4Address))
++						continue;
++					if (ni.getName().equals(route))
++						return ia;
++					if (first == null)
++						first = ia;
+ 				}
+ 			}
+ 		} catch (Exception e) {
+ 		}
+-		return null;
++		return first;
++	}
++
++	private static byte[] hostInterfaceAddress() {
++		java.net.InterfaceAddress ia = hostInterface();
++		return ia == null ? null : ia.getAddress().getAddress();
+ 	}
+ 
+ 	private static int hostInterfacePrefix() {
+-		try {
+-			java.util.Enumeration<java.net.NetworkInterface> ifs =
+-					java.net.NetworkInterface.getNetworkInterfaces();
+-			while (ifs.hasMoreElements()) {
+-				java.net.NetworkInterface ni = ifs.nextElement();
+-				if (!ni.isUp() || ni.isLoopback())
+-					continue;
+-				for (java.net.InterfaceAddress ia : ni.getInterfaceAddresses()) {
+-					if (ia.getAddress() instanceof java.net.Inet4Address)
+-						return ia.getNetworkPrefixLength();
+-				}
+-			}
+-		} catch (Exception e) {
+-		}
+-		return -1;
++		java.net.InterfaceAddress ia = hostInterface();
++		return ia == null ? -1 : ia.getNetworkPrefixLength();
+ 	}
+ 
+ 	private static int bytesToInt(byte[] address) {
+@@ -200,11 +205,13 @@ public class WifiManager {
+ 	}
+ 
+ 	public int getWifiState() {
+-		return WIFI_STATE_UNKNOWN;
++		return isWifiEnabled() ? WIFI_STATE_ENABLED : WIFI_STATE_DISABLED;
+ 	}
+ 
++	/* on while the TV is online without its cable */
+ 	public boolean isWifiEnabled() {
+-		return false;
++		android.net.NetworkInfo n = new android.net.ConnectivityManager().getActiveNetworkInfo();
++		return n.isConnected() && n.getType() == 1;
+ 	}
+ 
+ 	public boolean isWifiApEnabled() {
+-- 
+2.56.0
+

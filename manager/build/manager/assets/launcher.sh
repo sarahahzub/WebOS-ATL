@@ -250,7 +250,7 @@ fi
 # such as Anilife can position startup dialogs before GTK's first resize.
 TVSIZE=
 if grep -qx 'LEANBACK=1' "$D/apk.conf"; then
-    export ATL_FORCE_FULLSCREEN=1 ATL_DISABLE_WINDOW_DECORATIONS=1
+    export ATL_LEANBACK=1 ATL_FORCE_FULLSCREEN=1 ATL_DISABLE_WINDOW_DECORATIONS=1
     TVSIZE="-w 1920 -h 1080"
 fi
 GT0=$(up)
