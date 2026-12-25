@@ -91,6 +91,15 @@ cp "$W/graphene/libgraphene-1.0.so.0" "$RT/atl/sys/lib/libgraphene-1.0.so.0"
   # The a52 ALSA plugin is an AC3 encoder, useless without FFmpeg's encoders.
   rm -f libsoup-3.0.so.0 alsa-lib/libasound_module_pcm_a52.so
 )
+# Libraries of WebKitGTK and Debian's FFmpeg that nothing loads without them, and JACK: its ALSA plugin has no server
+# to talk to on a TV.
+( cd "$RT/atl/sys/lib"
+  rm -f libmanette-0.2.so.0 libevdev.so.2 libxslt.so.1 libseccomp.so.2 libunibreak.so.6 libxcb-glx.so.0
+  rm -f alsa-lib/libasound_module_pcm_jack.so ../share/alsa/alsa.conf.d/50-jack.conf libjack.so.0 libdb-5.3.so
+)
+# Tools of the Java build
+rm -f "$RT/atl/framework/dx.jar" "$RT/atl/lib/java/dx.jar" "$RT/atl/lib/java/core-junit_classes.jar" "$RT/atl/lib/java/junit-runner_classes.jar"
+rmdir "$RT/atl/framework"
 # The per-type MIME XML files only hold descriptions; lookups use mime.cache and the files
 # at the top of share/mime/.
 rm -f "$RT/atl/sys/share/mime/"*/*.xml
@@ -204,7 +213,6 @@ same_file() {
     rm "$1"; ln -s "$2" "$1"
   fi
 }
-same_file "$S/rt/atl/framework/dx.jar" ../lib/java/dx.jar
 same_file "$S/bin/py3/lib/cacert.pem" ../../../rt/atl/sys/etc/ssl/certs/ca-certificates.crt
 for suffix in xml extras.xml lst; do
   same_file "$S/rt/atl/sys/share/X11/xkb/rules/base.$suffix" "evdev.$suffix"
@@ -221,10 +229,10 @@ done
 rm -f "$S/bin/py3/lib/python3.13/lib-dynload/_test"*.so "$S/bin/py3/lib/python3.13/lib-dynload/_ctypes_test"*.so
 # Optional terminal and UUID extensions depend on libraries absent on TV.
 # Python's uuid module has a portable fallback. Keep ctypes for the companion.
-for mod in _curses _curses_panel readline _uuid; do
+for mod in _curses _curses_panel _dbm readline _uuid; do
   rm -f "$S/bin/py3/lib/python3.13/lib-dynload/$mod."*.so
 done
-for lib in libffi.so.8 libdb-5.3.so libsqlite3.so.0; do
+for lib in libffi.so.8 libsqlite3.so.0; do
   if [ ! -e "$S/bin/py3/lib/$lib" ] && [ -f "$S/rt/atl/sys/lib/$lib" ]; then
     ln -s "../../../rt/atl/sys/lib/$lib" "$S/bin/py3/lib/$lib"
   fi
