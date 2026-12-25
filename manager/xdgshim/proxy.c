@@ -692,7 +692,7 @@ static int on_event(const uint32_t *m, uint32_t size, const int *fds, int nfds)
 			} else {
 				if (home.since)
 					fprintf(stderr, "xdgshim: %.2f window shown again (state %u)\n", now_s(), a[0]);
-				home.since = 0;
+				home.since = home.closed_at = 0; /* or the next Home would drop the app at once */
 			}
 		}
 		if (op == WL_WEBOS_SHELL_SURFACE_CLOSE) {
@@ -750,13 +750,15 @@ int pump(struct side *from, struct side *to, int is_client)
 		int mfds[4];
 		if (nf > 4) nf = 4; /* the table only ever returns 0 or 1; cap defensively */
 		memcpy(mfds, from->fds, nf * sizeof(int));
+		int used = wl.fd_used;
 		int fwd = is_client ? on_request(msg, size, mfds, nf) : on_event(msg, size, mfds, nf);
 		if (fwd)
 			out(to, mfds, nf, msg, size);
-		else {
+		else
 			for (int i = 0; i < nf; i++) close(mfds[i]);
-			if (is_client) wl.fd_used += nf; /* the matching cfdq dups go with them */
-		}
+		/* the matching cfdq dups go with them. create_pool took its own; those of every other message (GPU buffers)
+		   used to stay: 64 of them stayed open, and create_pool then mapped a GPU buffer instead of its pool */
+		if (is_client) wl.fd_used = used + nf;
 		if (nf) {
 			memmove(from->fds, from->fds + nf, (from->nfds - nf) * sizeof(int));
 			from->nfds -= nf;
