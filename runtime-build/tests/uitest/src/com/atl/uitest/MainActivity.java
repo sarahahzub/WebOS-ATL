@@ -140,6 +140,10 @@ public class MainActivity extends Activity {
 			new RecordedSurface(this).startOpenGl(h);
 			return;
 		}
+		if ("growingopengl".equals(System.getenv("UITEST_CASE"))) {
+			new GrowingOpenGl(this).start(h);
+			return;
+		}
 
 		/* 1: setBackgroundColor on a draw()-overriding group before it is attached */
 		DrawGroup g1 = new DrawGroup(this); g1.setBackgroundColor(0xffff6600);

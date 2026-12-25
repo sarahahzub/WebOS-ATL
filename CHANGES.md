@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.252
+
+- **Video fills the screen when a player grows.** A player that draws the video itself and goes from a small view to full screen kept the small size inside. The picture was zoomed into a corner or, with the TV's decoder, black. Other apps that draw with OpenGL and change the size of their view are fixed too.
+
 ## 0.2.251
 
 - **Apps start on TVs with little free memory.** On older webOS versions (seen on webOS 4), every app could close within a second of opening. Android reserves 512 MB for each app, and the older kernel refused that when less was free, although the app never needs all of it.

@@ -1,0 +1,355 @@
+From 5727e1ed1c9db3edf2554ac7ccf25490a56a315e Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:28:33 +0530
+Subject: [PATCH] EGL surfaces: the buffers follow the size of the view
+
+On Android the buffers of a surface take the window's new size at the next frame, unless the app chose their size
+(ANativeWindow_setBuffersGeometry). ATL made them once. A player that starts in a small view and grows to full screen told
+its video engine the new size and drew for it into the small buffers: the picture was zoomed into a corner, and with the
+TV's decoder behind it the video was placed far outside the screen, and black at full screen.
+
+A buffer that does not have the window's size is replaced when the app is about to draw into it, with the depth buffer.
+eglQuerySurface answers with the size of that buffer. While the view changes, either the buffer or the app's viewport is
+still the old one for some frames, and the video behind it keeps its part of the view.
+
+The count of references to a window is atomic now, as a surface holds one until its last frame is gone.
+---
+ src/libandroid/egl.c           | 147 +++++++++++++++++++++++++--------
+ src/libandroid/native_window.c |   7 +-
+ src/libandroid/native_window.h |   1 +
+ 3 files changed, 119 insertions(+), 36 deletions(-)
+
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index f329255..ca87954 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -464,7 +464,8 @@ struct atl_fallback_frame {
+ 
+ struct _ATLSurface {
+ 	GObject parent;
+-	int width;
++	struct ANativeWindow *native_window; /* a reference */
++	int width; /* of the buffer that the app draws into */
+ 	int height;
+ 	SurfaceViewWidget *surface_view_widget;
+ 	int32_t framebuffer_format;
+@@ -478,14 +479,18 @@ struct _ATLSurface {
+ 		uint32_t gl_texture;
+ 		uint32_t gl_framebuffer;
+ 		int32_t format;
++		int width, height;
+ 		gboolean video_shown;
+ 		graphene_rect_t video; /* with video_shown: the video's part of this frame, 0..1 */
+ 	} buffers[NUM_BUFFERS];
+-	int buffer_width, buffer_height;
++	int renderbuffer_width, renderbuffer_height;
+ 	gint video_behind; /* atl_egl_video_begin; set from the codec's thread */
+ 	int video_viewport[4]; /* the rest belongs to the thread that draws */
++	int video_width, video_height; /* the size of the buffer that had this viewport */
++	int video_waits;
+ 	int video_checks;
+ 	gboolean video_shown;
++	graphene_rect_t video;
+ 	struct atl_surface_buffer *back_buffer;
+ 	GAsyncQueue *vsync;
+ 	GAsyncQueue *unused_buffers;
+@@ -549,6 +554,8 @@ static void atl_surface_finalize(GObject *object)
+ 	}
+ 	g_clear_pointer(&atl_surface->unused_buffers, g_async_queue_unref);
+ 	g_clear_pointer(&atl_surface->vsync, g_async_queue_unref);
++	if (atl_surface->native_window)
++		ANativeWindow_release(atl_surface->native_window);
+ 	G_OBJECT_CLASS(atl_surface_parent_class)->finalize(object);
+ }
+ static void atl_surface_class_init(ATLSurfaceClass *class)
+@@ -618,6 +625,21 @@ EGLBoolean bionic_eglDestroyImageKHR(EGLDisplay dpy, EGLImage image)
+ 	return eglDestroyImage(dpy, image);
+ }
+ 
++/* The size of the buffers that the window gives out now: the one the app asked for, else the view's */
++static void surface_window_size(ATLSurface *atl_surface, int *width, int *height)
++{
++	struct ANativeWindow *native_window = atl_surface->native_window;
++	int w = 0, h = 0;
++	/* the view goes some time after the surface is destroyed (atl_surface_ended) */
++	if (!native_window->own_size && !atl_surface->destroyed) {
++		w = gtk_widget_get_width(GTK_WIDGET(atl_surface->surface_view_widget));
++		h = gtk_widget_get_height(GTK_WIDGET(atl_surface->surface_view_widget));
++	}
++	gboolean laid_out = w > 0 && h > 0;
++	*width = laid_out ? w : native_window->width;
++	*height = laid_out ? h : native_window->height;
++}
++
+ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, struct ANativeWindow *native_window, EGLint const *attrib_list)
+ {
+ 	// better than crashing (TODO: check if apps try to use the NULL value anyway)
+@@ -632,9 +654,10 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, s
+ 		surface = eglCreateWindowSurface(display, config, native_window->egl_window, attrib_list);
+ 	} else {
+ 		ATLSurface *atl_surface = g_object_new(atl_surface_get_type(), NULL);
+-		atl_surface->width = native_window->width;
+-		atl_surface->height = native_window->height;
++		ANativeWindow_acquire(native_window);
++		atl_surface->native_window = native_window;
+ 		atl_surface->surface_view_widget = SURFACE_VIEW_WIDGET(g_object_ref(native_window->surface_view_widget));
++		surface_window_size(atl_surface, &atl_surface->width, &atl_surface->height);
+ 		EGLint alpha_size = 0;
+ 		EGLint depth_size = 0;
+ 		EGLint stencil_size = 0;
+@@ -708,12 +731,21 @@ EGLBoolean bionic_eglDestroySurface(EGLDisplay display, EGLSurface surface)
+ /* the drawing thread, its context current */
+ static void surface_buffer_create(ATLSurface *atl_surface, struct atl_surface_buffer *buffer, int32_t format)
+ {
+-	GLint previous_texture;
++	GLint previous_texture, unpack_buffer = 0;
+ 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
++	glGetIntegerv(0x88EF /* GL_PIXEL_UNPACK_BUFFER_BINDING, ES 3 only */, &unpack_buffer);
++	while (glGetError() != GL_NO_ERROR)
++		;
++	if (unpack_buffer) /* glTexImage2D would read from it */
++		glBindBuffer(0x88EC /* GL_PIXEL_UNPACK_BUFFER */, 0);
+ 	buffer->format = format;
++	buffer->width = atl_surface->width;
++	buffer->height = atl_surface->height;
+ 	glGenTextures(1, &buffer->gl_texture);
+ 	glBindTexture(GL_TEXTURE_2D, buffer->gl_texture);
+-	glTexImage2D(GL_TEXTURE_2D, 0, format, atl_surface->buffer_width, atl_surface->buffer_height, 0, format, GL_UNSIGNED_BYTE, NULL);
++	glTexImage2D(GL_TEXTURE_2D, 0, format, buffer->width, buffer->height, 0, format, GL_UNSIGNED_BYTE, NULL);
++	if (unpack_buffer)
++		glBindBuffer(0x88EC /* GL_PIXEL_UNPACK_BUFFER */, unpack_buffer);
+ 
+ 	// Create EGLImage from texture
+ 	buffer->egl_image = eglCreateImage(eglGetCurrentDisplay(),
+@@ -730,12 +762,33 @@ static void surface_buffer_create(ATLSurface *atl_surface, struct atl_surface_bu
+ 	glBindTexture(GL_TEXTURE_2D, previous_texture);
+ }
+ 
+-/* An app that asked for no alpha (libvlc) draws into buffers without it, and they cannot be see-through. With video
+- * behind them they are replaced, each when the app is about to draw into it. */
+-static void back_buffer_with_alpha(ATLSurface *atl_surface)
++static void renderbuffer_fit(ATLSurface *atl_surface)
++{
++	GLint previous_renderbuffer;
++	if (!atl_surface->renderbuffer ||
++	    (atl_surface->renderbuffer_width == atl_surface->width && atl_surface->renderbuffer_height == atl_surface->height))
++		return;
++	glGetIntegerv(GL_RENDERBUFFER_BINDING, &previous_renderbuffer);
++	glBindRenderbuffer(GL_RENDERBUFFER, atl_surface->renderbuffer);
++	glRenderbufferStorage(GL_RENDERBUFFER, atl_surface->renderbuffer_format, atl_surface->width, atl_surface->height);
++	glBindRenderbuffer(GL_RENDERBUFFER, previous_renderbuffer);
++	atl_surface->renderbuffer_width = atl_surface->width;
++	atl_surface->renderbuffer_height = atl_surface->height;
++}
++
++/* The buffer that the app is about to draw into has the window's size: a view that grows (a player going to full screen)
++ * kept its first, small buffers, and what the app drew outside them was lost. It also has alpha when video lies behind it,
++ * as an app that asked for none (libvlc) cannot be see-through otherwise. A buffer that does not fit is replaced; the
++ * caller binds its framebuffer. */
++static void back_buffer_fit(ATLSurface *atl_surface)
+ {
+ 	struct atl_surface_buffer *buffer = atl_surface->back_buffer;
+-	if (!buffer || buffer->format != GL_RGB || !g_atomic_int_get(&atl_surface->video_behind))
++	if (!buffer)
++		return;
++	surface_window_size(atl_surface, &atl_surface->width, &atl_surface->height);
++	renderbuffer_fit(atl_surface);
++	int32_t format = g_atomic_int_get(&atl_surface->video_behind) ? GL_RGBA : buffer->format;
++	if (buffer->format == format && buffer->width == atl_surface->width && buffer->height == atl_surface->height)
+ 		return;
+ 	if (buffer->egl_image)
+ 		eglDestroyImage(eglGetCurrentDisplay(), buffer->egl_image);
+@@ -747,7 +800,21 @@ static void back_buffer_with_alpha(ATLSurface *atl_surface)
+ 		buffer->texture_builder = NULL;
+ 		g_idle_add_full(G_PRIORITY_DEFAULT, atl_surface_gtk_part_free, part, NULL);
+ 	}
+-	surface_buffer_create(atl_surface, buffer, GL_RGBA);
++	surface_buffer_create(atl_surface, buffer, format);
++}
++
++/* The same for a buffer that the app has already and will draw into for the new size: Android gives it out at the first
++ * drawing call, here it is there since the last eglSwapBuffers. Keeps the app's framebuffer binding. */
++static void back_buffer_refit(ATLSurface *atl_surface)
++{
++	GLint bound = 0;
++	if (!atl_surface->back_buffer)
++		return;
++	GLuint old = atl_surface->back_buffer->gl_framebuffer;
++	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &bound);
++	back_buffer_fit(atl_surface);
++	if (atl_surface->back_buffer->gl_framebuffer != old || (GLuint)bound == old)
++		glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)bound == old ? atl_surface->back_buffer->gl_framebuffer : (GLuint)bound);
+ }
+ 
+ void *atl_egl_video_begin(EGLSurface surface, GtkWidget **widget)
+@@ -788,7 +855,21 @@ static void find_video_place(ATLSurface *atl_surface)
+ 		atl_surface->video_checks = 0;
+ 		return;
+ 	}
++	int window_width, window_height;
++	surface_window_size(atl_surface, &window_width, &window_height);
+ 	glGetIntegerv(GL_VIEWPORT, v);
++	/* While the view changes its size, the buffer or the viewport is still the old one for some frames. The two do not
++	 * belong together then, and the video keeps its part of the view. */
++	gboolean resized = w != atl_surface->video_width || h != atl_surface->video_height;
++	if (window_width != w || window_height != h ||
++	    (atl_surface->video_shown && resized && !memcmp(v, atl_surface->video_viewport, sizeof(v)) && atl_surface->video_waits++ < 30)) {
++		buffer->video_shown = atl_surface->video_shown;
++		buffer->video = atl_surface->video;
++		return;
++	}
++	atl_surface->video_waits = 0;
++	atl_surface->video_width = w;
++	atl_surface->video_height = h;
+ 	gboolean moved = memcmp(v, atl_surface->video_viewport, sizeof(v)) != 0;
+ 	if (moved)
+ 		atl_surface->video_checks = 0;
+@@ -824,7 +905,7 @@ static void find_video_place(ATLSurface *atl_surface)
+ 	}
+ 	buffer->video_shown = atl_surface->video_shown;
+ 	v[1] = h - v[1] - v[3]; /* OpenGL counts from the bottom */
+-	buffer->video = GRAPHENE_RECT_INIT((float)v[0] / w, (float)v[1] / h, (float)v[2] / w, (float)v[3] / h);
++	buffer->video = atl_surface->video = GRAPHENE_RECT_INIT((float)v[0] / w, (float)v[1] / h, (float)v[2] / w, (float)v[3] / h);
+ }
+ 
+ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
+@@ -846,15 +927,10 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
+ 		g_async_queue_push(atl_surface->vsync, GINT_TO_POINTER(1));
+ 		atl_surface->unused_buffers = g_async_queue_new();
+ 		atl_surface->fallback_frames = g_async_queue_new();
+-		atl_surface->buffer_width = native_window->width;
+-		atl_surface->buffer_height = native_window->height;
++		surface_window_size(atl_surface, &atl_surface->width, &atl_surface->height);
+ 		if (atl_surface->renderbuffer_format) {
+-			GLint previous_renderbuffer;
+-			glGetIntegerv(GL_RENDERBUFFER_BINDING, &previous_renderbuffer);
+ 			glGenRenderbuffers(1, &atl_surface->renderbuffer);
+-			glBindRenderbuffer(GL_RENDERBUFFER, atl_surface->renderbuffer);
+-			glRenderbufferStorage(GL_RENDERBUFFER, atl_surface->renderbuffer_format, native_window->width, native_window->height);
+-			glBindRenderbuffer(GL_RENDERBUFFER, previous_renderbuffer);
++			renderbuffer_fit(atl_surface);
+ 		}
+ 
+ 		for (int i = 0; i < NUM_BUFFERS; i++) {
+@@ -866,10 +942,9 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
+ 	/* Buffers come back on the main thread. An app which stops its render thread from there (surfaceDestroyed, a player's
+ 	 * stop()) waits for this thread, so an endless wait here froze both. Without a buffer the frame is dropped, as in
+ 	 * eglSwapBuffers, and the next swap or eglMakeCurrent looks again. */
+-	if (!atl_surface->back_buffer) {
++	if (!atl_surface->back_buffer)
+ 		atl_surface->back_buffer = g_async_queue_timeout_pop(atl_surface->unused_buffers, 100000); // 100ms
+-		back_buffer_with_alpha(atl_surface);
+-	}
++	back_buffer_fit(atl_surface);
+ 	glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0);
+ 	g_object_unref(atl_surface);
+ 	return ret;
+@@ -1008,8 +1083,8 @@ static gboolean queue_texture(gpointer data)
+ 			gdk_gl_texture_builder_set_context(buffer->texture_builder, gtk_gl_context);
+ 			gdk_gl_texture_builder_set_id(buffer->texture_builder, texture_id);
+ 			gdk_gl_texture_builder_set_format(buffer->texture_builder, GDK_MEMORY_R8G8B8A8_PREMULTIPLIED);
+-			gdk_gl_texture_builder_set_width(buffer->texture_builder, atl_surface->width);
+-			gdk_gl_texture_builder_set_height(buffer->texture_builder, atl_surface->height);
++			gdk_gl_texture_builder_set_width(buffer->texture_builder, buffer->width);
++			gdk_gl_texture_builder_set_height(buffer->texture_builder, buffer->height);
+ 		}
+ 		gdk_gl_context_clear_current();
+ 		/* the texture builder (and every texture built from it) holds its own reference to the context; this
+@@ -1052,15 +1127,15 @@ static gboolean queue_texture(gpointer data)
+ 		}
+ 		guint32 px = 0;
+ 		if (queue_logged == 2) { /* the second frame: is the imported texture black? */
+-			gsize stride = (gsize)atl_surface->width * 4;
+-			guchar *data = g_malloc(stride * atl_surface->height);
++			gsize stride = (gsize)buffer->width * 4;
++			guchar *data = g_malloc(stride * buffer->height);
+ 			gdk_texture_download(texture, data, stride);
+-			memcpy(&px, data + (atl_surface->height / 2) * stride + (atl_surface->width / 2) * 4, 4);
++			memcpy(&px, data + (buffer->height / 2) * stride + (buffer->width / 2) * 4, 4);
+ 			g_free(data);
+ 		}
+ 		fprintf(stderr, "queue_texture #%d (after swap #%d): widget %dx%d mapped %d, effective opacity %.2f%s%s, texture %dx%d, center ARGB 0x%08x%s\n",
+ 		        queue_logged, g_atomic_int_get(&atl_swap_count), gtk_widget_get_width(w), gtk_widget_get_height(w), gtk_widget_get_mapped(w), opacity,
+-		        chain->len ? ", not shown by:" : "", chain->str, atl_surface->width, atl_surface->height, px,
++		        chain->len ? ", not shown by:" : "", chain->str, buffer->width, buffer->height, px,
+ 		        queue_logged == 2 ? "" : " (read on #2 only)");
+ 		g_string_free(chain, TRUE);
+ 	}
+@@ -1207,7 +1282,7 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ 		g_idle_add_full(G_PRIORITY_DEFAULT, queue_texture, posted, NULL);
+ 	}
+ 	atl_surface->back_buffer = g_async_queue_timeout_pop(atl_surface->unused_buffers, 100000); // 100ms
+-	back_buffer_with_alpha(atl_surface);
++	back_buffer_fit(atl_surface);
+ 	if (atl_surface->back_buffer)
+ 		glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer->gl_framebuffer);
+ 	else
+@@ -1224,10 +1299,16 @@ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint
+ 	struct ANativeWindow *native_window = surface_table_get(&egl_surface_hashtable, surface);
+ 	if (!native_window)
+ 		return eglQuerySurface(display, surface, attribute, value);
+-	if (attribute == EGL_WIDTH) {
+-		*value = native_window->width;
+-	} else if (attribute == EGL_HEIGHT) {
+-		*value = native_window->height;
++	if (attribute == EGL_WIDTH || attribute == EGL_HEIGHT) {
++		int width = native_window->width, height = native_window->height;
++		ATLSurface *atl_surface = atl_surface_get(surface), *current = atl_surface_get_current();
++		if (atl_surface && atl_surface == current)
++			back_buffer_refit(atl_surface); /* the app sets its viewport from this */
++		if (atl_surface)
++			surface_window_size(atl_surface, &width, &height);
++		g_clear_object(&atl_surface);
++		g_clear_object(&current);
++		*value = attribute == EGL_WIDTH ? width : height;
+ 	} else if (attribute == 0x313D /* EGL_BUFFER_AGE_EXT */) {
+ 		*value = 0; /* round 5: contents unknown, the app redraws everything (Mesa does not know an ATLSurface) */
+ 	} else {
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index 8c6b87a..3c65531 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -115,7 +115,7 @@ typedef struct ANativeWindow_Buffer {
+  */
+ void ANativeWindow_acquire(struct ANativeWindow *native_window)
+ {
+-	native_window->refcount++;
++	g_atomic_int_inc(&native_window->refcount);
+ }
+ 
+ void ANativeWindow_release(struct ANativeWindow *native_window)
+@@ -124,8 +124,7 @@ void ANativeWindow_release(struct ANativeWindow *native_window)
+ 	 * surface); the EGLImpl caller releases unconditionally, so guard here. */
+ 	if (!native_window)
+ 		return;
+-	native_window->refcount--;
+-	if (native_window->refcount == 0) {
++	if (g_atomic_int_dec_and_test(&native_window->refcount)) {
+ 		free(native_window->lock_bits);
+ 		native_window->lock_bits = NULL;
+ 		g_clear_signal_handler(&native_window->resize_handler, native_window->surface_view_widget);
+@@ -211,10 +210,12 @@ int32_t ANativeWindow_setBuffersGeometry(ANativeWindow *window,
+ 		window->width = ANativeWindow_getWidth(window);
+ 		window->height = ANativeWindow_getHeight(window);
+ 		window->format = 0;
++		window->own_size = FALSE;
+ 	} else {
+ 		window->width = width;
+ 		window->height = height;
+ 		window->format = format;
++		window->own_size = TRUE;
+ 	}
+ 	if (window->wayland_display && window->egl_window)
+ 		wl_egl_window_resize((struct wl_egl_window *)window->egl_window, window->width, window->height, 0, 0);
+diff --git a/src/libandroid/native_window.h b/src/libandroid/native_window.h
+index 72b9e77..df85cde 100644
+--- a/src/libandroid/native_window.h
++++ b/src/libandroid/native_window.h
+@@ -26,6 +26,7 @@ struct ANativeWindow {
+ 	int32_t lock_buf_format; /* 1 RGBA_8888, 2 RGBX_8888, 4 RGB_565 */
+ 	int locked;
+ 	int format; /* last ANativeWindow_setBuffersGeometry format, 0 = unset */
++	gboolean own_size; /* the app chose the buffers' size (ANativeWindow_setBuffersGeometry), else they follow the view */
+ 	jobject surface_texture; /* global reference; only a window without a view, see ANativeWindow_fromSurface */
+ };
+ 

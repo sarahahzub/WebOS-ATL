@@ -19,3 +19,6 @@ Use `UITEST_CASE=recordedsurface` to check surfaces inside a RenderNode, where C
 locked canvas, without hardware video. The second frame must replace the first, and what the app draws above the
 surface must stay above it. `UITEST_CASE=recordedopengl` does the same with OpenGL, which must be the right way up; it
 needs a display with EGL. Run both with `ATL_SKIA=1`.
+
+Use `UITEST_CASE=growingopengl` to check a view that grows while the app draws into its EGL surface, as a player going to
+full screen: the picture must fill the view.
