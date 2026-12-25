@@ -93,6 +93,8 @@ function card(a){const q=esc((a.title||'').replace(/['\\\r\n\u2028\u2029]/g,' ')
  '<div class=row2><span class=lbl>Drawing</span>'+seg(a.id,'skia',a.skia,[['off','Standard'],['gpu','Skia']])+'</div>'+
  '<div class=row2><span class=lbl>Startup</span>'+seg(a.id,'startup',a.startup,[['normal','Normal'],['speed','Optimize']])+'</div>'+
  '<div class=row2><span class=lbl>CPU buffers</span>'+seg(a.id,'buffers',a.buffers,[['auto','Auto'],['small','Low RAM']])+'</div>'+
+ '<div class=row2><span class=lbl>4K video</span>'+seg(a.id,'uhd',a.uhd,[['off','Off'],['on','On']])+'</div>'+
+ '<div class=row2><span class=lbl>Microphone</span>'+seg(a.id,'mic',a.mic,[['off','Off'],['on','On']])+'</div>'+
  '<div class=row2><span class=lbl>Storage</span><span class=seg><button class="'+(a.usb[0]?'':'sel')+'"'+(a.usb[0]?'':' disabled')+' onclick="mv(\''+a.id+'\',\'internal\')">Internal</button><button class="'+(a.usb[0]?'sel':'')+'"'+(a.usb[0]?' disabled':'')+' onclick="mv(\''+a.id+'\',\'usb\')">USB</button></span>'+(a.usb[0]&&!a.usb[1]?' <b style="color:var(--bad)">USB drive missing</b>':'')+(a.usb_cache_bad?' <b style="color:var(--bad)">USB copy damaged: move it back to Internal</b>':'')+'</div>'+
  '<div class=btns><button class=ghost onclick="rb(\''+a.id+'\',\''+q+'\')">Reinstall</button><button class=bad onclick="rm(\''+a.id+'\',\''+q+'\')">Uninstall</button></div>'+
  '<div class=sec>Logging</div>'+
