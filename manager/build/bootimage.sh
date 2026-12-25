@@ -12,5 +12,6 @@ for j in core-oj apachehttp apache-xml bouncycastle core-junit core-libart hamcr
   A="$A --dex-file=$R/lib/java/dex/art/$j-hostdex.jar --dex-location=$R/lib/java/dex/art/$j-hostdex.jar"
 done
 cd $O
-time $R/sys/lib/ld-linux.so.3 --library-path $R/lib:$R/lib/art:$R/sys/lib $R/bin/.elf/dex2oat --image=$O/boot.art $A --oat-file=$O/boot.oat --instruction-set=arm --instruction-set-features=-div,-atomic_ldrd_strd,-armv8a --base=0x60f07000 --host > $O/log.txt 2>&1 || { tail -20 $O/log.txt; exit 1; }
+# no debug information: it was more than half of the .oat files and nothing on the TV reads it
+time $R/sys/lib/ld-linux.so.3 --library-path $R/lib:$R/lib/art:$R/sys/lib $R/bin/.elf/dex2oat --image=$O/boot.art $A --oat-file=$O/boot.oat --instruction-set=arm --instruction-set-features=-div,-atomic_ldrd_strd,-armv8a --base=0x60f07000 --no-generate-debug-info --no-generate-mini-debug-info --host > $O/log.txt 2>&1 || { tail -20 $O/log.txt; exit 1; }
 tail -3 $O/log.txt; ls -la $O | head -40
