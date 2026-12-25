@@ -1,0 +1,287 @@
+From bb3e02e783e022fbe7c7a784cea78f4907bbcc05 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:28:35 +0530
+Subject: [PATCH] SDL mixer: float and 8-bit sound, Android's extended PCM
+ format
+
+Native audio engines ask for SL_ANDROID_DATAFORMAT_PCM_EX with float samples, Android's way to pass them since 5.0.
+The library did not know the format and refused the player, so such an app was silent or gave up.
+
+The format is accepted as on Android: 32-bit float, signed 16-bit and unsigned 8-bit samples, checked against their
+representation. The mixer converts them to its 16-bit output in the same step that resamples and expands mono; float
+samples outside -1..1 are clipped, not-a-number is silence. 8-bit sound in the older format, which was mixed as if it
+had 16 bits, goes the same way.
+---
+ include/SLES/OpenSLES_Android.h | 23 ++++++++++++++++
+ libopensles/IEngine.c           |  3 +-
+ libopensles/IOutputMixExt.c     | 49 ++++++++++++++++++++++++---------
+ libopensles/OutputMixExt.h      |  3 +-
+ libopensles/sles.c              | 49 +++++++++++++++++++++++++++++++--
+ libopensles/sles_allinclusive.h |  1 +
+ 6 files changed, 110 insertions(+), 18 deletions(-)
+
+diff --git a/include/SLES/OpenSLES_Android.h b/include/SLES/OpenSLES_Android.h
+index 829df68..a07aefa 100644
+--- a/include/SLES/OpenSLES_Android.h
++++ b/include/SLES/OpenSLES_Android.h
+@@ -234,6 +234,29 @@ typedef struct SLDataLocator_AndroidSimpleBufferQueue {
+ 	SLuint32	numBuffers;
+ } SLDataLocator_AndroidSimpleBufferQueue;
+ 
++/*---------------------------------------------------------------------------*/
++/* Android PCM Data Format                                                   */
++/*---------------------------------------------------------------------------*/
++
++/* The following pcm representations and data formats map to those in OpenSLES 1.1 */
++#define SL_ANDROID_PCM_REPRESENTATION_SIGNED_INT       ((SLuint32) 0x00000001)
++#define SL_ANDROID_PCM_REPRESENTATION_UNSIGNED_INT     ((SLuint32) 0x00000002)
++#define SL_ANDROID_PCM_REPRESENTATION_FLOAT            ((SLuint32) 0x00000003)
++
++#define SL_ANDROID_DATAFORMAT_PCM_EX    ((SLuint32) 0x00000004)
++
++/* the same fields as SLDataFormat_PCM, and the representation */
++typedef struct SLAndroidDataFormat_PCM_EX_ {
++    SLuint32         formatType;
++    SLuint32         numChannels;
++    SLuint32         sampleRate;
++    SLuint32         bitsPerSample;
++    SLuint32         containerSize;
++    SLuint32         channelMask;
++    SLuint32         endianness;
++    SLuint32         representation;
++} SLAndroidDataFormat_PCM_EX;
++
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/libopensles/IEngine.c b/libopensles/IEngine.c
+index 0738b81..765db31 100644
+--- a/libopensles/IEngine.c
++++ b/libopensles/IEngine.c
+@@ -163,7 +163,8 @@ static SLresult IEngine_CreateAudioPlayer(SLEngineItf self, SLObjectItf *pPlayer
+ #endif
+                         this->mBufferQueue.mNumBuffers =
+                                 (SLuint16) this->mDataSource.mLocator.mBufferQueue.numBuffers;
+-                        assert(SL_DATAFORMAT_PCM == this->mDataSource.mFormat.mFormatType);
++                        assert(SL_DATAFORMAT_PCM == this->mDataSource.mFormat.mFormatType ||
++                               SL_ANDROID_DATAFORMAT_PCM_EX == this->mDataSource.mFormat.mFormatType);
+                         this->mNumChannels = this->mDataSource.mFormat.mPCM.numChannels;
+                         this->mSampleRateMilliHz = this->mDataSource.mFormat.mPCM.samplesPerSec;
+                         break;
+diff --git a/libopensles/IOutputMixExt.c b/libopensles/IOutputMixExt.c
+index a5c9fa8..8ceb805 100644
+--- a/libopensles/IOutputMixExt.c
++++ b/libopensles/IOutputMixExt.c
+@@ -40,6 +40,24 @@ typedef enum {
+ } Summary;
+ 
+ 
++/** \brief One sample of a track that has to be converted, as 16-bit PCM */
++
++static inline short track_sample(const void *src, unsigned bits, unsigned i)
++{
++    switch (bits) {
++    case 32: {
++        float f = ((const float *) src)[i];
++        // not a number is silence
++        return f >= 1.0f ? 32767 : f <= -1.0f ? -32768 : f == f ? (short) lrintf(f * 32767.0f) : 0;
++    }
++    case 8:
++        return (short) ((((const unsigned char *) src)[i] - 128) * 256);
++    default:
++        return ((const short *) src)[i];
++    }
++}
++
++
+ /** \brief Check whether a track has any data for us to read */
+ 
+ static SLboolean track_check(Track *track)
+@@ -241,18 +259,20 @@ void IOutputMixExt_FillBuffer(SLOutputMixExtItf self, void *pBuffer, SLuint32 si
+                     /* the SDL output runs at one fixed rate (44.1 kHz) and
+                      * was fed raw 16-bit stereo, so players with any other rate were refused
+                      * with CONTENT_UNSUPPORTED (and mono ones played at double speed).
+-                     * Resample (zero-order hold, 16.16 phase) and expand mono to stereo. */
+-                    const short *src = (const short *) track->mReader;
+-                    unsigned ch = track->mSrcChannels;
+-                    unsigned frameBytes = ch * sizeof(short);
++                     * Resample (zero-order hold, 16.16 phase) and expand mono to stereo.
++                     * 8-bit and float samples become 16-bit ones here. */
++                    const void *src = track->mReader;
++                    unsigned ch = track->mSrcChannels, bits = track->mSrcBits;
++                    unsigned frameBytes = ch * bits / 8;
+                     unsigned srcFrames = track->mAvail / frameBytes;
+                     unsigned maxOut = desired / sizeof(stereo), outFrames = 0;
+                     SLboolean audible = GAIN_MUTE != summaries[0] || GAIN_MUTE != summaries[1];
+                     SLboolean unity = GAIN_UNITY == summaries[0] && GAIN_UNITY == summaries[1];
+                     while (outFrames < maxOut && (track->mPhase >> 16) < srcFrames) {
+-                        const short *in = src + (track->mPhase >> 16) * ch;
++                        unsigned in = (track->mPhase >> 16) * ch;
+                         if (audible) {
+-                            short l = in[0], r = ch > 1 ? in[1] : in[0];
++                            short l = track_sample(src, bits, in);
++                            short r = ch > 1 ? track_sample(src, bits, in + 1) : l;
+                             if (!unity) {
+                                 l = (short) (l * track->mGains[0]);
+                                 r = (short) (r * track->mGains[1]);
+@@ -406,7 +426,8 @@ SLresult IOutputMixExt_checkAudioPlayerSourceSink(CAudioPlayer *this)
+ #endif
+         switch (this->mDataSource.mFormat.mFormatType) {
+         case SL_DATAFORMAT_PCM:
+-            /* any rate / mono is converted by the mixer, see FillBuffer */
++        case SL_ANDROID_DATAFORMAT_PCM_EX:
++            /* any rate / mono / float is converted by the mixer, see FillBuffer */
+             break;
+         default:
+             break;
+@@ -457,14 +478,15 @@ SLresult IOutputMixExt_checkAudioPlayerSourceSink(CAudioPlayer *this)
+     track->mGains[0] = 1.0f;
+     track->mGains[1] = 1.0f;
+     track->mFramesMixed = 0;
+-    /* conversion parameters (16-bit PCM buffer queue sources) */
++    /* conversion parameters (PCM buffer queue sources) */
+     track->mSrcChannels = 2;
++    track->mSrcBits = 16;
+     track->mStep = 0x10000;
+     track->mPhase = 0;
+     track->mConvert = SL_BOOLEAN_FALSE;
+ #ifdef USE_SDL
+-    if (SL_DATAFORMAT_PCM == this->mDataSource.mFormat.mFormatType &&
+-            16 == this->mDataSource.mFormat.mPCM.bitsPerSample) {
++    if (SL_DATAFORMAT_PCM == this->mDataSource.mFormat.mFormatType ||
++            SL_ANDROID_DATAFORMAT_PCM_EX == this->mDataSource.mFormat.mFormatType) {
+         SLuint32 srcRate = this->mDataSource.mFormat.mPCM.samplesPerSec; // milliHz
+         SLuint32 numChannels = this->mDataSource.mFormat.mPCM.numChannels;
+         char *freq_override = getenv("SLES_SDL_FREQ");
+@@ -475,10 +497,11 @@ SLresult IOutputMixExt_checkAudioPlayerSourceSink(CAudioPlayer *this)
+             track->mSrcChannels = 1;
+         if (0 == track->mStep)
+             track->mStep = 1;
+-        track->mConvert = track->mStep != 0x10000 || track->mSrcChannels != 2;
++        track->mSrcBits = (SLuint8) this->mDataSource.mFormat.mPCM.bitsPerSample;
++        track->mConvert = track->mStep != 0x10000 || track->mSrcChannels != 2 || track->mSrcBits != 16;
+         if (track->mConvert)
+-            SL_LOGI("OpenSLES SDL backend: converting %u mHz %u ch to %u mHz stereo\n",
+-                    srcRate, numChannels, outRate);
++            SL_LOGI("OpenSLES SDL backend: converting %u mHz %u ch %u bits to %u mHz stereo\n",
++                    srcRate, numChannels, track->mSrcBits, outRate);
+     }
+ #endif
+     return SL_RESULT_SUCCESS;
+diff --git a/libopensles/OutputMixExt.h b/libopensles/OutputMixExt.h
+index e5fc3da..9056d05 100644
+--- a/libopensles/OutputMixExt.h
++++ b/libopensles/OutputMixExt.h
+@@ -45,7 +45,8 @@ typedef struct {
+     SLuint32 mStep;         ///< source frames per output frame, 16.16 fixed point
+     SLuint32 mPhase;        ///< position in the current buffer, 16.16 source frames
+     SLuint8 mSrcChannels;   ///< 1 (mono, expanded) or 2
+-    SLboolean mConvert;     ///< mixer must resample/expand this track
++    SLuint8 mSrcBits;       ///< 8 (unsigned), 16 (signed) or 32 (float)
++    SLboolean mConvert;     ///< mixer must resample/expand/convert this track
+ } Track;
+ 
+ #ifndef this
+diff --git a/libopensles/sles.c b/libopensles/sles.c
+index d409060..4bba470 100644
+--- a/libopensles/sles.c
++++ b/libopensles/sles.c
+@@ -473,12 +473,49 @@ static SLresult checkDataFormat(void *pFormat, DataFormat *pDataFormat)
+         pDataFormat->mFormatType = SL_DATAFORMAT_NULL;
+     } else {
+         SLuint32 formatType = *(SLuint32 *)pFormat;
++        SLboolean isFloat = SL_BOOLEAN_FALSE;
+         switch (formatType) {
+ 
++        case SL_ANDROID_DATAFORMAT_PCM_EX:
+         case SL_DATAFORMAT_PCM:
+-            pDataFormat->mPCM = *(SLDataFormat_PCM *)pFormat;
++            if (SL_DATAFORMAT_PCM == formatType) {
++                pDataFormat->mPCM = *(SLDataFormat_PCM *)pFormat;
++            } else {
++                pDataFormat->mPCMEx = *(SLAndroidDataFormat_PCM_EX *)pFormat;
++            }
+             do {
+ 
++                // check the representation: 8 bits are unsigned, 16 signed, 32 float
++                if (SL_ANDROID_DATAFORMAT_PCM_EX == formatType) {
++                    SLuint32 bits = pDataFormat->mPCMEx.bitsPerSample;
++                    switch (pDataFormat->mPCMEx.representation) {
++                    case SL_ANDROID_PCM_REPRESENTATION_FLOAT:
++                        isFloat = SL_BOOLEAN_TRUE;
++                        if (SL_PCMSAMPLEFORMAT_FIXED_32 != bits) {
++                            result = SL_RESULT_PARAMETER_INVALID;
++                        }
++                        break;
++                    case SL_ANDROID_PCM_REPRESENTATION_SIGNED_INT:
++                        if (SL_PCMSAMPLEFORMAT_FIXED_8 == bits) {
++                            result = SL_RESULT_PARAMETER_INVALID;
++                        }
++                        break;
++                    case SL_ANDROID_PCM_REPRESENTATION_UNSIGNED_INT:
++                        if (SL_PCMSAMPLEFORMAT_FIXED_8 != bits) {
++                            result = SL_RESULT_PARAMETER_INVALID;
++                        }
++                        break;
++                    default:
++                        result = SL_RESULT_PARAMETER_INVALID;
++                        break;
++                    }
++                    if (SL_RESULT_SUCCESS != result) {
++                        SL_LOGE("representation=%u bitsPerSample=%u",
++                            (unsigned) pDataFormat->mPCMEx.representation, (unsigned) bits);
++                        break;
++                    }
++                }
++
+                 // check the channel count
+                 switch (pDataFormat->mPCM.numChannels) {
+                 case 1:     // mono
+@@ -532,9 +569,13 @@ static SLresult checkDataFormat(void *pFormat, DataFormat *pDataFormat)
+                 case SL_PCMSAMPLEFORMAT_FIXED_20:
+                 case SL_PCMSAMPLEFORMAT_FIXED_24:
+                 case SL_PCMSAMPLEFORMAT_FIXED_28:
+-                case SL_PCMSAMPLEFORMAT_FIXED_32:
+                     result = SL_RESULT_CONTENT_UNSUPPORTED;
+                     break;
++                case SL_PCMSAMPLEFORMAT_FIXED_32:
++                    if (!isFloat) {
++                        result = SL_RESULT_CONTENT_UNSUPPORTED;
++                    }
++                    break;
+                 default:
+                     result = SL_RESULT_PARAMETER_INVALID;
+                     break;
+@@ -548,6 +589,7 @@ static SLresult checkDataFormat(void *pFormat, DataFormat *pDataFormat)
+                 switch (pDataFormat->mPCM.containerSize) {
+                 case SL_PCMSAMPLEFORMAT_FIXED_8:
+                 case SL_PCMSAMPLEFORMAT_FIXED_16:
++                case SL_PCMSAMPLEFORMAT_FIXED_32:
+                     if (pDataFormat->mPCM.containerSize != pDataFormat->mPCM.bitsPerSample) {
+                         result = SL_RESULT_CONTENT_UNSUPPORTED;
+                     }
+@@ -668,7 +710,8 @@ SLresult checkSourceFormatVsInterfacesCompatibility(const DataLocatorFormat *pDa
+                 return SL_RESULT_FEATURE_UNSUPPORTED;
+             }
+             if (pInterfaceRequired[i] && (SL_IID_MUTESOLO == pInterfaceIds[i]) &&
+-                    (SL_DATAFORMAT_PCM == pDataLocatorFormat->mFormat.mFormatType) &&
++                    (SL_DATAFORMAT_PCM == pDataLocatorFormat->mFormat.mFormatType ||
++                     SL_ANDROID_DATAFORMAT_PCM_EX == pDataLocatorFormat->mFormat.mFormatType) &&
+                     (1 == pDataLocatorFormat->mFormat.mPCM.numChannels)) {
+                 SL_LOGE("can't request SL_IID_MUTESOLO with a mono buffer queue data source");
+                 return SL_RESULT_FEATURE_UNSUPPORTED;
+diff --git a/libopensles/sles_allinclusive.h b/libopensles/sles_allinclusive.h
+index 17e6dc3..6205c74 100644
+--- a/libopensles/sles_allinclusive.h
++++ b/libopensles/sles_allinclusive.h
+@@ -251,6 +251,7 @@ typedef union {
+ typedef union {
+     SLuint32 mFormatType;
+     SLDataFormat_PCM mPCM;
++    SLAndroidDataFormat_PCM_EX mPCMEx;  // starts with the fields of mPCM
+     SLDataFormat_MIME mMIME;
+ } DataFormat;
+ 
+-- 
+2.43.0
+
