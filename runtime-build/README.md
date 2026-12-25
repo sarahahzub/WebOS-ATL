@@ -69,7 +69,8 @@ on top of `patch-tree.sh`'s checkout.
   version. Its GTK is rebuilt by `build/32/gtk/build-gtk.sh` (below).
 - `build/32/build-in-container.sh`: the component stages (checkouts of the exact `pins.env` commits).
 - `build/32/ci.sh`: the runner side: environment image, cache keys, per-component install capture, then the post
-  steps: StubGen (`build/32/stubgen/StubGen.java`), dx, `libatlbmpfix.so` (`build/32/bmpfix/`), `oracle/bundle32.sh`
+  steps: StubGen (`build/32/stubgen/StubGen.java`), dx, `libatlbmpfix.so` (`build/32/bmpfix/`: apps' JPEG, WebP and
+  PNG decoding; the package build replaces it with `bmpfix.sh`'s, whose libraries have NEON), `oracle/bundle32.sh`
   (AppDir, `runtime32/AppRun`) and `oracle/bootimage32.sh` (boot image, squashfs).
 - `build/32/oracle/`: the scripts and package list of the original Oracle build (`atl32-build` container) that CI
   reproduces, and `src-fingerprint.txt` (sha256 of every patched source file; the log says `identical to Oracle` or
