@@ -8,6 +8,7 @@ Release notes: the section of a version is the text of its GitHub release.
 - **Pictures fill their cards.** In apps that reuse the memory of earlier pictures, some covers filled only a corner of their card or did not appear.
 - **Smoother lists and animations.** Only the parts of the screen that changed are drawn again. On one TV a list with small animations went from 18 to 33 frames a second, with less work for the CPU.
 - **Sound and pictures take less CPU time.** Sound decodes 4 to 25 times as fast, JPEG and WebP pictures twice as fast and PNG a third faster.
+- **A smaller package:** 94 MB to download and 205 MB installed, instead of 114 and 256 MB. Files that nothing on the TV reads are left out.
 
 ## 0.2.252
 

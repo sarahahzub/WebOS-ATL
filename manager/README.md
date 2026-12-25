@@ -87,8 +87,8 @@ cd build
 ./build.sh <runtime32 .sqfs> <version> <out dir>
 ```
 
-Needs an aarch64 host with docker, squashfs-tools and the Debian trixie armel build container (`ATL32_CONTAINER`,
-default `atl32-build`, image from `../runtime-build/build/32/Dockerfile`). The script:
+Needs an aarch64 host with docker, squashfs-tools, libdeflate-tools (for a smaller package) and the Debian trixie armel
+build container (`ATL32_CONTAINER`, default `atl32-build`, image from `../runtime-build/build/32/Dockerfile`). The script:
 
 1. unpacks the runtime and removes WebKitGTK, Mesa, GStreamer and unused libraries; swaps in FFmpeg built from source
    (`../runtime-build/build/32/ffmpeg/`: decoders only, and a libavformat with the players' demuxers; `FFMPEG_LIBS=<dir>`
@@ -103,7 +103,7 @@ default `atl32-build`, image from `../runtime-build/build/32/Dockerfile`). The s
 7. writes the licence notices (`mklicenses.py`) and packs the IPK (`mkipk.py`, `mkhelper.py`).
 
 `needed.py` fails the build if a library a shipped ELF links against is missing. Builds share `/tmp/atlnr/atl` and
-the container paths: run one at a time. Result: about 113 MB IPK, 245 MB installed.
+the container paths: run one at a time. Result: about 94 MB IPK, 205 MB installed.
 
 ## Tests
 

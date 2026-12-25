@@ -1,5 +1,5 @@
 """Build io.github.sarahahzub.webosatl_<ver>_arm.ipk: the no-root ATL test app (runtime unpacked in the app folder)."""
-import io, json, os, sys, tarfile, time
+import gzip, io, json, os, shutil, subprocess, sys, tarfile, tempfile, time
 
 VER = sys.argv[1] if len(sys.argv) > 1 else "0.0.1"
 PACKAGER_VERSION = "1.0.0"  # version of this packager (mkipk.py); the control field must name a real version
@@ -35,11 +35,11 @@ def add_bytes(tf, name, data, mode=0o644):
     tf.addfile(ti, io.BytesIO(data))
 
 
-data = io.BytesIO()
+data = tempfile.TemporaryFile()
 size = 0
 # plain USTAR, no PAX headers: webOS 3's installer drops the files of paths over 100 characters that PAX
 # names (issue 19: the bin/py3 modules); USTAR stores them as prefix + name, up to 255
-with tarfile.open(fileobj=data, mode="w:gz", format=tarfile.USTAR_FORMAT, compresslevel=9) as tf:
+with tarfile.open(fileobj=data, mode="w", format=tarfile.USTAR_FORMAT) as tf:
     for d in ("usr", "usr/palm", "usr/palm/applications", BASE):
         ti = tarfile.TarInfo(d); ti.type = tarfile.DIRTYPE; ti.mode = 0o755; norm(ti); tf.addfile(ti)
     add_bytes(tf, f"{BASE}/appinfo.json", json.dumps(appinfo, indent=1).encode())
@@ -88,6 +88,16 @@ with tarfile.open(fileobj=ctl, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
     add_bytes(tf, "control", control)
 
 
+def compress(tar):
+    """gzip, with libdeflate where it is installed: about 3% smaller than zlib's level 9, read by the same installers"""
+    tool = shutil.which("libdeflate-gzip")
+    tar.seek(0)
+    if not tool:
+        print("mkipk: no libdeflate-gzip (libdeflate-tools), a larger package", file=sys.stderr)
+        return gzip.compress(tar.read(), 9)
+    return subprocess.run([tool, "-12", "-c"], stdin=tar, stdout=subprocess.PIPE, check=True).stdout
+
+
 def ar_member(name, b):
     h = f"{name:<16}{int(time.time()):<12}{0:<6}{0:<6}{'100644':<8}{len(b):<10}`\n".encode()
     return h + b + (b"\n" if len(b) % 2 else b"")
@@ -97,5 +107,5 @@ with open(OUT, "wb") as f:
     f.write(b"!<arch>\n")
     f.write(ar_member("debian-binary", b"2.0\n"))
     f.write(ar_member("control.tar.gz", ctl.getvalue()))
-    f.write(ar_member("data.tar.gz", data.getvalue()))
+    f.write(ar_member("data.tar.gz", compress(data)))
 print(OUT, os.path.getsize(OUT), "installed", size)

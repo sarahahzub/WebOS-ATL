@@ -105,7 +105,7 @@ to 9 have not been tested on real hardware yet. Reports are welcome.
 ## Install
 
 **You need:** an LG webOS TV with Developer Mode on, about 400 MB of free internal storage for the install (the
-manager takes about 245 MB), and a phone or PC on the same network.
+manager takes about 205 MB), and a phone or PC on the same network.
 
 1. Turn on Developer Mode: install LG's **Developer Mode** app from the LG Content Store, sign in with an LG
    developer account and switch Dev Mode on (the TV restarts).
