@@ -66,8 +66,9 @@ PIN_LOCK_SECONDS = 600
 PIN_FAILS_FILE = os.path.join(RUN, "pin-fails")
 _pin_lock = threading.Lock()
 lock = threading.Lock()
+_report_lock = threading.Lock()
 busy = {"what": ""}
-NAMES = {"from_url": "installing from a link", "from_upload": "installing an uploaded APK", "remove_app": "removing an app", "rebuild_app": "updating an app", "storage_move": "moving storage", "claim_usb_drive": "claiming a USB drive", "remove_all_apps": "removing all apps", "remove_legacy": "removing a leftover"}
+NAMES = {"set_startup": "preparing an app's startup code", "from_url": "installing from a link", "from_upload": "installing an uploaded APK", "remove_app": "removing an app", "rebuild_app": "updating an app", "storage_move": "moving storage", "claim_usb_drive": "claiming a USB drive", "remove_all_apps": "removing all apps", "remove_legacy": "removing a leftover"}
 
 
 def log(*a):
@@ -1457,11 +1458,11 @@ def problem_report(appid):
         files = [("manager/%s" % n, os.path.join(RUN, n))
                  for n in ("manager.log", "nrmgr.log", "nrmgr.out", "nrui.log", "shim.log")]
         files.append(("manager/gpu.txt", gpu_check().get("_raw", "").encode()))
-        # each app's last run too (the end of each log), so one report covers every app
+        # each app's last run too (the start and end of each log), so one report covers every app
         for a in installed():
             r = os.path.join(APPS, a["id"], "run")
             for n in ("nr.log", "app.log", "shim.log", "vdec.log"):
-                data = _log_tail(os.path.join(r, n), 393216)
+                data = report.read_log(os.path.join(r, n), 393216)
                 if data:
                     files.append(("apps/%s/%s" % (report.safe_name(a["title"]), n), data))
             files += webview_files(r, "apps/%s/" % report.safe_name(a["title"]))
@@ -1470,7 +1471,7 @@ def problem_report(appid):
             files.append(("webview-engine-layout.txt", lay))
         return report.tv_report(apps, fields, files)
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
-        raise ValueError("unknown app")
+        raise LookupError("unknown app")
     d = os.path.join(APPS, appid)
     r = os.path.join(d, "run")
     logs = [("app.log", r + "/app.log"), ("shim.log", r + "/shim.log"), ("vdec.log", r + "/vdec.log"),
@@ -2426,9 +2427,13 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(404, "", "text/plain")
         if u.path in ("/api/report", "/api/summary"):
             try:
-                z, summary, name = problem_report(urllib.parse.parse_qs(u.query).get("id", [""])[0])
-            except ValueError:
+                with _report_lock:  # one at a time: each takes a while on a slow TV
+                    z, summary, name = problem_report(urllib.parse.parse_qs(u.query).get("id", [""])[0])
+            except LookupError:
                 return self.send(404, "no such app", "text/plain")
+            except Exception as e:
+                log("report failed", repr(e))
+                return self.send(500, "The report could not be made: %r" % e, "text/plain; charset=utf-8")
             if u.path == "/api/summary":
                 return self.send(200, summary, "text/plain; charset=utf-8")
             return self.send(200, z, "application/zip", {"Content-Disposition": 'attachment; filename="%s"' % name})

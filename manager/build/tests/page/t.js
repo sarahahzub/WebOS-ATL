@@ -30,6 +30,14 @@ const SUM = 'ATL WebOS 0.2.107 summary\napp: Zoomi (com.vixi.zoomi)\nlast run: e
     if (mode === 'plain-http') { await (await p.$('#sumwrap')).scrollIntoViewIfNeeded(); await p.screenshot({ path: 'shot.png' }); }
     await p.click('text=Hide');
     assert.equal(await p.isHidden('#sumwrap'), true);
+    // a TV takes its time: both buttons say so at once, and a failure names its reason
+    await p.route('**/api/summary*', async r => { await new Promise(f => setTimeout(f, 500)); await r.fulfill({ status: 500, body: 'no room' }); });
+    await p.click('text=Copy summary');
+    assert.match(await p.textContent('#rmsg'), /^Making the summary/);
+    await p.waitForFunction(() => document.getElementById('rmsg').textContent === 'Could not get the summary: no room');
+    await p.route('**/api/report*', r => r.fulfill({ status: 204 }));
+    await p.click('text=Get report');
+    assert.match(await p.textContent('#rmsg'), /^Making the report/);
     assert.deepEqual(errs, []);
     await ctx.close();
   }

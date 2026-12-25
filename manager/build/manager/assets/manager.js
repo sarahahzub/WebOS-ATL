@@ -46,8 +46,10 @@ function copyBox(){const btn=$('sumcopy');clip($('sumbox').value).then(ok=>{btn.
  setTimeout(()=>{btn.textContent='Copy'},2500)})}
 function copyText(t,title){$('sumbox').value=t;$('sumtitle').textContent='Summary: '+(title||'app');$('sumwrap').hidden=false;
  return clip(t).then(ok=>ok?'Summary copied: paste it into your bug report. It is also shown below.':'Tap Copy below to copy the summary, then paste it into your bug report.')}
-function sum(id){const a=(window._apps||[]).find(x=>x.id==id);fetch('/api/summary?id='+id,{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.text()})
- .then(t=>copyText(t,a&&a.title)).then(m=>rmsg(m,'ok')).catch(()=>rmsg('Could not get the summary','err'))}
+function sum(id){const a=(window._apps||[]).find(x=>x.id==id);rmsg('Making the summary. This can take a minute on some TVs.');
+ fetch('/api/summary?id='+id,{cache:'no-store'}).then(async r=>{const t=await r.text();if(!r.ok)throw t;return t})
+ .then(t=>copyText(t,a&&a.title)).then(m=>rmsg(m,'ok')).catch(e=>rmsg('Could not get the summary'+(typeof e=='string'&&e?': '+e:''),'err'))}
+function rep(){rmsg('Making the report. The download starts when it is ready, which can take a minute on some TVs.')}
 async function xl(id,on){const j=await api('/api/extra',JSON.stringify({id:id,on:on}));rmsg(j.msg,j.ok?'ok':'err');refresh()}
 function sm(t,c){const m=$('smsg');m.textContent=t;m.className='msg '+(c||'')}
 async function useDrive(m){const j=await api('/api/storage/use',JSON.stringify({mount:m}));sm(j.msg,j.ok?'ok':'err');refresh()}
@@ -96,7 +98,7 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  '<div class=row2><span class=lbl>Extra logging</span><span class=seg><button class="'+(a.xl?'':'sel')+'" onclick="xl(\''+a.id+'\',false)">Off</button>'+
  '<button class="'+(a.xl?'sel':'')+'" onclick="xl(\''+a.id+'\',true)">On</button></span></div>'+
  (a.xl&&a.xl_once?'<div class=hint>Installed by an older ATL WebOS: extra logging covers only the next start. Tap Reinstall once so it stays on.</div>':'')+
- '<div class=btns><a class=btn href="/api/report?id='+a.id+'">Get report</a>'+
+ '<div class=btns><a class=btn onclick="rep()" href="/api/report?id='+a.id+'">Get report</a>'+
  '<button class=ghost onclick="sum(\''+a.id+'\')">Copy summary</button></div></div></div>'}
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){return}
  if(s.auth===false){location.reload();return}

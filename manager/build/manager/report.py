@@ -16,7 +16,7 @@ only, no behaviour change) and the log size limit is 4x. The page also writes <a
 one-start request that launchers made before extra-logging-on existed take (they log only their next start).
 Stdlib only, Python 3.7+.
 """
-import io, json, os, re, time, zipfile
+import collections, io, itertools, json, os, re, time, zipfile
 
 RUN_HEAD = 256 << 10   # a rotated log keeps its first 256 KB (start-up) ...
 RUN_TAIL = 768 << 10   # ... and its last 768 KB (where it failed)
@@ -230,6 +230,7 @@ def redact(text):
 
 # ------------------------------------------------------------------------------------------------ likely causes
 _CAUSES = [
+    (r"heap\.cc:\d+\] Check failed", "the TV refused the memory Android reserves at the start of every app (Java heap)"),
     (r"LicenseCheckException|Check that Google Play is enabled|LicenseActivity.*ERROR_DIALOG",
      "Google Play licence check (pairip): the app "
      "refuses to run without the Play Store; not supported yet (pending Play fix)"),
@@ -310,15 +311,31 @@ def analyze(text):
 
 
 # ------------------------------------------------------------------------------------------------ the report
-def _read(path, limit=4 << 20):
+def read_log(path, limit=4 << 20):
+    """a log as bytes, or None: a line that repeats is there once, with a count (a crash can write the same line
+    thousands of times). Over the limit its first quarter and its end stay: the cause is often at the start"""
+    head, tail, cut = [], collections.deque(), 0
+    room, kept = limit // 4, 0
     try:
         with open(path, "rb") as f:
-            f.seek(0, 2)
-            n = f.tell()
-            f.seek(max(0, n - limit))
-            return f.read()
+            for line, same in itertools.groupby(f):
+                more = sum(1 for _ in same) - 1
+                if more:
+                    line += b"[... ATL WebOS: the line above %d more times ...]\n" % more
+                if not tail and len(line) <= room:
+                    head.append(line)
+                    room -= len(line)
+                    continue
+                tail.append(line)
+                kept += len(line)
+                while kept > limit - limit // 4 and len(tail) > 1:
+                    kept -= len(tail[0])
+                    cut += len(tail.popleft())
     except OSError:
         return None
+    if cut:
+        head.append(b"[... ATL WebOS: %d bytes of the middle left out ...]\n" % cut)
+    return b"".join(head) + b"".join(tail)[-limit:]
 
 
 def _when(t):
@@ -365,7 +382,7 @@ def build(title, fields, runs, files, extra_text=None):
     files: [(name in zip, path or bytes)]."""
     texts, n_hidden = [], 0
     for name, src in files:
-        data = src if isinstance(src, (bytes, bytearray)) else _read(src)
+        data = src if isinstance(src, (bytes, bytearray)) else read_log(src)
         if data is None:
             continue
         if name.split("/")[-1] in NO_REDACT:
@@ -435,7 +452,7 @@ def _sha256(path):
 
 def lines_about(path, key, n=300):
     """the last n lines of a log that mention key (atld.log lines of one app), as bytes"""
-    data = _read(path, 4 << 20)
+    data = read_log(path)
     if not data:
         return None
     lines = [l for l in data.decode("utf-8", "replace").splitlines() if key in l][-n:]

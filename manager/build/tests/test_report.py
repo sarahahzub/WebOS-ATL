@@ -69,6 +69,29 @@ check("licence provider loading alone is not a cause",
       not any("licence" in x[0] for x in report.analyze("I/ATLProvider: Loading content provider "
                                                         "com.pairip.licensecheck.LicenseContentProvider")))
 check("clean log: no causes", report.analyze("I/foo: all good\n") == [])
+
+# --- reading a log: an app whose Java heap the TV refuses repeats one line after the cause
+HEAP = "A/app(1): heap.cc:469] Check failed: main_mem_map_1.IsValid() Failed anonymous mmap((nil), 536870912): Cannot allocate memory\n"
+with tempfile.TemporaryDirectory() as td:
+    p = os.path.join(td, "app.log")
+
+    def read(text, **kw):
+        with open(p, "w") as f:
+            f.write(text)
+        return report.read_log(p, **kw).decode()
+
+    t = read("start\n" + HEAP + "A/app(1): Check failed: shutting_down\n" * 47000 + "end\n")
+    check("a repeated line is counted, not listed", len(t) < 400 and "46999 more times" in t and t.endswith("end\n"))
+    check("cause: Java heap", report.analyze(t)[0][0].startswith("the TV refused the memory"))
+    check("a refused large object is no start failure", report.analyze(
+        "W/app(1): Large object allocation failed: Failed anonymous mmap((nil), 69632): Cannot allocate memory\n") == [])
+    lines = "".join("line %d\n" % i for i in range(20000))
+    check("a log within the limit is whole", read(lines) == lines and read("") == "")
+    t = read(lines, limit=8000)
+    check("over the limit: its start and its end", t.startswith("line 0\nline 1\n") and t.endswith("line 19999\n")
+          and "of the middle left out" in t and 7000 < len(t) < 8200)
+    check("one endless line stays within the limit", len(read("x" * 100000, limit=8000)) == 8000)
+    check("no such log", report.read_log(os.path.join(td, "none")) is None)
 CS = ("W/ConnectionStatusConfig( 6299): Dynamic intent resolution failed: android.os.RemoteException: Failed to "
       "acquire ContentProviderClient\n"
       "E/ExoPlayerImplInternal( 6299):   Caused by: androidx.media3.exoplayer.source.UnrecognizedInputFormatException: "
