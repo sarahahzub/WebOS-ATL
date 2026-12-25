@@ -132,6 +132,12 @@ public class MainActivity extends Activity {
 			return;
 		}
 
+		if ("earlydialog".equals(System.getenv("UITEST_CASE"))) {
+			root.removeAllViews(); /* the marker is the dialog's */
+			EarlyDialog.show(this);
+			h.postDelayed(new Step(this, 99), 1500);
+			return;
+		}
 		if ("hiddenviews".equals(System.getenv("UITEST_CASE"))) {
 			new HiddenViews(this).start();
 			return;

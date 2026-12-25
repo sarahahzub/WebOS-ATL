@@ -48,3 +48,6 @@ alone. A long text wrapped with `Paint.breakText` must take no more than a momen
 
 Use `UITEST_CASE=typeface` to check bold text: the stem of a bold letter must cover more than a normal one, for every
 way an app can ask for it (paint, fake bold, spans, text view).
+
+Use `UITEST_CASE=earlydialog` to check a full-window dialog that opens before the activity's first frame. Run it with
+`UISIZE=` (no `-w`/`-h`): ATL must take the size of the display by itself.

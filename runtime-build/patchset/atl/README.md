@@ -38,6 +38,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1330 | Text is drawn as it was measured, with the colours and sizes of its spans; `Paint` measures for real |
 | 1340 | Bold and italic text: a `Typeface` has a weight and a slant, for paints, text views, Compose and spans |
 | 1350 | The buffers of an EGL surface follow the size of its view, and video behind them stays in its place |
+| 1360 | The window starts with the size of the display, so a dialog that opens before the first frame gets the whole screen |
 
 ## Read or compare the source
 
