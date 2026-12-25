@@ -111,6 +111,30 @@ M=$(python3 "$Z/needed.py" "$RT/atl" | grep -v -e "^libjavascriptcore" -e "^libw
 [ -z "$M" ] || { echo "missing NEEDED libraries:"; echo "$M"; exit 1; }
 python3 "$Z/prepare_runtime.py" "$RT"
 sh -n "$RT/AppRun"
+python3 "$Z/slim.py" align "$RT/atl/lib/java/dex/android_translation_layer/framework-res.apk"
+# ICU data without what no code of the runtime reads (slim.py). The library holds nothing but the data.
+ICU=$(cd "$RT/atl/sys/lib" && ls libicudata.so.*)
+python3 "$Z/slim.py" icu "$RT/atl/sys/lib/$ICU" "$W/icudt.dat"
+docker exec "$C" sh -c 'rm -rf /tmp/nrb-icu; mkdir /tmp/nrb-icu'
+docker cp "$W/icudt.dat" "$C":/tmp/nrb-icu/icudt.dat
+docker exec -e LIB="$ICU" -e SYM="icudt${ICU##*.}_dat" "$C" sh -ec '
+  cd /tmp/nrb-icu
+  printf ".section .rodata\n.balign 16\n.globl %s\n.type %s, %%object\n%s:\n.incbin \"icudt.dat\"\n.size %s, .-%s\n.section .note.GNU-stack,\"\",%%progbits\n" "$SYM" "$SYM" "$SYM" "$SYM" "$SYM" > icu.s
+  gcc -shared -nostdlib -Wl,-soname,"$LIB" -Wl,-z,max-page-size=4096 -o "$LIB" icu.s
+'
+docker cp "$C":/tmp/nrb-icu/"$ICU" "$W/$ICU"
+docker exec "$C" rm -rf /tmp/nrb-icu
+arm-linux-gnueabi-readelf -d "$W/$ICU" | grep -q "(SONAME).*\\[$ICU\\]" || { echo "$ICU: SONAME mismatch" >&2; exit 1; }
+arm-linux-gnueabi-readelf -sW "$W/$ICU" > "$W/syms-icu.txt"
+grep -q " icudt${ICU##*.}_dat$" "$W/syms-icu.txt" || { echo "$ICU: no data symbol" >&2; exit 1; }
+install -m 644 "$W/$ICU" "$RT/atl/sys/lib/$ICU"
+# The symbol tables of ART and wolfSSL. Exported names stay for crash reports, and the runtime image (rt/IMAGE) has
+# the complete libraries.
+( cd "$RT/atl"
+  for f in bin/.elf/dex2oat lib/art/libart.so lib/art/libart-compiler.so lib/art/libart-dexlayout.so lib/libvixl.so.* lib/libwolfssl.so.*; do
+    [ -L "$f" ] || arm-linux-gnueabi-strip --strip-unneeded "$f"
+  done
+)
 mkdir -p /tmp/atlnr; ln -sfn "$RT/atl" /tmp/atlnr/atl
 NR_RT=$RT NR_BI=$W/bi sh "$Z/bootimage.sh"
 cp "$W"/bi/boot*.art "$W"/bi/boot*.oat "$W"/bi/boot*.vdex "$RT/atl/lib/java/dex/art/oat/arm/"
@@ -234,6 +258,9 @@ if [ ! -e "$S/bin/py3/lib/libffi.so.8" ]; then
 fi
 M=$(python3 "$Z/needed.py" "$S/bin/py3")
 [ -z "$M" ] || { echo "bin/py3 misses libraries:"; echo "$M"; exit 1; }
+# Last, when every library is in place. Python's files stay as they are: the companion for USB drives checks them.
+find "$S/bin/py3" \( -type f -o -type l \) -exec readlink -f {} + | sort -u > "$W/keep"
+python3 "$Z/slim.py" gaps "$W/keep" "$S/rt" "$S/bin/py3"
 # licence notices, generated from the runtime build's pins, packages.lock and Debian copyright files
 python3 "$Z/mklicenses.py" --root "$TOP" --stage "$S/licenses" --variant nonroot --py3 "$S/bin/py3" --runtime-sqfs "$IMG" --container "$C"
 # uninstall cleanup (nrmgr.py): the manager's marker service in this package, the helper as bin/clean.ipk

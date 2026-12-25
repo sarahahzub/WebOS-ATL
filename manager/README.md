@@ -93,7 +93,8 @@ default `atl32-build`, image from `../runtime-build/build/32/Dockerfile`). The s
 1. unpacks the runtime and removes WebKitGTK, Mesa, GStreamer and unused libraries; swaps in FFmpeg built from source
    (`../runtime-build/build/32/ffmpeg/`: decoders only, and a libavformat with the players' demuxers; `FFMPEG_LIBS=<dir>`
    takes an earlier build);
-2. replaces `/tmp/atl32` with `/tmp/atlnr` (same length) in the runtime files;
+2. replaces `/tmp/atl32` with `/tmp/atlnr` (same length) in the runtime files, and makes them smaller (`slim.py`: ICU
+   data nothing reads, the 64 KB gaps between library segments; `framework-res.apk` is aligned for mapping);
 3. rebuilds the ART boot image for the new prefix (`bootimage.sh`) and installs `dex2oat-nr`;
 4. relocates the unpacked runtime and installs the manager launcher from `AppRun.in` (`prepare_runtime.py`);
 5. builds the native helpers, `xdgshim`, `nrui` and `bin/run`, and checks xdgshim against its pinned sha256;
