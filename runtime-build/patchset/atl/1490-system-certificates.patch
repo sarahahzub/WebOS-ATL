@@ -1,0 +1,146 @@
+From b3fafed2dd88cc610cbed4514f0b293f34d7def9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 14:58:27 -0600
+Subject: [PATCH] AndroidCAStore holds the system's CA certificates
+
+It was an empty store. Apps that build their trust manager from it, or look for the system's anchors in it, refused
+every connection or closed at start. It now lists the certificates of the bundle the runtime's TLS uses (SSL_CERT_FILE),
+with Android's names ("system:<subject hash>.<n>"), read when first asked for.
+---
+ .../security/keystore/AndroidCAStore.java     | 67 ++++++++++++++-----
+ 1 file changed, 50 insertions(+), 17 deletions(-)
+
+diff --git a/src/api-impl/android/security/keystore/AndroidCAStore.java b/src/api-impl/android/security/keystore/AndroidCAStore.java
+index ec9b836..42c291c 100644
+--- a/src/api-impl/android/security/keystore/AndroidCAStore.java
++++ b/src/api-impl/android/security/keystore/AndroidCAStore.java
+@@ -1,28 +1,56 @@
+ package android.security.keystore;
+ 
++import java.io.BufferedInputStream;
++import java.io.FileInputStream;
+ import java.io.IOException;
+ import java.io.InputStream;
+ import java.io.OutputStream;
+ import java.security.Key;
+ import java.security.KeyStoreException;
+ import java.security.KeyStoreSpi;
+-import java.security.NoSuchAlgorithmException;
+-import java.security.UnrecoverableKeyException;
++import java.security.MessageDigest;
+ import java.security.cert.Certificate;
+-import java.security.cert.CertificateException;
++import java.security.cert.CertificateFactory;
++import java.security.cert.X509Certificate;
+ import java.util.Collections;
+ import java.util.Date;
+ import java.util.Enumeration;
++import java.util.LinkedHashMap;
++import java.util.Map;
+ 
+ /**
+- * minimal AndroidCAStore KeyStore. AOSP backs
+- * this with the system trusted-CA store; ATL has no CA store, so this is an
+- * empty keystore that at least lets KeyStore.getInstance("AndroidCAStore")
+- * succeed instead of throwing KeyStoreException at startup.
++ * The system's trusted CA certificates, read-only, as on Android: aliases "system:&lt;subject hash&gt;.&lt;n&gt;". They come from
++ * the bundle the runtime's own TLS uses (SSL_CERT_FILE, AppRun). Apps that build their trust manager from this store, or
++ * look for the system's anchors in it, found none and refused every connection, or closed.
+  */
+ public class AndroidCAStore extends KeyStoreSpi {
+-	@Override
+-	public Key engineGetKey(String alias, char[] password) throws NoSuchAlgorithmException, UnrecoverableKeyException {
++	private static Map<String, X509Certificate> certs;
++
++	private static synchronized Map<String, X509Certificate> certs() {
++		if (certs != null)
++			return certs;
++		certs = new LinkedHashMap<>();
++		String path = System.getenv("SSL_CERT_FILE");
++		if (path == null)
++			return certs;
++		try (InputStream in = new BufferedInputStream(new FileInputStream(path), 65536)) {
++			for (Certificate c : CertificateFactory.getInstance("X.509").generateCertificates(in)) {
++				X509Certificate x = (X509Certificate)c;
++				byte[] h = MessageDigest.getInstance("MD5").digest(x.getSubjectX500Principal().getEncoded());
++				String hash = String.format("system:%02x%02x%02x%02x.", h[3], h[2], h[1], h[0]);
++				int n = 0;
++				while (certs.containsKey(hash + n))
++					n++;
++				certs.put(hash + n, x);
++			}
++		} catch (Exception e) {
++			android.util.Slog.w("AndroidCAStore", path + ": " + e);
++		}
++		return certs;
++	}
++
++	@Override
++	public Key engineGetKey(String alias, char[] password) {
+ 		return null;
+ 	}
+ 
+@@ -33,12 +61,13 @@ public class AndroidCAStore extends KeyStoreSpi {
+ 
+ 	@Override
+ 	public Certificate engineGetCertificate(String alias) {
+-		return null;
++		return certs().get(alias);
+ 	}
+ 
+ 	@Override
+ 	public Date engineGetCreationDate(String alias) {
+-		return null;
++		X509Certificate c = certs().get(alias);
++		return c == null ? null : c.getNotBefore();
+ 	}
+ 
+ 	@Override
+@@ -63,17 +92,17 @@ public class AndroidCAStore extends KeyStoreSpi {
+ 
+ 	@Override
+ 	public Enumeration<String> engineAliases() {
+-		return Collections.emptyEnumeration();
++		return Collections.enumeration(certs().keySet());
+ 	}
+ 
+ 	@Override
+ 	public boolean engineContainsAlias(String alias) {
+-		return false;
++		return certs().containsKey(alias);
+ 	}
+ 
+ 	@Override
+ 	public int engineSize() {
+-		return 0;
++		return certs().size();
+ 	}
+ 
+ 	@Override
+@@ -83,19 +112,23 @@ public class AndroidCAStore extends KeyStoreSpi {
+ 
+ 	@Override
+ 	public boolean engineIsCertificateEntry(String alias) {
+-		return false;
++		return certs().containsKey(alias);
+ 	}
+ 
+ 	@Override
+ 	public String engineGetCertificateAlias(Certificate cert) {
++		for (Map.Entry<String, X509Certificate> e : certs().entrySet())
++			if (e.getValue().equals(cert))
++				return e.getKey();
+ 		return null;
+ 	}
+ 
+ 	@Override
+-	public void engineStore(OutputStream stream, char[] password) throws IOException, NoSuchAlgorithmException, CertificateException {
++	public void engineStore(OutputStream stream, char[] password) {
++		throw new UnsupportedOperationException("AndroidCAStore is read-only");
+ 	}
+ 
+ 	@Override
+-	public void engineLoad(InputStream stream, char[] password) throws IOException, NoSuchAlgorithmException, CertificateException {
++	public void engineLoad(InputStream stream, char[] password) throws IOException {
+ 	}
+ }
