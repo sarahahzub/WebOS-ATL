@@ -2,6 +2,15 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.256
+
+- **The focused card stands out again.** Many Android TV apps zoom the card you are on and dim the others. The animation behind it never ran, so the focus was hard to see.
+- **Fewer apps that close by themselves.** Some calls in menus, dialogs, scrolling lists and password fields closed the app, although Android does nothing special there.
+- **Secure connections in more apps.** Apps that ask Android for its list of trusted certificates got an empty one, and could refuse every connection. They now get the full list.
+- **Apps on a USB drive.** Moving an app to a FAT or exFAT drive works, the original is removed only when the copy is complete, and the app is found again when the drive comes back under another name.
+- **Installing.** Bundles with a `universal.apk` are accepted, an APK that holds other APKs is no longer taken for a bundle, and an apostrophe in an app's name no longer breaks Reinstall and Uninstall.
+- **Long sessions and the Home button.** Files of old GPU pictures stayed open while an app ran; they are closed now. An app you came back to is no longer closed at once by the next press of Home.
+
 ## 0.2.255
 
 - **Settings can be saved on every TV.** On a TV with webOS 4.10, changing an app's setting failed with "Permission denied", because ATL WebOS may not write into the app's folder there. The setting is now kept in its own folder, and the app takes it over at its next start. The same goes for Extra logging and for another try with the GPU. If the page asks for it, tap Reinstall on the app once.
