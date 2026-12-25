@@ -7,6 +7,7 @@ Release notes: the section of a version is the text of its GitHub release.
 - **Hidden animations no longer slow an app down.** A loading animation that went on behind the finished page redrew the whole screen about 70 times a second and kept one CPU core busy.
 - **Pictures fill their cards.** In apps that reuse the memory of earlier pictures, some covers filled only a corner of their card or did not appear.
 - **Smoother lists and animations.** Only the parts of the screen that changed are drawn again. On one TV a list with small animations went from 18 to 33 frames a second, with less work for the CPU.
+- **Sound and pictures take less CPU time.** Sound decodes 4 to 25 times as fast, JPEG and WebP pictures twice as fast and PNG a third faster.
 
 ## 0.2.252
 

@@ -21,12 +21,13 @@ if [ -n "$missing" ]; then
 	apt-get update -qq
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $missing >/dev/null
 fi
-COMMON="--prefix=/usr --libdir=/usr/lib --arch=arm --target-os=linux --extra-version=atl \
+# Debian's armel compiler targets ARMv5 with floating point in software; the runtime needs ARMv7 with NEON anyway
+COMMON="--prefix=/usr --libdir=/usr/lib --arch=arm --cpu=armv7-a --target-os=linux --extra-version=atl \
   --enable-shared --disable-static --enable-pic --disable-programs --disable-doc --disable-autodetect \
   --enable-iconv --enable-zlib --enable-bzlib --enable-lzma \
   --disable-encoders --disable-muxers --disable-avdevice --disable-postproc --disable-devices \
   --disable-hwaccels --disable-indevs --disable-outdevs"
-FLAGS=(--extra-cflags="-O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2" --extra-ldflags="-Wl,-z,relro -Wl,-z,now")
+FLAGS=(--extra-cflags="-O2 -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=softfp -fstack-protector-strong -D_FORTIFY_SOURCE=2" --extra-ldflags="-Wl,-z,relro -Wl,-z,now")
 DEC="--enable-libdav1d"
 FMT="--enable-gnutls --disable-avfilter --disable-demuxers --disable-protocols \
   --enable-demuxer=mov,matroska,mpegts,hls,mp3,aac,ogg,flac,wav,ac3,eac3,h264,hevc,mpegps,mpegvideo,avi,flv,srt,webvtt,ass,dts,truehd,loas \
