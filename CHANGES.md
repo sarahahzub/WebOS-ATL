@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.251
+
+- **Apps start on TVs with little free memory.** On older webOS versions (seen on webOS 4), every app could close within a second of opening. Android reserves 512 MB for each app, and the older kernel refused that when less was free, although the app never needs all of it.
+
 ## 0.2.250
 
 - **Players with their own video engine use the TV's decoder.** They decoded on the CPU: full HD stuttered, and 4K played sound without a picture. The TV now shows the video, with the player's subtitles on top.
