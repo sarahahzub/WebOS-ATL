@@ -40,7 +40,7 @@ def write_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_
     libs_in_apk = apkinfo.native_libs_in_apk(apk_path)
     if libs_in_apk:
         conf += "LIBS_IN_APK=%s\n" % libs_in_apk
-    files = [("appinfo.json", json.dumps(appinfo, indent=1).encode(), 0o644),
+    files = [("appinfo.json", json.dumps(appinfo, indent=1, ensure_ascii=False).encode(), 0o644),
              ("apk.conf", conf.encode(), 0o644),
              ("icon.png", icon_png, 0o644),
              ("bin/run.sh", launcher, 0o755)]

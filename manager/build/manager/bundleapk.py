@@ -70,6 +70,7 @@ ABI_SPLIT = {  # split-config spelling -> ABI directory spelling
     "x86_64": "x86_64",
 }
 ABI_32 = "armeabi-v7a"
+BASE_APKS = ("base.apk", "base-master.apk", "universal.apk")  # universal: bundletool --mode=universal
 
 DENSITIES = ("ldpi", "mdpi", "tvdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi",
              "nodpi", "anydpi")
@@ -109,6 +110,8 @@ def detect_bundle(path):
             names = set(z.namelist())
     except (OSError, ValueError, zipfile.BadZipFile):
         return "unknown"
+    if "AndroidManifest.xml" in names:  # a plain APK, whatever else it holds (assets/x.apk, a root manifest.json, base/)
+        return "single"
     if "BundleConfig.pb" in names or any(n.startswith("base/") for n in names):
         return "aab"
     if "toc.pb" in names:
@@ -116,14 +119,6 @@ def detect_bundle(path):
     if "manifest.json" in names:
         return "xapk"
     apks = [n for n in names if n.endswith(".apk")]
-    if not apks:
-        # no nested APKs: a plain APK is a ZIP with AndroidManifest.xml itself
-        if "AndroidManifest.xml" in names:
-            return "single"
-        return "unknown"
-    # a plain APK is itself a ZIP with AndroidManifest.xml at the top level
-    if "AndroidManifest.xml" in names and len(apks) == 1:
-        return "single"
     if any(n in ("base.apk", "base-master.apk") or n.endswith("/base.apk")
            or n.endswith("/base-master.apk") for n in apks):
         return "apks"
@@ -138,7 +133,7 @@ def _config_of(entry):
     -> armeabi_v7a; split_config.xxhdpi.apk -> xxhdpi; splits/base-master.apk
     -> None (it is the base)."""
     base = os.path.basename(entry)
-    if base in ("base.apk", "base-master.apk"):
+    if base in BASE_APKS:
         return None
     if base.startswith("base-") and base[5:-4] in (*DENSITIES, *ABI_SPLIT, *ABI_SPLIT.values()) and base.endswith(".apk"):
         return base[5:-4]
@@ -157,7 +152,7 @@ def _classify_split(entry):
     """
     cfg = _config_of(entry)
     if cfg is None:
-        kind = "base" if os.path.basename(entry) in ("base.apk", "base-master.apk") else "other"
+        kind = "base" if os.path.basename(entry) in BASE_APKS else "other"
         return kind, None, None, None
     low = cfg.lower()
     if low in ABI_SPLIT.values():

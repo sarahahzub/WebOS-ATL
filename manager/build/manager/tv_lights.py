@@ -5,6 +5,9 @@ import re
 import time
 
 _scan_cache = {}
+# only these lines are kept: whole logs of every app (up to 1 MB, nine per app) stayed in the manager's memory
+_WANTED = re.compile(r"AppRun: TV GL driver|atlskia: GPU drawing|AudioTrack: |\] atlvdec: OPEN codec=|first frame presented|"
+                     r"NDL_DirectMediaUnload|NDL refused|NDL unavailable|Starfish failed|needs the Starfish pipeline|Mode B")
 
 
 def _log_text(path):
@@ -18,8 +21,8 @@ def _log_text(path):
     if c and c[0] == key:
         return c[1]
     try:
-        with open(path, "rb") as f:
-            t = f.read().decode("utf-8", "replace")
+        with open(path, encoding="utf-8", errors="replace") as f:
+            t = "".join(l for l in f if _WANTED.search(l)) or ("\n" if st.st_size else "")  # still a run
     except OSError:
         t = ""
     _scan_cache[path] = (key, t)
