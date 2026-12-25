@@ -2,9 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.257
+
+- **Animations come to their end.** An animation that was reversed or moved while it ran stood still and kept the processor busy, and so did the zoom of the focused card in Android TV apps, which 0.2.256 started. They run and stop as on Android.
+
 ## 0.2.256
 
-- **The focused card stands out again.** Many Android TV apps zoom the card you are on and dim the others. The animation behind it never ran, so the focus was hard to see.
+- **Zoom of the focused card, not finished.** Many Android TV apps zoom the card you are on and dim the others. The animation behind it now starts, but it stands still and keeps the processor busy. Use 0.2.257, which fixes it.
 - **Fewer apps that close by themselves.** Some calls in menus, dialogs, scrolling lists and password fields closed the app, although Android does nothing special there.
 - **Secure connections in more apps.** Apps that ask Android for its list of trusted certificates got an empty one, and could refuse every connection. They now get the full list.
 - **Apps on a USB drive.** Moving an app to a FAT or exFAT drive works, the original is removed only when the copy is complete, and the app is found again when the drive comes back under another name.

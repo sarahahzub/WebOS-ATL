@@ -162,6 +162,10 @@ public class MainActivity extends Activity {
 			RefilledBitmap.start(this, h, new Step(this, 99));
 			return;
 		}
+		if ("animations".equals(System.getenv("UITEST_CASE"))) {
+			new Animations(this).start();
+			return;
+		}
 		if ("layers".equals(System.getenv("UITEST_CASE"))) {
 			new Layers(this).start();
 			h.postDelayed(new Step(this, 99), 1500);

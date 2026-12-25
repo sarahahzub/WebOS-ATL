@@ -15,6 +15,8 @@ A key-handling view opens a new item and deliberately overruns one frame. The ne
 callback must see the item already placed. The tile stays red on failure and turns
 green on success. Run this case with the D-pad enabled, with either outline setting.
 
+Use `UITEST_CASE=animations` to check animations that are reversed, moved on or end themselves while they run.
+
 Use `UITEST_CASE=hiddenviews` to check views that ask for frames while they are hidden: the window must not be drawn
 for them, and they must show their latest content once they are visible again.
 
