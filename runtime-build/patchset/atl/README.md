@@ -29,6 +29,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1240 | A valid native window for an app's own `SurfaceTexture` |
 | 1250 | The TV's decoder also for an app that draws the video itself with OpenGL |
 | 1260 | `MediaCodec`: Dolby Vision video, profiles 5 and 8 through the TV's player, 7 as HDR10 (`ATL_HWDEC_DV=0` off) |
+| 1270 | A hidden view asks for no frame: an animation that goes on in it no longer redraws the window |
 | 1350 | The buffers of an EGL surface follow the size of its view, and video behind them stays in its place |
 
 ## Read or compare the source

@@ -15,6 +15,9 @@ A key-handling view opens a new item and deliberately overruns one frame. The ne
 callback must see the item already placed. The tile stays red on failure and turns
 green on success. Run this case with the D-pad enabled, with either outline setting.
 
+Use `UITEST_CASE=hiddenviews` to check views that ask for frames while they are hidden: the window must not be drawn
+for them, and they must show their latest content once they are visible again.
+
 Use `UITEST_CASE=recordedsurface` to check surfaces inside a RenderNode, where Compose puts a player's view: a
 locked canvas, without hardware video. The second frame must replace the first, and what the app draws above the
 surface must stay above it. `UITEST_CASE=recordedopengl` does the same with OpenGL, which must be the right way up; it

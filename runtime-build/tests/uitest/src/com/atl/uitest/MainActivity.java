@@ -132,6 +132,10 @@ public class MainActivity extends Activity {
 			return;
 		}
 
+		if ("hiddenviews".equals(System.getenv("UITEST_CASE"))) {
+			new HiddenViews(this).start();
+			return;
+		}
 		if ("recordedsurface".equals(System.getenv("UITEST_CASE"))) {
 			new RecordedSurface(this).start(h);
 			return;

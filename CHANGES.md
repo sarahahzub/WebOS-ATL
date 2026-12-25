@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.253
+
+- **Hidden animations no longer slow an app down.** A loading animation that went on behind the finished page redrew the whole screen about 70 times a second and kept one CPU core busy.
+
 ## 0.2.252
 
 - **Video fills the screen when a player grows.** A player that draws the video itself and goes from a small view to full screen kept the small size inside. The picture was zoomed into a corner or, with the TV's decoder, black. Other apps that draw with OpenGL and change the size of their view are fixed too.
