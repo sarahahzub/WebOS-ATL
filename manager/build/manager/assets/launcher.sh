@@ -48,10 +48,11 @@ L=$R/nr.log
 o() { echo "$(up) $*" >> "$L"; }
 o "start $ID uid $(id -u) $(awk '/MemAvailable/{printf "avail=%dMB", $2/1024}' /proc/meminfo)${XENV:+ extra logging}"
 rec "{\"ev\": \"start\", \"t\": $(date +%s), \"up\": $(up), \"extra\": $XL}"
+# not started: the toast, and the end of this run in runs.log (without it the manager takes the app for running)
+refuse() { toast "ATL WebOS: $1"; rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"not started: $1\"}"; exit 1; }
 if [ ! -x "$M/rt/AppRun" ]; then
 	o "the ATL WebOS manager (@MANAGER@) with the runtime is not installed"
-	toast "ATL WebOS: $(title) needs the manager — reinstall ATL WebOS to use it"
-	exit 1
+	refuse "$(title) needs the manager — reinstall ATL WebOS to use it"
 fi
 # the shared runtime link is a singleton in sticky /tmp: a removed manager can leave it dangling at a deleted rt,
 # and this app's user cannot unlink another user's link. AppRun would fail on a missing ld-linux; say so instead.
@@ -59,8 +60,7 @@ if [ -L /tmp/atlnr/atl ] && [ ! -e /tmp/atlnr/atl ]; then
 	rm -f /tmp/atlnr/atl 2>/dev/null
 	if [ -L /tmp/atlnr/atl ]; then
 		o "/tmp/atlnr/atl is dangling (a removed manager's runtime link) and cannot be replaced — restart the TV"
-		toast "ATL WebOS: $(title) cannot start — restart the TV, then open ATL WebOS"
-		exit 1
+		refuse "$(title) cannot start — restart the TV, then open ATL WebOS"
 	fi
 fi
 # USB storage (rules 2 and 3): app.apk and the ART cache may live on a USB stick, as symlinks to it.
@@ -69,8 +69,7 @@ fi
 # to exist".
 if [ -L "$D/app.apk" ] && [ ! -e "$D/app.apk" ]; then
 	o "app.apk is a dangling symlink (the USB drive is not mounted)"
-	toast "ATL WebOS: $(title) is on a USB drive — plug the USB drive in again"
-	exit 1
+	refuse "$(title) is on a USB drive — plug the USB drive in again"
 fi
 # Rule 2 safety net: ART writing straight onto USB makes 0-byte cache files. If the USB cache holds
 # any, the cache is unusable — refuse so the manager page can offer the move back to internal.
@@ -78,8 +77,7 @@ if [ -L "$R/home/.cache/art/arm" ]; then
 	ZERO=$(find -L "$R/home/.cache/art/arm" -type f -size 0c 2>/dev/null | head -1)
 	if [ -n "$ZERO" ]; then
 		o "USB ART cache holds 0-byte files ($ZERO) — refusing to start; move the app back to internal storage"
-		toast "ATL WebOS: $(title) needs moving back to internal storage — open ATL WebOS"
-		exit 1
+		refuse "$(title) needs moving back to internal storage — open ATL WebOS"
 	fi
 fi
 # install-time preparation: the manager compiled this app's code at install (run/home/.cache/art/arm/.atl-prep names
@@ -112,8 +110,7 @@ fi
 FREE=$(df -k "$R" 2>/dev/null | awk 'NR==2 {print int($4/1024)}')
 if [ -n "$FREE" ] && [ "$FREE" -lt 8 ]; then
 	o "only $FREE MB free on the app storage: not starting"
-	toast "ATL WebOS: not enough free space to start $(title) ($FREE MB free) - remove an app in ATL WebOS"
-	exit 1
+	refuse "not enough free space to start $(title) ($FREE MB free) - remove an app in ATL WebOS"
 fi
 # settings: run/settings.conf (written by the manager's page) over the defaults in apk.conf
 cv() { v=$(sed -n "s/^$1=//p" "$R/settings.conf" 2>/dev/null | head -1); [ -n "$v" ] || v=$(sed -n "s/^$1=//p" "$D/apk.conf" 2>/dev/null | head -1); echo "$v"; }

@@ -19,10 +19,11 @@ $('go').onclick=()=>{const u=$('url').value.trim(),c=/^(?:(?:https?:\/\/)?(?:www
  if(!/^https?:\/\//.test(u)){msg('Paste a link that starts with http(s)://, or enter a Downloader code (only numbers)','err');return}
  fromLink(u)};
 function upload(f){if(!f)return;
+ if(f.size>400*1048576){msg('That file is over 400 MB, too big to install.','err');return} /* MAX_APK in nrmgr.py */
  if(/\.aab$/i.test(f.name)){msg('Convert the .aab file to .apks with bundletool before uploading.','err');return}
  if(!/\.(apk|apks|xapk|apkm|zip)$/i.test(f.name)&&f.type!='application/vnd.android.package-archive'&&f.type!='application/zip'&&f.type!='application/octet-stream'&&f.type!=''){msg('That is not an APK or bundle (.apk, .apks, .xapk, .apkm, .zip)','err');return}
  run('/api/upload?name='+encodeURIComponent(f.name),f,{'Content-Type':'application/octet-stream'},'Uploading '+f.name+' and installing...')}
-$('file').onchange=e=>upload(e.target.files[0]);const d=$('drop');
+$('file').onchange=e=>{const f=e.target.files[0];upload(f);e.target.value=''}; /* else the same file again fires no change */const d=$('drop');
 ['dragenter','dragover'].forEach(n=>d.addEventListener(n,e=>{e.preventDefault();d.classList.add('on')}));
 ['dragleave','drop'].forEach(n=>d.addEventListener(n,e=>{e.preventDefault();d.classList.remove('on')}));
 d.addEventListener('drop',e=>upload(e.dataTransfer.files[0]));
@@ -80,7 +81,7 @@ function genCard(g){const b=(v,t)=>'<button class="'+(g.memguard==v?'sel':'')+'"
  return '<div class=row2><span class=lbl>Memory guard</span><span class=seg>'+b('off','Off')+b('on','On')+'</span></div>'+
  '<div class=hint>On (the default): an app closes itself when the TV is about to run out of memory (under 10 MB free), before webOS restarts the TV. Off: apps keep running, and webOS may restart the TV if memory runs out. Applies to every app the next time it starts.</div>'}
 async function gset(e){const j=await api('/api/general',JSON.stringify({memguard:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
-function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+(open_[a.id]?' open':'')+'" id="a_'+a.id.replace(/\./g,'_')+'">'+
+function card(a){const q=esc((a.title||'').replace(/['\\\r\n\u2028\u2029]/g,' ')); /* inside a quoted onclick argument: esc() alone is undone by the HTML parser */return '<div class="app'+(open_[a.id]?' open':'')+'" id="a_'+a.id.replace(/\./g,'_')+'">'+
  '<div class=head onclick="tog(\''+a.id+'\')"><img src="/icon?id='+a.id+'&v='+encodeURIComponent(a.ver)+'" alt="" width=56 height=56 style="border-radius:13px">'+
  '<div class=txt><div class=t>'+esc(a.title)+(a.leanback?'<span class=tag>TV app</span>':'')+'</div><div class=p>'+esc(a.pkg)+' &middot; '+a.mb+' MB</div></div>'+
  '<div class=chev>'+CHEV+'</div></div><div class=more>'+
@@ -105,7 +106,7 @@ async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-
  $('log').textContent=s.status||'';if(s.busy&&(!busy||theirs)){prog(true,'Busy: '+s.busy);theirs=true}else if(!s.busy&&theirs)prog(false)
  $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;
  if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}
- const key=JSON.stringify(s.apps);if(key===last)return;last=key;
+ const key=JSON.stringify([s.apps,s.legacy]);if(key===last)return;last=key;
  $('apps').innerHTML=s.apps.length?s.apps.map(card).join(''):'<div class=empty>No apps yet. Add your first one above.</div>'
  $('legacy').innerHTML=legacyCard(s.legacy);}
 refresh();setInterval(refresh,3000);

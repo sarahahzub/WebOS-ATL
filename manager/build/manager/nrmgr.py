@@ -303,7 +303,15 @@ def read_settings(appid):
     return st
 
 
-def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None, startup=None, buffers=None):
+_settings_lock = threading.RLock()  # the page's requests and an install's preparation write the same file
+
+
+def set_settings(*args, **changes):
+    with _settings_lock:
+        return _set_settings(*args, **changes)
+
+
+def _set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None, startup=None, buffers=None):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         return False, "unknown app"
     st = read_settings(appid)
@@ -427,6 +435,7 @@ def rebuild_app(appid):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.exists(apk):
         return False, "unknown app"
     on_usb, ok, drive = app_usb_state(appid)
+    on_usb = on_usb and os.path.islink(apk)  # only a link of the ART cache left: install_apk drops it
     if on_usb and not ok:
         return False, "this app's data is on the USB drive %s, which is not connected — reconnect it to reinstall" % (drive or "?")
     if on_usb and not helper_moved(appid):
@@ -858,9 +867,11 @@ def _app_running(appid):
     """True while the app's last start in run/runs.log has no end line (the launcher writes both)"""
     try:
         with open(os.path.join(APPS, appid, "run", "runs.log")) as f:
-            last = [l for l in f.read().splitlines() if l.strip()][-1]
-        return '"ev": "start"' in last
-    except (OSError, IndexError):
+            last = json.loads([l for l in f.read().splitlines() if l.strip()][-1])
+        # a start from before the TV was restarted (power cut) never got its end line
+        boot = time.time() - report._uptime()
+        return last.get("ev") == "start" and last.get("t", boot) > boot - 600
+    except (OSError, IndexError, ValueError, AttributeError, TypeError):
         return False
 
 
@@ -1131,11 +1142,35 @@ def _usb_app_dir(drive, appid):
     return os.path.join(drive["mount"], USB_DIR, appid)
 
 
+def _relink_usb(d):
+    """a stick plugged in again can get another device name (sda1 -> sdb1): the app's links follow it when the
+    claimed drive holds the same path"""
+    root = USB_ROOT.rstrip("/") + "/"
+    for p in (os.path.join(d, "app.apk"), os.path.join(d, ART_CACHE)):
+        try:
+            if not os.path.islink(p) or os.path.exists(p):
+                continue
+            rest = os.readlink(p)
+            if not rest.startswith(root):
+                continue
+            drive = atl_usb_drive()
+            new = drive and os.path.join(drive["mount"], *rest[len(root):].split("/")[2:])
+            if not new or not os.path.exists(new):
+                continue
+            tmp = "%s.relink-%d" % (p, threading.get_ident())
+            os.symlink(new, tmp)
+            os.replace(tmp, p)
+            log("USB drive has a new name:", p, "->", new)
+        except OSError as e:
+            log("relink", p, repr(e))
+
+
 def app_usb_state(appid):
     """(on_usb, ok, drive) for one app: on_usb if its APK or its ART cache is a symlink under USB_ROOT,
     ok if every such symlink still resolves (the drive is connected), drive is the
     <USB_ROOT>/<dev>/<part> mount or None."""
     d = os.path.join(APPS, appid)
+    _relink_usb(d)
     on_usb, ok, drive = False, True, None
     root_parts = [p for p in USB_ROOT.split(os.sep) if p]
     for p in (os.path.join(d, "app.apk"), os.path.join(d, ART_CACHE)):
@@ -1332,6 +1367,10 @@ def move_app_to_internal(appid):
             msgs.append("%s: already internal" % label)
             continue
         target = os.path.realpath(srcp)
+        if not os.path.exists(target) and label == "ART cache" and ok:  # the APK is here: ART makes the cache again
+            os.unlink(srcp)
+            msgs.append("ART cache: the USB copy is gone, made again at the next start")
+            continue
         if not os.path.exists(target):
             msgs.append("%s: the USB copy is gone (is the drive connected?)" % label)
             ok = False
@@ -1459,13 +1498,16 @@ def problem_report(appid):
                  for n in ("manager.log", "nrmgr.log", "nrmgr.out", "nrui.log", "shim.log")]
         files.append(("manager/gpu.txt", gpu_check().get("_raw", "").encode()))
         # each app's last run too (the start and end of each log), so one report covers every app
-        for a in installed():
+        listed = installed()
+        titles = [report.safe_name(a["title"]) for a in listed]  # two apps can have the same title: then its id too
+        names = {a["id"]: t if titles.count(t) == 1 else "%s-%s" % (t, a["id"][len(PREFIX):]) for a, t in zip(listed, titles)}
+        for a in listed:
             r = os.path.join(APPS, a["id"], "run")
             for n in ("nr.log", "app.log", "shim.log", "vdec.log"):
                 data = report.read_log(os.path.join(r, n), 393216)
                 if data:
-                    files.append(("apps/%s/%s" % (report.safe_name(a["title"]), n), data))
-            files += webview_files(r, "apps/%s/" % report.safe_name(a["title"]))
+                    files.append(("apps/%s/%s" % (names[a["id"]], n), data))
+            files += webview_files(r, "apps/%s/" % names[a["id"]])
         lay = engine_layout() if os.path.isfile("/usr/lib/libcbe.so") else None
         if lay:
             files.append(("webview-engine-layout.txt", lay))
@@ -1920,6 +1962,29 @@ def queue_usb_apk(appid, apk_path, resources):
     return True, "Queued on USB. Close ATL and open ATL USB Storage to verify and apply."
 
 
+def _size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return -1
+
+
+def _unlink_usb_cache(appid):
+    """an install over an app on USB: its ART cache there belongs to the old APK, and the install puts app.apk back on
+    internal storage. The link goes (also a dangling one: the drive can be gone for good), so the cache is made again
+    internally. Returns the app's folder on the drive, to remove once the new APK is installed, or None."""
+    on_usb, _ok, drive = app_usb_state(appid)
+    if not on_usb:
+        return None
+    cache = os.path.join(APPS, appid, ART_CACHE)
+    try:
+        if os.path.islink(cache):
+            os.unlink(cache)
+    except OSError as e:
+        log("install over USB: cannot drop the old ART cache link:", repr(e))
+    return _usb_app_dir({"mount": drive}, appid) if drive else None
+
+
 def install_apk(apk_path, src, resources=None):
     """APK file -> webOS app; returns (ok, message)"""
     if not runtime_available():
@@ -1934,7 +1999,7 @@ def install_apk(apk_path, src, resources=None):
     pkg = info.get("package")
     if not pkg:
         return False, "not an APK (no package name)"
-    title = (info.get("label") or pkg).strip()[:40]
+    title = (info.get("label") or pkg).strip()[:40].replace('"', "'").replace("\\", " ")  # run.sh reads it with sed
     icon = info.get("icon_png")
     if not icon:
         icon = open(os.path.join(D, "bin", "default-icon.png"), "rb").read()
@@ -1960,6 +2025,8 @@ def install_apk(apk_path, src, resources=None):
     if full:
         status("%s: %s" % (title, full))
         return False, full
+    old_usb = _unlink_usb_cache(appid)
+    apk_size = os.path.getsize(apk_path)  # now: a rebuild installs over this very file
     ipk = os.path.join(WORK, appid + ".ipk")
     try:  # the IPK goes in any case (also a partial one after an error, e.g. the flash got full)
         status("building %s (%s)" % (title, appid))
@@ -1971,7 +2038,7 @@ def install_apk(apk_path, src, resources=None):
         fin = lambda t: re.search(r'"state"\s*:\s*"(installed|install failed|failed|.*fail.*)"', t) or '"errorText"' in t
         out = lunapub_until("luna://com.webos.appInstallService/dev/install",
                             {"id": appid, "ipkUrl": ipk, "subscribe": True}, fin, timeout=600,
-                            poll=lambda: app_version(appid) == ver)
+                            poll=lambda: app_version(appid) == ver and _size(os.path.join(APPS, appid, "app.apk")) == apk_size)
     finally:
         try:
             os.remove(ipk)
@@ -1981,6 +2048,8 @@ def install_apk(apk_path, src, resources=None):
     failed = re.search(r'"state"\s*:\s*"[^"]*fail[^"]*"|"errorText"\s*:\s*"[^"]+|"returnValue"\s*:\s*false', out, re.I)
     ok = not failed and (app_version(appid) == ver or re.search(r'"state"\s*:\s*"installed"', out))
     if ok:
+        if old_usb and not os.path.islink(os.path.join(APPS, appid, "app.apk")):
+            storage_files.remove_tree(old_usb)
         status("preparing %s (native libraries, compiled code)" % title)
         prepare_app(appid)
         cleanup_helper_sync()
@@ -2469,6 +2538,12 @@ class H(http.server.BaseHTTPRequestHandler):
             if n <= 0 or n > MAX_APK:
                 return self.send(400, json.dumps({"ok": False, "msg": "file too big or empty"}), "application/json")
             if lock.locked():
+                left = n  # read it all: a reply before the end of the body reaches the page as a lost connection
+                while left > 0:
+                    block = self.rfile.read(min(left, 65536))
+                    if not block:
+                        break
+                    left -= len(block)
                 return self.send(200, json.dumps({"ok": False, "msg": "busy: %s" % busy["what"]}), "application/json")
             os.makedirs(WORK, exist_ok=True)
             name = urllib.parse.parse_qs(path.query).get("name", ["upload.apk"])[0][:60]

@@ -130,7 +130,7 @@ def _copy_file_best_effort(src, dst):
 def _copytree_tolerant(src, dst, skipped):
     """copytree that never dies on one unreadable entry: entries the manager cannot read (e.g. an app-owned
     0700 tree under run/home) are skipped and recorded in `skipped` as (path, reason) instead of aborting the
-    whole copy with a bare EACCES. Symlinks are re-created as symlinks, FIFOs are re-created, sockets and
+    whole copy with a bare EACCES. Links to files are copied as files, other symlinks re-created, FIFOs are re-created, sockets and
     device nodes are skipped (they cannot live on the drive). The caller must NOT treat a copy with skipped
     entries as complete — _move_one refuses to switch to it (see below); the list exists so the failure can
     name the exact paths and the remedy instead of failing blind."""
@@ -153,11 +153,13 @@ def _copytree_tolerant(src, dst, skipped):
             skipped.append((s, str(e)))
             continue
         try:
-            if stat.S_ISLNK(st.st_mode):
+            if stat.S_ISLNK(st.st_mode) and not os.path.isfile(s):
                 os.symlink(os.readlink(s), d)
             elif stat.S_ISDIR(st.st_mode):
                 _copytree_tolerant(s, d, skipped)
-            elif stat.S_ISREG(st.st_mode):
+            elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                # a link to a file (the ART cache's links to the shared runtime cache) becomes the file:
+                # FAT and exFAT have no links
                 # copy content, not copy2: FAT/exFAT/NTFS cannot take ownership or
                 # timestamps, and copystat fails there; the mode copy is best-effort
                 # (shutil.copy's copymode chmod EPERMs on these filesystems — D2)
@@ -320,6 +322,7 @@ def switch_moves(staged):
         if failed:
             return False, "Incomplete rollback. Keep the drive attached. Backups: " + ", ".join(failed)
         return False, "Switch failed (%s). Originals restored." % exc
+    os.sync()  # the copies are only in the page cache: on the stick before the originals go
     for _, bak in backups:
         remove_tree(bak)
     return True, ""
@@ -365,5 +368,6 @@ def move_back(link, target, log):
         os.remove(linkbak)
     except OSError:
         pass
+    os.sync()
     remove_tree(target)
     return True, "moved back (%d files, %.1f MB)" % (n1, b1 / 1048576.0)
