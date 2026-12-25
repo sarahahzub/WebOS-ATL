@@ -1201,6 +1201,10 @@ void* bridge_thread(void* arg) {
       if ((hdr_end && len >= want) || (len >= cap - 1 && cap >= (16u << 20)))
         break;
     }
+    if (!hdr_end || len < want) {  // closed without a whole request (a browser's spare connection has none): no call
+      close(c);
+      continue;
+    }
     S answer;
     if (strncmp(req, "OPTIONS", 7) != 0) {
       char name[256] = "?";
