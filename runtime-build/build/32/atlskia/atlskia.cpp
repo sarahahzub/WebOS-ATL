@@ -172,8 +172,8 @@ bool skpath_from_gsk(void *gsk_path, int fill_rule, SkPath *out)
 
 sk_sp<SkImage> shared_image(void *texture, int w, int h); /* atlroot.inc */
 
-/* GdkTexture -> SkImage, cached by texture pointer (GdkTextures are immutable; the cache holds a reference so the
- * pointer cannot be reused while its entry is alive). */
+/* GdkTexture -> SkImage for textures whose pixels had to be copied, cached by texture pointer (GdkTextures are immutable;
+ * the cache holds a reference so the pointer cannot be reused while its entry is alive). */
 struct ImageEntry {
 	void *texture;
 	sk_sp<SkImage> image;
@@ -212,7 +212,13 @@ sk_sp<SkImage> image_for_texture(void *texture)
 		return nullptr;
 	if (gtk.object_get_data && gtk.object_set_data_full && gtk.object_get_data(texture, "atl-video-frame"))
 		return image_for_frame(texture);
+	bool attach = gtk.object_get_data && gtk.object_set_data_full;
 	pthread_mutex_lock(&g_image_lock);
+	if (void *kept = attach ? gtk.object_get_data(texture, "atl-shared-image") : nullptr) {
+		sk_sp<SkImage> img = sk_ref_sp((SkImage *)kept);
+		pthread_mutex_unlock(&g_image_lock);
+		return img;
+	}
 	auto it = g_image_index.find(texture);
 	if (it != g_image_index.end()) {
 		g_images.splice(g_images.begin(), g_images, it->second);
@@ -221,30 +227,17 @@ sk_sp<SkImage> image_for_texture(void *texture)
 		return img;
 	}
 	int w = gtk.texture_get_width(texture), h = gtk.texture_get_height(texture);
-	sk_sp<SkImage> shared = shared_image(texture, w, h);
+	/* the texture's own bytes: the image lives as long as the texture and never keeps it. In the cache it did: pictures
+	 * the app had long dropped (frames it draws into bitmaps, covers scrolled away) stayed in memory, up to 256 of them */
+	if (sk_sp<SkImage> shared = shared_image(texture, w, h)) {
+		if (attach)
+			gtk.object_set_data_full(texture, "atl-shared-image", SkRef(shared.get()), [](gpointer p) { ((SkImage *)p)->unref(); });
+		pthread_mutex_unlock(&g_image_lock);
+		return shared;
+	}
 	/* A swapped EGL frame is never reused as another frame. Retaining
-	 * its texture can pin every buffer in the producer's three-buffer
-	 * pool. A shared 1080p readback also pins ~8 MB outside the byte limit. */
+	 * its texture can pin every buffer in the producer's three-buffer pool. */
 	bool transient = gtk.object_get_data && gtk.object_get_data(texture, "atl-egl-frame");
-	if (shared && transient) {
-		pthread_mutex_unlock(&g_image_lock);
-		return shared;
-	}
-	if (shared) {
-		/* the texture's own bytes: nothing is counted against the cache, which keeps a bounded number of them */
-		gtk.object_ref(texture);
-		g_images.push_front({texture, shared, 0});
-		g_image_index[texture] = g_images.begin();
-		while (g_images.size() > 256) {
-			ImageEntry &e = g_images.back();
-			g_image_bytes -= e.bytes;
-			g_image_index.erase(e.texture);
-			gtk.object_unref(e.texture);
-			g_images.pop_back();
-		}
-		pthread_mutex_unlock(&g_image_lock);
-		return shared;
-	}
 	SkBitmap bm;
 	if (w <= 0 || h <= 0 || !bm.tryAllocPixels(SkImageInfo::MakeN32Premul(w, h))) {
 		pthread_mutex_unlock(&g_image_lock);

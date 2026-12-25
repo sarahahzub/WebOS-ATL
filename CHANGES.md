@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.254
+
+- **Less memory in apps that draw their own pictures.** Pictures an app had already dropped stayed in memory, up to 256 of them. A music visualiser grew to 690 MB within a minute; it now stays below 450 MB.
+
 ## 0.2.253
 
 - **Hidden animations no longer slow an app down.** A loading animation that went on behind the finished page redrew the whole screen about 70 times a second and kept one CPU core busy.
