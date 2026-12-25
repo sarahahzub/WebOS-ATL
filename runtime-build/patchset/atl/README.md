@@ -36,6 +36,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1310 | Layers of render nodes and views (`setLayerType`): fading edges and shimmer masks work on their own content |
 | 1320 | The background colour of a view that draws itself lies below its drawing |
 | 1330 | Text is drawn as it was measured, with the colours and sizes of its spans; `Paint` measures for real |
+| 1340 | Bold and italic text: a `Typeface` has a weight and a slant, for paints, text views, Compose and spans |
 | 1350 | The buffers of an EGL surface follow the size of its view, and video behind them stays in its place |
 
 ## Read or compare the source

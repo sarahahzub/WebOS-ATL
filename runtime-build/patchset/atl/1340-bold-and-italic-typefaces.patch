@@ -1,0 +1,862 @@
+From 33c52ad18a885ad7bcadabd0cd02b89210655869 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:46:40 +0530
+Subject: [PATCH] Typeface: bold and italic text
+
+A Typeface was a placeholder without a style, and Paint.setTypeface() and TextView.setTypeface(Typeface) ignored it. Bold
+text was normal everywhere but in a TextView with android:textStyle: every heading in Jetpack Compose, text drawn on a
+canvas, and views whose font is set in code.
+
+A Typeface now has a family (sans serif, serif, monospace), a weight and a slant; one made from an app's font file takes
+them from the file, the text itself stays in the system font. Paint, TextView, TypefaceSpan and an app's own spans
+(updateDrawState) use it, fake bold and skewed text take the bold and italic fonts. Weights from 600
+on are bold, others normal: the runtime has no fonts in between, and fontconfig took a different font for them.
+
+A TextView also takes the font family's name and the text style of its text appearance. Paint.ascent() and descent()
+return the font's values; descent() was 0, so text that an app centred by them sat too low.
+---
+ src/api-impl-jni/graphics/AndroidPaint.h      |   7 +
+ .../graphics/android_graphics_Paint.c         |  14 ++
+ src/api-impl-jni/text/android_text_Layout.c   |   9 +-
+ src/api-impl/android/graphics/Paint.java      |  50 ++++-
+ src/api-impl/android/graphics/Typeface.java   | 191 +++++++++++++++---
+ src/api-impl/android/graphics/fonts/Font.java |  93 ++++++++-
+ src/api-impl/android/text/Layout.java         |  44 +++-
+ .../android/text/style/CharacterStyle.java    |   4 +
+ .../android/text/style/TypefaceSpan.java      |  39 +++-
+ src/api-impl/android/widget/TextView.java     |  53 +++--
+ 10 files changed, 440 insertions(+), 64 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/AndroidPaint.h b/src/api-impl-jni/graphics/AndroidPaint.h
+index b40e355..40f6191 100644
+--- a/src/api-impl-jni/graphics/AndroidPaint.h
++++ b/src/api-impl-jni/graphics/AndroidPaint.h
+@@ -29,5 +29,12 @@ struct AndroidPaint {
+ 	int shader_nstops;
+ };
+ 
++/* the weight of a font for Android's 1..1000. The runtime's fonts are normal and bold: for a weight in between fontconfig
++ * took any other font that has it, so headings and labels of one screen were set in different fonts. */
++static inline PangoWeight atl_pango_weight(int weight)
++{
++	return weight >= 600 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL;
++}
++
+ /* android_text_Layout.c: a text in the paint's font, kept for the next call; read only, unref after use */
+ PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring text);
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index 9d6ba3e..f7167b5 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -193,6 +193,20 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1text_1size(JNIEn
+ 	pango_font_description_set_absolute_size(paint->font, roundf(size * PANGO_SCALE));
+ }
+ 
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1font(JNIEnv *env, jclass clazz, jlong paint_ptr, jstring family, jint weight, jboolean italic)
++{
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	if (family) {
++		const char *name = (*env)->GetStringUTFChars(env, family, NULL);
++		pango_font_description_set_family(paint->font, name);
++		(*env)->ReleaseStringUTFChars(env, family, name);
++	} else {
++		pango_font_description_unset_fields(paint->font, PANGO_FONT_MASK_FAMILY);
++	}
++	pango_font_description_set_weight(paint->font, atl_pango_weight(weight));
++	pango_font_description_set_style(paint->font, italic ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
++}
++
+ JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1get_1text_1size(JNIEnv *env, jclass clazz, jlong paint_ptr)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index ffe2afa..a6bdbc5 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -83,7 +83,8 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1replacements(JNIEnv
+ }
+ 
+ /* Character spans from Layout.spanAttributes: {start, end, kind, value} per span, UTF-16 offsets. Kinds: 0 colour
+- * (ARGB), 1 absolute size (Pango units), 2 bold, 3 italic, 4 underline, 5 strikethrough. A span colour sets its
++ * (ARGB), 1 absolute size (Pango units), 2 bold, 3 italic, 4 underline, 5 strikethrough,
++ * 6 weight, 7 family (0 sans serif, 1 serif, 2 monospace). A span colour sets its
+  * own alpha too, because GTK's renderer otherwise takes the alpha of the colour the layout is drawn with. */
+ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1spans(JNIEnv *env, jclass class, jlong layout, jintArray spans)
+ {
+@@ -122,6 +123,12 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1spans(JNIEnv *env,
+ 			case 5:
+ 				a[0] = pango_attr_strikethrough_new(TRUE);
+ 				break;
++			case 6:
++				a[0] = pango_attr_weight_new(atl_pango_weight(s[i + 3]));
++				break;
++			case 7:
++				a[0] = pango_attr_family_new(s[i + 3] == 1 ? "serif" : s[i + 3] == 2 ? "monospace" : "sans-serif");
++				break;
+ 		}
+ 		for (int k = 0; k < 2; k++) {
+ 			if (!a[k])
+diff --git a/src/api-impl/android/graphics/Paint.java b/src/api-impl/android/graphics/Paint.java
+index e94e263..acffe5e 100644
+--- a/src/api-impl/android/graphics/Paint.java
++++ b/src/api-impl/android/graphics/Paint.java
+@@ -22,6 +22,9 @@ public class Paint {
+ 	private Shader shader;
+ 	private Align align = Align.LEFT; /* AOSP's default; the native paint starts left too (the field said CENTER) */
+ 	private ColorFilter color_filter;
++	private Typeface typeface;
++	private boolean fakeBold;
++	private float skewX;
+ 
+ 	public Paint() {
+ 		paint = native_create();
+@@ -44,6 +47,9 @@ public class Paint {
+ 		this.shader = src.shader;
+ 		this.align = src.align;
+ 		this.color_filter = src.color_filter;
++		this.typeface = src.typeface;
++		this.fakeBold = src.fakeBold;
++		this.skewX = src.skewX;
+ 	}
+ 
+ 	public void setColor(int color) {
+@@ -120,8 +126,18 @@ public class Paint {
+ 	}
+ 
+ 	public Typeface setTypeface(Typeface typeface) {
++		if (typeface != this.typeface) {
++			this.typeface = typeface;
++			atlSetFont();
++		}
+ 		return typeface;
+ 	}
++	/* fake bold and skewed text come from the bold and italic fonts, which the text is measured with too */
++	private void atlSetFont() {
++		int weight = typeface != null ? typeface.getWeight() : 400;
++		native_set_font(paint, typeface != null ? typeface.atlFamily() : null, fakeBold && weight < 600 ? 700 : weight,
++				skewX != 0 || (typeface != null && typeface.isItalic()));
++	}
+ 	public void getTextBounds(String text, int start, int end, Rect bounds) {
+ 		if (end > text.length())
+ 			end = text.length();
+@@ -196,7 +212,9 @@ public class Paint {
+ 	}
+ 
+ 	public float ascent() {
+-		return -getTextSize();
++		FontMetrics metrics = new FontMetrics();
++		getFontMetrics(metrics);
++		return metrics.ascent;
+ 	}
+ 
+ 	public float measureText(char[] text, int index, int count) {
+@@ -323,7 +341,12 @@ public class Paint {
+ 	public /*native*/ void setSubpixelText(boolean subpixelText) {}
+ 	public /*native*/ void setUnderlineText(boolean underlineText) {}
+ 	public /*native*/ void setStrikeThruText(boolean strikeThruText) {}
+-	public /*native*/ void setFakeBoldText(boolean fakeBoldText) {}
++	public void setFakeBoldText(boolean fakeBoldText) {
++		if (fakeBoldText != fakeBold) {
++			fakeBold = fakeBoldText;
++			atlSetFont();
++		}
++	}
+ 
+ 	public float getStrokeWidth() {
+ 		return native_get_stroke_width(paint);
+@@ -337,10 +360,19 @@ public class Paint {
+ 
+ 	public /*native*/ float getTextScaleX() { return 0; }
+ 	public /*native*/ void setTextScaleX(float scaleX) {}
+-	public /*native*/ float getTextSkewX() { return 0; }
+-	public /*native*/ void setTextSkewX(float skewX) {}
++	public float getTextSkewX() { return skewX; }
++	public void setTextSkewX(float skewX) {
++		if (skewX != this.skewX) {
++			this.skewX = skewX;
++			atlSetFont();
++		}
++	}
+ 
+-	public /*native*/ float descent() { return 0; }
++	public float descent() {
++		FontMetrics metrics = new FontMetrics();
++		getFontMetrics(metrics);
++		return metrics.descent;
++	}
+ 	public float getFontMetrics(FontMetrics metrics) {
+ 		return native_get_font_metrics(paint, metrics);
+ 	}
+@@ -423,7 +455,7 @@ public class Paint {
+ 	}
+ 
+ 	public Typeface getTypeface() {
+-		return new Typeface();
++		return typeface != null ? typeface : Typeface.DEFAULT;
+ 	}
+ 
+ 	public void setTextAlign(Align align) {
+@@ -554,7 +586,7 @@ public class Paint {
+ 	public MaskFilter setMaskFilter(MaskFilter filter) { return filter; }
+ 
+ 	public boolean isFakeBoldText() {
+-		return false;
++		return fakeBold;
+ 	}
+ 
+ 	public void setFontFeatureSettings(String settings) {}
+@@ -570,9 +602,13 @@ public class Paint {
+ 		shader = null;
+ 		align = Align.LEFT;
+ 		color_filter = null;
++		typeface = null;
++		fakeBold = false;
++		skewX = 0;
+ 	}
+ 
+ 	private static native long native_create();
++	private static native void native_set_font(long paint, String family, int weight, boolean italic);
+ 	private static native long native_clone(long paint);
+ 	private static native void native_recycle(long paint);
+ 	private static native void native_set_color(long paint, int color);
+diff --git a/src/api-impl/android/graphics/Typeface.java b/src/api-impl/android/graphics/Typeface.java
+index 63e34ef..2f4b209 100644
+--- a/src/api-impl/android/graphics/Typeface.java
++++ b/src/api-impl/android/graphics/Typeface.java
+@@ -3,73 +3,178 @@ package android.graphics;
+ import android.content.res.AssetManager;
+ import android.util.ArrayMap;
+ import java.io.File;
++import java.io.FileInputStream;
++import java.io.IOException;
++import java.io.InputStream;
+ import java.util.Map;
+ 
++/*
++ * Text is drawn in the system fonts. A Typeface says which of them (sans serif, serif, monospace), how bold and whether
++ * slanted; one made from an app's font file has the weight and the slant of that file.
++ */
+ public class Typeface {
+ 
++	// Style
++	public static final int NORMAL = 0;
++	public static final int BOLD = 1;
++	public static final int ITALIC = 2;
++	public static final int BOLD_ITALIC = 3;
++
+ 	/**
+ 	 * The default NORMAL typeface object
+ 	 */
+-	public static final Typeface DEFAULT = create((String)null, 0);
++	public static final Typeface DEFAULT = create((String)null, NORMAL);
+ 	/**
+ 	 * The default BOLD typeface object. Note: this may be not actually be
+ 	 * bold, depending on what fonts are installed. Call getStyle() to know
+ 	 * for sure.
+ 	 */
+-	public static final Typeface DEFAULT_BOLD = create((String)null, 0);
++	public static final Typeface DEFAULT_BOLD = create((String)null, BOLD);
+ 	/**
+ 	 * The NORMAL style of the default sans serif typeface.
+ 	 */
+-	public static final Typeface SANS_SERIF = create((String)null, 0);
++	public static final Typeface SANS_SERIF = create("sans-serif", NORMAL);
+ 	/**
+ 	 * The NORMAL style of the default serif typeface.
+ 	 */
+-	public static final Typeface SERIF = create((String)null, 0);
++	public static final Typeface SERIF = create("serif", NORMAL);
+ 	/**
+ 	 * The NORMAL style of the default monospace typeface.
+ 	 */
+-	public static final Typeface MONOSPACE = create((String)null, 0);
++	public static final Typeface MONOSPACE = create("monospace", NORMAL);
+ 
+ 	/* Hidden AOSP field that apps read by reflection: the system font map.
+ 	 * ATL resolves fonts through fontconfig, so it starts empty; readers may add to it. */
+ 	private static final Map<String, Typeface> sSystemFontMap = new ArrayMap<String, Typeface>();
+ 
+-	// Style
+-	public static final int NORMAL = 0;
+-	public static final int BOLD = 1;
+-	public static final int ITALIC = 2;
+-	public static final int BOLD_ITALIC = 3;
+-
+ 	public long native_instance = 0; // directly accessed by androidx
+ 
++	private final String family; // for Pango: "serif", "monospace" or null, the default font
++	private final int baseWeight; // of the family, what a style is applied to
++	private final int weight;
++	private final boolean italic;
++
++	private Typeface(String family, int baseWeight, int weight, boolean italic) {
++		this.family = family;
++		this.baseWeight = baseWeight;
++		this.weight = weight;
++		this.italic = italic;
++	}
++
++	/* the weight and slant of font files used so far, by path */
++	private static final Map<String, Typeface> fileFaces = new ArrayMap<String, Typeface>();
++
+ 	public static Typeface createFromAsset(AssetManager mgr, String path) {
+-		return DEFAULT;
++		synchronized (fileFaces) {
++			Typeface face = fileFaces.get(path);
++			if (face == null) {
++				try (InputStream in = mgr.open(path)) {
++					face = fromFont(in);
++				} catch (IOException | RuntimeException e) {
++					return DEFAULT;
++				}
++				fileFaces.put(path, face);
++			}
++			return face;
++		}
++	}
++
++	public static Typeface create(String familyName, int style) {
++		String family = null;
++		int weight = 400;
++		if (familyName != null) {
++			String name = familyName.toLowerCase(java.util.Locale.ROOT);
++			if (name.contains("mono") || name.startsWith("courier"))
++				family = "monospace";
++			else if (name.equals("serif") || name.startsWith("serif-") || name.startsWith("times") || name.equals("georgia"))
++				family = "serif";
++			if (name.endsWith("-thin"))
++				weight = 100;
++			else if (name.endsWith("-light"))
++				weight = 300;
++			else if (name.endsWith("-medium"))
++				weight = 500;
++			else if (name.endsWith("-black"))
++				weight = 900;
++		}
++		return new Typeface(family, weight, styled(weight, style), (style & ITALIC) != 0);
+ 	}
+ 
+-	public static Typeface create(String family_name, int style) {
+-		Typeface ret = new Typeface();
+-		return ret;
++	/* as Android's minikin: bold is 300 more than the family's own weight */
++	private static int styled(int weight, int style) {
++		return (style & BOLD) != 0 ? Math.min(weight + 300, 1000) : weight;
+ 	}
+ 
+ 	public static Typeface create(Typeface typeface, int style) {
+-		return typeface != null ? typeface : DEFAULT;
++		if (typeface == null)
++			typeface = DEFAULT;
++		if (typeface.getStyle() == style)
++			return typeface;
++		return new Typeface(typeface.family, typeface.baseWeight, styled(typeface.baseWeight, style), (style & ITALIC) != 0);
+ 	}
+ 
+-	/* API 28: family with a weight (1..1000) and italic flag. Was a StubGen null (Compose TypefaceHelperMethodsApi28) */
++	/* API 28: family with a weight (1..1000) and italic flag */
+ 	public static Typeface create(Typeface family, int weight, boolean italic) {
+-		return family != null ? family : DEFAULT;
++		if (weight < 1 || weight > 1000)
++			throw new IllegalArgumentException("weight must be in [1,1000]: " + weight);
++		if (family == null)
++			family = DEFAULT;
++		if (family.weight == weight && family.italic == italic)
++			return family;
++		return new Typeface(family.family, family.baseWeight, weight, italic);
+ 	}
+ 
+ 	public static Typeface createFromFile(String path) {
+-		return DEFAULT;
++		return createFromFile(new File(path));
+ 	}
+ 
+ 	public static Typeface createFromFile(File file) {
+-		return DEFAULT;
++		try (InputStream in = new FileInputStream(file)) {
++			return fromFont(in);
++		} catch (IOException | RuntimeException e) {
++			return DEFAULT;
++		}
++	}
++
++	/** the default font in the weight and slant of a font file */
++	static Typeface fromFont(InputStream in) throws IOException {
++		int style = android.graphics.fonts.Font.atlReadStyle(in);
++		int weight = style & 0xffff;
++		return new Typeface(null, weight, weight, (style >> 16) != 0);
+ 	}
+ 
+ 	public int getStyle() {
+-		return 0;
++		return (weight >= 600 ? BOLD : 0) | (italic ? ITALIC : 0);
++	}
++
++	public int getWeight() {
++		return weight;
++	}
++
++	public final boolean isBold() {
++		return (getStyle() & BOLD) != 0;
++	}
++
++	public final boolean isItalic() {
++		return italic;
++	}
++
++	/** the font family for Pango, null: the default one */
++	public String atlFamily() {
++		return family;
++	}
++
++	@Override
++	public boolean equals(Object o) {
++		if (!(o instanceof Typeface))
++			return false;
++		Typeface t = (Typeface)o;
++		return weight == t.weight && italic == t.italic && baseWeight == t.baseWeight && java.util.Objects.equals(family, t.family);
++	}
++
++	@Override
++	public int hashCode() {
++		return java.util.Objects.hash(family, baseWeight, weight, italic);
+ 	}
+ 
+ 	public static Typeface defaultFromStyle(int style) {
+@@ -84,11 +189,17 @@ public class Typeface {
+ 		return createFromFamiliesWithDefault(families);
+ 	}
+ 
+-	/* Typeface for android.graphics.fonts families (androidx TypefaceCompatApi29Impl); text uses the system font */
++	/* Typeface for android.graphics.fonts families (androidx TypefaceCompatApi29Impl) */
+ 	public static final class CustomFallbackBuilder {
+-		public CustomFallbackBuilder(android.graphics.fonts.FontFamily family) {}
++		private final android.graphics.fonts.FontFamily family;
++		private android.graphics.fonts.FontStyle style;
++
++		public CustomFallbackBuilder(android.graphics.fonts.FontFamily family) {
++			this.family = family;
++		}
+ 
+ 		public CustomFallbackBuilder setStyle(android.graphics.fonts.FontStyle style) {
++			this.style = style;
+ 			return this;
+ 		}
+ 
+@@ -105,19 +216,47 @@ public class Typeface {
+ 		}
+ 
+ 		public Typeface build() {
+-			return DEFAULT;
++			android.graphics.fonts.FontStyle s = style;
++			if (s == null && family != null && family.getSize() > 0)
++				s = family.getFont(0).getStyle();
++			if (s == null)
++				return DEFAULT;
++			return new Typeface(null, s.getWeight(), s.getWeight(), s.getSlant() == android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC);
+ 		}
+ 	}
+ 
+ 	public static class Builder {
+-		public Builder(AssetManager mgr, String path) {}
++		private Typeface face;
++		private int weight = -1, italic = -1;
++
++		public Builder(AssetManager mgr, String path) {
++			face = createFromAsset(mgr, path);
++		}
++
++		public Builder(String path) {
++			face = createFromFile(path);
++		}
++
++		public Builder(File file) {
++			face = createFromFile(file);
++		}
++
++		public Builder setWeight(int weight) {
++			this.weight = weight;
++			return this;
++		}
++
++		public Builder setItalic(boolean italic) {
++			this.italic = italic ? 1 : 0;
++			return this;
++		}
+ 
+ 		public Builder setFontVariationSettings(String settings) {
+ 			return this;
+ 		}
+ 
+ 		public Typeface build() {
+-			return DEFAULT;
++			return create(face, weight > 0 ? weight : face.weight, italic >= 0 ? italic == 1 : face.italic);
+ 		}
+ 	}
+ }
+diff --git a/src/api-impl/android/graphics/fonts/Font.java b/src/api-impl/android/graphics/fonts/Font.java
+index cfd6a82..df3f16c 100644
+--- a/src/api-impl/android/graphics/fonts/Font.java
++++ b/src/api-impl/android/graphics/fonts/Font.java
+@@ -3,11 +3,17 @@ package android.graphics.fonts;
+ import android.content.res.AssetManager;
+ import android.content.res.Resources;
+ import android.os.ParcelFileDescriptor;
++import java.io.BufferedInputStream;
++import java.io.ByteArrayInputStream;
++import java.io.DataInputStream;
+ import java.io.File;
++import java.io.FileInputStream;
++import java.io.IOException;
++import java.io.InputStream;
+ import java.nio.ByteBuffer;
+ 
+ /*
+- * ATL draws text with the system fonts (Typeface is a placeholder), so a Font only keeps its style. This lets
++ * ATL draws text with the system fonts, so a Font only keeps its style. This lets
+  * androidx TypefaceCompatApi29Impl (ResourcesCompat.getFont for res/font files) get a Typeface instead of null.
+  */
+ public final class Font {
+@@ -29,9 +35,65 @@ public final class Font {
+ 	public File getFile() { return file; }
+ 	public ByteBuffer getBuffer() { return buffer; }
+ 
++	private static InputStream stream(ByteBuffer buffer) {
++		ByteBuffer b = buffer.duplicate();
++		byte[] data = new byte[b.remaining()];
++		b.get(data);
++		return new ByteArrayInputStream(data);
++	}
++
++	/** the weight (1..1000) of a TrueType or OpenType file, plus 1 &lt;&lt; 16 if it is slanted: its OS/2 table */
++	public static int atlReadStyle(InputStream stream) throws IOException {
++		DataInputStream in = new DataInputStream(new BufferedInputStream(stream, 8192));
++		int tag = in.readInt();
++		long pos = 4;
++		if (tag == 0x74746366) { // a collection: its first font
++			in.readInt();
++			in.readInt();
++			long first = in.readInt() & 0xffffffffL;
++			skip(in, first - 16);
++			in.readInt();
++			pos = first + 4;
++		}
++		int tables = in.readUnsignedShort();
++		skip(in, 6);
++		pos += 8;
++		for (int i = 0; i < tables; i++) {
++			int name = in.readInt();
++			in.readInt();
++			long offset = in.readInt() & 0xffffffffL;
++			in.readInt();
++			pos += 16;
++			if (name == 0x4f532f32) { // OS/2: usWeightClass at 4, fsSelection at 62
++				if (offset < pos)
++					break;
++				skip(in, offset - pos + 4);
++				int weight = in.readUnsignedShort();
++				skip(in, 56);
++				int selection = in.readUnsignedShort();
++				if (weight < 1 || weight > 1000)
++					weight = FontStyle.FONT_WEIGHT_NORMAL;
++				return weight | ((selection & 0x201) != 0 ? 1 << 16 : 0);
++			}
++		}
++		return FontStyle.FONT_WEIGHT_NORMAL;
++	}
++
++	private static void skip(DataInputStream in, long n) throws IOException {
++		while (n > 0) {
++			long k = in.skip(n);
++			if (k <= 0) {
++				in.readByte(); // throws at the end
++				k = 1;
++			}
++			n -= k;
++		}
++	}
++
+ 	public static final class Builder {
+-		private int weight = FontStyle.FONT_WEIGHT_NORMAL;
+-		private int slant = FontStyle.FONT_SLANT_UPRIGHT;
++		private int weight = FontStyle.FONT_WEIGHT_UNSPECIFIED; // the font file's own
++		private int slant = -1;
++		private InputStream in;
+ 		private int ttcIndex;
+ 		private File file;
+ 		private ByteBuffer buffer;
+@@ -40,8 +102,20 @@ public final class Font {
+ 		public Builder(File file) { this.file = file; }
+ 		public Builder(ParcelFileDescriptor fd) {}
+ 		public Builder(ParcelFileDescriptor fd, long offset, long size) {}
+-		public Builder(AssetManager am, String path) {}
+-		public Builder(Resources res, int resId) {}
++		public Builder(AssetManager am, String path) {
++			try {
++				in = am.open(path);
++			} catch (IOException e) {
++				// keeps the normal style
++			}
++		}
++		public Builder(Resources res, int resId) {
++			try {
++				in = res.openRawResource(resId);
++			} catch (RuntimeException e) {
++				// keeps the normal style
++			}
++		}
+ 		public Builder(Font font) {
+ 			weight = font.style.getWeight();
+ 			slant = font.style.getSlant();
+@@ -69,7 +143,14 @@ public final class Font {
+ 		public Builder setFontVariationSettings(FontVariationAxis[] axes) { return this; }
+ 
+ 		public Font build() {
+-			return new Font(new FontStyle(weight, slant), ttcIndex, file, buffer);
++			int own = FontStyle.FONT_WEIGHT_NORMAL;
++			try (InputStream font = in != null ? in : buffer != null ? stream(buffer) : file != null ? new FileInputStream(file) : null) {
++				if (font != null && (weight < 0 || slant < 0))
++					own = atlReadStyle(font);
++			} catch (IOException | RuntimeException e) {
++				// keeps the normal style
++			}
++			return new Font(new FontStyle(weight >= 0 ? weight : own & 0xffff, slant >= 0 ? slant : own >> 16), ttcIndex, file, buffer);
+ 		}
+ 	}
+ }
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index b1c4c33..bdee357 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -4,6 +4,7 @@ import android.atl.GskCanvas;
+ import android.graphics.Canvas;
+ import android.graphics.Paint;
+ import android.graphics.Path;
++import android.graphics.Typeface;
+ import android.text.style.AbsoluteSizeSpan;
+ import android.text.style.CharacterStyle;
+ import android.text.style.ForegroundColorSpan;
+@@ -11,6 +12,7 @@ import android.text.style.RelativeSizeSpan;
+ import android.text.style.ReplacementSpan;
+ import android.text.style.StrikethroughSpan;
+ import android.text.style.StyleSpan;
++import android.text.style.TypefaceSpan;
+ import android.text.style.UnderlineSpan;
+ 
+ public class Layout {
+@@ -84,6 +86,8 @@ public class Layout {
+ 	private static final int SPAN_ITALIC = 3;
+ 	private static final int SPAN_UNDERLINE = 4;
+ 	private static final int SPAN_STRIKE = 5;
++	private static final int SPAN_WEIGHT = 6;
++	private static final int SPAN_FAMILY = 7; /* 0 sans serif, 1 serif, 2 monospace */
+ 
+ 	/*
+ 	 * The character spans Android applies to a run of text, as {start, end, kind, value} (UTF-16 offsets), in the
+@@ -95,7 +99,7 @@ public class Layout {
+ 		CharacterStyle[] spans = spanned.getSpans(0, spanned.length(), CharacterStyle.class);
+ 		if (spans == null || spans.length == 0)
+ 			return new int[0];
+-		int[] out = new int[spans.length * 8];
++		int[] out = new int[spans.length * 20];
+ 		int n = 0;
+ 		for (CharacterStyle span : spans) {
+ 			int start = spanned.getSpanStart(span), end = spanned.getSpanEnd(span);
+@@ -126,11 +130,49 @@ public class Layout {
+ 				out[n++] = start; out[n++] = end; out[n++] = SPAN_UNDERLINE; out[n++] = 0;
+ 			} else if (span instanceof StrikethroughSpan) {
+ 				out[n++] = start; out[n++] = end; out[n++] = SPAN_STRIKE; out[n++] = 0;
++			} else if (span instanceof TypefaceSpan || !(span instanceof ReplacementSpan || span.getClass().getName().startsWith("android."))) {
++				n = paintSpan(span, paint, out, n, start, end);
+ 			}
+ 		}
+ 		return n < out.length ? java.util.Arrays.copyOf(out, n) : out;
+ 	}
+ 
++	/* the paint the spans change; a Paint has native memory that is not freed with it */
++	private static final ThreadLocal<TextPaint> spanPaint = new ThreadLocal<TextPaint>();
++
++	/* A span that changes the paint itself, such as an app's own (Compose's font and colour spans): what is different.
++	 * updateMeasureState() makes the same changes to the font: with both, a span that scales the text would do it twice. */
++	private static int paintSpan(CharacterStyle span, TextPaint paint, int[] out, int n, int start, int end) {
++		TextPaint p = spanPaint.get();
++		if (p == null)
++			spanPaint.set(p = new TextPaint());
++		p.set(paint);
++		try {
++			span.updateDrawState(p);
++		} catch (RuntimeException e) {
++			return n;
++		}
++		Typeface was = paint.getTypeface(), now = p.getTypeface();
++		int weight = p.isFakeBoldText() && now.getWeight() < 600 ? 700 : now.getWeight();
++		if (weight != was.getWeight()) {
++			out[n++] = start; out[n++] = end; out[n++] = SPAN_WEIGHT; out[n++] = weight;
++		}
++		if ((now.isItalic() || p.getTextSkewX() != 0) && !was.isItalic()) {
++			out[n++] = start; out[n++] = end; out[n++] = SPAN_ITALIC; out[n++] = 0;
++		}
++		String family = now.atlFamily();
++		if (!java.util.Objects.equals(family, was.atlFamily())) {
++			out[n++] = start; out[n++] = end; out[n++] = SPAN_FAMILY; out[n++] = family == null ? 0 : family.equals("serif") ? 1 : 2;
++		}
++		if (p.getColor() != paint.getColor() && p.getAlpha() != 0) {
++			out[n++] = start; out[n++] = end; out[n++] = SPAN_COLOR; out[n++] = p.getColor();
++		}
++		if (p.getTextSize() != paint.getTextSize() && p.getTextSize() > 0) {
++			out[n++] = start; out[n++] = end; out[n++] = SPAN_SIZE; out[n++] = Math.round(p.getTextSize() * 1024);
++		}
++		return n;
++	}
++
+ 	/** at most maxLines lines (Pango: negative height = line count), ellipsized if the layout has an ellipsize mode */
+ 	protected void applyMaxLines(int maxLines, boolean ellipsized) {
+ 		native_set_max_lines(layout, maxLines, ellipsized);
+diff --git a/src/api-impl/android/text/style/CharacterStyle.java b/src/api-impl/android/text/style/CharacterStyle.java
+index 31f0beb..2a09505 100644
+--- a/src/api-impl/android/text/style/CharacterStyle.java
++++ b/src/api-impl/android/text/style/CharacterStyle.java
+@@ -1,7 +1,11 @@
+ package android.text.style;
+ 
++import android.text.TextPaint;
++
+ public class CharacterStyle {
+ 
++	public void updateDrawState(TextPaint paint) {}
++
+ 	public CharacterStyle getUnderlying() {
+ 		return this;
+ 	}
+diff --git a/src/api-impl/android/text/style/TypefaceSpan.java b/src/api-impl/android/text/style/TypefaceSpan.java
+index d91961b..21626ff 100644
+--- a/src/api-impl/android/text/style/TypefaceSpan.java
++++ b/src/api-impl/android/text/style/TypefaceSpan.java
+@@ -1,5 +1,42 @@
+ package android.text.style;
+ 
++import android.graphics.Typeface;
++import android.text.TextPaint;
++
+ public class TypefaceSpan extends MetricAffectingSpan {
+-	public TypefaceSpan(String typeface) {}
++	private final String family;
++	private final Typeface typeface;
++
++	public TypefaceSpan(String family) {
++		this.family = family;
++		this.typeface = null;
++	}
++
++	public TypefaceSpan(Typeface typeface) {
++		this.family = null;
++		this.typeface = typeface;
++	}
++
++	public String getFamily() {
++		return family;
++	}
++
++	public Typeface getTypeface() {
++		return typeface;
++	}
++
++	/* a family keeps the style the text has */
++	private void apply(TextPaint paint) {
++		paint.setTypeface(typeface != null ? typeface : Typeface.create(family, paint.getTypeface().getStyle()));
++	}
++
++	@Override
++	public void updateDrawState(TextPaint paint) {
++		apply(paint);
++	}
++
++	@Override
++	public void updateMeasureState(TextPaint paint) {
++		apply(paint);
++	}
+ }
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 426efa6..054ee20 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -88,6 +88,7 @@ public class TextView extends View {
+ 				if (aa.hasValue(com.android.internal.R.styleable.TextAppearance_textSize)) {
+ 					ctorTextSize(aa.getDimensionPixelSize(com.android.internal.R.styleable.TextAppearance_textSize, 10));
+ 				}
++				atlFontFromStyle(aa, com.android.internal.R.styleable.TextAppearance_fontFamily, com.android.internal.R.styleable.TextAppearance_textStyle);
+ 				aa.recycle();
+ 			}
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_textColor)) {
+@@ -97,10 +98,7 @@ public class TextView extends View {
+ 				ctorTextSize(a.getDimensionPixelSize(com.android.internal.R.styleable.TextView_textSize, 10));
+ 			}
+ 
+-			if (a.hasValue(com.android.internal.R.styleable.TextView_textStyle)) {
+-				int textStyle = a.getInt(com.android.internal.R.styleable.TextView_textStyle, 0);
+-				setTypeface(getTypeface(), textStyle);
+-			}
++			atlFontFromStyle(a, com.android.internal.R.styleable.TextView_fontFamily, com.android.internal.R.styleable.TextView_textStyle);
+ 
+ 			/* remember maxLines/lines/singleLine for getMaxLines() (layout does not use them) */
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_maxLines))
+@@ -440,27 +438,38 @@ public class TextView extends View {
+ 	private Typeface mTypeface;
+ 
+ 	public void setTypeface(Typeface tf, int style) {
+-		mTypeface = tf;
+-		String[] classesToRemove = {"ATL-font-bold", "ATL-font-italic"};
+-		native_removeClasses(widget, classesToRemove);
+-
+-		switch (style) {
+-			case Typeface.BOLD:
+-				native_addClass(widget, "ATL-font-bold");
+-				break;
+-			case Typeface.ITALIC:
+-				native_addClass(widget, "ATL-font-italic");
+-				break;
+-			case Typeface.BOLD_ITALIC:
+-				native_addClass(widget, "ATL-font-bold");
+-				native_addClass(widget, "ATL-font-italic");
+-				break;
+-			default:
+-				break;
+-		}
++		if (style > 0)
++			tf = tf == null ? Typeface.defaultFromStyle(style) : Typeface.create(tf, style);
++		setTypeface(tf);
+ 	}
++
++	private int atlFontClasses; /* the Typeface style the widget has */
++
+ 	public void setTypeface(Typeface tf) {
+ 		mTypeface = tf;
++		if (paint != null)
++			paint.setTypeface(tf);
++		int style = tf != null ? tf.getStyle() : 0;
++		if (style == atlFontClasses)
++			return;
++		atlFontClasses = style;
++		String[] classesToRemove = {"ATL-font-bold", "ATL-font-italic"};
++		native_removeClasses(widget, classesToRemove);
++		if ((style & Typeface.BOLD) != 0)
++			native_addClass(widget, "ATL-font-bold");
++		if ((style & Typeface.ITALIC) != 0)
++			native_addClass(widget, "ATL-font-italic");
++	}
++
++	/* android:fontFamily (a family's name) and android:textStyle */
++	private void atlFontFromStyle(TypedArray a, int familyIndex, int styleIndex) {
++		boolean hasStyle = a.hasValue(styleIndex);
++		int style = hasStyle ? a.getInt(styleIndex, 0) : 0;
++		String family = a.hasValue(familyIndex) && a.getResourceId(familyIndex, 0) == 0 ? a.getString(familyIndex) : null;
++		if (family != null)
++			setTypeface(Typeface.create(family, hasStyle ? style : getTypeface().getStyle()));
++		else if (hasStyle)
++			setTypeface(Typeface.create(getTypeface(), style));
+ 	}
+ 	/* line spacing is stored (getLineHeight/getLineSpacing*); the GTK label does not use it */
+ 	private float atlSpacingAdd = 0.f, atlSpacingMult = 1.f;
+-- 
+2.43.0
+

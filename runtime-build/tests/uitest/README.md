@@ -45,3 +45,6 @@ work on the layer's content only, and a layer's paint must take effect, for rend
 Use `UITEST_CASE=text` with `ATL_SKIA=1` to check text on a canvas: it must be as wide as it was measured, down to the
 last letter, also with line breaks in it, keep the colours of its spans, and leave the background colour of the view
 alone. A long text wrapped with `Paint.breakText` must take no more than a moment.
+
+Use `UITEST_CASE=typeface` to check bold text: the stem of a bold letter must cover more than a normal one, for every
+way an app can ask for it (paint, fake bold, spans, text view).

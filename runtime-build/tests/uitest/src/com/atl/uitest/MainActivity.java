@@ -160,6 +160,11 @@ public class MainActivity extends Activity {
 			h.postDelayed(new Step(this, 99), 3000);
 			return;
 		}
+		if ("typeface".equals(System.getenv("UITEST_CASE"))) {
+			new Bold(this).start();
+			h.postDelayed(new Step(this, 99), 1500);
+			return;
+		}
 		if ("text".equals(System.getenv("UITEST_CASE"))) {
 			new Text(this).start();
 			h.postDelayed(new Step(this, 99), 1500);

@@ -10,6 +10,7 @@ Release notes: the section of a version is the text of its GitHub release.
 - **Pictures that apps draw themselves appear.** Visualisers, emulators and picture filters showed an empty picture.
 - **Apps made with Jetpack Compose show more of their content.** Pictures and texts embedded in them could be missing, and fading edges and loading placeholders left see-through bands.
 - **Text is complete.** The last letters of a text could be cut off, and words lost their own colours.
+- **Bold and italic text.** Headings in many apps were shown in normal weight.
 
 ## 0.2.253
 
