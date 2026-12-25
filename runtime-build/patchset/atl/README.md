@@ -34,6 +34,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1290 | `Bitmap`: pixels copied from and to a buffer (visualisers, emulators and filters showed no picture) |
 | 1300 | Views embedded in Jetpack Compose are drawn into its render nodes, not only video views |
 | 1310 | Layers of render nodes and views (`setLayerType`): fading edges and shimmer masks work on their own content |
+| 1320 | The background colour of a view that draws itself lies below its drawing |
 | 1350 | The buffers of an EGL surface follow the size of its view, and video behind them stays in its place |
 
 ## Read or compare the source

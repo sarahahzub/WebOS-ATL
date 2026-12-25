@@ -1,0 +1,97 @@
+From 63bc10374e7cf16c72196e4775cd91bd7ea67407 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:28:11 +0530
+Subject: [PATCH] View: a background colour lies below what the view draws
+
+A colour as a view's background is the look of its GTK widget, which View.onDraw() draws. A view that draws itself
+without calling super.onDraw() had no background, and one that calls it last (item decorations of a RecyclerView come
+before it as well) lost what it had drawn under the colour.
+
+A view with an own onDraw(), dispatchDraw() or draw() now keeps the colour, and View.draw() draws it first, as on
+Android.
+---
+ src/api-impl-jni/views/android_view_View.c | 29 +++++++++++++++++++++-
+ src/api-impl-jni/widgets/WrapperWidget.h   |  1 +
+ 2 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index d300c58..7e293d6 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1310,11 +1310,27 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1requestLayout(JNIEnv *env,
+ /* we kinda need per-widget css */
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
++/* The background colour of a view that draws itself (onDraw, dispatchDraw, draw): View.draw() draws it first. The widget's
++ * own look is drawn by View.onDraw() only: without super.onDraw() the view had no background, and with it at the end the
++ * background covered what the view had drawn. */
++static void set_own_background_color(WrapperWidget *wrapper, guint32 argb)
++{
++	if (wrapper->background_color == argb)
++		return;
++	wrapper->background_color = argb;
++	wrapper_widget_queue_draw(wrapper);
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_native_1setBackgroundColor(JNIEnv *env, jobject this, jlong widget_ptr, jint color)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(widget));
++	const gboolean visible = ((color >> 24) & 0xFF) != 0;
+ 	wrapper_widget_set_background(wrapper, NULL);
++	if (wrapper->draw_method) {
++		set_own_background_color(wrapper, visible ? color : 0);
++		color = 0;
++	}
+ 
+ 	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
+ 
+@@ -1332,7 +1348,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setBackgroundColor(JNIEnv
+ 
+ 	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+ 	g_object_set_data(G_OBJECT(widget), "background_style_provider", css_provider);
+-	if (((color >> 24) & 0xFF) != 0)
++	if (visible)
+ 		widget_set_needs_allocation(widget);
+ }
+ 
+@@ -1341,6 +1357,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setBackgroundDrawable(JNIE
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+ 	GdkPaintable *paintable = GDK_PAINTABLE(_PTR(paintable_ptr));
+ 	wrapper_widget_set_background(WRAPPER_WIDGET(gtk_widget_get_parent(widget)), paintable);
++	set_own_background_color(WRAPPER_WIDGET(gtk_widget_get_parent(widget)), 0);
+ 	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
+ 
+ 	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "background_style_provider");
+@@ -1527,6 +1544,16 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1drawBackground(JNIEnv *env
+ 	GdkSnapshot *snapshot = GDK_SNAPSHOT(_PTR(snapshot_ptr));
+ 	if (wrapper->background)
+ 		gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->background, snapshot);
++	const guint32 argb = wrapper->background_color;
++	if (argb) {
++		const GdkRGBA color = {(argb >> 16 & 0xFF) / 255.f, (argb >> 8 & 0xFF) / 255.f, (argb & 0xFF) / 255.f, (argb >> 24) / 255.f};
++		int width = gtk_widget_get_width(GTK_WIDGET(wrapper)), height = gtk_widget_get_height(GTK_WIDGET(wrapper));
++		if (!width && !height) { /* as wrapper_widget_allocate() */
++			width = wrapper->real_width;
++			height = wrapper->real_height;
++		}
++		gtk_snapshot_append_color(snapshot, &color, &GRAPHENE_RECT_INIT(0, 0, width, height));
++	}
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_view_View_native_1drawContent(JNIEnv *env, jobject this, jlong widget_ptr, jlong snapshot_ptr)
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index ee3c82d..435079f 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -10,6 +10,7 @@ struct _WrapperWidget {
+ 	GtkWidget parent_instance;
+ 	GtkWidget *child;
+ 	GtkWidget *background;
++	guint32 background_color; /* ARGB, of a view that draws itself; 0: none */
+ 	JavaVM *jvm;
+ 	jobject jobj;
+ 	jobject canvas;
+-- 
+2.43.0
+
