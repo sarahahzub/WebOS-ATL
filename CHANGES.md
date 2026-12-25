@@ -12,6 +12,7 @@ Release notes: the section of a version is the text of its GitHub release.
 - **Text is complete.** The last letters of a text could be cut off, and words lost their own colours.
 - **Bold and italic text.** Headings in many apps were shown in normal weight.
 - **Complete dialogs.** A message that opens together with the app got a quarter of the screen, and its buttons could be missing.
+- **Dialogs stay visible.** The app behind a full-screen dialog could draw over it.
 
 ## 0.2.253
 

@@ -1302,6 +1302,7 @@ struct RootBuf {
 	int w, h;
 	int busy; /* textures of it that GTK holds */
 	unsigned long used; /* frame it was last drawn in */
+	const void *owner = nullptr; /* the view it shows (atlskia_root_owner); none once that left the screen */
 	/* what its pixels show: the window's node (a reference) and the state of live content then; no node: all is drawn */
 	P shown = nullptr;
 	unsigned long live = 0;
@@ -1359,6 +1360,9 @@ void root_bufs_back()
 	g_root_back.clear();
 }
 
+/* the view drawn next: an activity and a dialog over it can have the same size, and each needs a buffer of its own */
+const void *g_root_owner = nullptr;
+
 /* One buffer per window, drawn into while GTK still holds its last frame: the default when Skia draws in GTK's GL
  * context, where GL runs Skia's drawing and GTK's in the order they were given, so GTK has finished with a frame
  * before the next is drawn into the same buffer (on the TV's PowerVR a second 1080p buffer cost 17 MB: 8 MB of
@@ -1371,36 +1375,37 @@ bool root_one_buffer()
 	return one;
 }
 
-/* a free buffer of w x h, or a new one. Buffers of another size (a resized window, a closed popup) that went unused for
- * 30 frames are freed; several windows (an activity and its popup) each keep theirs. */
-RootBuf *root_buf(int w, int h)
+/* the owner's buffer of w x h, one of that size that no view needs any more, or a new one. Several windows (an activity and
+ * its popup) each keep theirs. Buffers of a view that left the screen are freed, others of another size or view (a resized
+ * window) once they went unused for 30 frames. */
+RootBuf *root_buf(const void *owner, int w, int h)
 {
+	auto own = [&](RootBuf *b) { return b->owner == owner && b->w == w && b->h == h; };
+	auto gone = [&](RootBuf *b) { return owner && !b->owner; };
+	auto unused = [&](RootBuf *b) { return !own(b) && (gone(b) || g_root_frame - b->used > 30); };
 	for (RootBuf *b : g_rootbufs)
-		if ((b->w != w || b->h != h) && g_root_frame - b->used > 30)
+		if (unused(b))
 			b->handed(nullptr, 0);
 	root_bufs_back();
 	RootBuf *pick = nullptr;
+	for (RootBuf *b : g_rootbufs)
+		if (own(b) && (!b->busy || root_one_buffer()) && (!pick || (pick->busy && !b->busy)))
+			pick = b;
 	size_t busy = 0;
 	for (auto it = g_rootbufs.begin(); it != g_rootbufs.end();) {
 		RootBuf *b = *it;
-		if (b->busy) {
+		if (!pick && b->w == w && b->h == h && (!b->busy || (root_one_buffer() && gone(b)))) {
+			pick = b;
+			b->show(nullptr, 0); /* another view's picture */
+			b->handed(nullptr, 0);
+		} else if (b->busy) {
 			busy++;
-		} else if (b->w == w && b->h == h) {
-			if (!pick)
-				pick = b;
-		} else if (g_root_frame - b->used > 30) {
+		} else if (unused(b)) {
 			delete b;
 			it = g_rootbufs.erase(it);
 			continue;
 		}
 		++it;
-	}
-	if (!pick && root_one_buffer()) {
-		for (RootBuf *b : g_rootbufs)
-			if (b->w == w && b->h == h) {
-				pick = b;
-				break;
-			}
 	}
 	if (!pick) {
 		sk_sp<SkSurface> s = SkSurfaces::RenderTarget(g_gpu.gr.get(), skgpu::Budgeted::kNo,
@@ -1414,6 +1419,7 @@ RootBuf *root_buf(int w, int h)
 			fprintf(stderr, "atlskia: window buffers: %zu, GTK holds %zu\n", g_rootbufs.size(), busy);
 	}
 	pick->used = g_root_frame;
+	pick->owner = owner;
 	return pick;
 }
 
@@ -1674,7 +1680,7 @@ bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 		gpu_current();
 		bool probe = g_root_stats; /* diagnostic GL flush and memory dumps only on request */
 		long g0 = probe ? meminfo_mb("GPUTotal") : 0;
-		RootBuf *rb = root_buf(pw, ph);
+		RootBuf *rb = root_buf(g_root_owner, pw, ph);
 		long g1 = probe ? meminfo_mb("GPUTotal") : 0;
 		if (rb) {
 			/* the buffer still has the window's last frame: only what changed since is drawn again. A window with a
@@ -1841,6 +1847,24 @@ EXPORT void atlskia_root_end(void)
 {
 	if (g_root_depth > 0)
 		g_root_depth--;
+}
+
+/* the view whose render node atlskia_root_render gets next */
+EXPORT void atlskia_root_owner(const void *view)
+{
+#ifdef ATL_SKIA_GPU
+	g_root_owner = view;
+#endif
+}
+
+/* a view left the screen: the next one can have its buffer */
+EXPORT void atlskia_root_gone(const void *view)
+{
+#ifdef ATL_SKIA_GPU
+	for (RootBuf *b : g_rootbufs)
+		if (b->owner == view)
+			b->owner = nullptr;
+#endif
 }
 
 /* the window's render node drawn by Skia into `snapshot` as one texture (1); 0 if it could not be (the caller appends

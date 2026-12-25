@@ -39,6 +39,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1340 | Bold and italic text: a `Typeface` has a weight and a slant, for paints, text views, Compose and spans |
 | 1350 | The buffers of an EGL surface follow the size of its view, and video behind them stays in its place |
 | 1360 | The window starts with the size of the display, so a dialog that opens before the first frame gets the whole screen |
+| 1370 | An activity and a dialog of the same size draw into buffers of their own; one that leaves the screen passes its buffer on |
 
 ## Read or compare the source
 

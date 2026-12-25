@@ -51,3 +51,6 @@ way an app can ask for it (paint, fake bold, spans, text view).
 
 Use `UITEST_CASE=earlydialog` to check a full-window dialog that opens before the activity's first frame. Run it with
 `UISIZE=` (no `-w`/`-h`): ATL must take the size of the display by itself.
+
+Use `UITEST_CASE=dialogbuffers` with `ATL_SKIA=1` and `ATL_SKIA_GPU=1` to check an activity that changes behind a
+full-window dialog: each must keep its own picture. It needs a display with EGL.
