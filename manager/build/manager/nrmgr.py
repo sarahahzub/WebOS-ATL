@@ -273,6 +273,8 @@ def installed():
         out.append({"id": d, "title": title, "pkg": conf.get("PKG", ""), "leanback": conf.get("LEANBACK") == "1",
                     "dpad": st.get("DPAD") or conf.get("DPAD") or "keys",
                     "startup": st.get("STARTUP", "normal"),
+                    "uhd": "on" if st.get("ENV_ATL_HWDEC_4K") == "1" else "off",
+                    "mic": "on" if "ENV_ATL_UGLY_ENABLE_MICROPHONE" in st else "off",
                     "buffers": "small" if st.get("ENV_ATL_SKIA_MALLOC") == "0" else "auto",
                     "cursor": st.get("SOFTCURSOR", "1") != "0", "hw": st.get("HWDEC", "1") != "0", "skia": "off" if st.get("SKIA") == "0" else "gpu",
                     "av": "old" if st.get("ENV_ATL_AV_MODE", "B").upper() != "B" else "new",
@@ -370,12 +372,20 @@ def set_settings(*args, **changes):
         return _set_settings(*args, **changes)
 
 
-def _set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None, startup=None, buffers=None):
+def _set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None, startup=None, buffers=None, mic=None, uhd=None):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         return False, "unknown app"
     st = read_settings(appid)
     if startup in ("normal", "speed"):
         st["STARTUP"] = startup
+    if uhd == "on":  # sizes above 1080p on the TV's decoder: more memory, too much for some 1.2 GB TVs (AtlHwCaps)
+        st["ENV_ATL_HWDEC_4K"] = "1"
+    elif uhd == "off":
+        st.pop("ENV_ATL_HWDEC_4K", None)
+    if mic == "on":  # a USB or the TV's microphone, through the TV's sound server: off unless the user turns it on here
+        st["ENV_ATL_UGLY_ENABLE_MICROPHONE"] = "1"
+    elif mic == "off":
+        st.pop("ENV_ATL_UGLY_ENABLE_MICROPHONE", None)
     if buffers == "small":
         st["ENV_ATL_SKIA_MALLOC"] = "0"
     elif buffers == "auto":
@@ -2730,7 +2740,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                        body.get("cursor") if isinstance(body.get("cursor"), bool) else None,
                                        body.get("hw") if isinstance(body.get("hw"), bool) else None,
                                        body.get("skia") if isinstance(body.get("skia"), bool) or body.get("skia") in ("off", "on", "gpu") else None,
-                                       body.get("av") if body.get("av") in ("old", "new") else None, buffers=body.get("buffers"))
+                                       body.get("av") if body.get("av") in ("old", "new") else None, buffers=body.get("buffers"), mic=body.get("mic"), uhd=body.get("uhd"))
             else:
                 return self.send(404, json.dumps({"ok": False, "msg": "?"}), "application/json")
         self.send(200, json.dumps(dict(more, ok=ok, msg=msg)), "application/json")
