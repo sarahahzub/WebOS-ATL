@@ -128,7 +128,7 @@ public class MainActivity extends Activity {
 			root.addView(host, at(0, 40, 300, 300));
 			tile("focus-after-draw", 0, 40, 300, 300, 0x22cc66);
 			host.requestFocus();
-			android.view.Choreographer.getInstance().postFrameCallbackDelayed(host, 500);
+			android.view.Choreographer.getInstance().postFrameCallbackDelayed(host, 3000);
 			return;
 		}
 
