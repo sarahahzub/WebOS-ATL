@@ -5,6 +5,7 @@ Release notes: the section of a version is the text of its GitHub release.
 ## 0.2.254
 
 - **Less memory in apps that draw their own pictures.** Pictures an app had already dropped stayed in memory, up to 256 of them. A music visualiser grew to 690 MB within a minute; it now stays below 450 MB.
+- **Fewer crashes in apps with native code.** Android hands out memory at addresses divisible by 16, ATL only by 8. An app that relies on it could close at the start.
 
 ## 0.2.253
 

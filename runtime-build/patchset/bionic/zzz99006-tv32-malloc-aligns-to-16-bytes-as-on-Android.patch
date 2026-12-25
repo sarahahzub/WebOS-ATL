@@ -1,0 +1,186 @@
+From 9aa2a98ee9fb8ffdc4b1def613d8ce3cdae135b4 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:30:16 +0530
+Subject: [PATCH] tv32: malloc aligns to 16 bytes, as on Android
+
+Android gives every block of 16 bytes and more an address divisible by 16, on 32-bit too (scudo is built with
+SCUDO_MIN_ALIGNMENT_LOG=4). glibc's 32-bit malloc only promises 8, and apps got glibc's functions directly. Native code
+that clears an alignas(16) object in a calloc() block with aligned NEON stores (a music app's web server library) died
+with SIGBUS, BUS_ADRALN, at start.
+
+bionic_malloc, bionic_calloc, bionic_realloc and bionic_reallocarray give 16. The blocks stay glibc's, so free() works
+on them everywhere. Sizes are rounded so that blocks stay aligned one after another: about 0.03 us more per small block.
+operator new of the old libstdc++.so does the same.
+---
+ libc/libc.c                  | 97 ++++++++++++++++++++++++++++++++++++
+ libstdc++_standalone/new.cpp | 18 +++++--
+ 2 files changed, 111 insertions(+), 4 deletions(-)
+
+diff --git a/libc/libc.c b/libc/libc.c
+index f40c0c4..1d51521 100644
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -5,6 +5,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <limits.h>
++#include <malloc.h> // memalign
+ #include <math.h>
+ #include <netdb.h> // h_errno
+ #include <regex.h>
+@@ -1157,3 +1158,99 @@ size_t bionic_regerror(int errcode, const bionic_regex_t *preg, char *errbuf, si
+ 		g = (regex_t *)preg->re_g;
+ 	return regerror(errcode, g, errbuf, errbuf_size);
+ }
++
++#ifndef __LP64__
++/* Android gives every block of 16 bytes and more an address divisible by 16, on 32-bit too (scudo is built with
++ * SCUDO_MIN_ALIGNMENT_LOG=4, jemalloc's size classes did the same). glibc's 32-bit malloc only promises 8. Native code
++ * relies on it: a class with alignas(16) members in a calloc() block is cleared with NEON stores that name the
++ * alignment (vst1.64 {d8-d9}, [r9 :128]) and died with SIGBUS (BUS_ADRALN), depending on where the block was.
++ * The blocks stay glibc's, so free() and malloc_usable_size() work on them everywhere. */
++#define BIONIC_MALLOC_ALIGN 16
++/* from here on glibc may map a block of its own, which always starts 8 bytes after a page: do not try malloc first */
++#define BIONIC_MALLOC_LARGE (64 * 1024)
++
++/* glibc's block has a 4 byte header: with this size all of them are multiples of 16, and blocks cut one after another
++ * from the same memory stay aligned. Without it every second malloc() would have to be done again. */
++static inline size_t bionic_malloc_round(size_t size)
++{
++	size_t n = ((size + 4 + BIONIC_MALLOC_ALIGN - 1) & ~(size_t)(BIONIC_MALLOC_ALIGN - 1)) - 4;
++	return n < size ? size : n;
++}
++
++static inline int bionic_malloc_aligned(const void *p)
++{
++	return ((uintptr_t)p & (BIONIC_MALLOC_ALIGN - 1)) == 0;
++}
++
++void *bionic_malloc(size_t size)
++{
++	if (size < BIONIC_MALLOC_ALIGN)
++		return malloc(size);
++	size = bionic_malloc_round(size);
++	if (size < BIONIC_MALLOC_LARGE) {
++		void *p = malloc(size);
++		if (bionic_malloc_aligned(p))
++			return p;
++		void *q = memalign(BIONIC_MALLOC_ALIGN, size);
++		free(p);
++		return q;
++	}
++	return memalign(BIONIC_MALLOC_ALIGN, size);
++}
++
++void *bionic_calloc(size_t count, size_t size)
++{
++	size_t bytes;
++	if (__builtin_mul_overflow(count, size, &bytes)) {
++		errno = ENOMEM;
++		return NULL;
++	}
++	if (bytes < BIONIC_MALLOC_ALIGN)
++		return calloc(1, bytes);
++	bytes = bionic_malloc_round(bytes);
++	if (bytes < BIONIC_MALLOC_LARGE) {
++		void *p = calloc(1, bytes);
++		if (bionic_malloc_aligned(p))
++			return p;
++		void *q = memalign(BIONIC_MALLOC_ALIGN, bytes);
++		if (q)
++			memset(q, 0, bytes);
++		free(p);
++		return q;
++	}
++	void *p = memalign(BIONIC_MALLOC_ALIGN, bytes);
++	/* a block mapped on its own is zero already (bit 1 of glibc's size field, the test its calloc makes): clearing it
++	 * would make all of its pages resident */
++	if (p && !(((size_t *)p)[-1] & 2))
++		memset(p, 0, bytes);
++	return p;
++}
++
++void *bionic_realloc(void *old, size_t size)
++{
++	if (old == NULL)
++		return bionic_malloc(size);
++	if (size < BIONIC_MALLOC_ALIGN)
++		return realloc(old, size);
++	size = bionic_malloc_round(size);
++	void *p = realloc(old, size);
++	if (bionic_malloc_aligned(p))
++		return p;
++	void *q = memalign(BIONIC_MALLOC_ALIGN, size);
++	if (q == NULL)
++		return p; /* the old block is gone already: better 8 than an error the caller would free it for */
++	memcpy(q, p, size);
++	free(p);
++	return q;
++}
++
++void *bionic_reallocarray(void *old, size_t count, size_t size)
++{
++	size_t bytes;
++	if (__builtin_mul_overflow(count, size, &bytes)) {
++		errno = ENOMEM;
++		return NULL;
++	}
++	return bionic_realloc(old, bytes);
++}
++#endif
+diff --git a/libstdc++_standalone/new.cpp b/libstdc++_standalone/new.cpp
+index 9e80fac..aa5ba0d 100644
+--- a/libstdc++_standalone/new.cpp
++++ b/libstdc++_standalone/new.cpp
+@@ -17,14 +17,24 @@
+ #include <new>
+ 
+ #include <errno.h>
++#include <malloc.h>
+ #include <stdlib.h>
+ 
+ #include <stdio.h>
+ 
+ extern "C++" __attribute__((weak)) const std::nothrow_t std::nothrow = {};
+ 
++// Android's 32-bit malloc aligns blocks of 16 bytes and more to 16, glibc's to 8 (see bionic_malloc in libc/libc.c)
++static void* aligned_malloc(std::size_t size) {
++#ifndef __LP64__
++    if (size >= 16)
++        return memalign(16, size);
++#endif
++    return malloc(size);
++}
++
+ void* operator new(std::size_t size) {
+-    void* p = malloc(size);
++    void* p = aligned_malloc(size);
+     if (p == nullptr) {
+         printf("binoic libstdc++: new failed to allocate %zu bytes\n", size);
+ 		exit(1);
+@@ -33,7 +43,7 @@ void* operator new(std::size_t size) {
+ }
+ 
+ void* operator new[](std::size_t size) {
+-    void* p = malloc(size);
++    void* p = aligned_malloc(size);
+     if (p == nullptr) {
+         printf("binoic libstdc++: new[] failed to allocate %zu bytes", size);
+ 		exit(1);
+@@ -50,11 +60,11 @@ void  operator delete[](void* ptr) throw() {
+ }
+ 
+ void* operator new(std::size_t size, const std::nothrow_t&) {
+-    return malloc(size);
++    return aligned_malloc(size);
+ }
+ 
+ void* operator new[](std::size_t size, const std::nothrow_t&) {
+-    return malloc(size);
++    return aligned_malloc(size);
+ }
+ 
+ void  operator delete(void* ptr, const std::nothrow_t&) throw() {
+-- 
+2.43.0
+
