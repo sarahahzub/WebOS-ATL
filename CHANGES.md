@@ -4,11 +4,11 @@ Release notes: the section of a version is the text of its GitHub release.
 
 ## 0.2.257
 
-- **Animations come to their end.** An animation that was reversed or moved while it ran stood still and kept the processor busy, and so did the zoom of the focused card in Android TV apps, which 0.2.256 started. They run and stop as on Android.
+- **Animations come to their end.** An animation that was reversed or moved while it ran stood still and kept the processor busy, and so did the one for the focused card in Android TV apps, which 0.2.256 started. They now run and stop as on Android. The card itself is not zoomed yet: ATL WebOS cannot scale views.
 
 ## 0.2.256
 
-- **Zoom of the focused card, not finished.** Many Android TV apps zoom the card you are on and dim the others. The animation behind it now starts, but it stands still and keeps the processor busy. Use 0.2.257, which fixes it.
+- **Animation of the focused card, not finished.** Many Android TV apps animate the card you are on. That animation now starts, but it stands still and keeps the processor busy. In 0.2.257 it runs and stops.
 - **Fewer apps that close by themselves.** Some calls in menus, dialogs, scrolling lists and password fields closed the app, although Android does nothing special there.
 - **Secure connections in more apps.** Apps that ask Android for its list of trusted certificates got an empty one, and could refuse every connection. They now get the full list.
 - **Apps on a USB drive.** Moving an app to a FAT or exFAT drive works, the original is removed only when the copy is complete, and the app is found again when the drive comes back under another name.
