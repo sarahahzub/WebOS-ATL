@@ -50,4 +50,8 @@ private_state() (
 	[ -d data ] && [ ! -L data ] && [ -d home ] && [ ! -L home ]
 )
 private_state
-if [ "$?" -ne 0 ]; then echo "ATL: cannot open private app storage" >&2; exit 1; fi
+if [ "$?" -ne 0 ]; then
+	echo "ATL: cannot open private app storage" >&2
+	toast "ATL WebOS: $(title) cannot write to its folder. Restart the TV, then open it again."
+	exit 1
+fi

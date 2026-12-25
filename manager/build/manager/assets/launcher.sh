@@ -9,6 +9,9 @@ M=$(dirname "$D")/@MANAGER@
 R=$D/run
 ulimit -c 0
 umask 022  # manager reads the launcher logs
+# a toast names the problem on the TV (best effort: luna-send may be absent in the jail); the log line stays either way
+toast() { for b in luna-send-pub luna-send; do command -v $b >/dev/null 2>&1 && $b -n 1 luna://com.webos.notification/createToast "{\"sourceId\":\"$ID\",\"message\":\"$1\"}" >/dev/null 2>&1 && return 0; done; return 0; }
+title() { T=$(sed -n 's/.*"title"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$D/appinfo.json" 2>/dev/null | head -1); [ -n "$T" ] || T="$ID"; printf '%s' "$T" | tr -d '"\'; }
 @PRIVATE_STATE@
 # problem reports (manager page "Get report", report.py): the last 3 runs' logs are kept (<log>, .run1, .run2) and
 # run/runs.log records each start and how it ended
@@ -45,9 +48,6 @@ L=$R/nr.log
 o() { echo "$(up) $*" >> "$L"; }
 o "start $ID uid $(id -u) $(awk '/MemAvailable/{printf "avail=%dMB", $2/1024}' /proc/meminfo)${XENV:+ extra logging}"
 rec "{\"ev\": \"start\", \"t\": $(date +%s), \"up\": $(up), \"extra\": $XL}"
-# a toast names the problem on the TV (best effort: luna-send may be absent in the jail); the log line stays either way
-toast() { for b in luna-send-pub luna-send; do command -v $b >/dev/null 2>&1 && $b -n 1 luna://com.webos.notification/createToast "{\"sourceId\":\"$ID\",\"message\":\"$1\"}" >/dev/null 2>&1 && return 0; done; return 0; }
-title() { T=$(sed -n 's/.*"title"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$D/appinfo.json" 2>/dev/null | head -1); [ -n "$T" ] || T="$ID"; printf '%s' "$T" | tr -d '"\'; }
 if [ ! -x "$M/rt/AppRun" ]; then
 	o "the ATL WebOS manager (@MANAGER@) with the runtime is not installed"
 	toast "ATL WebOS: $(title) needs the manager — reinstall ATL WebOS to use it"

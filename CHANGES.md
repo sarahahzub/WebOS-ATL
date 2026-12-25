@@ -6,6 +6,8 @@ Release notes: the section of a version is the text of its GitHub release.
 
 - **Apps start on TVs with little free memory.** On older webOS versions (seen on webOS 4), every app could close within a second of opening. Android reserves 512 MB for each app, and the older kernel refused that when less was free, although the app never needs all of it.
 - **Get report and Copy summary answer at once.** After a crash that filled the log with one repeated line, they took so long that nothing seemed to happen, and the cause was missing. Repeated lines are now counted instead of listed, the page says that it is working, and an error names its reason.
+- **The phone page gets a second try.** When it stops right after opening ATL WebOS, it is started once more before the TV shows an error.
+- **A message instead of a silent close.** An app that cannot write to its own folder now says so on the TV and asks for a restart.
 
 ## 0.2.250
 

@@ -46,6 +46,13 @@ with tempfile.TemporaryDirectory() as td:
     assert "fixperm" not in script.read_text()
     subprocess.run(["sh", "-n", str(script)], check=True)
 
+    # a folder the app cannot write to: the TV says so, the app has no log to say it in
+    locked, toast = root / "locked", root / "toast"
+    locked.mkdir(mode=0o555)
+    r = subprocess.run(["sh", "-c", 'title() { echo Demo; }; toast() { echo "$1" > "$T"; }; . "$0"', setup],
+                       env=dict(os.environ, R=str(locked), T=str(toast)), stderr=subprocess.DEVNULL)
+    assert r.returncode == 1 and "Demo cannot write to its folder" in toast.read_text()
+
     for scenario in ("new", "existing", "resume"):
         run = root / scenario
         run.mkdir()
