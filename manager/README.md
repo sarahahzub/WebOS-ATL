@@ -97,7 +97,8 @@ default `atl32-build`, image from `../runtime-build/build/32/Dockerfile`). The s
 3. rebuilds the ART boot image for the new prefix (`bootimage.sh`) and installs `dex2oat-nr`;
 4. relocates the unpacked runtime and installs the manager launcher from `AppRun.in` (`prepare_runtime.py`);
 5. builds the native helpers, `xdgshim`, `nrui` and `bin/run`, and checks xdgshim against its pinned sha256;
-6. bundles python3 (`tools/mkpy3.sh`; the TV's may be missing or too old) with its stdlib as a `.pyc` zip (`pyz.py`);
+6. bundles python3 (`tools/mkpy3.sh`; the TV's may be missing or too old) with the part of its stdlib that the
+   manager's scripts reach, as a `.pyc` zip (`pyz.py`);
 7. writes the licence notices (`mklicenses.py`) and packs the IPK (`mkipk.py`, `mkhelper.py`).
 
 `needed.py` fails the build if a library a shipped ELF links against is missing. Builds share `/tmp/atlnr/atl` and

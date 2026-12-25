@@ -174,8 +174,11 @@ docker exec "$C" sh /tmp/mkpy3.sh >/dev/null
 # Pack the stdlib into a .pyc zip (pyz.py). It has to run with the same python3.13 that mkpy3.sh
 # packages, so the bytecode magic matches.
 docker cp "$Z/pyz.py" "$C":/tmp/pyz.py
-docker exec "$C" /usr/bin/python3.13 /tmp/pyz.py
-docker exec "$C" rm -f /tmp/pyz.py
+docker exec "$C" sh -c 'rm -rf /tmp/pyz-src; mkdir /tmp/pyz-src'
+sh "$Z/stage-manager.sh" "$W/pyz-src"   # the scripts whose imports it follows
+docker cp "$W/pyz-src/." "$C":/tmp/pyz-src/
+docker exec "$C" /usr/bin/python3.13 /tmp/pyz.py /tmp/pyz-src
+docker exec "$C" rm -rf /tmp/pyz.py /tmp/pyz-src
 docker exec "$C" rm -rf /tmp/py3.tgz; docker exec "$C" tar czf /tmp/py3.tgz -C /tmp py3
 docker cp "$C":/tmp/py3.tgz "$W/py3.tgz"; mkdir -p "$W/py3x"; tar xzf "$W/py3.tgz" -C "$W/py3x"
 docker exec "$C" rm -rf /tmp/mkpy3.sh /tmp/py3.tgz
@@ -226,17 +229,11 @@ for l in libatomic.so.1 libbz2.so.1.0 libc.so.6 libcrypto.so.3 libexpat.so.1 lib
     echo "py3 lib $l differs from the runtime copy (kept, not deduped)" >&2
   fi
 done
-rm -f "$S/bin/py3/lib/python3.13/lib-dynload/_test"*.so "$S/bin/py3/lib/python3.13/lib-dynload/_ctypes_test"*.so
-# Optional terminal and UUID extensions depend on libraries absent on TV.
-# Python's uuid module has a portable fallback. Keep ctypes for the companion.
-for mod in _curses _curses_panel _dbm readline _uuid; do
-  rm -f "$S/bin/py3/lib/python3.13/lib-dynload/$mod."*.so
-done
-for lib in libffi.so.8 libsqlite3.so.0; do
-  if [ ! -e "$S/bin/py3/lib/$lib" ] && [ -f "$S/rt/atl/sys/lib/$lib" ]; then
-    ln -s "../../../rt/atl/sys/lib/$lib" "$S/bin/py3/lib/$lib"
-  fi
-done
+if [ ! -e "$S/bin/py3/lib/libffi.so.8" ]; then
+  ln -s ../../../rt/atl/sys/lib/libffi.so.8 "$S/bin/py3/lib/libffi.so.8"
+fi
+M=$(python3 "$Z/needed.py" "$S/bin/py3")
+[ -z "$M" ] || { echo "bin/py3 misses libraries:"; echo "$M"; exit 1; }
 # licence notices, generated from the runtime build's pins, packages.lock and Debian copyright files
 python3 "$Z/mklicenses.py" --root "$TOP" --stage "$S/licenses" --variant nonroot --py3 "$S/bin/py3" --runtime-sqfs "$IMG" --container "$C"
 # uninstall cleanup (nrmgr.py): the manager's marker service in this package, the helper as bin/clean.ipk
