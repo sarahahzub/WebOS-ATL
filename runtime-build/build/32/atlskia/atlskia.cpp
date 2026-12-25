@@ -1942,6 +1942,25 @@ void tune_malloc_once()
  * must keep draw order). */
 #include "atlroot.inc"
 
+/* a child of an embedded view group as GTK draws it (View.atl_record_child) into a recording; takes the reference */
+void n_draw_gtk_node(JNIEnv *, jclass, jlong p, jlong node)
+{
+	Ctx *c = C(p);
+	if (!node || !gsk_ready())
+		return;
+	if (c && c->rec && cv(c)) {
+		Frame f;
+		f.k = c->canvas;
+		f.scale = 1;
+		f.record = true;
+		draw_node(f, (P)(intptr_t)node);
+		if (f.pictures)
+			c->live = true; /* a view's picture may hold live references */
+		mark_clip(c);
+	}
+	gsk.node_unref((P)(intptr_t)node);
+}
+
 void flush_view(Ctx *c, jlong snapshot, bool last);
 
 void n_flush(JNIEnv *, jclass, jlong p, jlong snapshot)
@@ -2374,6 +2393,7 @@ JNINativeMethod METHODS[] = {
     {"nDestroy", "(J)V", (void *)n_destroy},
     {"nRecCreate", "(II)J", (void *)n_rec_create},
     {"nMarkVideo", "(JFFJ)V", (void *)n_mark_video},
+    {"nDrawGtkNode", "(JJ)V", (void *)n_draw_gtk_node},
     {"nRecFinish", "(J)J", (void *)n_rec_finish},
     {"nPicRef", "(J)V", (void *)n_pic_ref},
     {"nPicUnref", "(J)V", (void *)n_pic_unref},

@@ -34,3 +34,7 @@ shown in an ImageView, copied again for the next frame, read back, and with rows
 
 Use `UITEST_CASE=refilledbitmap` to check a bitmap that a thread fills for every frame while a view draws it: no crash,
 and the view is drawn meanwhile. A crash can need more than one run.
+
+Use `UITEST_CASE=recordedviews` with `ATL_SKIA=1` to check a parent that records its children and does so again only when
+one of them changed, as a Compose layer does: a child that is hidden, faded or moved, or gets another colour, picture or
+text, must look that way.

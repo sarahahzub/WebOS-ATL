@@ -449,6 +449,7 @@ struct Frame {
 	int scale;
 	unsigned nodes = 0, pictures = 0, unknown = 0;
 	bool partial = false; /* only the changed area is drawn (the canvas is clipped to it) */
+	bool record = false;  /* into a recording: nothing is left out, its clip is not the screen's */
 };
 
 /* GTK 4.16+ keeps node colors as GdkColor (a GdkColorState pointer, then the four floats), and some getters (text
@@ -697,7 +698,7 @@ void draw_node(Frame &f, P node)
 	gsk.bounds(node, &gb);
 	SkRect b = rect(&gb);
 	int type = gsk.type(node);
-	if (f.partial ? k->quickReject(b.makeOutset(DAMAGE_EDGE, DAMAGE_EDGE)) : type != N_CONTAINER && k->quickReject(b))
+	if (f.record ? false : f.partial ? k->quickReject(b.makeOutset(DAMAGE_EDGE, DAMAGE_EDGE)) : type != N_CONTAINER && k->quickReject(b))
 		return;
 	f.nodes++;
 	switch (type) {

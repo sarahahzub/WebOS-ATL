@@ -8,6 +8,7 @@ Release notes: the section of a version is the text of its GitHub release.
 - **Fewer crashes in apps with native code.** Android hands out memory at addresses divisible by 16, ATL only by 8. An app that relies on it could close at the start.
 - **Sound in more apps.** Native audio engines that send float samples were refused and stayed silent.
 - **Pictures that apps draw themselves appear.** Visualisers, emulators and picture filters showed an empty picture.
+- **Apps made with Jetpack Compose show more of their content.** Pictures and texts embedded in them could be missing, and fading edges and loading placeholders left see-through bands.
 
 ## 0.2.253
 

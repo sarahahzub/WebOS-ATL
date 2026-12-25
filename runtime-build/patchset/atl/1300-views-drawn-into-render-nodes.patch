@@ -1,0 +1,506 @@
+From d2c8771dd30a2c32c4d9ab23dec71ded043dd754 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:28:10 +0530
+Subject: [PATCH] Views drawn into a RenderNode show what GTK draws for
+ them
+
+Jetpack Compose draws a view it embeds (AndroidView: a picture, a text, a player with its subtitles) into its layer's
+RenderNode. With ATL_SKIA=1 that is a Skia recording, which has no GTK snapshot: only video views were marked in it, any
+other view stayed invisible.
+
+A child without a video view below it now goes into the recording as the render node GTK makes for it, at its place in
+the group. Groups with a video view are still gone through child by child, so the video's hole is cut in the drawing
+order. The drawing order of the children (Z, getChildDrawingOrder) counts in recordings too.
+
+Such a recording is made again only when the parent hears of a change (onDescendantInvalidated). A view now reports it
+when it is hidden, faded or moved, or gets another picture, text, colour or progress. Otherwise the black cover of a
+player would stay on the video.
+---
+ src/api-impl-jni/views/android_view_View.c   | 18 ++++
+ src/api-impl/android/atl/SkiaCanvas.java     |  8 +-
+ src/api-impl/android/view/View.java          | 88 +++++++++++++++-----
+ src/api-impl/android/view/ViewGroup.java     | 12 +--
+ src/api-impl/android/widget/Button.java      |  2 +
+ src/api-impl/android/widget/CheckBox.java    |  1 +
+ src/api-impl/android/widget/ImageView.java   |  8 +-
+ src/api-impl/android/widget/ProgressBar.java |  3 +
+ src/api-impl/android/widget/SeekBar.java     |  2 +
+ src/api-impl/android/widget/TextView.java    | 10 ++-
+ 10 files changed, 121 insertions(+), 31 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index b89e592..e3de02f 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1529,6 +1529,24 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1drawContent(JNIEnv *env, j
+ 	gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->child, snapshot);
+ }
+ 
++/* a child of a group as GTK draws it, for a Skia recording, which has no GTK snapshot (View.atl_record_child). The node
++ * has the child's place in the group's WrapperWidget: scrolling and the inner widget's offset are in it. */
++JNIEXPORT jlong JNICALL Java_android_view_View_native_1renderNode(JNIEnv *env, jclass this, jlong group_ptr, jlong child_ptr)
++{
++	GtkWidget *child = gtk_widget_get_parent(GTK_WIDGET(_PTR(child_ptr)));
++	GtkWidget *parent = child ? gtk_widget_get_parent(child) : NULL;
++	GtkWidget *group = gtk_widget_get_parent(GTK_WIDGET(_PTR(group_ptr)));
++	if (!parent || !group)
++		return 0;
++	graphene_point_t o;
++	if (!gtk_widget_compute_point(parent, group, &GRAPHENE_POINT_INIT(0, 0), &o))
++		o = GRAPHENE_POINT_INIT(0, 0);
++	GtkSnapshot *snapshot = gtk_snapshot_new();
++	gtk_snapshot_translate(snapshot, &o);
++	gtk_widget_snapshot_child(parent, child, snapshot);
++	return _INTPTR(gtk_snapshot_free_to_node(snapshot));
++}
++
+ /* the toplevel of a view. A view that is not in a window yet (setSystemUiVisibility from onCreate,
+  * before the decor view is attached) has no GtkNative; use the main activity window then. */
+ static GtkWindow *view_toplevel(GtkWidget *widget)
+diff --git a/src/api-impl/android/atl/SkiaCanvas.java b/src/api-impl/android/atl/SkiaCanvas.java
+index 8365714..b7cfbc3 100644
+--- a/src/api-impl/android/atl/SkiaCanvas.java
++++ b/src/api-impl/android/atl/SkiaCanvas.java
+@@ -302,7 +302,7 @@ public class SkiaCanvas extends android.graphics.RecordingCanvas {
+ 	 * The snapshot for something GTK draws (a background, a drawable, a Pango layout, child widgets): what Skia has drawn so
+ 	 * far is in it, and it has the canvas' matrix and clips. Valid until the next operation on this canvas.
+ 	 */
+-	/** a recorder canvas (a RenderNode's recording): no GTK snapshot, child widgets cannot be drawn into it */
++	/** a recorder canvas (a RenderNode's recording): no GTK snapshot, child widgets go in with atlDrawGtkNode() */
+ 	public boolean atlIsRecorder() {
+ 		return recorder && ctx != 0;
+ 	}
+@@ -316,6 +316,11 @@ public class SkiaCanvas extends android.graphics.RecordingCanvas {
+ 			nMarkVideo(ctx, w, h, widget);
+ 	}
+ 
++	/** draws a GskRenderNode at the current matrix into a recording; the node's reference goes with it */
++	public void atlDrawGtkNode(long node) {
++		nDrawGtkNode(recorder ? ctx : 0, node);
++	}
++
+ 	@Override
+ 	public long atlSnapshot() {
+ 		if (ctx == 0 || snapshot == 0)
+@@ -903,6 +908,7 @@ public class SkiaCanvas extends android.graphics.RecordingCanvas {
+ 	private static native void nTrim(int level);
+ 	private static native long nRecCreate(int w, int h);
+ 	private static native void nMarkVideo(long ctx, float w, float h, long widget);
++	private static native void nDrawGtkNode(long ctx, long node);
+ 	private static native long nRecFinish(long ctx);
+ 	private static native void nPicRef(long pic);
+ 	private static native void nPicUnref(long pic);
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 7f96872..c883a23 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1217,44 +1217,68 @@ public class View implements Drawable.Callback {
+ 		long snapshot = atl_snapshot(canvas);
+ 		if (snapshot != 0)
+ 			native_drawChildren(widget, snapshot);
+-		else
+-			atl_mark_video_views(canvas, this);
++		else if (this instanceof ViewGroup)
++			atl_record_children(canvas, (ViewGroup)this, null);
+ 	}
+ 
+-	/* ATL_SKIA: a Skia recorder (the recording of a RenderNode) has no GTK snapshot, so child widgets cannot be drawn
+-	 * into it. Compose draws a view it embeds (AndroidView: a player's TextureView or SurfaceView) into its layer's
+-	 * RenderNode this way, so the hardware video's hole was never cut and the app's background covered the video. Each
+-	 * video view below is marked in the recording at its place instead; when the window is drawn, the mark clears its
+-	 * area while the video plays, in the drawing order, so what is drawn above it (controls) stays on top. */
+-	static void atl_mark_video_views(Canvas canvas, View view) {
+-		if (!(canvas instanceof android.atl.SkiaCanvas) || !(view instanceof ViewGroup))
+-			return;
+-		android.atl.SkiaCanvas c = (android.atl.SkiaCanvas)canvas;
+-		if (!c.atlIsRecorder())
+-			return;
+-		ViewGroup g = (ViewGroup)view;
+-		for (int i = 0; i < g.getChildCount(); i++)
+-			atl_mark_video_child(c, g, g.getChildAt(i), 0);
++	/* ATL_SKIA: a Skia recorder (the recording of a RenderNode) has no GTK snapshot. Compose draws a view it embeds
++	 * (AndroidView: a picture, a text, a player with its subtitles) into its layer's RenderNode this way. What GTK draws
++	 * for a child is painted into the recording. A video view (SurfaceView, TextureView) is marked at its place instead:
++	 * when the window is drawn, the mark clears its area while the hardware video plays, in the drawing order, so what is
++	 * drawn above it (controls) stays on top. */
++	static void atl_record_children(Canvas canvas, ViewGroup g, View[] order) {
++		int n = order != null ? order.length : g.getChildCount();
++		for (int i = 0; i < n; i++)
++			atl_record_child(canvas, g, order != null ? order[i] : g.getChildAt(i));
++	}
++
++	static void atl_record_child(Canvas canvas, ViewGroup g, View child) {
++		if (canvas instanceof android.atl.SkiaCanvas && ((android.atl.SkiaCanvas)canvas).atlIsRecorder() && Looper.myLooper() == Looper.getMainLooper())
++			atl_record_child((android.atl.SkiaCanvas)canvas, g, child, 0);
++	}
++
++	private static boolean atl_is_video(View v) {
++		return v instanceof SurfaceView || v instanceof TextureView;
++	}
++
++	private static boolean atl_has_video(View v, int depth) {
++		if (v == null || depth > 32 || v.getVisibility() != VISIBLE)
++			return false;
++		if (atl_is_video(v))
++			return true;
++		if (v instanceof ViewGroup) {
++			ViewGroup g = (ViewGroup)v;
++			for (int i = 0; i < g.getChildCount(); i++)
++				if (atl_has_video(g.getChildAt(i), depth + 1))
++					return true;
++		}
++		return false;
+ 	}
+ 
+-	static void atl_mark_video_child(android.atl.SkiaCanvas c, ViewGroup g, View v, int depth) {
++	private static void atl_record_child(android.atl.SkiaCanvas c, ViewGroup g, View v, int depth) {
+ 		if (v == null || depth > 32 || v.getVisibility() != VISIBLE || v.getWidth() <= 0 || v.getHeight() <= 0)
+ 			return;
+-		boolean video = v instanceof SurfaceView || v instanceof TextureView;
+-		if (!video && !(v instanceof ViewGroup))
++		if (!atl_has_video(v, depth)) {
++			long node = native_renderNode(g.widget, v.widget);
++			if (node != 0)
++				c.atlDrawGtkNode(node);
+ 			return;
++		}
+ 		int saved = c.save();
+ 		c.translate(v.getLeft() - g.getScrollX() + v.getTranslationX(), v.getTop() - g.getScrollY() + v.getTranslationY());
+-		if (video) {
++		if (atl_is_video(v)) {
+ 			c.atlMarkVideo(v.getWidth(), v.getHeight(), v.widget);
+ 		} else {
+ 			ViewGroup vg = (ViewGroup)v;
+ 			for (int i = 0; i < vg.getChildCount(); i++)
+-				atl_mark_video_child(c, vg, vg.getChildAt(i), depth + 1);
++				atl_record_child(c, vg, vg.getChildAt(i), depth + 1);
+ 		}
+ 		c.restoreToCount(saved);
+ 	}
+ 
++	/* what GTK draws for a child, at its place in the group: a GskRenderNode (one reference for the caller), 0 for nothing */
++	private static native long native_renderNode(long group, long child);
++
+ 	boolean atlDrawPending;
+ 
+ 	/* on-screen draws (GTK snapshot) and layout passes running on the main thread */
+@@ -1597,11 +1621,19 @@ public class View implements Drawable.Callback {
+ 			child.parent.onDescendantInvalidated(child, this);
+ 	}
+ 
++	/* The view looks different, and GTK draws it by itself. A parent that keeps a recording of its children (the layer of
++	 * a Compose view) has to be told, or it goes on showing the old look. Not invalidate(): apps override that. */
++	protected final void atlLookChanged() {
++		if (visibility == VISIBLE)
++			propagateInvalidation();
++	}
++
+ 	protected native void native_setBackgroundColor(long widget, int color);
+ 	public void setBackgroundColor(int color) {
+ 		background = new ColorDrawable(color);
+ 		background.setCallback(this);
+ 		native_setBackgroundColor(widget, color);
++		atlLookChanged();
+ 	}
+ 
+ 	native void native_setVisibility(long widget, int visibility, float alpha, boolean sensitive);
+@@ -1626,7 +1658,10 @@ public class View implements Drawable.Callback {
+ 		}
+ 		this.visibility = visibility;
+ 		native_setVisibility(widget, visibility, alpha * transitionAlpha, atl_enabled);
+-		invalidate(); /* what it asked for while it was hidden */
++		if (visibility == VISIBLE)
++			invalidate(); /* what it asked for while it was hidden */
++		else
++			propagateInvalidation(); /* a recording of the parent still has it */
+ 		dispatchVisibilityChanged(this, visibility);
+ 	}
+ 
+@@ -1808,6 +1843,7 @@ public class View implements Drawable.Callback {
+ 	public void setEnabled(boolean enabled) {
+ 		atl_enabled = enabled;
+ 		native_setVisibility(widget, visibility, alpha * transitionAlpha, atl_enabled);
++		atlLookChanged();
+ 	}
+ 
+ 	public CharSequence getContentDescription() {
+@@ -1968,6 +2004,8 @@ public class View implements Drawable.Callback {
+ 				native_queueAllocate(widget);
+ 			native_layout(widget, l, t, r, b);
+ 		}
++		if (oldL != l || oldT != t || oldR != r || oldB != b)
++			atlLookChanged();
+ 		/* AOSP: layout() tells the OnLayoutChangeListeners at once. ATL told them from GTK's allocation, which a view
+ 		 * that is in no window never gets. React Native keeps the children it clips away (removeClippedSubviews, a
+ 		 * FlatList's default on Android) out of the view tree and puts each one back from such a listener once its
+@@ -2098,6 +2136,7 @@ public class View implements Drawable.Callback {
+ 			 * comes back here through invalidateDrawable (a faded-out scrim stayed at its full colour) */
+ 			backgroundDrawable.setCallback(this);
+ 			native_setBackgroundColor(widget, ((ColorDrawable)backgroundDrawable).getColor());
++			atlLookChanged();
+ 			return;
+ 		}
+ 		if (backgroundDrawable != null) {
+@@ -2107,6 +2146,7 @@ public class View implements Drawable.Callback {
+ 		}
+ 		atlApplyBackgroundTint();
+ 		native_setBackgroundDrawable(widget, backgroundDrawable != null ? backgroundDrawable.paintable : 0);
++		atlLookChanged();
+ 	}
+ 
+ 	public int getOverScrollMode() { return 0; }
+@@ -2397,12 +2437,14 @@ public class View implements Drawable.Callback {
+ 		this.translationX = translationX;
+ 		if (parent instanceof View)
+ 			((View)parent).native_queueAllocate(((View)parent).widget);
++		atlLookChanged();
+ 	}
+ 
+ 	public void setTranslationY(float translationY) {
+ 		this.translationY = translationY;
+ 		if (parent instanceof View)
+ 			((View)parent).native_queueAllocate(((View)parent).widget);
++		atlLookChanged();
+ 	}
+ 
+ 	public void setX(float x) {
+@@ -2416,6 +2458,7 @@ public class View implements Drawable.Callback {
+ 	public void setAlpha(float alpha) {
+ 		native_setVisibility(widget, visibility, alpha * transitionAlpha, atl_enabled);
+ 		this.alpha = alpha;
++		atlLookChanged();
+ 	}
+ 
+ 	public boolean onGenericMotionEvent(MotionEvent event) { return false; }
+@@ -2674,6 +2717,7 @@ public class View implements Drawable.Callback {
+ 			return;
+ 		transitionAlpha = alpha;
+ 		native_setVisibility(widget, visibility, this.alpha * transitionAlpha, atl_enabled);
++		atlLookChanged();
+ 	}
+ 
+ 	public float getTransitionAlpha() { return transitionAlpha; }
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index ba8f515..2f85594 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -637,10 +637,6 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 			return;
+ 		}
+ 		long snapshot = atl_snapshot(canvas);
+-		if (snapshot == 0) {
+-			atl_mark_video_views(canvas, this);
+-			return;
+-		}
+ 		View[] order = new View[n];
+ 		for (int i = 0; i < n; i++) {
+ 			int k = i;
+@@ -662,6 +658,10 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 				}
+ 				order[j + 1] = v;
+ 			}
++		if (snapshot == 0) {
++			atl_record_children(canvas, this, order);
++			return;
++		}
+ 		long[] widgets = new long[n];
+ 		for (int i = 0; i < n; i++)
+ 			widgets[i] = order[i].widget;
+@@ -761,8 +761,8 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		long snapshot = atl_snapshot(canvas);
+ 		if (snapshot != 0)
+ 			native_drawChild(widget, child.widget, snapshot);
+-		else if (canvas instanceof android.atl.SkiaCanvas && ((android.atl.SkiaCanvas)canvas).atlIsRecorder())
+-			atl_mark_video_child((android.atl.SkiaCanvas)canvas, this, child, 0);
++		else
++			atl_record_child(canvas, this, child);
+ 		return false;
+ 	}
+ 
+diff --git a/src/api-impl/android/widget/Button.java b/src/api-impl/android/widget/Button.java
+index 1879cf4..919bb93 100644
+--- a/src/api-impl/android/widget/Button.java
++++ b/src/api-impl/android/widget/Button.java
+@@ -64,6 +64,7 @@ public class Button extends TextView {
+ 	@Override
+ 	public void setText(CharSequence text) {
+ 		native_setText(widget, String.valueOf(text));
++		atlLookChanged();
+ 	}
+ 
+ 	@Override
+@@ -87,6 +88,7 @@ public class Button extends TextView {
+ 		Drawable shown = left != null ? left : top;
+ 		native_setCompoundDrawableVertical(widget, left == null && top != null);
+ 		native_setCompoundDrawables(widget, shown != null ? shown.paintable : 0);
++		atlLookChanged();
+ 		/* as on Android, the compound drawable is drawn at its bounds (MaterialButton/
+ 		 * ExtendedFloatingActionButton set them to iconSize before setCompoundDrawablesRelative); the GtkPicture
+ 		 * otherwise took the paintable's own size and the icon came out a few pixels wide */
+diff --git a/src/api-impl/android/widget/CheckBox.java b/src/api-impl/android/widget/CheckBox.java
+index 74c1208..08c88e4 100644
+--- a/src/api-impl/android/widget/CheckBox.java
++++ b/src/api-impl/android/widget/CheckBox.java
+@@ -40,6 +40,7 @@ public class CheckBox extends CompoundButton {
+ 	@Override
+ 	public void setText(CharSequence text) {
+ 		native_setText(widget, text == null ? "" : text.toString());
++		atlLookChanged();
+ 	}
+ 
+ 	// no empty setOnClickListener override -- inherit
+diff --git a/src/api-impl/android/widget/ImageView.java b/src/api-impl/android/widget/ImageView.java
+index 6157a14..2767cf1 100644
+--- a/src/api-impl/android/widget/ImageView.java
++++ b/src/api-impl/android/widget/ImageView.java
+@@ -91,12 +91,15 @@ public class ImageView extends View {
+ 		if (bitmap == null) {
+ 			shownTexture = 0;
+ 			native_setDrawable(widget, 0);
++			atlLookChanged();
+ 			return;
+ 		}
+ 		synchronized (bitmap) {
+ 			long texture = bitmap.getTexture();
+-			if (texture != shownTexture)
++			if (texture != shownTexture) {
+ 				native_setDrawable(widget, texture);
++				atlLookChanged();
++			}
+ 			shownTexture = texture; /* the widget holds a reference: no other texture gets this address */
+ 		}
+ 	}
+@@ -115,6 +118,7 @@ public class ImageView extends View {
+ 	public void setScaleType(ScaleType scaleType) {
+ 		this.scaleType = scaleType;
+ 		native_setScaleType(widget, scaleType.nativeInt);
++		atlLookChanged();
+ 	}
+ 
+ 	public ScaleType getScaleType() {
+@@ -163,6 +167,7 @@ public class ImageView extends View {
+ 		bitmap = null;
+ 		shownTexture = 0;
+ 		native_setDrawable(widget, shown != null ? shown.paintable : 0);
++		atlLookChanged();
+ 	}
+ 
+ 	private Drawable shownDrawable;
+@@ -282,6 +287,7 @@ public class ImageView extends View {
+ 			return;
+ 		imageAlpha = alpha;
+ 		native_setImageAlpha(widget, alpha);
++		atlLookChanged();
+ 	}
+ 
+ 	public int getImageAlpha() {
+diff --git a/src/api-impl/android/widget/ProgressBar.java b/src/api-impl/android/widget/ProgressBar.java
+index a7199e6..f409bfd 100644
+--- a/src/api-impl/android/widget/ProgressBar.java
++++ b/src/api-impl/android/widget/ProgressBar.java
+@@ -58,6 +58,7 @@ public class ProgressBar extends View {
+ 
+ 	public void setIndeterminate(boolean indeterminate) {
+ 		native_setIndeterminate(indeterminate);
++		atlLookChanged();
+ 		indeterminate = true;
+ 	}
+ 
+@@ -72,6 +73,7 @@ public class ProgressBar extends View {
+ 	public void setMax(int max) {
+ 		this.max = max;
+ 		native_setProgress(widget, progress / (float)max);
++		atlLookChanged();
+ 	}
+ 
+ 	public int getMax() {
+@@ -85,6 +87,7 @@ public class ProgressBar extends View {
+ 			progress = 0;
+ 		this.progress = progress;
+ 		native_setProgress(widget, progress / (float)max);
++		atlLookChanged();
+ 	}
+ 
+ 	public void setProgress(int progress, boolean animate) {
+diff --git a/src/api-impl/android/widget/SeekBar.java b/src/api-impl/android/widget/SeekBar.java
+index 56948c2..33bc6a0 100644
+--- a/src/api-impl/android/widget/SeekBar.java
++++ b/src/api-impl/android/widget/SeekBar.java
+@@ -35,11 +35,13 @@ public class SeekBar extends AbsSeekBar {
+ 	public void setMax(int max) {
+ 		this.max = max;
+ 		native_setMax(widget, max);
++		atlLookChanged();
+ 	}
+ 	@Override
+ 	public void setProgress(int progress) {
+ 		this.progress = progress;
+ 		native_setProgress(widget, progress);
++		atlLookChanged();
+ 	}
+ 
+ 	public native void setOnSeekBarChangeListener(final OnSeekBarChangeListener l);
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index f1bb360..426efa6 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -236,6 +236,7 @@ public class TextView extends View {
+ 		} else {
+ 			native_setText(text != null ? text.toString() : null);
+ 		}
++		atlLookChanged();
+ 		if (!isLayoutRequested())
+ 			requestLayout();
+ 	}
+@@ -374,6 +375,7 @@ public class TextView extends View {
+ 		/* a plain Button (GtkButton > box > label) takes the label paths too; CompoundButton/EditText not */
+ 		if (unit == TypedValue.COMPLEX_UNIT_PX && !(this instanceof EditText || this instanceof CompoundButton)) {
+ 			native_setTextSizePx(size);
++			atlLookChanged();
+ 			return;
+ 		}
+ 		if (atl_in_set_text_size) {
+@@ -403,6 +405,7 @@ public class TextView extends View {
+ 		 * set the label to that absolute size. The old native_setTextSize(size) read the SP value as Pango
+ 		 * points and drew programmatic sizes at (resolution / 72) of the SP value instead of density * SP. */
+ 		native_setTextSizePx(atlTextSizePx);
++		atlLookChanged();
+ 	}
+ 	private native void native_setTextSize(float size);
+ 	private native void native_setTextSizePx(float size);
+@@ -410,12 +413,15 @@ public class TextView extends View {
+ 	public native final void native_setTextColor(int color);
+ 	public void setTextColor(int color) {
+ 		native_setTextColor(color);
++		atlLookChanged();
+ 	}
+ 	@Override
+ 	protected void drawableStateChanged() {
+ 		super.drawableStateChanged();
+-		if (colors != null && colors.isStateful())
++		if (colors != null && colors.isStateful()) {
+ 			native_setTextColor(colors.getColorForState(getDrawableState(), colors.getDefaultColor()));
++			atlLookChanged();
++		}
+ 	}
+ 
+ 	public void setTextColor(ColorStateList colors) {
+@@ -426,6 +432,7 @@ public class TextView extends View {
+ 			 * alone stuck stateful text (e.g. Lexica list rows: first item is pressed->white) at white
+ 			 * on a light background until a state change re-applied it. */
+ 			native_setTextColor(colors.getColorForState(getDrawableState(), colors.getDefaultColor()));
++			atlLookChanged();
+ 		}
+ 	}
+ 	/* the typeface last set; getTypeface() never returns null, like Android (FilmRise's CustomTextView calls
+@@ -613,6 +620,7 @@ public class TextView extends View {
+ 		                            top != null ? top.paintable : 0,
+ 		                            right != null ? right.paintable : 0,
+ 		                            bottom != null ? bottom.paintable : 0);
++		atlLookChanged();
+ 		drawableLeft = left;
+ 		drawableTop = top;
+ 		drawableRight = right;
+-- 
+2.43.0
+

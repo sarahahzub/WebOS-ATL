@@ -150,6 +150,11 @@ public class MainActivity extends Activity {
 			RefilledBitmap.start(this, h, new Step(this, 99));
 			return;
 		}
+		if ("recordedviews".equals(System.getenv("UITEST_CASE"))) {
+			new RecordedViews(this).start();
+			h.postDelayed(new Step(this, 99), 3000);
+			return;
+		}
 		if ("recordedsurface".equals(System.getenv("UITEST_CASE"))) {
 			new RecordedSurface(this).start(h);
 			return;
