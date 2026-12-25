@@ -76,6 +76,9 @@ done
 # apps' JPEG, WebP and PNG decoding with NEON (runtime-build/build/32/bmpfix/) in place of the image's
 ATL32_CONTAINER=$C bash "$TOP/runtime-build/build/32/bmpfix/bmpfix.sh" build "$W/bmpfix"
 cp "$W/bmpfix/libatlbmpfix.so" "$RT/atl/lib/java/dex/android_translation_layer/natives/libatlbmpfix.so"
+# GTK's matrices with the ARMv7 floating point unit (runtime-build/build/32/graphene/) in place of Debian's
+ATL32_CONTAINER=$C bash "$TOP/runtime-build/build/32/graphene/graphene.sh" build "$W/graphene"
+cp "$W/graphene/libgraphene-1.0.so.0" "$RT/atl/sys/lib/libgraphene-1.0.so.0"
 ( cd "$RT/atl/sys/lib"
   # libraries only Debian's FFmpeg used
   for l in libOpenCL.so.1 libSvtAv1Enc.so.2 libaom.so.3 libbrotlienc.so.1 libcodec2.so.1.2 libgomp.so.1 libgsm.so.1 libjxl.so.0.11 libjxl_cms.so.0.11 libjxl_threads.so.0.11 liblcms2.so.2 libopenjp2.so.7 librav1e.so.0.7 libshine.so.3 libsnappy.so.1 libsoxr.so.0 libspeex.so.1 libtheoradec.so.1 libtheoraenc.so.1 libtwolame.so.0 libva-drm.so.2 libva-x11.so.2 libva.so.2 libvdpau.so.1 libvpx.so.9 libwebpmux.so.3 libx264.so.164 libx265.so.215 libxvidcore.so.4 libzvbi.so.0; do rm -f "$l" "$l".*; done
