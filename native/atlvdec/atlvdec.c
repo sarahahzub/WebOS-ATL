@@ -47,6 +47,7 @@
 
 #include "caps.h"
 #include "proto.h"
+#include "rootd.h"
 #include "ssguard.h"
 #include "sf.h"
 
@@ -1199,6 +1200,8 @@ int main(int argc, char **argv)
 	 * (TV 2026-11-02, SmartTube). Started by SAM (argv[1] is not a socket path): exec the wrapper script bin/run.sh,
 	 * which starts this exe again as the helper with the socket path. */
 	{
+		if (argc > 1 && !strcmp(argv[1], "--rootd"))
+			return rootd_main(argc, argv);
 		const char *b = strrchr(argv[0], '/');
 		b = b ? b + 1 : argv[0];
 		if (!strcmp(b, "run") && (argc < 2 || argv[1][0] != '/')) {

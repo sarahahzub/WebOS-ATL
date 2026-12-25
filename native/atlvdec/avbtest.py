@@ -59,7 +59,7 @@ def build(tmp):
     exe, cli = os.path.join(tmp, "atlvdec-sfstub"), os.path.join(tmp, "avbclient")
     w = ["-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror", "-Wno-format-truncation"]
     subprocess.check_call(["gcc"] + w + ["-DNDL_STUB", "-DSF_STUB", "-rdynamic", "-o", exe] +
-                          [os.path.join(HERE, f) for f in ("atlvdec.c", "sf.c", "acb.c", "caps.c", "ssguard.c", "ndl_stub.c", "sf_stub.c")] +
+                          [os.path.join(HERE, f) for f in ("atlvdec.c", "sf.c", "acb.c", "caps.c", "ssguard.c", "rootd.c", "ndl_stub.c", "sf_stub.c")] +
                           ["-ldl", "-lpthread"])
     subprocess.check_call(["gcc"] + w + ["-o", cli, os.path.join(HERE, "avbclient.c"), os.path.join(HERE, "atl_avb.c"), "-lpthread"])
     return exe, cli

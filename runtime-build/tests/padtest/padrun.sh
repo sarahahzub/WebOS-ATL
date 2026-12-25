@@ -9,8 +9,13 @@ H=/tmp/padtest-run; rm -rf $H; mkdir -p $H/app $H/home $H/data; cp "$APK" $H/app
 end() { pkill -KILL -f "padtest-run/app/app.apk"; tr -cd '[:print:]\t\n' < $H/app.log | grep -aE "$1" > "$OUT"; }
 D=$H/in; gcc -shared -fPIC -o $H/fakeabs.so "$HERE/fakeabs.c" -ldl || exit 1
 f() { timeout 10 python3 $HERE/fakepad.py $D "$@"; }
-f add event3 keyboard; f add event4 xbox
-env -u WAYLAND_DISPLAY LD_PRELOAD=$H/fakeabs.so ATL_INPUT_SYSFS=$D/sys ATL_INPUT_DEV=$D/dev GDK_BACKEND=x11 HOME=$H/home ANDROID_APP_DATA_DIR=$H/data GSK_RENDERER=cairo ATL_GL=sw ATL_IS_TELEVISION=1 ATL_DENSITY=160 GIO_EXTRA_MODULES= setsid sh $RT/AppRun $JIT -w 1920 -h 1080 $H/app/app.apk >> $H/app.log 2>&1 </dev/null &
+# ROOTED=1: there is no node for the app; the root helper has them
+if [ -n "$ROOTED" ]; then
+	. "$HERE/../rooted.sh"; mkdir -p $H/root/dev/input $D; ln -s $H/root/dev/input $D/dev; root_helper 0
+	NENV="$NENV ATL_ROOTD=$H/root/s"; IN=/dev/input
+fi
+f add event0 lgrcu; f add event3 keyboard; f add event4 xbox
+env -u WAYLAND_DISPLAY LD_PRELOAD=$H/fakeabs.so $NENV ATL_INPUT_SYSFS=$D/sys ATL_INPUT_DEV=${IN:-$D/dev} GDK_BACKEND=x11 HOME=$H/home ANDROID_APP_DATA_DIR=$H/data GSK_RENDERER=cairo ATL_GL=sw ATL_IS_TELEVISION=1 ATL_DENSITY=160 GIO_EXTRA_MODULES= setsid sh $RT/AppRun $JIT -w 1920 -h 1080 $H/app/app.apk >> $H/app.log 2>&1 </dev/null &
 n=0; while [ $n -lt 60 ] && ! grep -aq "PT READY" $H/app.log; do sleep 1; n=$((n+1)); done; sleep 3
 APPWIN=$(xdotool search --onlyvisible --name . | tail -1); xdotool windowfocus $APPWIN; xdotool mousemove 1910 1070; sleep 1
 s() { echo "PT ===== $1" >> $H/app.log; shift; "$@"; sleep 0.6; }
