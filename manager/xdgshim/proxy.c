@@ -756,8 +756,9 @@ int pump(struct side *from, struct side *to, int is_client)
 			out(to, mfds, nf, msg, size);
 		else
 			for (int i = 0; i < nf; i++) close(mfds[i]);
-		/* the matching cfdq dups go with them. create_pool took its own; those of every other message (GPU buffers)
-		   used to stay: 64 of them stayed open, and create_pool then mapped a GPU buffer instead of its pool */
+		/* the matching cfdq dups go with them. create_pool took its own; those of every other message (GPU
+		   buffers) used to stay: 64 of them stayed open, and create_pool then mapped a GPU buffer instead of
+		   its pool */
 		if (is_client) wl.fd_used = used + nf;
 		if (nf) {
 			memmove(from->fds, from->fds + nf, (from->nfds - nf) * sizeof(int));
