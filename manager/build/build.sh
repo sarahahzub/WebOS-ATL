@@ -76,6 +76,10 @@ done
 # apps' JPEG, WebP and PNG decoding with NEON (runtime-build/build/32/bmpfix/) in place of the image's
 ATL32_CONTAINER=$C bash "$TOP/runtime-build/build/32/bmpfix/bmpfix.sh" build "$W/bmpfix"
 cp "$W/bmpfix/libatlbmpfix.so" "$RT/atl/lib/java/dex/android_translation_layer/natives/libatlbmpfix.so"
+# GTK's and the manager's SVG pictures (runtime-build/build/32/svgloader/) without librsvg and libxml2
+ATL32_CONTAINER=$C bash "$TOP/runtime-build/build/32/svgloader/svgloader.sh" build "$W/svgloader"
+cp "$W/svgloader/libpixbufloader_svg.so" "$RT/atl/sys/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader_svg.so"
+rm -f "$RT/atl/sys/lib/librsvg-2.so.2" "$RT/atl/sys/lib/libxml2.so.2"
 # GTK's matrices with the ARMv7 floating point unit (runtime-build/build/32/graphene/) in place of Debian's
 ATL32_CONTAINER=$C bash "$TOP/runtime-build/build/32/graphene/graphene.sh" build "$W/graphene"
 cp "$W/graphene/libgraphene-1.0.so.0" "$RT/atl/sys/lib/libgraphene-1.0.so.0"
@@ -263,7 +267,7 @@ M=$(python3 "$Z/needed.py" "$S/bin/py3")
 find "$S/bin/py3" \( -type f -o -type l \) -exec readlink -f {} + | sort -u > "$W/keep"
 python3 "$Z/slim.py" gaps "$W/keep" "$S/rt" "$S/bin/py3"
 # licence notices, generated from the runtime build's pins, packages.lock and Debian copyright files
-python3 "$Z/mklicenses.py" --root "$TOP" --stage "$S/licenses" --variant nonroot --py3 "$S/bin/py3" --runtime-sqfs "$IMG" --container "$C"
+python3 "$Z/mklicenses.py" --root "$TOP" --stage "$S/licenses" --variant nonroot --py3 "$S/bin/py3" --runtime-sqfs "$IMG" --container "$C" --nanosvg "$W/svgloader/nanosvg.LICENSE.txt"
 # uninstall cleanup (nrmgr.py): the manager's marker service in this package, the helper as bin/clean.ipk
 SV=$W/services/io.github.sarahahzub.webosatl.service; mkdir -p "$SV"
 cp "$Z/manager/service/service.js" "$SV/service.js"

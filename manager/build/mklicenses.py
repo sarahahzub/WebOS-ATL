@@ -10,7 +10,7 @@ of those sources, and SOURCES names the version and the source of each.
 
 Usage:
   mklicenses.py --root TREE --stage OUT/licenses --variant nonroot
-                --py3 STAGED_PY3 [--container atl32-build] [--runtime-sqfs FILE]
+                --py3 STAGED_PY3 --nanosvg LICENSE.txt [--container atl32-build] [--runtime-sqfs FILE]
 
 TREE is the repository top (LICENSE, runtime-build/). FFmpeg here is the decoder-only LGPL build.
 """
@@ -31,6 +31,7 @@ COMPONENTS = [
     ("GLib", "LGPL-2.1-or-later", ["libglib2.0-0t64"], "https://www.gtk.org/", "all", None),
     ("FFmpeg", "LGPL-2.1-or-later (decoder-only own build; no GPL encoders)",
      ["libavcodec61", "libavutil59"], "https://ffmpeg.org/", "all", None),
+    ("nanosvg", "zlib", [], "https://github.com/memononen/nanosvg", "all", None),
     ("Python", "PSF-2.0", ["python3.13"], "https://www.python.org/", "all", None),
     ("OpenSSL", "Apache-2.0", ["libssl3t64"], "https://www.openssl.org/", "all", None),
     ("ICU", "ICU licence", ["libicu76"], "https://icu.unicode.org/", "all", None),
@@ -45,7 +46,8 @@ COMPONENTS = [
 ]
 
 # components built here, not taken from Debian (their Debian copyright files only supply the licence text)
-OWN_BUILDS = {"FFmpeg": "own build of 7.1.5 from source: decoders only, and libavformat with the players' demuxers (runtime-build/build/32/ffmpeg/)"}
+OWN_BUILDS = {"FFmpeg": "own build of 7.1.5 from source: decoders only, and libavformat with the players' demuxers (runtime-build/build/32/ffmpeg/)",
+              "nanosvg": "compiled into gdk-pixbuf's SVG module (runtime-build/build/32/svgloader/)"}
 
 # licence text file -> source in the build container's /usr/share/common-licenses
 COMMON_TEXTS = [
@@ -95,7 +97,7 @@ def sha256(path):
     return h.hexdigest()
 
 
-def generate(root, stage, variant, py3, container, runtime_sqfs):
+def generate(root, stage, variant, py3, container, runtime_sqfs, nanosvg):
     if variant != "nonroot":
         fail("unknown variant %r" % variant)
     lic = os.path.join(root, "LICENSE")
@@ -134,6 +136,8 @@ def generate(root, stage, variant, py3, container, runtime_sqfs):
     write("GPL-3.0.txt", read_file(lic))
     # Python PSF licence, from the bundled python3 itself.
     write("Python-PSF.txt", read_file(py3lic))
+    # nanosvg's, from the source the build fetched
+    write("nanosvg.txt", read_file(nanosvg))
     # Verbatim copies: the source pointer for the exact versions.
     write("pins.env", read_file(pins_p))
     write("packages.lock", read_file(lock_p))
@@ -182,7 +186,7 @@ def generate(root, stage, variant, py3, container, runtime_sqfs):
         lines.append("Not shipped in this IPK: %s" % ", ".join(skipped))
     lines.append("")
     lines.append("Full licence texts: GPL-3.0.txt, LGPL-2.1.txt, LGPL-3.0.txt, Apache-2.0.txt,")
-    lines.append("BSD.txt, Python-PSF.txt. Per-package Debian copyright files (which quote")
+    lines.append("BSD.txt, Python-PSF.txt, nanosvg.txt. Per-package Debian copyright files (which quote")
     lines.append("the full licence text for that package, e.g. the MIT text for Mesa and the")
     lines.append("Apache-2.0 with LLVM exception for LLVM): debian/<package>.copyright.")
     lines.append("FFmpeg note: the FFmpeg libraries are a decoder-only own build")
@@ -215,10 +219,11 @@ def main():
     p.add_argument("--stage", required=True, help="output licenses/ directory")
     p.add_argument("--variant", required=True, choices=["nonroot"])
     p.add_argument("--py3", required=True, help="staged bundled python3 tree")
+    p.add_argument("--nanosvg", required=True, help="nanosvg's LICENSE.txt")
     p.add_argument("--container", default="atl32-build")
     p.add_argument("--runtime-sqfs", default=None)
     a = p.parse_args()
-    generate(a.root, a.stage, a.variant, a.py3, a.container, a.runtime_sqfs)
+    generate(a.root, a.stage, a.variant, a.py3, a.container, a.runtime_sqfs, a.nanosvg)
 
 
 if __name__ == "__main__":
