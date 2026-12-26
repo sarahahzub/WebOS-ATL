@@ -1,5 +1,6 @@
-/* Bench stand-in for libNDL_directmedia (linked into atlvdec-stub with -rdynamic): logs every call. */
+/* Bench stand-in for libNDL_directmedia (linked into atlvdec-stub with -rdynamic): logs every call. NDLSTUB_NO_LOAD=1: refuse every Load. */
 #include <stdio.h>
+#include <stdlib.h>
 
 #define S(...) fprintf(stderr, "  [ndl-stub] " __VA_ARGS__)
 
@@ -25,6 +26,8 @@ int NDL_DirectMediaLoad(int *info, ndl_load_cb cb)
 {
 	S("Load(video %dx%d type=%d audio=%d)\n", info[0], info[1], info[2], info[4]);
 	plays = 0;
+	if (getenv("NDLSTUB_NO_LOAD"))
+		return -1;
 	if (cb) {
 		cb(0x16, 0, "");
 		cb(0x1a, 0, "");

@@ -506,7 +506,8 @@ static void unload_later(const char *why)
 {
 	if (sf_mode) {
 		sf_hold(); /* the picture holds; a reuse continues the timeline */
-		if (linger_s() <= 0) {
+		/* still waiting for its audio track: nothing to keep, and the Load would run for a closed video */
+		if (linger_s() <= 0 || !sf_is_loaded()) {
 			sf_unload();
 			sf_mode = 0;
 			return;
@@ -685,8 +686,14 @@ static void fresh_exec(int cl, const struct avd_open *o)
 	unlink(pp);
 }
 
+static struct avd_open last_open;
+static int ndl_ahead; /* the client feeds ahead, but its Starfish Load failed after the reply: see sf_check() */
+static int ndl_open(const struct avd_open *o, char *msg, size_t n);
+
 static void do_open(int fd, const struct avd_open *o)
 {
+	last_open = *o;
+	ndl_ahead = 0;
 	char msg[160] = "";
 	char why[160] = "";
 	if (want_starfish(o, why, sizeof(why))) {
@@ -730,6 +737,11 @@ static void do_open(int fd, const struct avd_open *o)
 		}
 		if (!acb && !id)
 			snprintf(msg, sizeof(msg), "no ATL window id");
+		else if (o->dolby_profile == 8 && sf_need_fresh()) { /* its Load was refused: as the HDR10, HLG or SDR it also is */
+			struct avd_open plain = *o;
+			plain.dolby_profile = 0;
+			fresh_exec(fd, &plain);
+		}
 		LOG("Starfish failed: %s%s", msg, caps.ndl_v2_ok && strcmp(backend_env(), "starfish") ? "; using NDL" : "");
 		if (!strcmp(backend_env(), "starfish")) {
 			reply(fd, -4, msg);
@@ -741,31 +753,35 @@ static void do_open(int fd, const struct avd_open *o)
 	sf_mode = 0;
 	sf_unload();
 	msg[0] = 0;
+	int rc = ndl_open(o, msg, sizeof(msg));
+	reply(fd, rc, msg);
+}
+
+/* the stream on NDL: 0, or the error for the client and why */
+static int ndl_open(const struct avd_open *o, char *msg, size_t n)
+{
 	if (o->codec == AVD_CODEC_MPEG2 || o->codec == AVD_CODEC_VP8) { /* NDL has neither: ATL decodes it with FFmpeg */
 		LOG("%s needs the Starfish pipeline; refused", o->codec == AVD_CODEC_VP8 ? "VP8" : "MPEG-2");
-		reply(fd, -5, o->codec == AVD_CODEC_VP8 ? "VP8 only on Starfish" : "MPEG-2 only on Starfish");
-		return;
+		snprintf(msg, n, "%s only on Starfish", o->codec == AVD_CODEC_VP8 ? "VP8" : "MPEG-2");
+		return -5;
 	}
 	if (!caps.ndl_v2_ok) { /* atlvdec speaks NDL API v2 only; v1's same-named calls on webOS 4 kill the process */
-		snprintf(msg, sizeof(msg), "%s", !caps.jail_ok ? "jail lacks /dev/rtkmem" : caps.ndl == 1 ? "NDL API v1 only (webOS 4)" :
+		snprintf(msg, n, "%s", !caps.jail_ok ? "jail lacks /dev/rtkmem" : caps.ndl == 1 ? "NDL API v1 only (webOS 4)" :
 		         caps.ndl == 2 ? "NDL v2 needs webOS 5+" : "no NDL");
 		LOG("NDL refused: %s", msg);
-		reply(fd, -6, msg);
-		return;
+		return -6;
 	}
-	if (!p_Play && ndl_resolve(msg, sizeof(msg))) {
+	if (!p_Play && ndl_resolve(msg, n)) {
 		LOG("NDL unavailable: %s", msg);
-		reply(fd, -1, msg);
-		return;
+		return -1;
 	}
 	if (!ndl_inited) {
 		const char *appid = getenv("APPID");
 		int rc = p_Init(appid ? appid : "", release_cb);
 		LOG("NDL_DirectMediaInit(%s) = %d%s%s", appid ? appid : "", rc, rc ? " " : "", rc ? err() : "");
 		if (rc) {
-			snprintf(msg, sizeof(msg), "init %d %s", rc, err());
-			reply(fd, -2, msg);
-			return;
+			snprintf(msg, n, "init %d %s", rc, err());
+			return -2;
 		}
 		ndl_inited = 1;
 	}
@@ -774,8 +790,8 @@ static void do_open(int fd, const struct avd_open *o)
 	if (loaded && info.video.type == type && info.video.width == w && info.video.height == h) {
 		linger_on = 0;
 		LOG("OPEN reuses the loaded decoder (fed %lu)", nfeed);
-		reply(fd, 0, "ok (reused)");
-		return;
+		snprintf(msg, n, "ok (reused)");
+		return 0;
 	}
 	unload();
 	memset(&info, 0, sizeof(info));
@@ -785,11 +801,11 @@ static void do_open(int fd, const struct avd_open *o)
 	nfeed = nfail = 0;
 	int rc = load();
 	if (rc) {
-		snprintf(msg, sizeof(msg), "load %d %s", rc, err());
-		reply(fd, -3, msg);
-		return;
+		snprintf(msg, n, "load %d %s", rc, err());
+		return -3;
 	}
-	reply(fd, 0, "ok");
+	snprintf(msg, n, "ok");
+	return 0;
 }
 
 static long long mono_ns(void)
@@ -1045,7 +1061,7 @@ static void sq_run(void)
 }
 static void sf_feed_msg(void *buf, uint32_t len, int64_t pts)
 {
-	if (!sq_n && sf_feed(buf, len, pts) != 1)
+	if (!ndl_ahead && !sq_n && sf_feed(buf, len, pts) != 1)
 		return;
 	if (sq_n >= 600) { /* ~8 MB in the pipeline plus this: the decoder stopped taking data */
 		if (sq_drops++ % 100 == 0)
@@ -1069,6 +1085,41 @@ static void sf_feed_msg(void *buf, uint32_t len, int64_t pts)
 	}
 	memcpy(c, buf, len);
 	sq[sq_n++] = (struct pend){c, len, pts, 0};
+}
+
+/* The Load of a video that waited for its audio track runs after the client got its "ok ... ahead", so its failure
+ * cannot be answered any more: the picture stayed black. NDL plays the stream instead: its AUs, which come ahead of
+ * playback, wait in sq, and each frame the app releases feeds them up to that frame, as a protocol 1 client does. */
+static void sf_check(void)
+{
+	char msg[160] = "";
+	if (!sf_mode || !sf_load_failed())
+		return;
+	sf_unload();
+	sf_mode = 0;
+	int rc = ndl_open(&last_open, msg, sizeof(msg));
+	ndl_ahead = !rc;
+	LOG("Starfish failed after the OPEN: NDL %d %s", rc, msg);
+	if (rc) {
+		sq_drop();
+		memset(&info, 0, sizeof(info)); /* or every AU tried the Load again, which holds this thread up */
+	} else if (area.w > 0 && area.h > 0)
+		area_changed();
+}
+
+static void ahead_due(long long due, int64_t pts)
+{
+	int n = sq_n > 0;
+	for (int i = 0; i < sq_n; i++)
+		if (sq[i].due == pts)
+			n = i + 1;
+	next_due = smooth_due(due);
+	for (int i = 0; i < n; i++) {
+		feed_msg(sq[i].buf, sq[i].len);
+		free(sq[i].buf);
+	}
+	sq_n -= n;
+	memmove(sq, sq + n, sq_n * sizeof(*sq));
 }
 
 /* Mode B (proto.h): one audio track's connection on <socket>.a. A new connection waits for its AOPEN; if sf.c takes the
@@ -1119,6 +1170,7 @@ static void audio_msg(int *fd)
 		memcpy(&o, abuf, h.len < sizeof(o) ? h.len : sizeof(o));
 		char msg[160];
 		int rc = sf_mode ? sf_audio_open(&o, msg, sizeof(msg)) : (snprintf(msg, sizeof(msg), "no Starfish stream"), -1);
+		sf_check();
 		LOG("AOPEN %u Hz %u ch encoding %u -> %d %s", o.rate, o.channels, o.encoding, rc, msg);
 		reply(acn, rc, msg);
 		if (rc) {
@@ -1342,6 +1394,7 @@ int main(int argc, char **argv)
 		if (sf_mode) {
 			sq_run();
 			sf_tick();
+			sf_check();
 		}
 		linger_tick();
 		area_tick();
@@ -1443,7 +1496,7 @@ int main(int argc, char **argv)
 				break;
 			}
 			case AVD_FEED:
-				if (sf_mode)
+				if (sf_mode || ndl_ahead)
 					sf_feed_msg(buf, h.len, h.pts_us);
 				else
 					feed_msg(buf, h.len);
@@ -1456,6 +1509,8 @@ int main(int argc, char **argv)
 				memcpy(&d, buf, h.len < sizeof(d) ? h.len : sizeof(d));
 				if (sf_mode)
 					sf_due(d, h.pts_us);
+				else if (ndl_ahead)
+					ahead_due(d, h.pts_us);
 				else
 					next_due = smooth_due(d);
 				break;
@@ -1487,10 +1542,12 @@ int main(int argc, char **argv)
 					break;
 				}
 				pq_drop();
+				sq_drop();
 				next_due = 0;
 				smooth_reset();
 				unload();
-				load();
+				if (info.video.type) /* 0: the stream has no decoder (sf_check) */
+					load();
 				break;
 			case AVD_CLOSE:
 				LOG("CLOSE");
