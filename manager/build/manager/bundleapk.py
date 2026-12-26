@@ -54,6 +54,7 @@ so the USB-storage work on nrmgr.py does not conflict).
 """
 
 import json
+import re
 import shutil
 import os
 import struct
@@ -352,6 +353,110 @@ def density_apk(path, base_path, density="xhdpi"):
         return entry, data
     except (zipfile.BadZipFile, KeyError, IndexError, struct.error) as exc:
         raise BundleError("invalid resource split: " + entry) from exc
+
+
+_DEX = re.compile(r"classes\d*\.dex")
+_FOREIGN = re.compile(r"lib/(arm64-v8a|x86|x86_64|mips|mips64|riscv64)/")
+
+
+def _data_at(f, item):
+    """where an entry's data starts; its local header can have another extra field than the directory's record"""
+    f.seek(item.header_offset + 26)
+    return item.header_offset + 30 + sum(struct.unpack("<HH", f.read(4)))
+
+
+def stored_dex(path):
+    """the bytes of dex that ART maps from the APK itself: uncompressed and on 4 bytes"""
+    with zipfile.ZipFile(path) as z, open(path, "rb") as f:
+        return sum(i.file_size for i in z.infolist()
+                   if _DEX.fullmatch(i.filename) and not i.compress_type and _data_at(f, i) % 4 == 0)
+
+
+def _signing_block(path, directory):
+    """The v2/v3 signature in front of the central directory, or nothing. It does not match a rebuilt ZIP any more, but
+    ATL reads the certificates from it, which apps ask for (PackageManager.GET_SIGNATURES)."""
+    with open(path, "rb") as f:
+        f.seek(max(directory - 24, 0))
+        foot = f.read(24)
+        if len(foot) == 24 and foot[8:] == b"APK Sig Block 42":
+            size = int.from_bytes(foot[:8], "little") + 8
+            if 32 <= size <= min(directory, 64 << 20):
+                f.seek(directory - size)
+                return f.read(size)
+    return b""
+
+
+_COMPACT = b"code stored once"  # the ZIP comment
+
+
+def is_compact(path):
+    """compact_apk wrote this APK: its developer's signature does not match it any more"""
+    end = struct.pack("<H", len(_COMPACT)) + _COMPACT
+    with open(path, "rb") as f:
+        f.seek(max(os.path.getsize(path) - len(end), 0))
+        return f.read() == end
+
+
+def compact_apk(path, fits=None):
+    """Rewrite an APK so that the TV stores its code once: classes*.dex uncompressed on 4 bytes, which ART maps from the
+    APK (of compressed dex dex2oat writes an uncompressed copy into the app's cache), and no libraries for processors
+    the TV does not have. All other entries stay as they are. False if nothing would change, or if
+    fits(size of the new APK, bytes of dex in it) says no."""
+    # an APK's names are UTF-8, mostly without the ZIP flag that says so
+    with zipfile.ZipFile(path, metadata_encoding="utf-8") as z, open(path, "rb") as f:
+        entries = z.infolist()
+        arm = any(i.filename.startswith(("lib/armeabi-v7a/", "lib/armeabi/")) for i in entries)
+        keep = [i for i in entries if not (arm and _FOREIGN.match(i.filename))]
+        dex = {i.header_offset for i in keep if _DEX.fullmatch(i.filename) and (i.compress_type or _data_at(f, i) % 4)}
+        if len(keep) == len(entries) and not dex:
+            return False
+        size = os.path.getsize(path) - sum(i.compress_size for i in entries) + \
+            sum(i.file_size if i.header_offset in dex else i.compress_size for i in keep)
+        if fits and not fits(size, sum(i.file_size for i in keep if _DEX.fullmatch(i.filename))):
+            return False
+        block = _signing_block(path, z.start_dir)
+        tmp = f"{path}.compact"
+        try:
+            with open(tmp, "wb") as raw, zipfile.ZipFile(raw, "w") as out:
+                for i in keep:
+                    info = zipfile.ZipInfo(i.filename, i.date_time)
+                    info.external_attr, info.create_system, info.comment = i.external_attr, i.create_system, i.comment
+                    info.file_size = i.file_size
+                    if i.header_offset in dex or not i.compress_type:
+                        info.extra = _aligned_extra(raw.tell(), i.filename, 4096 if i.filename.endswith(".so") else 4)
+                        with z.open(i) as source, out.open(info, "w") as dest:
+                            shutil.copyfileobj(source, dest, 128 * 1024)
+                        continue
+                    # the compressed bytes as they are, which zipfile has no function for
+                    info.compress_type, info.CRC, info.compress_size = i.compress_type, i.CRC, i.compress_size
+                    info.header_offset = raw.tell()
+                    raw.write(info.FileHeader(False))
+                    f.seek(_data_at(f, i))
+                    left = i.compress_size
+                    while left:
+                        data = f.read(min(left, 128 * 1024))
+                        if not data:
+                            raise BundleError("the APK is cut short")
+                        raw.write(data)
+                        left -= len(data)
+                    out.filelist.append(info)
+                    out.NameToInfo[info.filename] = info
+                    out.start_dir = raw.tell()
+                if block:
+                    raw.seek(out.start_dir)
+                    raw.write(block)
+                    out.start_dir = raw.tell()
+                out.comment = _COMPACT
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        if os.fstat(f.fileno()).st_nlink == 0:  # the caller may have the upload open: give its room back now
+            try:
+                os.truncate("/proc/self/fd/%d" % f.fileno(), 0)
+            except OSError:
+                pass
+    return True
 
 
 def merge_to_apk(path, out_path, density=None, lang=None):

@@ -519,17 +519,23 @@ def free_mb():
         return None
 
 
+def _need_mb(apk, resource_size, nlib, compiled, stored_dex):
+    """MB to install and prepare an app. Counted: the IPK in run/work and the app folder (twice the APK; dex stored in it
+    is at least two fifths smaller in the IPK), the native libraries and the verified dex the preparation writes
+    (prepare_app: what the first start used to add), the shared runtime cache once, and a margin."""
+    shared = 0 if _shared_dir_ok(os.path.join(SHARED, _stamp_key(prep_stamp()))) else 10 << 20
+    return ((2 * (apk + resource_size) - stored_dex * 2 // 5 + nlib + compiled + shared) >> 20) + 20
+
+
 def room_for(apk_path, resource_size=0):
-    """None if the TV has room to build, install and prepare this APK, else the message for the page. Counted: the
-    IPK in run/work and the app folder (twice the APK), the native libraries and the verified dex the preparation
-    writes (prepare_app: what the first start used to add), the shared runtime cache once, and a margin."""
+    """None if the TV has room to build, install and prepare this APK, else the message for the page"""
     apk = os.path.getsize(apk_path)
     try:
         _libs, nlib, ndex = _apk_parts(apk_path)
+        stored = bundleapk.stored_dex(apk_path)
     except Exception:
-        nlib, ndex = 0, apk
-    shared = 0 if _shared_dir_ok(os.path.join(SHARED, _stamp_key(prep_stamp()))) else 10 << 20
-    need = ((2 * (apk + resource_size) + nlib + ndex + shared) >> 20) + 20
+        nlib, ndex, stored = 0, apk, 0
+    need = _need_mb(apk, resource_size, nlib, ndex, stored)
     free = free_mb()
     if free is not None and free < need:
         return ("not enough free space on the TV: this app needs about %d MB once installed and prepared, %d MB free. "
@@ -585,7 +591,7 @@ def _art_name(dex_path, ext):
 def _apk_parts(apk_path):
     """the native libraries ATL unpacks from the APK as (zip entry, target under the data dir) - armeabi-v7a, then
     armeabi ones not already there, as main.c's two extract_from_apk calls - and the bytes of those libraries and
-    of the APK's dex files (a verify-only vdex holds about the dex)"""
+    of the compiled code: a verify-only vdex holds the APK's dex, or a small part of that for dex ART maps from the APK"""
     import zipfile
     libs, seen, nlib = [], set(), 0
     with zipfile.ZipFile(apk_path) as z:
@@ -601,7 +607,8 @@ def _apk_parts(apk_path):
                         libs.append((i.filename, t))
                         nlib += i.file_size
         ndex = sum(i.file_size for i in infos if re.match(r"classes\d*\.dex$", i.filename))
-    return libs, nlib, ndex
+    stored = bundleapk.stored_dex(apk_path)
+    return libs, nlib, ndex - stored + stored // 20
 
 
 def _mkdirs_world(path):
@@ -2029,6 +2036,7 @@ def needs_gl(apk_path):
 
 
 COMPANION = "/tmp/usb/atl-store"
+COMPANION_ID = "io.github.sarahahzub.atlstorage"
 
 
 def helper_moved(appid):
@@ -2046,8 +2054,11 @@ def queue_usb_apk(appid, apk_path, resources):
     if resources or os.path.lexists(os.path.join(APPS, appid, "density.apk")):
         return False, "Restore this split app internally before updating it"
     try:
-        if not os.path.isfile(os.path.join(APPS, appid, "app.apk")) or not os.path.isdir(inbox):
+        live = os.path.join(APPS, appid, "app.apk")
+        if not os.path.isfile(live) or not os.path.isdir(inbox):
             return False, "Connect USB and enable updates in ATL USB Storage first"
+        if bundleapk.is_compact(live):  # the helper would refuse it at every sync, before the other apps' updates
+            return False, "Restore this app to internal storage in ATL USB Storage before updating it"
         with tempfile.NamedTemporaryFile(dir=inbox, delete=False) as tmp:
             try:
                 with open(apk_path, "rb") as source:
@@ -2087,8 +2098,29 @@ def _unlink_usb_cache(appid):
     return _usb_app_dir({"mount": drive}, appid) if drive else None
 
 
-def install_apk(apk_path, src, resources=None):
-    """APK file -> webOS app; returns (ok, message)"""
+def _compact(apk_path, title, resource_size=0):
+    """An APK of our own (an upload, a download, a merged bundle) stores its code once on the TV, if there is room for the
+    larger file. ATL USB Storage updates an app it moved only if both APKs have an intact signature, so where it is in
+    use the APK stays as it came."""
+    if os.path.isdir(COMPANION) or os.path.isdir(os.path.join(APPS, COMPANION_ID)):
+        return
+    try:
+        status("preparing %s" % title)
+        free, before, nlib = free_mb(), os.path.getsize(apk_path), _apk_parts(apk_path)[1]
+
+        def fits(size, dex):
+            if free is None:
+                return True
+            need = _need_mb(size, resource_size, nlib, dex // 20, dex)
+            return size >> 20 < free - 20 and need << 20 <= (free << 20) + before - size
+        if bundleapk.compact_apk(apk_path, fits):
+            log("install: %s stored once: APK %d -> %d bytes" % (title, before, os.path.getsize(apk_path)))
+    except Exception as e:  # installed as it came
+        log("install: APK kept as it came:", repr(e))
+
+
+def install_apk(apk_path, src, resources=None, compact=False):
+    """APK file -> webOS app; returns (ok, message). compact: the file may be rewritten"""
     if not runtime_available():
         _on, target = runtime_on_usb()
         return False, ("the shared runtime is on the USB drive %s, which is not connected — reconnect it to install apps"
@@ -2125,6 +2157,8 @@ def install_apk(apk_path, src, resources=None):
         _waited(appid)  # of an earlier install that was removed on the TV's home screen
     if helper_moved(appid):
         return queue_usb_apk(appid, apk_path, resources)
+    if compact:
+        _compact(apk_path, title, len(resources) if resources else 0)
     full = room_for(apk_path, len(resources) if resources else 0)
     if full:
         status("%s: %s" % (title, full))
@@ -2459,7 +2493,7 @@ def _install_file(path, name):
                 return False, str(e)
             if entry:
                 rep["picked"].append(entry)
-            ok, msg = install_apk(out, name, resources)
+            ok, msg = install_apk(out, name, resources, compact=True)
             if ok:
                 picked = ", ".join(rep.get("picked") or []) or "base only"
                 msg = "%s (bundle: %s)" % (msg, picked)
@@ -2476,7 +2510,7 @@ def _install_file(path, name):
     if abis and not abis & {"armeabi-v7a", "armeabi"}:
         return False, ("This APK is for %s only, and the TV needs 32-bit ARM. Download the armeabi-v7a "
                        "(or universal) version of the app." % ", ".join(sorted(abis)))
-    return install_apk(path, name)
+    return install_apk(path, name, compact=True)
 
 
 def _apk_abis(path):

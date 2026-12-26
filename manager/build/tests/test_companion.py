@@ -52,6 +52,9 @@ with tempfile.TemporaryDirectory() as tmp:
          patch.object(m,'lunapub_until',side_effect=AssertionError('must never install')):
         assert m.rebuild_app(name)[0] and (inbox/name).read_bytes()==b'old'
         assert m.install_apk(source,'upload')[0] and (inbox/name).read_bytes()==b'new'
+        with patch.object(m.bundleapk,'is_compact',return_value=True):
+            ok,msg=m.install_apk(source,'upload')
+            assert not ok and 'internal storage' in msg and (inbox/name).read_bytes()==b'new'
         assert not m.install_apk(source,'upload',b'split')[0]
         with patch.object(m.shutil,'copyfileobj',side_effect=OSError('full')):
             assert not m.install_apk(source,'upload')[0]

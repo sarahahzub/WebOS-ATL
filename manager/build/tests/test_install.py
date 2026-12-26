@@ -1,7 +1,9 @@
 """Exercise real wrapper construction, with storage and installer calls kept local."""
 import io
 import json
+import os
 from pathlib import Path
+import struct
 import sys
 import tarfile
 import tempfile
@@ -50,6 +52,106 @@ def check_splits(root):
     else:
         raise AssertionError("64-bit only bundle was accepted")
     return merged
+
+
+def places(path):
+    """name -> (where its data starts, compressed or not)"""
+    raw = path.read_bytes()
+    with zipfile.ZipFile(path) as z:
+        return {i.filename: (i.header_offset + 30 + sum(struct.unpack_from("<HH", raw, i.header_offset + 26)), i.compress_type)
+                for i in z.infolist()}
+
+
+def check_compact(root):
+    """an app's code is on the TV once: dex uncompressed in the APK, no libraries of other processors"""
+    code, arm = b"dex\n035\0" * 5000 + b"odd", b"\x7fELF" * 3000
+    content = {"AndroidManifest.xml": b"manifest" * 9, "classes.dex": code, "classes2.dex": code[::-1],
+               "lib/armeabi-v7a/libdemo.so": arm, "lib/arm64-v8a/libdemo.so": arm, "lib/x86/libdemo.so": arm,
+               "assets/classes.dex": code, "assets/caf\u00e9.txt": b"name" * 50, "META-INF/CERT.RSA": b"certificate"}
+    apk = root / "upload.apk"
+    data = bytearray(archive(content))
+    # names as Android's tools write them: UTF-8 without the flag for it
+    for sig, at in ((b"PK\3\4", 6), (b"PK\1\2", 8)):
+        pos = data.find(sig)
+        while pos >= 0:
+            data[pos + at + 1] &= ~8
+            pos = data.find(sig, pos + 4)
+    # a signature block in front of the directory
+    end = data.rindex(b"PK\5\6")
+    directory, = struct.unpack_from("<I", data, end + 16)
+    body = b"pairs" * 40
+    size = struct.pack("<Q", len(body) + 24)
+    block = size + body + size + b"APK Sig Block 42"
+    struct.pack_into("<I", data, end + 16, directory + len(block))
+    data[directory:directory] = block
+    apk.write_bytes(data)
+
+    before = m._apk_parts(apk)
+    assert before[2] == 2 * len(code) and bundle.stored_dex(apk) == 0
+    asked = []
+    assert not bundle.compact_apk(apk, lambda *a: asked.append(a)) and apk.read_bytes() == data
+    assert not bundle.is_compact(apk)
+    held = open(apk, "rb")
+    assert bundle.compact_apk(apk, lambda size, dex: True)
+    assert os.fstat(held.fileno()).st_size == 0
+    held.close()
+    assert bundle.is_compact(apk) and asked[0][1] == 2 * len(code) and abs(apk.stat().st_size - asked[0][0]) < 9000
+    after = places(apk)
+    raw = apk.read_bytes()
+    with zipfile.ZipFile(apk) as z:
+        assert z.testzip() is None
+        assert {i.filename: z.read(i) for i in z.infolist()} == \
+            {n: c for n, c in content.items() if not n.startswith(("lib/arm64", "lib/x86"))}
+        directory = z.start_dir
+    for name in ("classes.dex", "classes2.dex"):
+        assert after[name][0] % 4 == 0 and after[name][1] == zipfile.ZIP_STORED
+    assert after["assets/classes.dex"][1] == zipfile.ZIP_DEFLATED
+    assert raw[directory - len(block):directory] == block
+    libs, nlib, code_size = m._apk_parts(apk)
+    assert (libs, nlib) == before[:2] and code_size == 2 * len(code) // 20
+    assert not bundle.compact_apk(apk) and apk.read_bytes() == raw and not list(root.glob("*.compact"))
+
+    # Only libraries for other processors: they are all there is, so they stay.
+    other = root / "other.apk"
+    other.write_bytes(archive({"AndroidManifest.xml": b"m", "lib/x86/libdemo.so": arm}))
+    assert not bundle.compact_apk(other)
+
+    # Nothing of a damaged APK is replaced.
+    broken = bytearray(archive({"AndroidManifest.xml": b"m", "classes.dex": code}))
+    broken[broken.index(b"classes.dex") + 20] ^= 255
+    other.write_bytes(broken)
+    with patch.object(m, "APPS", str(root)), patch.object(m, "free_mb", return_value=500), \
+            patch.object(m, "COMPANION", str(root / "no drive")), patch.object(m, "status"), patch.object(m, "log"):
+        m._compact(str(other), "test")
+        assert other.read_bytes() == broken and not list(root.glob("*.compact"))
+        # The USB helper checks signatures: with it, or with its drive, an APK stays as it came.
+        for there in (root / "no drive", root / m.COMPANION_ID):
+            apk.write_bytes(data)
+            there.mkdir()
+            m._compact(str(apk), "test")
+            assert apk.read_bytes() == data
+            there.rmdir()
+        # It must never need more room than the APK as it came: with too little, or only just enough for that, it stays.
+        need = m._need_mb(len(data), 0, before[1], before[2], 0)
+        for free in (0, 20, need - 1):
+            with patch.object(m, "free_mb", return_value=free):
+                m._compact(str(apk), "test")
+                assert apk.read_bytes() == data
+        with patch.object(m, "_need_mb", return_value=501):
+            m._compact(str(apk), "test")
+            assert apk.read_bytes() == data
+        m._compact(str(apk), "test")
+        assert apk.read_bytes() == raw
+    # Only an upload or a download is rewritten, not the installed APK a rebuild starts from.
+    calls = []
+    with patch.object(m, "install_apk", lambda *a, **k: calls.append(k) or (True, "")), patch.object(m, "APPS", str(root)), \
+            patch.object(m, "installed_density_split", return_value=None), patch.object(m, "WORK", str(root)):
+        m._install_file(str(apk), "upload")
+        app = root / (m.PREFIX + "demo")
+        app.mkdir()
+        (app / "app.apk").write_bytes(data)
+        m.rebuild_app(app.name)
+    assert calls == [{"compact": True}, {}]
 
 
 def check_wrapper(root, apk):
@@ -191,7 +293,9 @@ with tempfile.TemporaryDirectory() as td:
     m.jail_files = lambda: (None, "unavailable")
     m.log = m.status = lambda *args: None
     check_wrapper(root, check_splits(root))
+    (root / "compact").mkdir()
+    check_compact(root / "compact")
     check_transfers()
     m.jail_files = lambda: (True, "")
     check_move(root)
-    print("PASS: split selection, streaming IPK, install state, IDs, interrupted transfers and USB rollback")
+    print("PASS: split selection, code stored once, streaming IPK, install state, IDs, interrupted transfers and USB rollback")
