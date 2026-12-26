@@ -1,0 +1,239 @@
+From a5145840770a9a750c831ac8fe864c2b01f711e6 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:32:21 +0530
+Subject: [PATCH] Apps use their own AdvertisingIdClient
+
+ghax.jar comes before the app on the class path, and ATLPathClassLoader made one exception: the app's own
+AdvertisingIdClient won over the one in ghax.jar. dex2oat knows no such exception. It compiled the app's code against
+the class in ghax.jar, whose methods have other vtable indexes, and the app aborted at the first call ("Check failed:
+self->IsExceptionPending()"). The stand-in is gone: an app has its own copy, or none, as on Android.
+---
+ .../android/atl/ATLPathClassLoader.java       | 59 ------------
+ .../ads/identifier/AdvertisingIdClient.java   | 94 -------------------
+ src/ghax/meson.build                          |  1 -
+ .../identifier/internal/AtlAdsIdBinder.java   |  4 +-
+ .../identifier/internal/AtlAdsIdService.java  |  3 +-
+ 5 files changed, 2 insertions(+), 159 deletions(-)
+ delete mode 100644 src/ghax/com/google/android/gms/ads/identifier/AdvertisingIdClient.java
+
+diff --git a/src/api-impl/android/atl/ATLPathClassLoader.java b/src/api-impl/android/atl/ATLPathClassLoader.java
+index accd794..b85b9a5 100644
+--- a/src/api-impl/android/atl/ATLPathClassLoader.java
++++ b/src/api-impl/android/atl/ATLPathClassLoader.java
+@@ -1,11 +1,7 @@
+ package android.atl;
+ 
+-import dalvik.system.BaseDexClassLoader;
+-import dalvik.system.DexFile;
+ import dalvik.system.PathClassLoader;
+ import java.io.IOException;
+-import java.lang.reflect.Field;
+-import java.util.ArrayList;
+ import java.net.URL;
+ import java.util.Enumeration;
+ import java.util.Vector;
+@@ -35,61 +31,6 @@ public class ATLPathClassLoader extends PathClassLoader {
+ 		super(dexPath, librarySearchPath, parent);
+ 	}
+ 
+-	/* ghax classes that only fill in for an app that lacks them. ghax.jar is the first dex element, so its copy
+-	 * always won over the app's own. An app's play-services-ads-identifier copy is often shrunk and renamed by R8:
+-	 * Instagram calls AdvertisingIdClient.A02(), which no stub can carry, and died with NoSuchMethodError
+-	 * ("System.exit called, status: 10"). The app's own client binds the Advertising ID service, which ATL answers
+-	 * (AtlAdsIdService: zero ID), so the app's copy works as it does on Android. ATL_GHAX_ADSID=1 keeps ghax's. */
+-	private static final String[] APP_FIRST = {"com.google.android.gms.ads.identifier.AdvertisingIdClient"};
+-	private static final boolean GHAX_ADSID = "1".equals(System.getenv("ATL_GHAX_ADSID"));
+-
+-	private static boolean appFirst(String name) {
+-		if (GHAX_ADSID)
+-			return false;
+-		for (String p : APP_FIRST)
+-			if (name.equals(p) || name.startsWith(p + "$"))
+-				return true;
+-		return false;
+-	}
+-
+-	/* the class from the app's own dex files (every element but ghax.jar), or null */
+-	private Class<?> findInAppDex(String name) {
+-		try {
+-			Field pl = BaseDexClassLoader.class.getDeclaredField("pathList");
+-			pl.setAccessible(true);
+-			Object pathList = pl.get(this);
+-			Field de = pathList.getClass().getDeclaredField("dexElements");
+-			de.setAccessible(true);
+-			for (Object element : (Object[])de.get(pathList)) {
+-				DexFile dex = null;
+-				for (Field f : element.getClass().getDeclaredFields()) {
+-					if (f.getType() == DexFile.class) {
+-						f.setAccessible(true);
+-						dex = (DexFile)f.get(element);
+-					}
+-				}
+-				if (dex == null || dex.getName().endsWith("/ghax.jar"))
+-					continue;
+-				Class<?> c = dex.loadClassBinaryName(name, this, new ArrayList<Throwable>());
+-				if (c != null)
+-					return c;
+-			}
+-		} catch (Throwable t) {
+-			System.err.println("ATLPathClassLoader: app-first lookup of " + name + " failed: " + t);
+-		}
+-		return null;
+-	}
+-
+-	@Override
+-	protected Class<?> findClass(String name) throws ClassNotFoundException {
+-		if (appFirst(name)) {
+-			Class<?> c = findInAppDex(name);
+-			if (c != null)
+-				return c;
+-		}
+-		return super.findClass(name);
+-	}
+-
+ 	@Override
+ 	public URL getResource(String name) {
+ 		URL url = findResource(name);
+diff --git a/src/ghax/com/google/android/gms/ads/identifier/AdvertisingIdClient.java b/src/ghax/com/google/android/gms/ads/identifier/AdvertisingIdClient.java
+deleted file mode 100644
+index 123f9ad..0000000
+--- a/src/ghax/com/google/android/gms/ads/identifier/AdvertisingIdClient.java
++++ /dev/null
+@@ -1,94 +0,0 @@
+-package com.google.android.gms.ads.identifier;
+-
+-import android.content.Context;
+-
+-/* This class shadows the app's own play-services-ads-identifier copy, so it has to carry the whole public API:
+- * SDKs (019 Dailymotion) use the instance form new AdvertisingIdClient(ctx).start()/getInfo()/finish(). */
+-public class AdvertisingIdClient {
+-
+-	private static final String ZERO_ID = "00000000-0000-0000-0000-000000000000";
+-
+-	/* Obfuscated static field (dex RE, BitGym, classes.dex +
+-	 * classes2.dex): static field `a` of type I (int), read via sget by
+-	 * com.amplitude.api.m$b.p and
+-	 * com.unity3d.player.AndroidAdvertisingIdHelper.requestGoogleAdId.
+-	 * NoSuchFieldError without it. Public because the readers are in other
+-	 * packages; non-final (value 0 = GMS default, readers fall back). */
+-	public static int a;
+-
+-	public AdvertisingIdClient(Context context) {
+-	}
+-
+-	public AdvertisingIdClient(Context context, long timeoutInMillis, boolean useNewService, boolean useFakeInfo) {
+-	}
+-
+-	public static Info getAdvertisingIdInfo(Context context) {
+-		return new Info(ZERO_ID, false);
+-	}
+-
+-	/* Obfuscated members the apps' R8-renamed GMS calls touch (dex RE,
+-	 * Crunchyroll 3.76.0 / 22366, classes6.dex defines the bundled copy):
+-	 * callers invoke AdvertisingIdClient.a(Context) then Info.a() (getId)
+-	 * and Info.b() (isLimitAdTrackingEnabled). */
+-	public static Info a(Context context) {
+-		return new Info(ZERO_ID, false);
+-	}
+-
+-	public static boolean getIsAdIdFakeForDebugLogging(Context context) {
+-		return false;
+-	}
+-
+-	public static void setShouldSkipGmsCoreVersionCheck(boolean skip) {
+-	}
+-
+-	public void start() {
+-	}
+-
+-	public Info getInfo() {
+-		return new Info(ZERO_ID, false);
+-	}
+-
+-	public void finish() {
+-	}
+-
+-	protected void finalize() throws Throwable {
+-	}
+-
+-	public static class Info {
+-		private final String id;
+-		private final boolean isLimitAdTrackingEnabled;
+-
+-		public Info(String id, boolean isLimitAdTrackingEnabled) {
+-			this.id = id;
+-			this.isLimitAdTrackingEnabled = isLimitAdTrackingEnabled;
+-		}
+-
+-		public String getId() {
+-			return id;
+-		}
+-
+-		public boolean isLimitAdTrackingEnabled() {
+-			return isLimitAdTrackingEnabled;
+-		}
+-
+-		/* Obfuscated getId / isLimitAdTrackingEnabled (dex: Info.a()->String, Info.b()->Z). */
+-		public String a() {
+-			return id;
+-		}
+-
+-		public boolean b() {
+-			return isLimitAdTrackingEnabled;
+-		}
+-
+-		/* Design-prescribed: Info.a(Context) -> zero-ID Info. No direct dex ref
+-		 * for it in (the dex calls AdvertisingIdClient.a(Context) instead),
+-		 * but the verdict names it, so it is added with the same reply. */
+-		public static Info a(Context context) {
+-			return new Info(ZERO_ID, false);
+-		}
+-
+-		public String toString() {
+-			return "{" + id + "}" + isLimitAdTrackingEnabled;
+-		}
+-	}
+-}
+diff --git a/src/ghax/meson.build b/src/ghax/meson.build
+index e665b1e..0f40b6d 100644
+--- a/src/ghax/meson.build
++++ b/src/ghax/meson.build
+@@ -1,6 +1,5 @@
+ srcs = [
+ 	'androidx/leanback/widget/LeanbackAppCompatViewInflater.java',
+-	'com/google/android/gms/ads/identifier/AdvertisingIdClient.java',
+ 	'com/google/android/gms/ads/measurement/DynamiteMeasurementManager.java',
+ 	'com/google/android/gms/cast/framework/internal/AtlCastBinder.java',
+ 	'com/google/android/gms/cast/framework/internal/AtlCastNullWrapper.java',
+diff --git a/src/gstub/com/google/android/gms/ads/identifier/internal/AtlAdsIdBinder.java b/src/gstub/com/google/android/gms/ads/identifier/internal/AtlAdsIdBinder.java
+index 66b0eee..fdb39dc 100644
+--- a/src/gstub/com/google/android/gms/ads/identifier/internal/AtlAdsIdBinder.java
++++ b/src/gstub/com/google/android/gms/ads/identifier/internal/AtlAdsIdBinder.java
+@@ -18,9 +18,7 @@ import android.util.Slog;
+  * - Transaction 1, getId: no arguments; reply is writeNoException() + the
+  *   Advertising ID String. Transaction 2, isLimitAdTrackingEnabled: no
+  *   arguments; reply is writeNoException() + int 0 (false).
+- * - The returned ID is the zero ID, matching
+- *   AdvertisingIdClient.getAdvertisingIdInfo in the ghax stub (which answers
+- *   "00000000-0000-0000-0000-000000000000", limitAdTracking false).
++ * - The returned ID is the zero ID ("00000000-0000-0000-0000-000000000000").
+  *
+  * ATL note: stub binders implement IBinder directly and answer transact()
+  * themselves (Binder.transact() in ATL is a no-op returning false and Binder
+diff --git a/src/gstub/com/google/android/gms/ads/identifier/internal/AtlAdsIdService.java b/src/gstub/com/google/android/gms/ads/identifier/internal/AtlAdsIdService.java
+index e163b5c..dcd6363 100644
+--- a/src/gstub/com/google/android/gms/ads/identifier/internal/AtlAdsIdService.java
++++ b/src/gstub/com/google/android/gms/ads/identifier/internal/AtlAdsIdService.java
+@@ -13,8 +13,7 @@ import android.util.Slog;
+  * com.google.android.gms.ads.identifier.service.START (declared in the fake
+  * GMS package by the 99996 glue registry). The service never touches the
+  * network and never blocks: getId answers the zero Advertising ID and
+- * isLimitAdTrackingEnabled answers false, matching
+- * AdvertisingIdClient.getAdvertisingIdInfo in the ghax stub. Reached via
++ * isLimitAdTrackingEnabled answers false. Reached via
+  * ATLLoadedApp.startService; without this class the bind fails with
+  * ClassNotFoundException and the app sits on a blank screen (Crunchyroll
+  * 3.129.1, ).
+-- 
+2.43.0
+
