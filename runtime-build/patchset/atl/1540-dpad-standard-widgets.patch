@@ -1,0 +1,361 @@
+From 2d5fe948f20b316f6853ba10b6987eb39facb512 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 11:56:11 -0600
+Subject: [PATCH] D-pad: standard widgets take the focus, and it is not lost
+
+EditText, check boxes, switches, SeekBar and Spinner were no focus targets of the arrows, so forms and settings
+screens skipped them. When the focused view was removed or hidden, the focus went back to the first view of the
+screen: it now goes on from the place that view had, and the next OK only shows it. An arrow into a ListView that was
+not focused yet landed on a row far down: it lands on the first row shown. TAB and Shift+TAB did nothing, "Next" on
+the keyboard did not move on. Where nothing is left to focus in a ScrollView, an arrow scrolls it by half a page.
+A PopupWindow made with the three-argument constructor does not take the keys, a PopupMenu starts on its first item.
+---
+ .../widgets/android_widget_PopupMenu.c        |   1 +
+ src/api-impl/android/atl/DpadFocus.java       | 172 ++++++++++++++++--
+ src/api-impl/android/widget/EditText.java     |  13 +-
+ src/api-impl/android/widget/PopupWindow.java  |   2 +-
+ 4 files changed, 173 insertions(+), 15 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_widget_PopupMenu.c b/src/api-impl-jni/widgets/android_widget_PopupMenu.c
+index 34b53d9..b51032c 100644
+--- a/src/api-impl-jni/widgets/android_widget_PopupMenu.c
++++ b/src/api-impl-jni/widgets/android_widget_PopupMenu.c
+@@ -65,4 +65,5 @@ JNIEXPORT void JNICALL Java_android_widget_PopupMenu_native_1show(JNIEnv *env, j
+ 	gtk_widget_insert_before(GTK_WIDGET(popover), GTK_WIDGET(anchor), NULL);
+ 	gtk_popover_present(popover);
+ 	gtk_popover_popup(popover);
++	gtk_widget_child_focus(GTK_WIDGET(popover), GTK_DIR_TAB_FORWARD); /* the first item, as on Android TV: OK right after opening did nothing */
+ }
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index 4d68997..0849da4 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -473,6 +473,7 @@ public final class DpadFocus {
+ 
+ 	private static boolean dispatchToFocused1(KeyEvent e) {
+ 		lastDispatched = e;
++		remember();
+ 		if (DEBUG && e.getAction() == KeyEvent.ACTION_DOWN)
+ 			Log.i(TAG, "activity key " + e.getKeyCode() + " current " + current);
+ 		View v = current;
+@@ -650,6 +651,9 @@ public final class DpadFocus {
+ 	/* the focus to the view a focus search chose: as View.requestFocus on Android, a container gives it to a child */
+ 	private static void moveTo(View n, int d, int code) {
+ 		View before = current;
++		View row = rowIn(n, d);
++		if (row != null)
++			n = row;
+ 		if (n instanceof ViewGroup && !candidate(n)) {
+ 			/* an app container's onRequestFocusInDescendants (ViewGroup.requestFocus), else the D-pad choice of a child;
+ 			 * requested() directly: View.requestFocus would also move the GTK focus to the container */
+@@ -696,13 +700,30 @@ public final class DpadFocus {
+ 		boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+ 		if (DEBUG)
+ 			Log.i(TAG, "unhandled key " + code + "/" + e.getAction() + " target " + (target != null ? target.getClass().getName() : null) + " current " + current);
+-		if (d == 0 && !isConfirm(code))
++		boolean tab = code == KeyEvent.KEYCODE_TAB;
++		if (d == 0 && !isConfirm(code) && !tab)
+ 			return false;
+ 		View root = root(target);
+ 		if (root == null)
+ 			return false;
+ 		if (current != null && (!keyable(current) || !within(current, root)))
+ 			set(null, 0);
++		if (current == null && focusNear(root, d)) {
++			confirmDownTaken = down; /* an OK only shows where the focus went: it must not click a view the user did not pick */
++			return true;
++		}
++		if (tab) { /* a keyboard's TAB: the next or previous view in the window's order */
++			if (!down)
++				return current != null;
++			if (current == null)
++				return focusFirst(root);
++			int td = e.isShiftPressed() ? View.FOCUS_BACKWARD : View.FOCUS_FORWARD;
++			View n = chainNext(current, td);
++			if (n == null || n == current || !within(n, root))
++				return false;
++			moveTo(n, td, KeyEvent.KEYCODE_DPAD_DOWN);
++			return true;
++		}
+ 		if (isConfirm(code)) {
+ 			if (current == null) {
+ 				fadedPlaced = false;
+@@ -754,9 +775,19 @@ public final class DpadFocus {
+ 			return focusFirst(root);
+ 		if (waitForReveal(target, e))
+ 			return true;
++		if (d == View.FOCUS_UP || d == View.FOCUS_DOWN) { /* the app gave the list itself the focus */
++			View row = rowIn(current, View.FOCUS_DOWN);
++			if (row != null) {
++				set(row, d);
++				reveal(row);
++				return true;
++			}
++		}
+ 		if (CHAIN) {
+ 			View n = chainNext(current, d);
+ 			if (n != null && n != current && n.isAttachedToWindow() && within(n, root)) {
++				if (scrollInstead(current, n, d))
++					return true;
+ 				moveTo(n, d, code);
+ 				return true;
+ 			}
+@@ -817,9 +848,11 @@ public final class DpadFocus {
+ 					} finally {
+ 						cacheEnd();
+ 					}
+-					if (n == null && sc != null && valid(sc)) { /* scrollAny: the first focusable view now shown in it */
++					if (n == null && sc != null && valid(sc) && !(src != null && within(src, sc))) { /* scrollAny: the first focusable view now shown in it */
++						/* not from inside it: DOWN on the last button of a long page went back to the first one, off screen */
+ 						ArrayList<View> in = new ArrayList<>();
+ 						collect(sc, in);
++						in = visibleFirst(in);
+ 						if (!in.isEmpty())
+ 							n = firstOf(in);
+ 					}
+@@ -1050,6 +1083,66 @@ public final class DpadFocus {
+ 		}
+ 	};
+ 
++	/* The focused view can go away under the user: an app deletes the row, hides the button or binds a list again. The
++	 * next key then started over at the first view of the window. It goes on from the place the focus was at instead:
++	 * every key notes the focused view's rect and parents while they are still known. */
++	private static Rect lastRect;
++	private static View lastRequested;
++	private static final ArrayList<View> lastParents = new ArrayList<>();
++
++	private static void remember() {
++		if (current == null || !keyable(current))
++			return;
++		lastRect = rect(current);
++		lastRequested = requested;
++		lastParents.clear();
++		for (ViewParent p = current.getParent(); p instanceof View; p = p.getParent())
++			lastParents.add((View)p);
++	}
++
++	/* the focus after its view went away: what now stands in its place, else the next view in direction d (0: none),
++	 * else the nearest one in the row or list it was in. False when the app asked for another view meanwhile, or when
++	 * that row or list is gone too (the page changed): focusFirst decides then. */
++	private static boolean focusNear(View root, int d) {
++		if (lastRect == null || requested != lastRequested)
++			return false;
++		cacheBegin();
++		try {
++			for (int i = 0; i < lastParents.size(); i++) {
++				View p = lastParents.get(i);
++				if ((i > 0 && !itemContainer(p)) || !keyable(p) || !within(p, root) || p == root || coversWindow(p))
++					continue;
++				ArrayList<View> in = new ArrayList<>();
++				collect(p, in);
++				View near = null;
++				long best = Long.MAX_VALUE;
++				for (View c : in) {
++					if (!onScreenNow(c))
++						continue;
++					Rect r = rect(c);
++					long dx = r.centerX() - lastRect.centerX(), dy = r.centerY() - lastRect.centerY();
++					if (dx * dx + dy * dy < best) {
++						best = dx * dx + dy * dy;
++						near = c;
++					}
++				}
++				if (near == null)
++					continue;
++				if (d != 0 && !rect(near).contains(lastRect.centerX(), lastRect.centerY())) {
++					View n = searchFrom(root, lastRect, d, null);
++					if (n != null && onScreenNow(n))
++						near = n;
++				}
++				set(near, d != 0 ? d : View.FOCUS_DOWN);
++				reveal(near);
++				return current != null;
++			}
++			return false;
++		} finally {
++			cacheEnd();
++		}
++	}
++
+ 	private static boolean focusFirst(View root) {
+ 		cacheBegin();
+ 		try {
+@@ -1538,16 +1631,17 @@ public final class DpadFocus {
+ 		android.view.ViewParent p = v.getParent();
+ 		if (p == null)
+ 			return false;
++		return itemContainer(p) && (p instanceof android.widget.AdapterView || !wrapsTarget(v));
++	}
++
++	private static boolean itemContainer(Object p) {
+ 		if (p instanceof android.widget.AdapterView)
+ 			return true;
+ 		// Walk the superclass chain: Leanback grids are named HorizontalGridView (extends
+ 		// BaseGridView extends RecyclerView), so only the runtime class name is not enough.
+-		Class<?> c = p.getClass();
+-		while (c != null) {
++		for (Class<?> c = p.getClass(); c != null; c = c.getSuperclass())
+ 			if (c.getName().contains("RecyclerView"))
+-				return !wrapsTarget(v);
+-			c = c.getSuperclass();
+-		}
++				return true;
+ 		return false;
+ 	}
+ 
+@@ -1669,7 +1763,7 @@ public final class DpadFocus {
+ 		 * through getFocusedRect): D-pad focuses the view and enter() moves the inner
+ 		 * focus to its first item (e.g. 208 Twine onboarding GET STARTED). Without this
+ 		 * the Compose root is not a candidate and focus never engages. */
+-		return v.atlTakesFocus() || v instanceof EditText || v instanceof CompoundButton || v.atlInnerFocus() || v instanceof android.webkit.WebView || isListItem(v);
++		return v.atlTakesFocus() || standardWidget(v) || v.atlInnerFocus() || v instanceof android.webkit.WebView || isListItem(v);
+ 	}
+ 
+ 	/* a view whose rect is the whole window (the decor view, or an activity content root at 0,0-1920,1080) */
+@@ -1703,10 +1797,17 @@ public final class DpadFocus {
+ 	private static boolean marked(View v) {
+ 		if (!v.isFocusable())
+ 			return false;
+-		return v.atlTakesFocus() || v instanceof EditText || v instanceof CompoundButton
++		return v.atlTakesFocus() || standardWidget(v)
+ 			|| v.atlInnerFocus() || v instanceof android.webkit.WebView;
+ 	}
+ 
++	/* widgets Android's own styles make focusable without the app asking for it. A SeekBar or a Spinner without a click
++	 * listener was no target: the remote could not reach a volume or seek slider or a settings drop-down. Not a RatingBar: most only show
++	 * the stars of the card they are in, and would take the focus from it. */
++	private static boolean standardWidget(View v) {
++		return v instanceof EditText || v instanceof CompoundButton || v instanceof android.widget.SeekBar || v instanceof android.widget.Spinner;
++	}
++
+ 	/* a descendant that is itself a marked D-pad target. One subtree walk, once per call, like
+ 	 * hasUsableDescendant: marked() is O(1), so no candidate() recursion and no 2^depth.
+ 	 * A marked descendant counts only when it is a real target under this container, not the
+@@ -2222,7 +2323,8 @@ public final class DpadFocus {
+ 	public static View findNext(ViewGroup root, View focused, int direction) {
+ 		if (!ENABLED || root == null)
+ 			return null;
+-		if (direction != View.FOCUS_LEFT && direction != View.FOCUS_RIGHT && direction != View.FOCUS_UP && direction != View.FOCUS_DOWN)
++		boolean order = direction == View.FOCUS_FORWARD || direction == View.FOCUS_BACKWARD;
++		if (!order && direction != View.FOCUS_LEFT && direction != View.FOCUS_RIGHT && direction != View.FOCUS_UP && direction != View.FOCUS_DOWN)
+ 			return null;
+ 		View src = focused != null && focused != root ? focused : current;
+ 		if (src == null || !within(src, root))
+@@ -2233,7 +2335,7 @@ public final class DpadFocus {
+ 				if (user != null)
+ 					return user;
+ 			}
+-			View n = search(root, src, direction);
++			View n = order ? nextInOrder(root, src, direction == View.FOCUS_FORWARD) : search(root, src, direction);
+ 			if (traceLeft > 0)
+ 				trace("findNext " + direction + " in " + name(root) + " from " + name(src) + " -> " + name(n));
+ 			return n;
+@@ -2243,6 +2345,18 @@ public final class DpadFocus {
+ 		}
+ 	}
+ 
++	/* FOCUS_FORWARD / FOCUS_BACKWARD (TAB, the keyboard's "next" action), wrapping around as Android's FocusFinder.
++	 * ponytail: the order of the view tree; Android sorts by position, which differs only when a layout draws its
++	 * children in another order */
++	private static View nextInOrder(View root, View src, boolean forward) {
++		ArrayList<View> all = new ArrayList<>();
++		collect(root, all);
++		if (all.isEmpty())
++			return null;
++		int i = all.indexOf(src), n = all.size();
++		return all.get(i < 0 ? 0 : (i + (forward ? 1 : n - 1)) % n);
++	}
++
+ 	/* FocusFinder.findNextFocusFromRect: r in root's coordinates */
+ 	public static View findNextFromRect(ViewGroup root, Rect r, int direction) {
+ 		if (!ENABLED || root == null || r == null)
+@@ -2484,6 +2598,42 @@ public final class DpadFocus {
+ 		}
+ 	}
+ 
++	/* a list whose rows take the focus, as the list itself would have it: the first shown row in the direction of travel.
++	 * The list is a candidate too (it takes the focus) and won against its rows; with the focus on the list the next
++	 * DOWN searched below the list's own rect, and rows 1 to 7 of a list were skipped. Null: v is no such list. */
++	private static View rowIn(View v, int d) {
++		if (!(v instanceof AbsListView) || v.atlCustomKeys())
++			return null;
++		ArrayList<View> rows = new ArrayList<>();
++		collect(v, rows);
++		rows.remove(v);
++		rows = visibleFirst(rows);
++		return rows.isEmpty() ? null : d == View.FOCUS_UP ? rows.get(rows.size() - 1) : rows.get(0);
++	}
++
++	/* AOSP ScrollView.arrowScroll: the next view n is more than half a page outside the scroll view, so the arrow
++	 * scrolls half a page and the focus stays. DOWN went from the button above a long text (terms, help, a film's
++	 * description) straight to the one below it, and the text could not be read. androidx's NestedScrollView does
++	 * this in its own dispatchKeyEvent. */
++	private static boolean scrollInstead(View from, View n, int d) {
++		if (d != View.FOCUS_UP && d != View.FOCUS_DOWN)
++			return false;
++		int sign = d == View.FOCUS_DOWN ? 1 : -1;
++		for (ViewParent p = from.getParent(); p instanceof View; p = p.getParent()) {
++			View s = (View)p;
++			if (!(s instanceof android.widget.ScrollView) || !within(n, s) || !canV(s, sign))
++				continue;
++			Rect sr = rect(s), r = rect(n);
++			int page = Math.max(1, s.getHeight() / 2);
++			if ((sign > 0 ? r.top - sr.bottom : sr.top - r.bottom) <= page)
++				return false;
++			cacheClear();
++			scrollV(s, sign * page);
++			return true;
++		}
++		return false;
++	}
++
+ 	private static boolean scroll(View v, int d) {
+ 		View p = scrollParent(v, d);
+ 		if (p == null)
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index d515746..31c8cab 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -6,7 +6,7 @@ import android.text.Editable;
+ import android.text.SpannableStringBuilder;
+ import android.text.TextWatcher;
+ import android.util.AttributeSet;
+-import android.view.KeyEvent;
++import android.view.KeyEvent; import android.view.View;
+ import android.view.inputmethod.BaseInputConnection;
+ import android.view.inputmethod.EditorInfo;
+ import android.view.inputmethod.InputConnection;
+@@ -256,8 +256,15 @@ public class EditText extends TextView {
+ 
+ 		@Override
+ 		public boolean performEditorAction(int actionCode) {
+-			if (view.editorActionListener != null)
+-				view.editorActionListener.onEditorAction(view, actionCode, null);
++			if (view.editorActionListener != null && view.editorActionListener.onEditorAction(view, actionCode, null))
++				return true;
++			/* AOSP TextView.onEditorAction: "next" and "previous" move to that field when the app did not */
++			if (actionCode == 5 /* EditorInfo.IME_ACTION_NEXT */ || actionCode == 7 /* IME_ACTION_PREVIOUS */) {
++				int d = actionCode == 5 ? View.FOCUS_FORWARD : View.FOCUS_BACKWARD;
++				View next = view.focusSearch(d);
++				if (next != null)
++					next.requestFocus(d);
++			}
+ 			return true;
+ 		}
+ 	}
+diff --git a/src/api-impl/android/widget/PopupWindow.java b/src/api-impl/android/widget/PopupWindow.java
+index b341be5..4be0d2a 100644
+--- a/src/api-impl/android/widget/PopupWindow.java
++++ b/src/api-impl/android/widget/PopupWindow.java
+@@ -39,7 +39,7 @@ public class PopupWindow {
+ 	}
+ 
+ 	public PopupWindow(View contentView, int width, int height) {
+-		this(contentView, width, height, true);
++		this(contentView, width, height, false); /* as on Android; true gave every key to a hint or tooltip */
+ 	}
+ 
+ 	private View contentView;
+-- 
+2.56.0
+

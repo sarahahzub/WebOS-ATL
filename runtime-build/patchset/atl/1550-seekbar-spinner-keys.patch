@@ -1,0 +1,451 @@
+From 7115b3421dc5ddfa57663a6e4dbc9b72a8af7ad4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 11:56:11 -0600
+Subject: [PATCH] SeekBar and Spinner work with the remote
+
+LEFT and RIGHT move a SeekBar by a twentieth of its range, as on Android; before, only a pointer could move it. Its
+listener is also told of changes the app makes, and values outside the range are clamped. OK opens a Spinner as a list
+that the arrows move in. The selection is kept in Java, and the listener gets each one once, with a view that is not null.
+---
+ .../widgets/android_widget_SeekBar.c          |  47 ++++----
+ .../widgets/android_widget_Spinner.c          |  32 +++---
+ src/api-impl/android/widget/AbsSeekBar.java   |  36 ++++++-
+ src/api-impl/android/widget/ProgressBar.java  |   9 +-
+ src/api-impl/android/widget/SeekBar.java      |  41 +++++--
+ src/api-impl/android/widget/Spinner.java      | 101 +++++++++++++++++-
+ 6 files changed, 206 insertions(+), 60 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_widget_SeekBar.c b/src/api-impl-jni/widgets/android_widget_SeekBar.c
+index a3abda5..bd9ff79 100644
+--- a/src/api-impl-jni/widgets/android_widget_SeekBar.c
++++ b/src/api-impl-jni/widgets/android_widget_SeekBar.c
+@@ -9,6 +9,24 @@
+ #include "../generated_headers/android_widget_SeekBar.h"
+ #include "jni.h"
+ 
++static gboolean on_change_value(GtkRange *self, GtkScrollType scroll, gdouble value, gpointer data)
++{
++	JNIEnv *env = get_jni_env();
++	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(self)));
++	if (!wrapper->jobj)
++		return FALSE;
++	/* GTK's value of a drag past the end is not limited to the range yet: apps got a progress above max or below 0 */
++	GtkAdjustment *range = gtk_range_get_adjustment(self);
++	value = CLAMP(value, gtk_adjustment_get_lower(range), gtk_adjustment_get_upper(range));
++	static jmethodID atl_dragged;
++	if (!atl_dragged)
++		atl_dragged = _METHOD((*env)->FindClass(env, "android/widget/SeekBar"), "atlDragged", "(I)V");
++	(*env)->CallVoidMethod(env, wrapper->jobj, atl_dragged, (jint)value);
++	if ((*env)->ExceptionCheck(env))
++		atl_describe_exception(env, __func__);
++	return TRUE; /* Java set the bar */
++}
++
+ JNIEXPORT jlong JNICALL Java_android_widget_SeekBar_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+ 	GtkWidget *wrapper = g_object_ref(wrapper_widget_new());
+@@ -17,6 +35,7 @@ JNIEXPORT jlong JNICALL Java_android_widget_SeekBar_native_1constructor(JNIEnv *
+ 	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), scale);
+ 	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
+ 	gtk_widget_set_name(scale, "SeekBar");
++	g_signal_connect(scale, "change-value", G_CALLBACK(on_change_value), NULL);
+ 	return _INTPTR(scale);
+ }
+ 
+@@ -31,31 +50,3 @@ JNIEXPORT void JNICALL Java_android_widget_SeekBar_native_1setProgress(JNIEnv *e
+ 	GtkRange *range = GTK_RANGE(_PTR(widget_ptr));
+ 	gtk_range_set_value(range, progress);
+ }
+-
+-static void on_change_value(GtkRange *self, GtkScrollType *scroll, gdouble value, jobject listener)
+-{
+-	JNIEnv *env = get_jni_env();
+-	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(self)));
+-	jclass listener_class = _CLASS(listener);
+-	jmethodID on_progress_changed = _METHOD(listener_class, "onProgressChanged", "(Landroid/widget/SeekBar;IZ)V");
+-	jmethodID on_start_tracking = _METHOD(listener_class, "onStartTrackingTouch", "(Landroid/widget/SeekBar;)V");
+-	jmethodID on_stop_tracking = _METHOD(listener_class, "onStopTrackingTouch", "(Landroid/widget/SeekBar;)V");
+-	(*env)->CallVoidMethod(env, listener, on_start_tracking, wrapper->jobj);
+-	(*env)->CallVoidMethod(env, listener, on_progress_changed, wrapper->jobj, (int)value, TRUE);
+-	(*env)->CallVoidMethod(env, listener, on_stop_tracking, wrapper->jobj);
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_SeekBar_setOnSeekBarChangeListener(JNIEnv *env, jobject this, jobject listener)
+-{
+-	GtkRange *range = GTK_RANGE(_PTR(_GET_LONG_FIELD(this, "widget")));
+-	g_signal_handlers_disconnect_matched(range, G_SIGNAL_MATCH_FUNC, 0, 0, NULL, on_change_value, NULL);
+-	if (listener) {
+-		g_signal_connect(range, "change_value", G_CALLBACK(on_change_value), _REF(listener));
+-	}
+-}
+-
+-JNIEXPORT jint JNICALL Java_android_widget_SeekBar_native_1getProgress(JNIEnv *env, jobject this, jlong widget_ptr)
+-{
+-	GtkRange *range = GTK_RANGE(_PTR(widget_ptr));
+-	return gtk_range_get_value(range);
+-}
+diff --git a/src/api-impl-jni/widgets/android_widget_Spinner.c b/src/api-impl-jni/widgets/android_widget_Spinner.c
+index 6a1a1b6..a35384f 100644
+--- a/src/api-impl-jni/widgets/android_widget_Spinner.c
++++ b/src/api-impl-jni/widgets/android_widget_Spinner.c
+@@ -62,6 +62,20 @@ static void bind_listitem_cb(GtkListItemFactory *factory, GtkListItem *list_item
+ 	gtk_list_item_set_child(list_item, child);
+ }
+ 
++static void on_selected_changed(GtkDropDown *dropdown, GParamSpec *pspec, WrapperWidget *wrapper)
++{
++	JNIEnv *env = get_jni_env();
++	guint index = gtk_drop_down_get_selected(dropdown);
++	if (index == GTK_INVALID_LIST_POSITION || !wrapper->jobj)
++		return;
++	static jmethodID atl_selected;
++	if (!atl_selected)
++		atl_selected = _METHOD((*env)->FindClass(env, "android/widget/Spinner"), "atlSelected", "(I)V");
++	(*env)->CallVoidMethod(env, wrapper->jobj, atl_selected, (jint)index);
++	if ((*env)->ExceptionCheck(env))
++		atl_describe_exception(env, __func__);
++}
++
+ JNIEXPORT jlong JNICALL Java_android_widget_Spinner_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+ 	WrapperWidget *wrapper = g_object_ref(WRAPPER_WIDGET(wrapper_widget_new()));
+@@ -75,6 +89,7 @@ JNIEXPORT jlong JNICALL Java_android_widget_Spinner_native_1constructor(JNIEnv *
+ 	model->jobject = _WEAK_REF(this);
+ 	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), dropdown);
+ 	gtk_widget_set_name(dropdown, "Spinner");
++	g_signal_connect(dropdown, "notify::selected", G_CALLBACK(on_selected_changed), wrapper);
+ 	return _INTPTR(dropdown);
+ }
+ 
+@@ -91,22 +106,9 @@ JNIEXPORT void JNICALL Java_android_widget_Spinner_native_1setAdapter(JNIEnv *en
+ 	g_list_model_items_changed(G_LIST_MODEL(model), 0, old_n_items, model->n_items);
+ }
+ 
+-static void on_selected_changed(GtkDropDown *dropdown, GParamSpec *pspec, jobject listener)
+-{
+-	JNIEnv *env = get_jni_env();
+-	int index = gtk_drop_down_get_selected(dropdown);
+-	gpointer selected = gtk_drop_down_get_selected_item(dropdown);
+-	if (!selected)
+-		return;
+-	RangeListModel *model = RANGE_LIST_ITEM(selected)->model;
+-	jmethodID onItemSelected = _METHOD(_CLASS(listener), "onItemSelected", "(Landroid/widget/AdapterView;Landroid/view/View;IJ)V");
+-	(*env)->CallVoidMethod(env, listener, onItemSelected, model->jobject, NULL, index, (jlong)0);
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_Spinner_setOnItemSelectedListener(JNIEnv *env, jobject this, jobject listener)
++JNIEXPORT void JNICALL Java_android_widget_Spinner_native_1setSelected(JNIEnv *env, jobject this, jlong widget_ptr, jint position)
+ {
+-	GtkDropDown *dropdown = GTK_DROP_DOWN(_PTR(_GET_LONG_FIELD(this, "widget")));
+-	g_signal_connect(dropdown, "notify::selected", G_CALLBACK(on_selected_changed), _REF(listener));
++	gtk_drop_down_set_selected(GTK_DROP_DOWN(_PTR(widget_ptr)), position);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_Spinner_native_1setBackgroundDrawable(JNIEnv *env, jobject this, jlong widget_ptr, jlong paintable_ptr)
+diff --git a/src/api-impl/android/widget/AbsSeekBar.java b/src/api-impl/android/widget/AbsSeekBar.java
+index ea28495..2f03a43 100644
+--- a/src/api-impl/android/widget/AbsSeekBar.java
++++ b/src/api-impl/android/widget/AbsSeekBar.java
+@@ -4,6 +4,7 @@ import android.content.Context;
+ import android.content.res.ColorStateList;
+ import android.graphics.drawable.Drawable;
+ import android.util.AttributeSet;
++import android.view.KeyEvent;
+ 
+ public abstract class AbsSeekBar extends ProgressBar {
+ 
+@@ -28,9 +29,40 @@ public abstract class AbsSeekBar extends ProgressBar {
+ 		return new Drawable();
+ 	}
+ 
+-	public void setKeyProgressIncrement(int keyProgressIncrement) {}
++	private int keyProgressIncrement; /* 0: a 20th of the range, as on Android */
+ 
+-	public int getKeyProgressIncrement() { return 0; }
++	public void setKeyProgressIncrement(int increment) { keyProgressIncrement = Math.abs(increment); }
++
++	public int getKeyProgressIncrement() {
++		return keyProgressIncrement > 0 ? keyProgressIncrement : Math.max(1, Math.round(getMax() / 20f));
++	}
++
++	/* the user moved the bar with the keys; false: it did not move (at its end) */
++	boolean atlSetProgressFromUser(int progress) {
++		int old = getProgress();
++		setProgress(progress);
++		return getProgress() != old;
++	}
++
++	/* AOSP: LEFT/RIGHT (and -/+) move the bar; at its end the key goes on to the focus search. The remote could not
++	 * move a volume or seek slider at all. */
++	@Override
++	public boolean onKeyDown(int keyCode, KeyEvent event) {
++		if (isEnabled()) {
++			int increment = getKeyProgressIncrement();
++			switch (keyCode) {
++				case KeyEvent.KEYCODE_DPAD_LEFT:
++				case KeyEvent.KEYCODE_MINUS:
++					increment = -increment;
++				case KeyEvent.KEYCODE_DPAD_RIGHT:
++				case KeyEvent.KEYCODE_PLUS:
++				case KeyEvent.KEYCODE_EQUALS:
++					if (atlSetProgressFromUser(getProgress() + increment))
++						return true;
++			}
++		}
++		return super.onKeyDown(keyCode, event);
++	}
+ 
+ 	public int getThumbOffset() { return 0; }
+ 
+diff --git a/src/api-impl/android/widget/ProgressBar.java b/src/api-impl/android/widget/ProgressBar.java
+index f409bfd..8c50ef1 100644
+--- a/src/api-impl/android/widget/ProgressBar.java
++++ b/src/api-impl/android/widget/ProgressBar.java
+@@ -33,8 +33,7 @@ public class ProgressBar extends View {
+ 			indeterminateDrawable = new Drawable() {
+ 				@Override
+ 				public void draw(Canvas canvas) {
+-					// TODO Auto-generated method stub
+-					throw new UnsupportedOperationException("Unimplemented method 'draw'");
++					/* GTK draws the spinner itself; an app that draws this drawable crashed */
+ 				}
+ 			};
+ 		a.recycle();
+@@ -58,8 +57,8 @@ public class ProgressBar extends View {
+ 
+ 	public void setIndeterminate(boolean indeterminate) {
+ 		native_setIndeterminate(indeterminate);
++		this.indeterminate = indeterminate; /* it set the parameter: isIndeterminate() never changed */
+ 		atlLookChanged();
+-		indeterminate = true;
+ 	}
+ 
+ 	public Drawable getProgressDrawable() {
+@@ -72,7 +71,7 @@ public class ProgressBar extends View {
+ 
+ 	public void setMax(int max) {
+ 		this.max = max;
+-		native_setProgress(widget, progress / (float)max);
++		native_setProgress(widget, max > 0 ? progress / (float)max : 0);
+ 		atlLookChanged();
+ 	}
+ 
+@@ -86,7 +85,7 @@ public class ProgressBar extends View {
+ 		else if (progress < 0)
+ 			progress = 0;
+ 		this.progress = progress;
+-		native_setProgress(widget, progress / (float)max);
++		native_setProgress(widget, max > 0 ? progress / (float)max : 0);
+ 		atlLookChanged();
+ 	}
+ 
+diff --git a/src/api-impl/android/widget/SeekBar.java b/src/api-impl/android/widget/SeekBar.java
+index 33bc6a0..05ee29b 100644
+--- a/src/api-impl/android/widget/SeekBar.java
++++ b/src/api-impl/android/widget/SeekBar.java
+@@ -26,29 +26,56 @@ public class SeekBar extends AbsSeekBar {
+ 	protected native long native_constructor(Context context, AttributeSet attrs);
+ 	@Override
+ 	protected native void native_setProgress(long widget, float fraction);
+-	protected native int native_getProgress(long widget);
+ 	protected native void native_setMax(long widget, int max);
+ 	@Override
+ 	public void native_setIndeterminate(boolean indeterminate) {}
+ 
+ 	@Override
+ 	public void setMax(int max) {
+-		this.max = max;
+-		native_setMax(widget, max);
++		this.max = Math.max(0, max);
++		native_setMax(widget, this.max);
++		if (getProgress() > this.max)
++			setProgress(this.max);
+ 		atlLookChanged();
+ 	}
+ 	@Override
+ 	public void setProgress(int progress) {
++		atlSetProgress(progress, false);
++	}
++
++	@Override
++	boolean atlSetProgressFromUser(int progress) {
++		return atlSetProgress(progress, true);
++	}
++
++	/* AOSP: the listener hears of every change, the app's own (fromUser false) too: apps update the label beside the
++	 * bar there. Only a drag reported one. */
++	private boolean atlSetProgress(int progress, boolean fromUser) {
++		progress = Math.max(0, Math.min(max, progress));
++		if (progress == getProgress())
++			return false;
+ 		this.progress = progress;
+ 		native_setProgress(widget, progress);
+ 		atlLookChanged();
++		if (listener != null)
++			listener.onProgressChanged(this, progress, fromUser);
++		return true;
+ 	}
+ 
+-	public native void setOnSeekBarChangeListener(final OnSeekBarChangeListener l);
++	private OnSeekBarChangeListener listener;
+ 
+-	@Override
+-	public int getProgress() {
+-		return native_getProgress(widget);
++	public void setOnSeekBarChangeListener(OnSeekBarChangeListener l) {
++		listener = l;
++	}
++
++	/* native: the pointer dragged the bar here. The value is Java's: GTK's went through a float, and above 2^24 a
++	 * listener that sets the progress it is told never came to an end. */
++	void atlDragged(int progress) {
++		if (listener != null)
++			listener.onStartTrackingTouch(this);
++		atlSetProgress(progress, true);
++		if (listener != null)
++			listener.onStopTrackingTouch(this);
+ 	}
+ 
+ 	public static interface OnSeekBarChangeListener {
+diff --git a/src/api-impl/android/widget/Spinner.java b/src/api-impl/android/widget/Spinner.java
+index 4b03a91..4b0a899 100644
+--- a/src/api-impl/android/widget/Spinner.java
++++ b/src/api-impl/android/widget/Spinner.java
+@@ -1,11 +1,14 @@
+ package android.widget;
+ 
+ import android.R;
++import android.app.AlertDialog;
+ import android.content.Context;
+ import android.content.res.TypedArray;
+ import android.database.DataSetObserver;
+ import android.graphics.drawable.Drawable;
+ import android.util.AttributeSet;
++import android.view.View;
++import android.view.ViewGroup;
+ 
+ public class Spinner extends AbsSpinner {
+ 	private Observer observer;
+@@ -48,24 +51,116 @@ public class Spinner extends AbsSpinner {
+ 		if (adapter != null)
+ 			adapter.registerDataSetObserver(observer);
+ 		native_setAdapter(this.widget, adapter);
++		reported = INVALID_POSITION;
++		if (adapter != null && adapter.getCount() > 0)
++			setSelection(0);
+ 	}
+ 
+ 	public SpinnerAdapter getAdapter() {
+ 		return (SpinnerAdapter)super.getAdapter();
+ 	}
+ 
++	protected native void native_setSelected(long widget, int position);
++
++	/* The GtkDropDown and the Java side each had a selection of their own: getSelectedItem() stayed at the first item
++	 * whatever the user picked, setSelection() moved nothing on screen, and the listener got a null view. The Java side
++	 * holds it now; native tells it what the pointer picked. As on Android the listener also hears of the first
++	 * selection, once, after the code that set the spinner up has run. */
++	private int reported = INVALID_POSITION;
++	private boolean reporting;
++
++	private void atlReport() {
++		reporting = false;
++		int p = getSelectedItemPosition();
++		if (p == reported)
++			return;
++		reported = p;
++		OnItemSelectedListener l = getOnItemSelectedListener();
++		if (l == null)
++			return;
++		if (p >= 0 && getAdapter() != null && p < getAdapter().getCount())
++			l.onItemSelected(this, getAdapter().getView(p, null, this), p, getAdapter().getItemId(p));
++		else
++			l.onNothingSelected(this);
++	}
++
++	/* native: the selection of the drop-down changed */
++	private void atlSelected(int position) {
++		if (getAdapter() == null || position >= getAdapter().getCount())
++			return;
++		setSelectedPositionInt(position);
++		setNextSelectedPositionInt(position);
++		if (!reporting) {
++			reporting = true;
++			/* no field for the Runnable: android:entries selects from the super constructor, before fields are set */
++			new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
++				public void run() { atlReport(); }
++			});
++		}
++	}
++
++	@Override
++	public void setSelection(int position) {
++		if (getAdapter() == null || position < 0 || position >= getAdapter().getCount())
++			return;
++		native_setSelected(widget, position);
++		atlSelected(position);
++	}
++
++	@Override
++	public void setSelection(int position, boolean animate) {
++		setSelection(position);
++	}
++
++	/* OK on the remote. GTK's drop-down opens in a popover the D-pad focus knows nothing of: the arrows went on moving
++	 * the focus behind it. The choices open as a list in a dialog (Android's spinnerMode="dialog"), which has the
++	 * D-pad focus as every dialog. */
+ 	@Override
+-	public native void setOnItemSelectedListener(AdapterView.OnItemSelectedListener listener);
++	public boolean performClick() {
++		if (super.performClick())
++			return true;
++		final SpinnerAdapter adapter = getAdapter();
++		if (adapter == null || adapter.getCount() == 0)
++			return false;
++		final ListView list = new ListView(getContext());
++		list.setAdapter(new BaseAdapter() {
++			public int getCount() { return adapter.getCount(); }
++			public Object getItem(int i) { return adapter.getItem(i); }
++			public long getItemId(int i) { return adapter.getItemId(i); }
++			public View getView(int i, View old, ViewGroup parent) { return adapter.getDropDownView(i, old, parent); }
++			public boolean isEnabled(int i) { return !(adapter instanceof ListAdapter) || ((ListAdapter)adapter).isEnabled(i); }
++			public boolean areAllItemsEnabled() { return !(adapter instanceof ListAdapter) || ((ListAdapter)adapter).areAllItemsEnabled(); }
++		});
++		final AlertDialog dialog = new AlertDialog.Builder(getContext()).setView(list).create();
++		list.setOnItemClickListener(new OnItemClickListener() {
++			public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
++				if (!list.getAdapter().isEnabled(position)) /* the list's OK key does not ask */
++					return;
++				dialog.dismiss();
++				setSelection(position);
++			}
++		});
++		dialog.show();
++		list.setSelection(Math.max(0, getSelectedItemPosition()));
++		return true;
++	}
++
++	/* the same item stays selected after the app changed the list */
++	private void atlDataChanged() {
++		int p = getSelectedItemPosition();
++		native_setAdapter(widget, getAdapter());
++		setSelection(Math.max(0, Math.min(p, getAdapter().getCount() - 1)));
++	}
+ 
+ 	private class Observer extends DataSetObserver {
+ 
+ 		@Override
+ 		public void onChanged() {
+-			Spinner.this.native_setAdapter(widget, getAdapter());
++			atlDataChanged();
+ 		}
+ 		@Override
+ 		public void onInvalidated() {
+-			Spinner.this.native_setAdapter(widget, getAdapter());
++			atlDataChanged();
+ 		}
+ 	}
+ 
+-- 
+2.56.0
+
