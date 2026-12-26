@@ -2,7 +2,8 @@
 # build-in-container.sh SRC_TARBALL OUT: FFmpeg's libraries for the runtime, inside the Debian trixie armel build
 # container (runtime-build/build/32/Dockerfile) under `setarch linux32`. Two builds of the same source:
 #   - decoders: libavcodec, libavutil, libswscale, libswresample. No encoders, no filters, no external libraries but
-#     dav1d (AV1), zlib, bzip2 and lzma: Debian's build links some 50 encoder and filter libraries instead.
+#     dav1d (AV1), zlib, bzip2 and lzma: Debian's build links some 50 encoder and filter libraries instead. All audio
+#     decoders, which ATL opens by name, and the video decoders of its MediaCodecList with their older relatives.
 #   - libavformat with only the demuxers and protocols players use (MP4/MOV, Matroska/WebM, MPEG-TS/PS, HLS, MP3, AAC,
 #     Ogg, FLAC, WAV, AC-3, DTS, AVI, FLV, raw H.264/HEVC, subtitles; file and http(s) through GnuTLS). It uses the
 #     libavcodec/libavutil of the first build, whose exports cover all it imports.
@@ -28,7 +29,6 @@ COMMON="--prefix=/usr --libdir=/usr/lib --arch=arm --cpu=armv7-a --target-os=lin
   --disable-encoders --disable-muxers --disable-avdevice --disable-postproc --disable-devices \
   --disable-hwaccels --disable-indevs --disable-outdevs"
 FLAGS=(--extra-cflags="-O2 -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=softfp -fstack-protector-strong -D_FORTIFY_SOURCE=2" --extra-ldflags="-Wl,-z,relro -Wl,-z,now")
-DEC="--enable-libdav1d"
 FMT="--enable-gnutls --disable-avfilter --disable-demuxers --disable-protocols \
   --enable-demuxer=mov,matroska,mpegts,hls,mp3,aac,ogg,flac,wav,ac3,eac3,h264,hevc,mpegps,mpegvideo,avi,flv,srt,webvtt,ass,dts,truehd,loas \
   --enable-protocol=file,pipe,fd,http,https,tls,tcp,hls,crypto,data,httpproxy"
@@ -42,7 +42,10 @@ build() { # name options...
 	echo "$n: ./configure $COMMON ${FLAGS[*]} $*" | tr -s ' ' >> "$OUT/BUILDINFO"
 }
 echo "FFmpeg $FFMPEG_VERSION ($FFMPEG_URL, sha256 $FFMPEG_SHA256), $(gcc --version | head -1)" > "$OUT/BUILDINFO"
-build dec $DEC
+audio=$(tar xJOf "$SRC" --wildcards '*/libavcodec/allcodecs.c' | sed -n '/^\/\* audio codecs \*\//,/^\/\* subtitles \*\//s/^extern const FFCodec ff_\([a-z0-9_]*\)_decoder;.*/\1/p' | paste -sd,)
+[ "$(echo "$audio" | tr , '\n' | grep -cxE 'aac|ac3|eac3|dca|truehd|mp3|flac|opus|vorbis|alac|pcm_s16le|adpcm_ms')" = 12 ] ||
+	{ echo "ffmpeg: audio decoders not found in allcodecs.c" >&2; exit 1; }
+build dec --enable-libdav1d --disable-decoders --enable-decoder="$audio,h264,hevc,vp8,vp9,mpeg2video,libdav1d,mpeg1video,mpegvideo,mpeg4,h263"
 build fmt $FMT
 for l in libavcodec libavutil libswscale libswresample; do
 	f=$(cd "$W/dec-inst/usr/lib" && ls $l.so.*.*.*)
