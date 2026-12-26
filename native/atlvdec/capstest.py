@@ -284,6 +284,18 @@ def main():
     j = json.load(open(caps))
     check("webOS 4.4: NDL v2 refused", st != 0 and "webOS 5" in m, "%d %s" % (st, m))
     check("webOS 4.4: caps ndlV2 false", j["ndlV2"] is False and j["webos"] == 4, str(j))
+    # webOS 3: do not advertise a new route by default. Only the explicit
+    # diagnostic option uses the existing ACB plane path on webOS 3.
+    fs(root, "3.9.3", "m16p", True)
+    conf = dict(env, ATLVDEC_LUNA="0", ATLVDEC_WINID_FILE="", SFSTUB_WEBOS4="1")
+    h = Helper(exe, root, caps, conf)
+    st, hello = h.ask(AVD_HELLO)
+    h.stop()
+    check("3.9 no window: hardware not offered by default", st == 0 and hello == "atlvdec 2 none", hello)
+    h = Helper(exe, root, caps, dict(conf, ATLVDEC_LEGACY_ACB="1"))
+    st, reply = h.ask(AVD_OPEN, open_msg(1, True))
+    h.stop()
+    check("3.9 diagnostic ACB route", st == 0 and "starfish" in reply, reply)
     check_plane(exe, root, caps, env, check)
     fs(root, "5.5.0", "m16p", True)
     h = Helper(exe, root, caps, dict(env, ATLVDEC_LUNA="0", ATLVDEC_BACKEND="ndl"))

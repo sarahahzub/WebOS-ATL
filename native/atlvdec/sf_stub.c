@@ -271,7 +271,21 @@ int _ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_PvES2_(void *self, const char *payloa
 	return 1;
 }
 
-void _ZN17StarfishMediaAPIs4FeedB5cxx11EPKc(void *sret, void *self, const char *payload)
+#ifdef SF_STUB_COW
+static unsigned cow_outstanding;
+void _ZNSsD1Ev(void *str)
+{
+	if (!cow_outstanding)
+		abort();
+	free(*(char **)str);
+	*(char **)str = NULL;
+	cow_outstanding--;
+}
+#define STUB_FEED _ZN17StarfishMediaAPIs4FeedEPKc
+#else
+#define STUB_FEED _ZN17StarfishMediaAPIs4FeedB5cxx11EPKc
+#endif
+void STUB_FEED(void *sret, void *self, const char *payload)
 {
 	(void)self;
 	struct {
@@ -315,9 +329,18 @@ void _ZN17StarfishMediaAPIs4FeedB5cxx11EPKc(void *sret, void *self, const char *
 		dqn++;
 	}
 	pthread_mutex_unlock(&m);
+#ifdef SF_STUB_COW
+	if (cow_outstanding)
+		abort(); /* the previous reply must be destroyed before another Feed */
+	r->p = strdup(ans);
+	if (!r->p)
+		abort();
+	cow_outstanding++;
+#else
 	r->p = r->buf;
 	r->len = strlen(ans);
 	memcpy(r->buf, ans, r->len + 1);
+#endif
 }
 
 int _ZN17StarfishMediaAPIs4PlayEv(void *self)

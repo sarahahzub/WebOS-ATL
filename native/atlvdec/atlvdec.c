@@ -609,6 +609,14 @@ static int own_video_win(void)
 	return f && *f;
 }
 
+/* Experiment: webOS 3 uses ACB like webOS 4, but the older compositor
+ * does not supply an exported window. Keep this route explicitly opt-in
+ * until tested on actual 3.x hardware. No change to NDL v1. */
+static int legacy_plane(void)
+{
+	const char *opt = getenv("ATLVDEC_LEGACY_ACB");
+	return caps.webos == 4 || (caps.webos == 3 && opt && !strcmp(opt, "1"));
+}
 /* Capability reporting and OPEN must agree on how to display the picture. */
 static int starfish_ready(char *why, size_t n)
 {
@@ -616,9 +624,9 @@ static int starfish_ready(char *why, size_t n)
 		return snprintf(why, n, "this TV's jail lacks /dev/rtkmem (Homebrew Channel 0.8+ repairs it)"), 0;
 	if (!strcmp(backend_env(), "ndl"))
 		return snprintf(why, n, "ATLVDEC_BACKEND=ndl"), 0;
-	if (caps.webos != 4 && !atlwin_file() && !own_video_win())
+	if (!legacy_plane() && !atlwin_file() && !own_video_win())
 		return snprintf(why, n, "no exported ATL window (VIDEO_EXPORT off)"), 0;
-	return !sf_available(caps.webos == 4, why, n);
+	return !sf_available(legacy_plane(), why, n);
 }
 
 static int want_starfish(const struct avd_open *o, char *why, size_t n)
@@ -693,7 +701,7 @@ static void do_open(int fd, const struct avd_open *o)
 		unload(); /* an NDL stream that lingers */
 		if (sf_need_fresh())
 			fresh_exec(fd, o); /* returns only if the re-exec failed */
-		int acb = caps.webos == 4;
+		int acb = legacy_plane();
 		const char *id = acb ? NULL : atlwin_id(5000);
 		if (!acb && !id && !atlwin_file()) {
 			/* No ATL window binding (run.sh VIDEO_EXPORT=0): the CloudStream/wnk model, Starfish on a video element
@@ -1287,7 +1295,7 @@ int main(int argc, char **argv)
 	if (strcmp(backend_env(), "ndl") && caps.jail_ok && getenv("ATLVDEC_CAPS")) {
 #endif
 		char why[160];
-		if (sf_available(caps.webos == 4, why, sizeof(why)))
+		if (sf_available(legacy_plane(), why, sizeof(why)))
 			LOG("starfish: not available at start (%s)", why);
 	}
 	{

@@ -207,8 +207,26 @@ for ps_s in /var/run/pulse/native /run/pulse/native /tmp/pulse/native /var/run/p
 	/var/run/user/*/pulse/native /run/user/*/pulse/native; do
 	[ -S "$ps_s" ] && { PS=$ps_s; break; }
 done
+# LG webOS 3.9 (PulseAudio 2.1 / protocol 26) rejects the extra boolean
+# atlfix adds for LG PulseAudio 15. Query the actual running server, with a
+# bounded timeout; leave unknown/newer servers and explicit settings alone.
+PAENV=
 if [ -n "$PS" ]; then
 	o "sound: PulseAudio at $PS"
+	case " $EXTRA " in
+		*" ATLFIX_NOPA="*) ;;
+		*)
+			if command -v pactl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+				painfo=$(LC_ALL=C PULSE_SERVER="unix:$PS" timeout 2 pactl info 2>/dev/null) ||
+					painfo=$(LC_ALL=C PULSE_SERVER="unix:$PS" timeout -t 2 pactl info 2>/dev/null) || painfo=
+				if printf '%s\n' "$painfo" | grep -Eq '^Server Protocol Version:[[:space:]]*26$' &&
+				   printf '%s\n' "$painfo" | grep -Eq '^Server Version:[[:space:]]*2[.]1($|[.-])'; then
+					PAENV=ATLFIX_NOPA=1
+					o "sound: legacy PulseAudio 2.1/protocol 26; skipping newer-server extra boolean"
+				fi
+				unset painfo
+			fi ;;
+	esac
 else
 	o "sound: no PulseAudio socket found ($(ls -d /var/run/pulse* /run/pulse* /tmp/pulse* /var/run/user/*/pulse* 2>/dev/null | tr '\n' ' ')); ALSA plays on the hardware device"
 	PS=/var/run/pulse/native
@@ -237,7 +255,7 @@ if grep -qx 'LEANBACK=1' "$D/apk.conf"; then
 fi
 GT0=$(up)
 env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$P/home" ANDROID_APP_DATA_DIR="$P/data" $GPUENV \
-	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS \
+	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS $PAENV \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
 	ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
 	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA \

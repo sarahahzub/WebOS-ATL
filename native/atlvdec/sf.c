@@ -87,6 +87,7 @@ static struct {
 	void (*dtor)(void *self);
 	int (*load)(void *self, const char *payload, sf_event_cb cb, void *ctx);
 	void (*feed)(void *sret, void *self, const char *payload);
+	void (*legacy_feed_dtor)(void *str);
 	int (*play)(void *self);
 	int (*pause)(void *self);
 	int (*unload)(void *self);
@@ -159,7 +160,16 @@ int sf_available(int acb, char *why, size_t n)
 		R(ctor, "_ZN17StarfishMediaAPIsC1EPKc");
 		R(dtor, "_ZN17StarfishMediaAPIsD1Ev");
 		R(load, "_ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_PvES2_");
-		R(feed, "_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc");
+		/* Feed's return ABI changed from the pre-C++11 COW string to the
+		 * C++11 string. webOS 3.9.3 exports the former name. Both use a
+		 * hidden return slot, beginning with a data pointer. The COW
+		 * reply must be copied before its own libstdc++ destructor. */
+		*(void **)&A.feed = dlsym(h, "_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc");
+		if (!A.feed) {
+			R(feed, "_ZN17StarfishMediaAPIs4FeedEPKc");
+			R(legacy_feed_dtor, "_ZNSsD1Ev");
+			LOG("legacy Starfish Feed string ABI");
+		}
 		R(play, "_ZN17StarfishMediaAPIs4PlayEv");
 		R(pause, "_ZN17StarfishMediaAPIs5PauseEv");
 		R(unload, "_ZN17StarfishMediaAPIs6UnloadEv");
@@ -965,7 +975,14 @@ static const char *feed_es(const void *buf, uint32_t len, int64_t out_us, int es
 	static _Alignas(8) unsigned char reply[32];
 	memset(reply, 0, sizeof(reply));
 	A.feed(reply, obj, json);
-	return *(const char *const *)reply;
+	const char *result = *(const char *const *)reply;
+	if (A.legacy_feed_dtor && result) {
+		static char legacy_result[128];
+		snprintf(legacy_result, sizeof(legacy_result), "%s", result);
+		A.legacy_feed_dtor(reply);
+		return legacy_result;
+	}
+	return result;
 }
 
 /* the queued audio up to ALEAD ahead of the clock (before its segment starts: of where it starts), in pieces of ACHUNK */
