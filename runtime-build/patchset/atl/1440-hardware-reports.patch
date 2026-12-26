@@ -1,0 +1,554 @@
+From 19c21d236212076d753bc593b7eac12f02bf7ca0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 12:51:09 -0600
+Subject: [PATCH] Apps are told what hardware the TV has
+
+USB devices are listed from sysfs (webOS keeps /dev/bus/usb from apps, so opening one is refused as on Android).
+AudioManager lists the output with the encodings it takes, reports 48 kHz, and its volume is what the app set: it was
+always 0, which players take for muted. Sensors a TV does not have are null instead of one that never reports.
+getSystemAvailableFeatures() lists what hasSystemFeature() answers. AudioRecord without a microphone says so: read()
+divided by zero, and a real microphone (ATL_UGLY_ENABLE_MICROPHONE) can be read into bytes too.
+---
+ .../audio/android_media_AudioManager.c        |  2 +
+ src/api-impl/android/atl/ATLTv.java           |  3 +-
+ .../android/content/pm/PackageManager.java    | 19 ++++-
+ .../android/hardware/SensorManager.java       |  9 ++-
+ .../android/hardware/usb/UsbAccessory.java    |  5 ++
+ .../android/hardware/usb/UsbDevice.java       | 64 +++++++++++++++++
+ .../hardware/usb/UsbDeviceConnection.java     |  8 +++
+ .../android/hardware/usb/UsbInterface.java    | 25 +++++++
+ .../android/hardware/usb/UsbManager.java      | 71 ++++++++++++++++++-
+ .../android/media/AudioDeviceInfo.java        | 63 +++++++++++++++-
+ src/api-impl/android/media/AudioManager.java  | 26 +++++--
+ src/api-impl/android/media/AudioRecord.java   | 24 ++++++-
+ src/api-impl/meson.build                      |  4 ++
+ 13 files changed, 309 insertions(+), 14 deletions(-)
+ create mode 100644 src/api-impl/android/hardware/usb/UsbAccessory.java
+ create mode 100644 src/api-impl/android/hardware/usb/UsbDevice.java
+ create mode 100644 src/api-impl/android/hardware/usb/UsbDeviceConnection.java
+ create mode 100644 src/api-impl/android/hardware/usb/UsbInterface.java
+
+diff --git a/src/api-impl-jni/audio/android_media_AudioManager.c b/src/api-impl-jni/audio/android_media_AudioManager.c
+index d0e27de..919d05b 100644
+--- a/src/api-impl-jni/audio/android_media_AudioManager.c
++++ b/src/api-impl-jni/audio/android_media_AudioManager.c
+@@ -23,6 +23,8 @@ static void set_stream_volume(GTask *task, gpointer source_object, gpointer task
+ 	snd_mixer_elem_t *elem = snd_mixer_find_selem(handle, sid);
+ 	if (!elem) {
+ 		fprintf(stderr, "AudioManager: Unable to find alsamixer Master element\n");
++		snd_mixer_close(handle);
++		snd_mixer_selem_id_free(sid);
+ 		return;
+ 	}
+ 
+diff --git a/src/api-impl/android/atl/ATLTv.java b/src/api-impl/android/atl/ATLTv.java
+index d7b8634..438c0f0 100644
+--- a/src/api-impl/android/atl/ATLTv.java
++++ b/src/api-impl/android/atl/ATLTv.java
+@@ -45,6 +45,8 @@ public final class ATLTv {
+ 			case "android.software.app_widgets":
+ 			case "android.hardware.hdmi.cec":
+ 				return Boolean.TRUE;
++			case "android.hardware.microphone": /* off unless the app's settings turn it on */
++				return System.getenv("ATL_UGLY_ENABLE_MICROPHONE") != null;
+ 			case "android.hardware.touchscreen":
+ 			case "android.hardware.touchscreen.multitouch":
+ 			case "android.hardware.touchscreen.multitouch.distinct":
+@@ -56,7 +58,6 @@ public final class ATLTv {
+ 			case "android.hardware.camera.any":
+ 			case "android.hardware.location.gps":
+ 			case "android.hardware.sensor.accelerometer":
+-			case "android.hardware.microphone":
+ 			case "android.software.leanback_only":
+ 				return Boolean.FALSE;
+ 			default:
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 9786f45..ece7216 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2456,7 +2456,24 @@ public class PackageManager {
+ 	 * that are available on the system, or null if there are none(!!).
+ 	 */
+ 	public FeatureInfo[] getSystemAvailableFeatures() {
+-		return new FeatureInfo[0];
++		/* the names hasSystemFeature() knows; an app that goes through this list saw a device with nothing */
++		String[] names = {"android.software.leanback", "android.hardware.type.television", "android.software.live_tv", "android.hardware.wifi",
++		                  "android.hardware.ethernet", "android.hardware.audio.output", "android.hardware.screen.landscape",
++		                  "android.software.webview", "android.software.app_widgets", "android.hardware.hdmi.cec", "android.hardware.gamepad",
++		                  "android.hardware.microphone", "android.hardware.touchscreen", "android.hardware.touchscreen.multitouch",
++		                  "android.hardware.touchscreen.multitouch.distinct", "android.hardware.faketouch", "android.hardware.screen.portrait"};
++		List<FeatureInfo> list = new ArrayList<>();
++		for (String name : names) {
++			if (hasSystemFeature(name)) {
++				FeatureInfo f = new FeatureInfo();
++				f.name = name;
++				list.add(f);
++			}
++		}
++		FeatureInfo gl = new FeatureInfo(); /* AOSP: the OpenGL ES version is an entry without a name */
++		gl.reqGlEsVersion = new ConfigurationInfo().reqGlEsVersion;
++		list.add(gl);
++		return list.toArray(new FeatureInfo[0]);
+ 	}
+ 
+ 	/**
+diff --git a/src/api-impl/android/hardware/SensorManager.java b/src/api-impl/android/hardware/SensorManager.java
+index 5c3d752..0a1488c 100644
+--- a/src/api-impl/android/hardware/SensorManager.java
++++ b/src/api-impl/android/hardware/SensorManager.java
+@@ -12,14 +12,20 @@ public class SensorManager {
+ 	public static float GRAVITY_EARTH = 9.81f;
+ 
+ 	public Sensor getDefaultSensor(int type) {
++		if (android.atl.ATLTv.TV)
++			return null; /* AOSP: null without such a sensor; an app that got one waited for readings that never came */
+ 		return new Sensor(type);
+ 	}
+ 
+ 	public boolean registerListener(SensorEventListener listener, Sensor sensor, int samplingPeriodUs, Handler handler) {
++		if (sensor == null)
++			return false;
+ 		return true; // we could try saying that the sensor doesn't exist and hope the app just doesn't use it then, but as long as we never call the handler the app should leave this alone
+ 	}
+ 
+ 	public boolean registerListener(final SensorEventListener listener, final Sensor sensor, int samplingPeriodUs) {
++		if (sensor == null)
++			return false;
+ 		switch (sensor.getType()) {
+ 			case Sensor.TYPE_ORIENTATION:
+ 				new LocationManager().requestLocationUpdates(null, 0, 0, new LocationListener() {
+@@ -48,6 +54,7 @@ public class SensorManager {
+ 	native void register_accelerometer_listener_native(SensorEventListener listener, Sensor sensor, int sampling_period);
+ 
+ 	public List<Sensor> getSensorList(int type) {
+-		return Arrays.asList(getDefaultSensor(type));
++		Sensor sensor = getDefaultSensor(type);
++		return sensor == null ? java.util.Collections.<Sensor>emptyList() : Arrays.asList(sensor);
+ 	}
+ }
+diff --git a/src/api-impl/android/hardware/usb/UsbAccessory.java b/src/api-impl/android/hardware/usb/UsbAccessory.java
+new file mode 100644
+index 0000000..3522f79
+--- /dev/null
++++ b/src/api-impl/android/hardware/usb/UsbAccessory.java
+@@ -0,0 +1,5 @@
++package android.hardware.usb;
++
++public class UsbAccessory {
++	private UsbAccessory() {}
++}
+diff --git a/src/api-impl/android/hardware/usb/UsbDevice.java b/src/api-impl/android/hardware/usb/UsbDevice.java
+new file mode 100644
+index 0000000..ea18c20
+--- /dev/null
++++ b/src/api-impl/android/hardware/usb/UsbDevice.java
+@@ -0,0 +1,64 @@
++package android.hardware.usb;
++
++import java.io.File;
++import java.util.ArrayList;
++import java.util.List;
++
++/* a USB device plugged into the TV, as sysfs describes it */
++public class UsbDevice {
++	private final String name, manufacturer, product, serial, version;
++	private final int id, vendorId, productId, deviceClass, subclass, protocol;
++	private final List<UsbInterface> interfaces = new ArrayList<>();
++
++	UsbDevice(File dir) {
++		int bus = UsbManager.number(dir, "busnum", 10), dev = UsbManager.number(dir, "devnum", 10);
++		name = String.format("/dev/bus/usb/%03d/%03d", bus, dev);
++		id = bus * 1000 + dev; /* as AOSP's getDeviceId(String) */
++		vendorId = UsbManager.number(dir, "idVendor", 16);
++		productId = UsbManager.number(dir, "idProduct", 16);
++		deviceClass = UsbManager.number(dir, "bDeviceClass", 16);
++		subclass = UsbManager.number(dir, "bDeviceSubClass", 16);
++		protocol = UsbManager.number(dir, "bDeviceProtocol", 16);
++		manufacturer = UsbManager.line(dir, "manufacturer");
++		product = UsbManager.line(dir, "product");
++		serial = UsbManager.line(dir, "serial");
++		String v = UsbManager.line(dir, "version");
++		version = v == null ? "" : v.trim();
++		File[] subdirs = dir.listFiles();
++		if (subdirs != null) {
++			java.util.Arrays.sort(subdirs);
++			for (File f : subdirs)
++				if (f.getName().startsWith(dir.getName() + ":"))
++					interfaces.add(new UsbInterface(f));
++		}
++	}
++
++	public String getDeviceName() { return name; }
++	public int getDeviceId() { return id; }
++	public int getVendorId() { return vendorId; }
++	public int getProductId() { return productId; }
++	public int getDeviceClass() { return deviceClass; }
++	public int getDeviceSubclass() { return subclass; }
++	public int getDeviceProtocol() { return protocol; }
++	public String getManufacturerName() { return manufacturer; }
++	public String getProductName() { return product; }
++	public String getSerialNumber() { return serial; }
++	public String getVersion() { return version; }
++	public int getInterfaceCount() { return interfaces.size(); }
++	public UsbInterface getInterface(int index) { return interfaces.get(index); }
++
++	@Override
++	public boolean equals(Object o) {
++		return o instanceof UsbDevice && ((UsbDevice)o).name.equals(name);
++	}
++
++	@Override
++	public int hashCode() {
++		return name.hashCode();
++	}
++
++	@Override
++	public String toString() {
++		return String.format("UsbDevice[mName=%s,mVendorId=%d,mProductId=%d,mClass=%d,mProductName=%s]", name, vendorId, productId, deviceClass, product);
++	}
++}
+diff --git a/src/api-impl/android/hardware/usb/UsbDeviceConnection.java b/src/api-impl/android/hardware/usb/UsbDeviceConnection.java
+new file mode 100644
+index 0000000..67e2b97
+--- /dev/null
++++ b/src/api-impl/android/hardware/usb/UsbDeviceConnection.java
+@@ -0,0 +1,8 @@
++package android.hardware.usb;
++
++/* never made: see UsbManager.openDevice() */
++public class UsbDeviceConnection {
++	private UsbDeviceConnection() {}
++
++	public void close() {}
++}
+diff --git a/src/api-impl/android/hardware/usb/UsbInterface.java b/src/api-impl/android/hardware/usb/UsbInterface.java
+new file mode 100644
+index 0000000..cb13d98
+--- /dev/null
++++ b/src/api-impl/android/hardware/usb/UsbInterface.java
+@@ -0,0 +1,25 @@
++package android.hardware.usb;
++
++import java.io.File;
++
++public class UsbInterface {
++	private final int id, alternate, interfaceClass, subclass, protocol;
++	private final String name;
++
++	UsbInterface(File dir) {
++		id = UsbManager.number(dir, "bInterfaceNumber", 16);
++		alternate = UsbManager.number(dir, "bAlternateSetting", 10);
++		interfaceClass = UsbManager.number(dir, "bInterfaceClass", 16);
++		subclass = UsbManager.number(dir, "bInterfaceSubClass", 16);
++		protocol = UsbManager.number(dir, "bInterfaceProtocol", 16);
++		name = UsbManager.line(dir, "interface");
++	}
++
++	public int getId() { return id; }
++	public int getAlternateSetting() { return alternate; }
++	public String getName() { return name; }
++	public int getInterfaceClass() { return interfaceClass; }
++	public int getInterfaceSubclass() { return subclass; }
++	public int getInterfaceProtocol() { return protocol; }
++	public int getEndpointCount() { return 0; } /* only of use with an open device */
++}
+diff --git a/src/api-impl/android/hardware/usb/UsbManager.java b/src/api-impl/android/hardware/usb/UsbManager.java
+index 0441cc5..e2ab455 100644
+--- a/src/api-impl/android/hardware/usb/UsbManager.java
++++ b/src/api-impl/android/hardware/usb/UsbManager.java
+@@ -1,9 +1,76 @@
+ package android.hardware.usb;
+ 
++import android.app.PendingIntent;
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.FileReader;
++import java.io.IOException;
+ import java.util.HashMap;
+ 
++/* The USB devices plugged into the TV, from sysfs. webOS gives an app's jail /sys/devices and /sys/dev but not
++ * /sys/bus/usb and /dev/bus/usb: the devices are found by their character device number (major 189), and an app cannot
++ * talk to one directly, which it is told the way Android tells it (no permission). What the TV has a driver for reaches
++ * apps through that: controllers (AtlGamepads), keyboards, drives, sound. */
+ public class UsbManager {
+-	public HashMap getDeviceList() {
+-		return new HashMap();
++	public static final String ACTION_USB_DEVICE_ATTACHED = "android.hardware.usb.action.USB_DEVICE_ATTACHED";
++	public static final String ACTION_USB_DEVICE_DETACHED = "android.hardware.usb.action.USB_DEVICE_DETACHED";
++	public static final String EXTRA_DEVICE = "device";
++	public static final String EXTRA_PERMISSION_GRANTED = "permission";
++
++	public HashMap<String, UsbDevice> getDeviceList() {
++		HashMap<String, UsbDevice> list = new HashMap<>();
++		String root = System.getenv("ATL_USB_SYSFS"); /* tests */
++		File[] nodes = new File(root != null ? root : "/sys/dev/char").listFiles();
++		if (nodes == null)
++			return list;
++		for (File f : nodes) {
++			if (!f.getName().startsWith("189:"))
++				continue;
++			try {
++				File dir = f.getCanonicalFile();
++				if (number(dir, "bDeviceClass", 16) == 9) /* hubs: Android leaves them out too */
++					continue;
++				UsbDevice d = new UsbDevice(dir);
++				if (d.getVendorId() != 0)
++					list.put(d.getDeviceName(), d);
++			} catch (IOException e) {
++				/* unplugged meanwhile */
++			}
++		}
++		return list;
++	}
++
++	public UsbAccessory[] getAccessoryList() {
++		return null; /* AOSP: null when there is none */
++	}
++
++	public boolean hasPermission(UsbDevice device) {
++		return false;
++	}
++
++	public void requestPermission(UsbDevice device, PendingIntent pi) {
++		if (pi != null)
++			pi.send(); /* without EXTRA_PERMISSION_GRANTED: refused */
++	}
++
++	public UsbDeviceConnection openDevice(UsbDevice device) {
++		return null; /* AOSP: null when the open fails */
++	}
++
++	static String line(File dir, String file) {
++		try (BufferedReader r = new BufferedReader(new FileReader(new File(dir, file)))) {
++			return r.readLine();
++		} catch (IOException e) {
++			return null;
++		}
++	}
++
++	static int number(File dir, String file, int radix) {
++		String s = line(dir, file);
++		try {
++			return s == null ? 0 : Integer.parseInt(s.trim(), radix);
++		} catch (NumberFormatException e) {
++			return 0;
++		}
+ 	}
+ }
+diff --git a/src/api-impl/android/media/AudioDeviceInfo.java b/src/api-impl/android/media/AudioDeviceInfo.java
+index 51fce91..995546a 100644
+--- a/src/api-impl/android/media/AudioDeviceInfo.java
++++ b/src/api-impl/android/media/AudioDeviceInfo.java
+@@ -1,4 +1,65 @@
+ package android.media;
+ 
+-public class AudioDeviceInfo {
++import java.util.ArrayList;
++import java.util.List;
++
++public final class AudioDeviceInfo {
++	public static final int TYPE_UNKNOWN = 0;
++	public static final int TYPE_BUILTIN_EARPIECE = 1;
++	public static final int TYPE_BUILTIN_SPEAKER = 2;
++	public static final int TYPE_WIRED_HEADSET = 3;
++	public static final int TYPE_WIRED_HEADPHONES = 4;
++	public static final int TYPE_LINE_ANALOG = 5;
++	public static final int TYPE_LINE_DIGITAL = 6;
++	public static final int TYPE_BLUETOOTH_SCO = 7;
++	public static final int TYPE_BLUETOOTH_A2DP = 8;
++	public static final int TYPE_HDMI = 9;
++	public static final int TYPE_HDMI_ARC = 10;
++	public static final int TYPE_USB_DEVICE = 11;
++	public static final int TYPE_USB_ACCESSORY = 12;
++	public static final int TYPE_BUILTIN_MIC = 15;
++	public static final int TYPE_USB_HEADSET = 22;
++	public static final int TYPE_HDMI_EARC = 29;
++
++	private final int type;
++
++	private AudioDeviceInfo(int type) {
++		this.type = type;
++	}
++
++	/* One output: webOS sends the sound to the speakers, a sound bar or Bluetooth by its own setting and does not tell
++	 * apps which. The microphone only where it is on (AudioRecord). */
++	static AudioDeviceInfo[] list(int flags) {
++		List<AudioDeviceInfo> l = new ArrayList<>();
++		if ((flags & AudioManager.GET_DEVICES_OUTPUTS) != 0)
++			l.add(new AudioDeviceInfo(TYPE_BUILTIN_SPEAKER));
++		if ((flags & AudioManager.GET_DEVICES_INPUTS) != 0 && System.getenv("ATL_UGLY_ENABLE_MICROPHONE") != null)
++			l.add(new AudioDeviceInfo(TYPE_BUILTIN_MIC));
++		return l.toArray(new AudioDeviceInfo[0]);
++	}
++
++	public int getId() { return type; }
++	public int getType() { return type; }
++	public boolean isSink() { return type != TYPE_BUILTIN_MIC; }
++	public boolean isSource() { return !isSink(); }
++	public CharSequence getProductName() { return android.os.Build.MODEL; }
++	public String getAddress() { return ""; }
++	public int[] getSampleRates() { return new int[0]; } /* AOSP: empty = any */
++	public int[] getChannelMasks() { return new int[0]; }
++	public int[] getChannelIndexMasks() { return new int[0]; }
++	public int[] getChannelCounts() { return new int[0]; }
++
++	public int[] getEncodings() {
++		return isSink() && AtlEncodedTrack.offered(AtlEncodedTrack.ENCODING_AC3) ? new int[] {2, AtlEncodedTrack.ENCODING_AC3, AtlEncodedTrack.ENCODING_E_AC3} : new int[] {2};
++	}
++
++	@Override
++	public boolean equals(Object o) {
++		return o instanceof AudioDeviceInfo && ((AudioDeviceInfo)o).type == type;
++	}
++
++	@Override
++	public int hashCode() {
++		return type;
++	}
+ }
+diff --git a/src/api-impl/android/media/AudioManager.java b/src/api-impl/android/media/AudioManager.java
+index 74816b2..7833977 100644
+--- a/src/api-impl/android/media/AudioManager.java
++++ b/src/api-impl/android/media/AudioManager.java
+@@ -8,6 +8,8 @@ public class AudioManager {
+ 
+ 	public static final int STREAM_MUSIC = 0x3;
+ 
++	private static int volume = 100; /* the app's own; the TV's volume is on top of it */
++
+ 	private native void nativeSetStreamVolume(int volume);
+ 
+ 	public boolean isBluetoothA2dpOn() {
+@@ -19,7 +21,7 @@ public class AudioManager {
+ 			case PROPERTY_OUTPUT_FRAMES_PER_BUFFER:
+ 				return "256"; // FIXME arbitrary
+ 			case PROPERTY_OUTPUT_SAMPLE_RATE:
+-				return "44100"; // FIXME arbitrary
++				return "48000"; // what the TV mixes and its video pipeline plays
+ 			default:
+ 				System.out.println("AudioManager.getProperty: >" + name + "< not handled");
+ 				return "";
+@@ -56,7 +58,7 @@ public class AudioManager {
+ 	}
+ 
+ 	public int getStreamVolume(int streamType) {
+-		return 0; // arbitrary, shouldn't matter too much?
++		return volume; /* was 0: a player that shows its volume, or asks to unmute at 0, took the TV for muted */
+ 	}
+ 
+ 	public int getStreamMaxVolume(int streamType) {
+@@ -90,6 +92,8 @@ public class AudioManager {
+ 	}
+ 
+ 	public void setStreamVolume(int streamType, int index, int flags) {
++		index = Math.max(0, Math.min(getStreamMaxVolume(streamType), index));
++		volume = index;
+ 		nativeSetStreamVolume(index);
+ 	}
+ 
+@@ -135,11 +139,23 @@ public class AudioManager {
+ 	}
+ 
+ 	public AudioDeviceInfo[] getDevices(int mode) {
+-		return new AudioDeviceInfo[0];
++		return AudioDeviceInfo.list(mode);
++	}
++
++	/* AOSP: a new callback gets the devices that are there; none come or go later here */
++	public void registerAudioDeviceCallback(final AudioDeviceCallback callback, Handler handler) {
++		if (callback == null)
++			return;
++		if (handler == null)
++			handler = new Handler(android.os.Looper.getMainLooper());
++		handler.post(new Runnable() {
++			@Override
++			public void run() {
++				callback.onAudioDevicesAdded(getDevices(GET_DEVICES_ALL));
++			}
++		});
+ 	}
+ 
+-	public void registerAudioDeviceCallback(AudioDeviceCallback callback, Handler handler) {}
+-
+ 	public void unregisterAudioDeviceCallback(AudioDeviceCallback callback) {}
+ 
+ 	public void playSoundEffect(int effectType) {}
+diff --git a/src/api-impl/android/media/AudioRecord.java b/src/api-impl/android/media/AudioRecord.java
+index ae1144c..b6764a3 100644
+--- a/src/api-impl/android/media/AudioRecord.java
++++ b/src/api-impl/android/media/AudioRecord.java
+@@ -6,6 +6,7 @@ public class AudioRecord {
+ 	public static final int RECORDSTATE_RECORDING = 3;
+ 
+ 	public static final int ERROR_BAD_VALUE = -2;
++	public static final int ERROR_INVALID_OPERATION = -3;
+ 
+ 	private long pcm_handle;
+ 	private int channels; // set by native constructor
+@@ -30,7 +31,7 @@ public class AudioRecord {
+ 	}
+ 
+ 	public int getState() {
+-		return /*STATE_INITIALIZED*/ 1;
++		return pcm_handle != 0 ? /*STATE_INITIALIZED*/ 1 : /*STATE_UNINITIALIZED*/ 0; /* no microphone, or it is off */
+ 	}
+ 
+ 	public int getRecordingState() {
+@@ -38,6 +39,8 @@ public class AudioRecord {
+ 	}
+ 
+ 	public void startRecording() {
++		if (pcm_handle == 0)
++			return;
+ 		native_record(pcm_handle);
+ 		recordingState = RECORDSTATE_RECORDING;
+ 	}
+@@ -51,16 +54,31 @@ public class AudioRecord {
+ 			return ERROR_BAD_VALUE;
+ 		}
+ 
++		if (pcm_handle == 0 || channels <= 0)
++			return ERROR_INVALID_OPERATION; /* was a division by 0 */
+ 		return native_read(pcm_handle, audioData, offsetInShorts, sizeInShorts / channels) * channels;
+ 	}
+ 
++	public int read(byte[] audioData, int offsetInBytes, int sizeInBytes) {
++		if (audioData == null || offsetInBytes < 0 || sizeInBytes < 0 || offsetInBytes + sizeInBytes < 0 || offsetInBytes + sizeInBytes > audioData.length)
++			return ERROR_BAD_VALUE;
++		short[] pcm = new short[sizeInBytes / 2];
++		int n = read(pcm, 0, pcm.length);
++		if (n > 0)
++			java.nio.ByteBuffer.wrap(audioData, offsetInBytes, n * 2).order(java.nio.ByteOrder.nativeOrder()).asShortBuffer().put(pcm, 0, n);
++		return n > 0 ? n * 2 : n;
++	}
++
+ 	public void stop() {
+-		native_stop(pcm_handle);
++		if (pcm_handle != 0)
++			native_stop(pcm_handle);
+ 		recordingState = RECORDSTATE_STOPPED;
+ 	}
+ 
+ 	public void release() {
+-		native_release(pcm_handle);
++		if (pcm_handle != 0)
++			native_release(pcm_handle);
++		recordingState = RECORDSTATE_STOPPED;
+ 		pcm_handle = 0;
+ 	}
+ 
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 51c63da..ccc7707 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -379,6 +379,10 @@ srcs = [
+ 	'android/hardware/display/DisplayManagerGlobal.java',
+ 	'android/hardware/fingerprint/FingerprintManager.java',
+ 	'android/hardware/input/InputManager.java',
++	'android/hardware/usb/UsbAccessory.java',
++	'android/hardware/usb/UsbDevice.java',
++	'android/hardware/usb/UsbDeviceConnection.java',
++	'android/hardware/usb/UsbInterface.java',
+ 	'android/hardware/usb/UsbManager.java',
+ 	'android/inputmethodservice/AbstractInputMethodService.java',
+ 	'android/inputmethodservice/InputMethodService.java',

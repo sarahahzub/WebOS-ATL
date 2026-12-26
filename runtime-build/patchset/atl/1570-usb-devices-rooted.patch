@@ -1,0 +1,812 @@
+From e99520134f81bb70a7a08cab24d41bba230b01a8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 16:30:38 -0600
+Subject: [PATCH] USB devices on a rooted TV, opened by the launcher's root
+ helper
+
+An app's jail has no /dev/bus/usb, and an event node may be closed to the app's user. On a rooted TV the launcher starts
+a helper as root (native/atlvdec/rootd.c, $ATL_ROOTD); what open() refuses is asked of it and comes back as a
+descriptor. Game controllers use it, and UsbManager when the user turned "USB devices" on for the app ($ATL_USB):
+openDevice, control, bulk and interrupt transfers, queued requests, interfaces and configurations from the device's
+descriptors. Without root or the setting an app is told what it was told before: no permission.
+
+PendingIntent.send(context, code, intent) did nothing; it sends now, with the sender's extras (the USB permission).
+---
+ meson.build                                   |   1 +
+ src/api-impl-jni/android_atl_AtlGamepads.c    |   6 +-
+ src/api-impl-jni/android_hardware_usb.c       | 169 ++++++++++++++++++
+ src/api-impl-jni/device_open.h                |   5 +
+ src/api-impl/android/app/PendingIntent.java   |   9 +-
+ .../android/content/pm/PackageManager.java    |   2 +
+ .../hardware/usb/UsbConfiguration.java        |  24 +++
+ .../android/hardware/usb/UsbConstants.java    |  15 ++
+ .../android/hardware/usb/UsbDevice.java       |  48 +++--
+ .../hardware/usb/UsbDeviceConnection.java     | 114 +++++++++++-
+ .../android/hardware/usb/UsbEndpoint.java     |  22 +++
+ .../android/hardware/usb/UsbInterface.java    |  24 +--
+ .../android/hardware/usb/UsbManager.java      |  40 ++++-
+ .../android/hardware/usb/UsbRequest.java      |  79 ++++++++
+ src/api-impl/meson.build                      |   4 +
+ 15 files changed, 529 insertions(+), 33 deletions(-)
+ create mode 100644 src/api-impl-jni/android_hardware_usb.c
+ create mode 100644 src/api-impl-jni/device_open.h
+ create mode 100644 src/api-impl/android/hardware/usb/UsbConfiguration.java
+ create mode 100644 src/api-impl/android/hardware/usb/UsbConstants.java
+ create mode 100644 src/api-impl/android/hardware/usb/UsbEndpoint.java
+ create mode 100644 src/api-impl/android/hardware/usb/UsbRequest.java
+
+diff --git a/meson.build b/meson.build
+index 5af1edb..7ca8437 100644
+--- a/meson.build
++++ b/meson.build
+@@ -140,6 +140,7 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/android_os_MessageQueue.c',
+                                                                   	'src/api-impl-jni/android_os_SystemClock.c',
+                                                                   	'src/api-impl-jni/android_atl_AtlGamepads.c',
++                                                                  	'src/api-impl-jni/android_hardware_usb.c',
+                                                                   	'src/api-impl-jni/android_os_Vibrator.c',
+                                                                   	'src/api-impl-jni/android_util_Log.c',
+                                                                   	'src/api-impl-jni/android_view_Window.c',
+diff --git a/src/api-impl-jni/android_atl_AtlGamepads.c b/src/api-impl-jni/android_atl_AtlGamepads.c
+index aece192..916525b 100644
+--- a/src/api-impl-jni/android_atl_AtlGamepads.c
++++ b/src/api-impl-jni/android_atl_AtlGamepads.c
+@@ -7,6 +7,7 @@
+ #include <linux/input.h>
+ 
+ #include "defines.h"
++#include "device_open.h"
+ #include "util.h"
+ 
+ /* android.atl.AtlGamepads: the evdev node of a game controller */
+@@ -17,10 +18,11 @@ JNIEXPORT jint JNICALL Java_android_atl_AtlGamepads_nativeOpen(JNIEnv *env, jcla
+ 	int fd = open(path, O_RDWR | O_CLOEXEC); /* writing is for rumble only */
+ 	if (fd < 0)
+ 		fd = open(path, O_RDONLY | O_CLOEXEC);
+-	int err = errno;
++	if (fd < 0)
++		fd = atl_device_open(path);
+ 	(*env)->ReleaseStringUTFChars(env, path_jstr, path);
+ 	if (fd < 0)
+-		return -err;
++		return fd;
+ 	for (int i = 0; i < ABS_CNT; i++) {
+ 		struct input_absinfo a;
+ 		jint v[5] = {128, 0, 255, 0, 0}; /* not an evdev node (the test's FIFO) */
+diff --git a/src/api-impl-jni/android_hardware_usb.c b/src/api-impl-jni/android_hardware_usb.c
+new file mode 100644
+index 0000000..a8b840b
+--- /dev/null
++++ b/src/api-impl-jni/android_hardware_usb.c
+@@ -0,0 +1,169 @@
++#define _GNU_SOURCE
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++#include <linux/usbdevice_fs.h>
++
++#include "defines.h"
++#include "device_open.h"
++#include "util.h"
++
++int atl_device_open(const char *path)
++{
++	int fd = open(path, O_RDWR | O_CLOEXEC), err = errno;
++	const char *root = getenv("ATL_ROOTD");
++	struct sockaddr_un a = {.sun_family = AF_UNIX};
++	if (fd >= 0)
++		return fd;
++	if (!root || !*root || strlen(root) >= sizeof(a.sun_path))
++		return -err;
++	strcpy(a.sun_path, root);
++	int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0), rc = -err;
++	struct timeval tv = {2, 0};
++	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++	struct iovec io = {&rc, sizeof(rc)};
++	union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } u;
++	struct msghdr m = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = u.b, .msg_controllen = sizeof(u.b)};
++	if (s >= 0 && !connect(s, (struct sockaddr *)&a, sizeof(a)) && send(s, path, strlen(path), MSG_NOSIGNAL) > 0 &&
++	    recvmsg(s, &m, MSG_CMSG_CLOEXEC) == sizeof(rc)) {
++		struct cmsghdr *h = CMSG_FIRSTHDR(&m);
++		if (h && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS)
++			memcpy(&fd, CMSG_DATA(h), sizeof(fd));
++	}
++	if (s >= 0)
++		close(s);
++	return fd >= 0 ? fd : rc < 0 ? rc : -err;
++}
++
++/* android.hardware.usb.UsbDeviceConnection: usbfs */
++#define N(ret, name) JNIEXPORT ret JNICALL Java_android_hardware_usb_UsbDeviceConnection_##name
++
++N(jint, nativeOpen)(JNIEnv *env, jclass this, jstring path_jstr)
++{
++	const char *path = (*env)->GetStringUTFChars(env, path_jstr, NULL);
++	int fd = atl_device_open(path);
++	(*env)->ReleaseStringUTFChars(env, path_jstr, path);
++	return fd;
++}
++
++N(void, nativeClose)(JNIEnv *env, jclass this, jint fd)
++{
++	close(fd);
++}
++
++/* claim: 0 releases, 1 claims, 2 claims it from the kernel's driver if that has it */
++N(jint, nativeInterface)(JNIEnv *env, jclass this, jint fd, jint id, jint claim)
++{
++	unsigned n = id;
++	struct usbdevfs_ioctl driver = {.ifno = id};
++	if (claim) {
++		if (claim == 2) {
++			driver.ioctl_code = USBDEVFS_DISCONNECT;
++			ioctl(fd, USBDEVFS_IOCTL, &driver); /* ENODATA: it has none */
++		}
++		return ioctl(fd, USBDEVFS_CLAIMINTERFACE, &n);
++	}
++	int rc = ioctl(fd, USBDEVFS_RELEASEINTERFACE, &n);
++	if (!rc) {
++		driver.ioctl_code = USBDEVFS_CONNECT;
++		ioctl(fd, USBDEVFS_IOCTL, &driver);
++	}
++	return rc;
++}
++
++/* an interface's alternate setting; id -1: the configuration */
++N(jint, nativeSet)(JNIEnv *env, jclass this, jint fd, jint id, jint value)
++{
++	struct usbdevfs_setinterface s = {id, value};
++	return id < 0 ? ioctl(fd, USBDEVFS_SETCONFIGURATION, &value) : ioctl(fd, USBDEVFS_SETINTERFACE, &s);
++}
++
++/* a control (type >= 0) or bulk transfer through a buffer of its own: the array is not held while it waits */
++static jint transfer(JNIEnv *env, int fd, int type, int request, int value, int index, int ep, jbyteArray array, jint offset, jint length, jint timeout)
++{
++	jbyte *b = malloc(length + 1);
++	int in = (type >= 0 ? type : ep) & 0x80, rc;
++	if (!b)
++		return -1;
++	if (!in && length)
++		(*env)->GetByteArrayRegion(env, array, offset, length, b);
++	if (type >= 0) {
++		struct usbdevfs_ctrltransfer c = {type, request, value, index, length, timeout, b};
++		rc = length > 0xffff ? -1 : ioctl(fd, USBDEVFS_CONTROL, &c);
++	} else {
++		struct usbdevfs_bulktransfer c = {ep, length, timeout, b};
++		rc = ioctl(fd, USBDEVFS_BULK, &c);
++	}
++	if (in && rc > 0)
++		(*env)->SetByteArrayRegion(env, array, offset, rc < length ? rc : length, b);
++	free(b);
++	return rc;
++}
++
++N(jint, nativeControl)(JNIEnv *env, jclass this, jint fd, jint type, jint request, jint value, jint index, jbyteArray buffer, jint offset, jint length, jint timeout)
++{
++	return transfer(env, fd, type & 0xff, request, value, index, 0, buffer, offset, length, timeout);
++}
++
++N(jint, nativeBulk)(JNIEnv *env, jclass this, jint fd, jint endpoint, jbyteArray buffer, jint offset, jint length, jint timeout)
++{
++	return transfer(env, fd, -1, 0, 0, 0, endpoint, buffer, offset, length, timeout);
++}
++
++N(jlong, nativeSubmit)(JNIEnv *env, jclass this, jint fd, jint endpoint, jint type, jbyteArray out, jint length)
++{
++	struct usbdevfs_urb *u = calloc(1, sizeof(*u) + length); /* its data follows it */
++	if (!u)
++		return 0;
++	u->type = type == 3 ? USBDEVFS_URB_TYPE_INTERRUPT : USBDEVFS_URB_TYPE_BULK;
++	u->endpoint = endpoint;
++	u->buffer = u + 1;
++	u->buffer_length = length;
++	if (out)
++		(*env)->GetByteArrayRegion(env, out, 0, length, u->buffer);
++	if (ioctl(fd, USBDEVFS_SUBMITURB, u)) {
++		free(u);
++		return 0;
++	}
++	return (jlong)(uintptr_t)u;
++}
++
++N(jint, nativeDiscard)(JNIEnv *env, jclass this, jint fd, jlong urb)
++{
++	return ioctl(fd, USBDEVFS_DISCARDURB, (void *)(uintptr_t)urb);
++}
++
++/* usbfs is writable when a transfer has ended; an error (unplugged) counts as one, for nativeReap to tell */
++N(jint, nativeWait)(JNIEnv *env, jclass this, jint fd, jint millis)
++{
++	struct pollfd p = {fd, POLLOUT, 0};
++	int n = poll(&p, 1, millis);
++	return n < 0 && errno == EINTR ? 0 : n;
++}
++
++N(jlong, nativeReap)(JNIEnv *env, jclass this, jint fd)
++{
++	struct usbdevfs_urb *u = NULL;
++	if (!ioctl(fd, USBDEVFS_REAPURBNDELAY, &u))
++		return (jlong)(uintptr_t)u;
++	return errno == EAGAIN || errno == EINTR ? 0 : -1;
++}
++
++N(jint, nativeFinish)(JNIEnv *env, jclass this, jlong urb, jbyteArray in, jint length)
++{
++	struct usbdevfs_urb *u = (void *)(uintptr_t)urb;
++	int n = u->actual_length < length ? u->actual_length : length;
++	if (in && n > 0)
++		(*env)->SetByteArrayRegion(env, in, 0, n, u->buffer);
++	free(u);
++	return n;
++}
+diff --git a/src/api-impl-jni/device_open.h b/src/api-impl-jni/device_open.h
+new file mode 100644
+index 0000000..dcfdc1e
+--- /dev/null
++++ b/src/api-impl-jni/device_open.h
+@@ -0,0 +1,5 @@
++#pragma once
++
++/* open(path, O_RDWR), and on a rooted TV what the app's user may not open itself, through the launcher's root helper
++ * ($ATL_ROOTD, native/atlvdec/rootd.c); -errno when neither works */
++int atl_device_open(const char *path);
+diff --git a/src/api-impl/android/app/PendingIntent.java b/src/api-impl/android/app/PendingIntent.java
+index 77a9270..ec2f92a 100644
+--- a/src/api-impl/android/app/PendingIntent.java
++++ b/src/api-impl/android/app/PendingIntent.java
+@@ -27,9 +27,16 @@ public class PendingIntent implements Parcelable {
+ 		return null;
+ 	}
+ 
+-	public void send(Context context, int code, Intent intent) {}
++	/* fillIn: what the sender adds (a result) */
++	public void send(Context context, int code, Intent fillIn) {
++		send(fillIn == null ? intent : new Intent(intent).putExtras(fillIn));
++	}
+ 
+ 	public void send() {
++		send(intent);
++	}
++
++	private void send(Intent intent) {
+ 		Context context = ATLLoadedApp.getPrimaryApplication().getApplication();
+ 		if (type == 0) { // type Activity
+ 			context.startActivity(intent);
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index ece7216..8ae2cc5 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2504,6 +2504,8 @@ public class PackageManager {
+ 			case "android.software.webview":
+ 				/* ATL ships a real WebView (WebKitGTK-backed, real=true for TV apps) */
+ 				return true;
++			case FEATURE_USB_HOST:
++				return android.hardware.usb.UsbManager.available();
+ 			case FEATURE_AUTOMOTIVE:
+ 				return System.getenv("ATL_IS_AUTOMOTIVE") != null;
+ 			case FEATURE_LEANBACK:
+diff --git a/src/api-impl/android/hardware/usb/UsbConfiguration.java b/src/api-impl/android/hardware/usb/UsbConfiguration.java
+new file mode 100644
+index 0000000..c95c0ad
+--- /dev/null
++++ b/src/api-impl/android/hardware/usb/UsbConfiguration.java
+@@ -0,0 +1,24 @@
++package android.hardware.usb;
++
++import android.os.Parcelable;
++import java.util.ArrayList;
++import java.util.List;
++
++public class UsbConfiguration implements Parcelable {
++	private final int id, attributes, maxPower;
++	final List<UsbInterface> interfaces = new ArrayList<>();
++
++	UsbConfiguration(byte[] d, int at) {
++		id = d[at + 5] & 0xff;
++		attributes = d[at + 7] & 0xff;
++		maxPower = d[at + 8] & 0xff;
++	}
++
++	public int getId() { return id; }
++	public String getName() { return null; }
++	public boolean isSelfPowered() { return (attributes & 0x40) != 0; }
++	public boolean isRemoteWakeup() { return (attributes & 0x20) != 0; }
++	public int getMaxPower() { return maxPower * 2; }
++	public int getInterfaceCount() { return interfaces.size(); }
++	public UsbInterface getInterface(int index) { return interfaces.get(index); }
++}
+diff --git a/src/api-impl/android/hardware/usb/UsbConstants.java b/src/api-impl/android/hardware/usb/UsbConstants.java
+new file mode 100644
+index 0000000..62bd149
+--- /dev/null
++++ b/src/api-impl/android/hardware/usb/UsbConstants.java
+@@ -0,0 +1,15 @@
++package android.hardware.usb;
++
++public final class UsbConstants {
++	private UsbConstants() {}
++
++	public static final int USB_ENDPOINT_DIR_MASK = 0x80, USB_DIR_OUT = 0, USB_DIR_IN = 0x80;
++	public static final int USB_ENDPOINT_NUMBER_MASK = 0x0f, USB_ENDPOINT_XFERTYPE_MASK = 3;
++	public static final int USB_ENDPOINT_XFER_CONTROL = 0, USB_ENDPOINT_XFER_ISOC = 1, USB_ENDPOINT_XFER_BULK = 2, USB_ENDPOINT_XFER_INT = 3;
++	public static final int USB_TYPE_MASK = 0x60, USB_TYPE_STANDARD = 0, USB_TYPE_CLASS = 0x20, USB_TYPE_VENDOR = 0x40, USB_TYPE_RESERVED = 0x60;
++	public static final int USB_CLASS_PER_INTERFACE = 0, USB_CLASS_AUDIO = 1, USB_CLASS_COMM = 2, USB_CLASS_HID = 3, USB_CLASS_PHYSICA = 5,
++		USB_CLASS_STILL_IMAGE = 6, USB_CLASS_PRINTER = 7, USB_CLASS_MASS_STORAGE = 8, USB_CLASS_HUB = 9, USB_CLASS_CDC_DATA = 0x0a,
++		USB_CLASS_CSCID = 0x0b, USB_CLASS_CONTENT_SEC = 0x0d, USB_CLASS_VIDEO = 0x0e, USB_CLASS_WIRELESS_CONTROLLER = 0xe0,
++		USB_CLASS_MISC = 0xef, USB_CLASS_APP_SPEC = 0xfe, USB_CLASS_VENDOR_SPEC = 0xff;
++	public static final int USB_INTERFACE_SUBCLASS_BOOT = 1, USB_SUBCLASS_VENDOR_SPEC = 0xff;
++}
+diff --git a/src/api-impl/android/hardware/usb/UsbDevice.java b/src/api-impl/android/hardware/usb/UsbDevice.java
+index ea18c20..ebf6b4c 100644
+--- a/src/api-impl/android/hardware/usb/UsbDevice.java
++++ b/src/api-impl/android/hardware/usb/UsbDevice.java
+@@ -1,14 +1,16 @@
+ package android.hardware.usb;
+ 
++import android.os.Parcelable;
+ import java.io.File;
+ import java.util.ArrayList;
+ import java.util.List;
+ 
+ /* a USB device plugged into the TV, as sysfs describes it */
+-public class UsbDevice {
++public class UsbDevice implements Parcelable {
+ 	private final String name, manufacturer, product, serial, version;
+ 	private final int id, vendorId, productId, deviceClass, subclass, protocol;
+-	private final List<UsbInterface> interfaces = new ArrayList<>();
++	private final List<UsbConfiguration> configurations = new ArrayList<>();
++	final byte[] descriptors; /* the device's, then those of each configuration */
+ 
+ 	UsbDevice(File dir) {
+ 		int bus = UsbManager.number(dir, "busnum", 10), dev = UsbManager.number(dir, "devnum", 10);
+@@ -24,12 +26,20 @@ public class UsbDevice {
+ 		serial = UsbManager.line(dir, "serial");
+ 		String v = UsbManager.line(dir, "version");
+ 		version = v == null ? "" : v.trim();
+-		File[] subdirs = dir.listFiles();
+-		if (subdirs != null) {
+-			java.util.Arrays.sort(subdirs);
+-			for (File f : subdirs)
+-				if (f.getName().startsWith(dir.getName() + ":"))
+-					interfaces.add(new UsbInterface(f));
++		descriptors = UsbManager.bytes(new File(dir, "descriptors"));
++		UsbConfiguration c = null;
++		UsbInterface in = null;
++		byte[] d = descriptors;
++		for (int i = 0; i + 1 < d.length && (d[i] & 0xff) >= 2 && i + (d[i] & 0xff) <= d.length; i += d[i] & 0xff) {
++			int length = d[i] & 0xff, type = d[i + 1];
++			if (type == 2 && length >= 9) {
++				configurations.add(c = new UsbConfiguration(d, i));
++				in = null;
++			} else if (type == 4 && length >= 9 && c != null) {
++				c.interfaces.add(in = new UsbInterface(d, i, UsbManager.line(new File(dir, dir.getName() + ":" + c.getId() + "." + d[i + 2]), "interface")));
++			} else if (type == 5 && length >= 7 && in != null) {
++				in.endpoints.add(new UsbEndpoint(d, i));
++			}
+ 		}
+ 	}
+ 
+@@ -44,8 +54,26 @@ public class UsbDevice {
+ 	public String getProductName() { return product; }
+ 	public String getSerialNumber() { return serial; }
+ 	public String getVersion() { return version; }
+-	public int getInterfaceCount() { return interfaces.size(); }
+-	public UsbInterface getInterface(int index) { return interfaces.get(index); }
++	public int getConfigurationCount() { return configurations.size(); }
++	public UsbConfiguration getConfiguration(int index) { return configurations.get(index); }
++
++	private List<UsbInterface> interfaces() { /* AOSP: those of every configuration */
++		List<UsbInterface> all = new ArrayList<>();
++		for (UsbConfiguration c : configurations)
++			all.addAll(c.interfaces);
++		return all;
++	}
++
++	/* the TV's own Wi-Fi and Bluetooth: the helper does not open it (rootd.c) */
++	boolean isWireless() {
++		for (UsbInterface i : interfaces())
++			if (i.getInterfaceClass() == 0xe0)
++				return true;
++		return deviceClass == 0xe0;
++	}
++
++	public int getInterfaceCount() { return interfaces().size(); }
++	public UsbInterface getInterface(int index) { return interfaces().get(index); }
+ 
+ 	@Override
+ 	public boolean equals(Object o) {
+diff --git a/src/api-impl/android/hardware/usb/UsbDeviceConnection.java b/src/api-impl/android/hardware/usb/UsbDeviceConnection.java
+index 67e2b97..536877c 100644
+--- a/src/api-impl/android/hardware/usb/UsbDeviceConnection.java
++++ b/src/api-impl/android/hardware/usb/UsbDeviceConnection.java
+@@ -1,8 +1,116 @@
+ package android.hardware.usb;
+ 
+-/* never made: see UsbManager.openDevice() */
++import android.os.SystemClock;
++import java.util.HashMap;
++import java.util.concurrent.TimeoutException;
++
++/* an open usbfs node: src/api-impl-jni/android_hardware_usb.c */
+ public class UsbDeviceConnection {
+-	private UsbDeviceConnection() {}
++	private final UsbDevice device;
++	private int fd;
++	private final HashMap<Long, UsbRequest> queued = new HashMap<>(); /* native URB -> its request */
++
++	UsbDeviceConnection(UsbDevice device, int fd) {
++		this.device = device;
++		this.fd = fd;
++	}
++
++	public synchronized void close() {
++		if (fd < 0)
++			return;
++		nativeClose(fd); /* the kernel drops what is queued */
++		fd = -1;
++		for (long urb : queued.keySet())
++			nativeFinish(urb, null, 0);
++		queued.clear();
++	}
++
++	public int getFileDescriptor() { return fd; }
++	public byte[] getRawDescriptors() { return fd < 0 ? null : device.descriptors.clone(); }
++	public String getSerial() { return device.getSerialNumber(); }
++
++	/* force: takes the interface from the TV's driver, which gets it back on release */
++	public boolean claimInterface(UsbInterface i, boolean force) { return fd >= 0 && nativeInterface(fd, i.getId(), force ? 2 : 1) == 0; }
++	public boolean releaseInterface(UsbInterface i) { return fd >= 0 && nativeInterface(fd, i.getId(), 0) == 0; }
++	public boolean setInterface(UsbInterface i) { return fd >= 0 && nativeSet(fd, i.getId(), i.getAlternateSetting()) == 0; }
++	public boolean setConfiguration(UsbConfiguration c) { return fd >= 0 && nativeSet(fd, -1, c.getId()) == 0; }
++
++	public int controlTransfer(int requestType, int request, int value, int index, byte[] buffer, int length, int timeout) {
++		return controlTransfer(requestType, request, value, index, buffer, 0, length, timeout);
++	}
++
++	public int controlTransfer(int requestType, int request, int value, int index, byte[] buffer, int offset, int length, int timeout) {
++		check(buffer, offset, length);
++		return fd < 0 ? -1 : nativeControl(fd, requestType, request, value, index, buffer, offset, length, timeout);
++	}
++
++	public int bulkTransfer(UsbEndpoint endpoint, byte[] buffer, int length, int timeout) {
++		return bulkTransfer(endpoint, buffer, 0, length, timeout);
++	}
++
++	public int bulkTransfer(UsbEndpoint endpoint, byte[] buffer, int offset, int length, int timeout) {
++		check(buffer, offset, length);
++		return fd < 0 ? -1 : nativeBulk(fd, endpoint.getAddress(), buffer, offset, length, timeout);
++	}
++
++	private static void check(byte[] b, int offset, int length) {
++		int have = b == null ? 0 : b.length;
++		if (offset < 0 || length < 0 || offset > have - length)
++			throw new IllegalArgumentException("Buffer start or length out of bounds.");
++	}
++
++	synchronized long submit(UsbRequest r, UsbEndpoint e, byte[] out, int length) {
++		long urb = fd < 0 ? 0 : nativeSubmit(fd, e.getAddress(), e.getType(), out, length);
++		if (urb != 0)
++			queued.put(urb, r);
++		return urb;
++	}
++
++	synchronized boolean cancel(long urb) {
++		return fd >= 0 && queued.containsKey(urb) && nativeDiscard(fd, urb) == 0;
++	}
++
++	public UsbRequest requestWait() {
++		try {
++			return requestWait(0);
++		} catch (TimeoutException e) {
++			return null; /* 0 waits for ever */
++		}
++	}
++
++	public UsbRequest requestWait(long timeout) throws TimeoutException {
++		long end = SystemClock.uptimeMillis() + timeout;
++		while (true) {
++			int f = fd;
++			if (f < 0)
++				return null;
++			int ready = nativeWait(f, 100); /* in slices: close() may come meanwhile */
++			synchronized (this) {
++				if (fd < 0 || ready < 0)
++					return null;
++				long urb = ready == 0 ? 0 : nativeReap(fd);
++				if (urb == -1)
++					return null;
++				UsbRequest r = urb == 0 ? null : queued.remove(urb);
++				if (r != null) {
++					r.done(urb);
++					return r;
++				}
++			}
++			if (timeout > 0 && SystemClock.uptimeMillis() >= end)
++				throw new TimeoutException();
++		}
++	}
+ 
+-	public void close() {}
++	static native int nativeOpen(String path); /* -errno: refused */
++	private static native void nativeClose(int fd);
++	private static native int nativeInterface(int fd, int id, int claim);
++	private static native int nativeSet(int fd, int id, int value);
++	private static native int nativeControl(int fd, int type, int request, int value, int index, byte[] buffer, int offset, int length, int timeout);
++	private static native int nativeBulk(int fd, int endpoint, byte[] buffer, int offset, int length, int timeout);
++	private static native long nativeSubmit(int fd, int endpoint, int type, byte[] out, int length);
++	private static native int nativeDiscard(int fd, long urb);
++	private static native int nativeWait(int fd, int millis);
++	private static native long nativeReap(int fd); /* 0: none ready, -1: the device is gone */
++	static native int nativeFinish(long urb, byte[] in, int offset); /* what was transferred; frees it */
+ }
+diff --git a/src/api-impl/android/hardware/usb/UsbEndpoint.java b/src/api-impl/android/hardware/usb/UsbEndpoint.java
+new file mode 100644
+index 0000000..34592ed
+--- /dev/null
++++ b/src/api-impl/android/hardware/usb/UsbEndpoint.java
+@@ -0,0 +1,22 @@
++package android.hardware.usb;
++
++import android.os.Parcelable;
++
++public class UsbEndpoint implements Parcelable {
++	private final int address, attributes, maxPacketSize, interval;
++
++	UsbEndpoint(byte[] d, int at) {
++		address = d[at + 2] & 0xff;
++		attributes = d[at + 3] & 0xff;
++		maxPacketSize = d[at + 4] & 0xff | (d[at + 5] & 0xff) << 8;
++		interval = d[at + 6] & 0xff;
++	}
++
++	public int getAddress() { return address; }
++	public int getEndpointNumber() { return address & UsbConstants.USB_ENDPOINT_NUMBER_MASK; }
++	public int getDirection() { return address & UsbConstants.USB_ENDPOINT_DIR_MASK; }
++	public int getAttributes() { return attributes; }
++	public int getType() { return attributes & UsbConstants.USB_ENDPOINT_XFERTYPE_MASK; }
++	public int getMaxPacketSize() { return maxPacketSize; }
++	public int getInterval() { return interval; }
++}
+diff --git a/src/api-impl/android/hardware/usb/UsbInterface.java b/src/api-impl/android/hardware/usb/UsbInterface.java
+index cb13d98..a92cbc5 100644
+--- a/src/api-impl/android/hardware/usb/UsbInterface.java
++++ b/src/api-impl/android/hardware/usb/UsbInterface.java
+@@ -1,18 +1,21 @@
+ package android.hardware.usb;
+ 
+-import java.io.File;
++import android.os.Parcelable;
++import java.util.ArrayList;
++import java.util.List;
+ 
+-public class UsbInterface {
++public class UsbInterface implements Parcelable {
+ 	private final int id, alternate, interfaceClass, subclass, protocol;
+ 	private final String name;
++	final List<UsbEndpoint> endpoints = new ArrayList<>();
+ 
+-	UsbInterface(File dir) {
+-		id = UsbManager.number(dir, "bInterfaceNumber", 16);
+-		alternate = UsbManager.number(dir, "bAlternateSetting", 10);
+-		interfaceClass = UsbManager.number(dir, "bInterfaceClass", 16);
+-		subclass = UsbManager.number(dir, "bInterfaceSubClass", 16);
+-		protocol = UsbManager.number(dir, "bInterfaceProtocol", 16);
+-		name = UsbManager.line(dir, "interface");
++	UsbInterface(byte[] d, int at, String name) {
++		id = d[at + 2] & 0xff;
++		alternate = d[at + 3] & 0xff;
++		interfaceClass = d[at + 5] & 0xff;
++		subclass = d[at + 6] & 0xff;
++		protocol = d[at + 7] & 0xff;
++		this.name = name;
+ 	}
+ 
+ 	public int getId() { return id; }
+@@ -21,5 +24,6 @@ public class UsbInterface {
+ 	public int getInterfaceClass() { return interfaceClass; }
+ 	public int getInterfaceSubclass() { return subclass; }
+ 	public int getInterfaceProtocol() { return protocol; }
+-	public int getEndpointCount() { return 0; } /* only of use with an open device */
++	public int getEndpointCount() { return endpoints.size(); }
++	public UsbEndpoint getEndpoint(int index) { return endpoints.get(index); }
+ }
+diff --git a/src/api-impl/android/hardware/usb/UsbManager.java b/src/api-impl/android/hardware/usb/UsbManager.java
+index e2ab455..c22958e 100644
+--- a/src/api-impl/android/hardware/usb/UsbManager.java
++++ b/src/api-impl/android/hardware/usb/UsbManager.java
+@@ -1,16 +1,20 @@
+ package android.hardware.usb;
+ 
+ import android.app.PendingIntent;
++import android.content.Intent;
++import android.util.Slog;
+ import java.io.BufferedReader;
+ import java.io.File;
++import java.io.FileInputStream;
+ import java.io.FileReader;
+ import java.io.IOException;
+ import java.util.HashMap;
+ 
+ /* The USB devices plugged into the TV, from sysfs. webOS gives an app's jail /sys/devices and /sys/dev but not
+- * /sys/bus/usb and /dev/bus/usb: the devices are found by their character device number (major 189), and an app cannot
+- * talk to one directly, which it is told the way Android tells it (no permission). What the TV has a driver for reaches
+- * apps through that: controllers (AtlGamepads), keyboards, drives, sound. */
++ * /sys/bus/usb and /dev/bus/usb: the devices are found by their character device number (major 189). An app can talk to one
++ * directly on a rooted TV, where the launcher's helper opens it (native/atlvdec/rootd.c), when the user turned "USB
++ * devices" on for the app; otherwise it is told what Android says without permission. What the TV has a driver for
++ * reaches apps through that: controllers (AtlGamepads), keyboards, drives, sound. */
+ public class UsbManager {
+ 	public static final String ACTION_USB_DEVICE_ATTACHED = "android.hardware.usb.action.USB_DEVICE_ATTACHED";
+ 	public static final String ACTION_USB_DEVICE_DETACHED = "android.hardware.usb.action.USB_DEVICE_DETACHED";
+@@ -31,7 +35,7 @@ public class UsbManager {
+ 				if (number(dir, "bDeviceClass", 16) == 9) /* hubs: Android leaves them out too */
+ 					continue;
+ 				UsbDevice d = new UsbDevice(dir);
+-				if (d.getVendorId() != 0)
++				if (d.getVendorId() != 0 && !d.isWireless())
+ 					list.put(d.getDeviceName(), d);
+ 			} catch (IOException e) {
+ 				/* unplugged meanwhile */
+@@ -44,17 +48,27 @@ public class UsbManager {
+ 		return null; /* AOSP: null when there is none */
+ 	}
+ 
++	public static boolean available() {
++		String root = System.getenv("ATL_ROOTD");
++		return "1".equals(System.getenv("ATL_USB")) && (root != null && new File(root).exists() || new File("/dev/bus/usb").canRead());
++	}
++
+ 	public boolean hasPermission(UsbDevice device) {
+-		return false;
++		return available();
+ 	}
+ 
+ 	public void requestPermission(UsbDevice device, PendingIntent pi) {
+ 		if (pi != null)
+-			pi.send(); /* without EXTRA_PERMISSION_GRANTED: refused */
++			pi.send(null, 0, new Intent().putExtra(EXTRA_DEVICE, device).putExtra(EXTRA_PERMISSION_GRANTED, hasPermission(device)));
+ 	}
+ 
+ 	public UsbDeviceConnection openDevice(UsbDevice device) {
+-		return null; /* AOSP: null when the open fails */
++		if (!hasPermission(device))
++			return null; /* AOSP: null when the open fails */
++		int fd = UsbDeviceConnection.nativeOpen(device.getDeviceName());
++		if (fd < 0)
++			Slog.w("UsbManager", device + " cannot be opened: errno " + -fd);
++		return fd < 0 ? null : new UsbDeviceConnection(device, fd);
+ 	}
+ 
+ 	static String line(File dir, String file) {
+@@ -65,6 +79,18 @@ public class UsbManager {
+ 		}
+ 	}
+ 
++	static byte[] bytes(File f) {
++		byte[] b = new byte[4096]; /* a sysfs file has no true length */
++		int n = 0;
++		try (FileInputStream in = new FileInputStream(f)) {
++			for (int k; n < b.length && (k = in.read(b, n, b.length - n)) > 0;)
++				n += k;
++		} catch (IOException e) {
++			/* unplugged meanwhile */
++		}
++		return java.util.Arrays.copyOf(b, n);
++	}
++
+ 	static int number(File dir, String file, int radix) {
+ 		String s = line(dir, file);
+ 		try {
+diff --git a/src/api-impl/android/hardware/usb/UsbRequest.java b/src/api-impl/android/hardware/usb/UsbRequest.java
+new file mode 100644
+index 0000000..e0af9bc
+--- /dev/null
++++ b/src/api-impl/android/hardware/usb/UsbRequest.java
+@@ -0,0 +1,79 @@
++package android.hardware.usb;
++
++import java.nio.ByteBuffer;
++
++public class UsbRequest {
++	private UsbDeviceConnection connection;
++	private UsbEndpoint endpoint;
++	private Object clientData;
++	private ByteBuffer buffer;
++	private int offset, length;
++	private long urb;
++
++	public boolean initialize(UsbDeviceConnection connection, UsbEndpoint endpoint) {
++		this.connection = connection;
++		this.endpoint = endpoint;
++		return endpoint.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK || endpoint.getType() == UsbConstants.USB_ENDPOINT_XFER_INT;
++	}
++
++	public void close() {
++		cancel();
++		connection = null;
++	}
++
++	public UsbEndpoint getEndpoint() { return endpoint; }
++	public Object getClientData() { return clientData; }
++	public void setClientData(Object data) { clientData = data; }
++
++	public boolean queue(ByteBuffer buffer, int length) { return queue(buffer, 0, Math.min(length, buffer.capacity())); }
++	public boolean queue(ByteBuffer buffer) { return buffer == null ? queue(null, 0, 0) : queue(buffer, buffer.position(), buffer.remaining()); }
++
++	private boolean queue(ByteBuffer b, int from, int n) {
++		UsbDeviceConnection c = connection;
++		if (c == null)
++			throw new NullPointerException("request is not initialized");
++		synchronized (c) {
++			if (urb != 0)
++				throw new IllegalStateException("this request is currently queued");
++			byte[] out = null;
++			if (endpoint.getDirection() == UsbConstants.USB_DIR_OUT) {
++				out = new byte[n];
++				if (b != null) {
++					ByteBuffer d = b.duplicate();
++					d.clear();
++					d.position(from);
++					d.get(out);
++				}
++			}
++			buffer = b;
++			offset = from;
++			length = n;
++			urb = c.submit(this, endpoint, out, n);
++			return urb != 0;
++		}
++	}
++
++	public boolean cancel() {
++		UsbDeviceConnection c = connection;
++		return c != null && urb != 0 && c.cancel(urb);
++	}
++
++	/* the connection's requestWait(), which holds its lock */
++	void done(long urb) {
++		byte[] in = endpoint.getDirection() == UsbConstants.USB_DIR_IN ? new byte[length] : null;
++		int n = Math.max(0, UsbDeviceConnection.nativeFinish(urb, in, length));
++		if (buffer != null) {
++			if (in != null) {
++				ByteBuffer d = buffer.duplicate();
++				d.clear();
++				d.position(offset);
++				d.put(in, 0, n);
++			}
++			if (buffer.limit() < offset + n)
++				buffer.limit(offset + n);
++			buffer.position(offset + n);
++		}
++		buffer = null;
++		this.urb = 0;
++	}
++}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index ccc7707..024da0a 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -380,10 +380,14 @@ srcs = [
+ 	'android/hardware/fingerprint/FingerprintManager.java',
+ 	'android/hardware/input/InputManager.java',
+ 	'android/hardware/usb/UsbAccessory.java',
++	'android/hardware/usb/UsbConfiguration.java',
++	'android/hardware/usb/UsbConstants.java',
+ 	'android/hardware/usb/UsbDevice.java',
+ 	'android/hardware/usb/UsbDeviceConnection.java',
++	'android/hardware/usb/UsbEndpoint.java',
+ 	'android/hardware/usb/UsbInterface.java',
+ 	'android/hardware/usb/UsbManager.java',
++	'android/hardware/usb/UsbRequest.java',
+ 	'android/inputmethodservice/AbstractInputMethodService.java',
+ 	'android/inputmethodservice/InputMethodService.java',
+ 	'android/location/Address.java',

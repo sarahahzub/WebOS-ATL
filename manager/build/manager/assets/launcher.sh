@@ -3,6 +3,7 @@
 # with this app's APK. Data and logs are in this app's run/ folder. bin/run is atlvdec (the hardware video helper):
 # started by SAM it execs this script; started here with a socket path it is the helper. LG's media pipeline only
 # accepts (and shows the picture of) a player whose exe is the app's bin/run, the exe of the app's luna role.
+[ "${1:-}" = --rootd ] && exit 2  # a bin/run without the root helper (below) ends here, as root: not another start
 D=$(cd "$(dirname "$0")/.." && pwd)
 ID=$(basename "$D")
 M=$(dirname "$D")/@MANAGER@
@@ -141,6 +142,24 @@ rm -f "$S"  # the last run's: it stays, and the wait below would take it for the
 # hardware video (HWDEC=0 in the app's settings: software decoding): atlvdec = this app's bin/run, socket V; the
 # window is exported (XDGSHIM_EXPORT) so the helper can place the video plane under it and xdgshim cuts the hole
 V=/tmp/xdg/atlvdec-$(echo "$ID" | tr . -)
+# a rooted TV: Homebrew Channel starts bin/run as this app's root helper (native/atlvdec/rootd.c: game controllers, USB
+# devices if the app's settings allow them, CPU speed). Everything started below inherits its priority, so it is waited
+# for, 2 s at most. Homebrew Channel leaves /tmp/webosbrew_startup when it starts as root at boot: a TV without it skips this. ATL_ROOTD is set after an exec of this script: still there
+if [ -z "${ATL_ROOTD:-}" ] && [ -f /tmp/webosbrew_startup ]; then
+	export ATL_ROOTD=$V.root
+	rm -f "$ATL_ROOTD"
+	HB="{\"command\":\"'$D/bin/run' --rootd '$ATL_ROOTD' $(id -u) $$ $([ "$(cv ENV_ATL_USB)" = 1 ] && echo 1 || echo 0) >/dev/null 2>&1 &\"}"
+	( for b in luna-send-pub luna-send; do
+		command -v $b >/dev/null 2>&1 || continue
+		$b -n 1 luna://org.webosbrew.hbchannel.service/exec "$HB" 2>&1 | head -c 300 &
+		p=$!; i=0; n=6  # 5 s at most; 0.3 s after its answer the other one is tried
+		while [ ! -S "$ATL_ROOTD" ] && [ $i -lt 100 ] && [ $n -gt 0 ]; do sleep 0.05; kill -0 $p 2>/dev/null || n=$((n-1)); i=$((i+1)); done
+		kill $p 2>/dev/null
+		[ -S "$ATL_ROOTD" ] && break
+	done ) < /dev/null >> "$L" 2>&1 &
+	i=0; while [ ! -S "$ATL_ROOTD" ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i+1)); done
+	o "root helper: $([ -S "$ATL_ROOTD" ] && echo running || echo "none after 2 s (Homebrew Channel did not start it)")"
+fi
 VDEC=
 if [ "$HW" != 0 ] && [ -x "$D/bin/run" ] && [ -f "$D/bin/run.sh" ] && [ "$(head -c 4 "$D/bin/run")" = "$(printf '\177ELF')" ]; then
 	rm -f "$V.winid" "$V.winid.region"
