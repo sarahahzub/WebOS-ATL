@@ -109,6 +109,9 @@ rmdir "$RT/atl/framework"
 rm -f "$RT/atl/sys/share/mime/"*/*.xml
 # X11 compose tables. Keep xkb: GTK crashes at startup without it.
 rm -rf "$RT/atl/sys/share/X11/locale"
+# What only keyboard settings programs read: drawings of keyboards, and the lists of layouts with their names
+rm -rf "$RT/atl/sys/share/X11/xkb/geometry"
+rm -f "$RT/atl/sys/share/X11/xkb/rules/"*.xml "$RT/atl/sys/share/X11/xkb/rules/"*.lst
 # needed.py treats a dangling symlink as present, which would hide a missing library
 find "$RT/atl/sys/lib" -xtype l -delete
 M=$(python3 "$Z/needed.py" "$RT/atl" | grep -v -e "^libjavascriptcore" -e "^libwebkitgtk" || true)
@@ -246,9 +249,6 @@ same_file() {
   fi
 }
 same_file "$S/bin/py3/lib/cacert.pem" ../../../rt/atl/sys/etc/ssl/certs/ca-certificates.crt
-for suffix in xml extras.xml lst; do
-  same_file "$S/rt/atl/sys/share/X11/xkb/rules/base.$suffix" "evdev.$suffix"
-done
 # Libraries in bin/py3 that are identical to the runtime's become symlinks into rt/.
 # ld-linux is not one of them (same size, different bytes). _test*.so are CPython test modules.
 for l in libatomic.so.1 libbz2.so.1.0 libc.so.6 libcrypto.so.3 libexpat.so.1 libgcc_s.so.1 liblzma.so.5 libm.so.6 libssl.so.3 libz.so.1 libzstd.so.1; do
