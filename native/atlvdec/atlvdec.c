@@ -852,6 +852,13 @@ static void do_feed(void *buf, uint32_t len, long long due_ns, long long recv_ns
 		pace_log();
 }
 
+/* NDL has no pause: its video plays while it is fed (Starfish tells the screen saver guard itself, sf.c) */
+static void ndl_guard(void)
+{
+	if (!sf_mode)
+		ssguard_state(loaded && st.last_ns && mono_ns() - st.last_ns < 5000000000LL);
+}
+
 static void pace_log(void)
 {
 	if (st.n) {
@@ -1286,6 +1293,12 @@ int main(int argc, char **argv)
 			sf_audio_clock_file(ck);
 	}
 	ssguard_start(a.sun_path, getenv("APPID")); /* screen saver guard while a video plays (ssguard.c) */
+	if (getenv("ATLVDEC_GUARD_ONLY")) { /* hardware video is off for this app: only the guard, for FLAG_KEEP_SCREEN_ON */
+		signal(SIGTERM, SIG_DFL);
+		signal(SIGINT, SIG_DFL);
+		for (;;)
+			pause();
+	}
 	caps_probe();
 #ifndef NDL_STUB
 	/* load libplayerAPIs and query the decoders now (~0.65 s on a 43UR7500): ATL waits only 300 ms for the HELLO
@@ -1337,6 +1350,8 @@ int main(int argc, char **argv)
 		int sw = sf_mode ? (sq_n ? 10 : sf_wait_ms()) : -1;
 		if (sw >= 0 && (to < 0 || sw < to))
 			to = sw;
+		if (to < 0 && !sf_mode && loaded)
+			to = 1000; /* ndl_guard */
 		int n = poll(p, 5, to); /* negative fds are skipped */
 		pq_run();
 		if (sf_mode) {
@@ -1344,6 +1359,7 @@ int main(int argc, char **argv)
 			sf_tick();
 		}
 		linger_tick();
+		ndl_guard();
 		area_tick();
 		area_file_tick();
 		sdl_pump();
