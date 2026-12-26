@@ -85,6 +85,9 @@ src_checkout() {
 		log "restore cached build directory ($comp-bld.tar, $(du -h "$W/cache/$comp-bld.tar" | cut -f1))"
 		tar -xf "$W/cache/$comp-bld.tar" -C "$d"
 		rm -f "$W/cache/$comp-bld.tar"
+		# javac and ant keep the class files of a deleted source, and they would go into the jar again: the jars
+		# are made anew, the native objects are kept
+		[ ! -d "$d/build" ] || find "$d/build" -type f \( -name '*.class' -o -name '*.jar' \) -delete
 		if [ -f "$d/.atl32-src.fp" ]; then
 			comm -3 <(LC_ALL=C sort "$d/.atl32-src.fp") <(LC_ALL=C sort "$W/src/$name.fp") | sed 's/^\t//' | cut -d' ' -f2- | LC_ALL=C sort -u > "$W/src/$name.touch"
 			log "sources that differ from the cached build: $(wc -l < "$W/src/$name.touch")"
