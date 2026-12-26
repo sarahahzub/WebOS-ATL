@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <arm_neon.h>
 #include <jpeglib.h>
 #include <png.h>
 #include <webp/decode.h>
@@ -40,6 +41,7 @@ typedef void *gpointer;
 typedef unsigned long gulong;
 
 #define ATL_MAX_INPUT (96u * 1024 * 1024)
+#define GDK_MEMORY_R8G8B8A8_PREMULTIPLIED 2
 #define GDK_MEMORY_R8G8B8A8 5
 #define GDK_MEMORY_R8G8B8 7
 
@@ -159,6 +161,36 @@ static unsigned char *box_down(const unsigned char *src, int w, int h, int ch, s
 	return dst;
 }
 
+/* box_down() by 2 for 4 channels, inside the same buffer: the result never overtakes what is still to be read */
+static unsigned char *halve_rgba(unsigned char *pix, int w, int h, size_t stride, int *ow, int *oh)
+{
+	int nw = (w + 1) / 2, nh = (h + 1) / 2, pairs = w / 2;
+	unsigned char *o = pix;
+	for (int y = 0; y < nh; y++) {
+		const unsigned char *a = pix + (size_t)y * 2 * stride, *b = y * 2 + 1 < h ? a + stride : a;
+		int x = 0;
+		for (; x + 8 <= pairs; x += 8, a += 64, b += 64, o += 32) {
+			uint8x16x4_t p = vld4q_u8(a), q = vld4q_u8(b);
+			uint8x8x4_t r;
+			for (int c = 0; c < 4; c++)
+				r.val[c] = vshrn_n_u16(vpadalq_u8(vpaddlq_u8(p.val[c]), q.val[c]), 2);
+			vst4_u8(o, r);
+		}
+		for (; x < pairs; x++, a += 8, b += 8, o += 4)
+			for (int c = 0; c < 4; c++)
+				o[c] = (unsigned char)((a[c] + a[c + 4] + b[c] + b[c + 4]) / 4);
+		if (w & 1) {
+			for (int c = 0; c < 4; c++)
+				o[c] = (unsigned char)((a[c] + b[c]) / 2);
+			o += 4;
+		}
+	}
+	*ow = nw;
+	*oh = nh;
+	unsigned char *cut = realloc(pix, (size_t)nw * nh * 4);
+	return cut ? cut : pix;
+}
+
 /* --- JPEG --- */
 struct jerr {
 	struct jpeg_error_mgr pub;
@@ -174,8 +206,8 @@ static void jerr_silent(j_common_ptr cinfo, int level)
 {
 }
 
-/* returns 1 = handled (d filled or bounds done), 0 = not usable, fall back to gdk-pixbuf */
-static int decode_jpeg(const unsigned char *data, size_t len, int sample, int bounds, int *ow, int *oh, Decoded *d)
+/* returns 1 = handled (d filled or bounds done), 0 = not usable, fall back to gdk-pixbuf; ch = 3 or 4 bytes a pixel */
+static int decode_jpeg(const unsigned char *data, size_t len, int sample, int ch, int bounds, int *ow, int *oh, Decoded *d)
 {
 	struct jpeg_decompress_struct ci;
 	struct jerr je;
@@ -205,7 +237,7 @@ static int decode_jpeg(const unsigned char *data, size_t len, int sample, int bo
 
 	int denom = sample > 8 ? 8 : sample;
 	int extra = sample / denom; /* remaining power-of-two factor beyond libjpeg's 1/8 */
-	ci.out_color_space = JCS_RGB;
+	ci.out_color_space = ch == 4 ? JCS_EXT_RGBA : JCS_RGB;
 	ci.scale_num = 1;
 	ci.scale_denom = (unsigned)denom;
 	ci.dct_method = JDCT_IFAST;
@@ -213,7 +245,7 @@ static int decode_jpeg(const unsigned char *data, size_t len, int sample, int bo
 	jpeg_start_decompress(&ci);
 
 	int w = (int)ci.output_width, h = (int)ci.output_height;
-	size_t stride = (size_t)w * 3;
+	size_t stride = (size_t)w * ch;
 	pix = malloc(stride * h);
 	if (!pix)
 		longjmp(je.jb, 1);
@@ -226,25 +258,25 @@ static int decode_jpeg(const unsigned char *data, size_t len, int sample, int bo
 
 	if (extra > 1) {
 		int nw, nh;
-		unsigned char *small = box_down(pix, w, h, 3, stride, extra, &nw, &nh);
+		unsigned char *small = box_down(pix, w, h, ch, stride, extra, &nw, &nh);
 		free(pix);
 		if (!small)
 			return 0;
 		pix = small;
 		w = nw;
 		h = nh;
-		stride = (size_t)w * 3;
+		stride = (size_t)w * ch;
 	}
 	d->pix = pix;
 	d->w = w;
 	d->h = h;
 	d->stride = stride;
-	d->fmt = GDK_MEMORY_R8G8B8;
+	d->fmt = ch == 4 ? GDK_MEMORY_R8G8B8A8_PREMULTIPLIED : GDK_MEMORY_R8G8B8;
 	return 1;
 }
 
 /* --- WebP --- */
-static int decode_webp(const unsigned char *data, size_t len, int sample, int bounds, int *ow, int *oh, Decoded *d)
+static int decode_webp(const unsigned char *data, size_t len, int sample, int ch, int bounds, int *ow, int *oh, Decoded *d)
 {
 	WebPDecoderConfig cfg;
 	if (!WebPInitDecoderConfig(&cfg))
@@ -262,7 +294,8 @@ static int decode_webp(const unsigned char *data, size_t len, int sample, int bo
 	int w = (*ow + sample - 1) / sample, h = (*oh + sample - 1) / sample;
 	if (w < 1) w = 1;
 	if (h < 1) h = 1;
-	int ch = alpha ? 4 : 3;
+	if (alpha)
+		ch = 4;
 	size_t stride = (size_t)w * ch;
 	unsigned char *pix = malloc(stride * h);
 	if (!pix)
@@ -273,7 +306,7 @@ static int decode_webp(const unsigned char *data, size_t len, int sample, int bo
 		cfg.options.scaled_height = h;
 	}
 	cfg.options.use_threads = 0;
-	cfg.output.colorspace = alpha ? MODE_RGBA : MODE_RGB;
+	cfg.output.colorspace = ch == 4 ? MODE_RGBA : MODE_RGB;
 	cfg.output.is_external_memory = 1;
 	cfg.output.u.RGBA.rgba = pix;
 	cfg.output.u.RGBA.stride = (int)stride;
@@ -287,7 +320,7 @@ static int decode_webp(const unsigned char *data, size_t len, int sample, int bo
 	d->w = w;
 	d->h = h;
 	d->stride = stride;
-	d->fmt = alpha ? GDK_MEMORY_R8G8B8A8 : GDK_MEMORY_R8G8B8;
+	d->fmt = alpha ? GDK_MEMORY_R8G8B8A8 : ch == 4 ? GDK_MEMORY_R8G8B8A8_PREMULTIPLIED : GDK_MEMORY_R8G8B8;
 	return 1;
 }
 
@@ -320,11 +353,15 @@ static int decode_png(const unsigned char *data, size_t len, int sample, int *ow
 	int w = (int)im.width, h = (int)im.height;
 	if (sample > 1) {
 		int nw, nh;
-		unsigned char *small = box_down(pix, w, h, 4, stride, sample, &nw, &nh);
-		free(pix);
-		if (!small)
-			return 0;
-		pix = small;
+		if (sample == 2) {
+			pix = halve_rgba(pix, w, h, stride, &nw, &nh);
+		} else {
+			unsigned char *small = box_down(pix, w, h, 4, stride, sample, &nw, &nh);
+			free(pix);
+			if (!small)
+				return 0;
+			pix = small;
+		}
 		w = nw;
 		h = nh;
 		stride = (size_t)w * 4;
@@ -402,13 +439,80 @@ static int decode_pixbuf(const unsigned char *data, size_t len, int sample, int 
 	return pb != NULL;
 }
 
+/* Options.inDensity and inTargetDensity: Android decodes a picture at that ratio, and image loaders use it to get the size
+ * of the view, which inSampleSize only reaches by halves. Bilinear, as Android's. Only for smaller results: what is
+ * written never overtakes what is still to be read, so the buffer is reused and then cut. */
+static void scale_down(Decoded *d, float scale)
+{
+	int w = d->w, h = d->h, nw = (int)(w * scale + 0.5f), nh = (int)(h * scale + 0.5f);
+	if (nw < 1 || nh < 1 || nw > w || nh > h || (nw == w && nh == h))
+		return;
+	if (d->pixbuf) {
+		gpointer sm = p_pixbuf_scale_simple(d->pixbuf, nw, nh, 2 /* GDK_INTERP_BILINEAR */);
+		if (sm) {
+			p_object_unref(d->pixbuf);
+			d->pixbuf = sm;
+			d->w = nw;
+			d->h = nh;
+		}
+		return;
+	}
+	if (!d->pix || w > 65535 || d->stride != (size_t)w * 4)
+		return;
+	uint16_t *cols = malloc((size_t)nw * 2 * sizeof *cols); /* source column, weight of the one after it (of 256) */
+	if (!cols)
+		return;
+	uint32_t *p = (uint32_t *)d->pix;
+	if (d->fmt == GDK_MEMORY_R8G8B8A8) { /* colours are mixed multiplied by their alpha */
+		for (size_t i = 0, n = (size_t)w * h; i < n; i++) {
+			uint32_t v = p[i], a = v >> 24;
+			if (a != 255) {
+				uint32_t rb = (v & 0xff00ff) * a + 0x800080, g = ((v >> 8) & 0xff) * a + 0x80;
+				rb = ((rb + ((rb >> 8) & 0xff00ff)) >> 8) & 0xff00ff;
+				g = (g + (g >> 8)) >> 8;
+				p[i] = a << 24 | g << 8 | rb;
+			}
+		}
+		d->fmt = GDK_MEMORY_R8G8B8A8_PREMULTIPLIED;
+	}
+	float rx = (float)w / nw, ry = (float)h / nh;
+	for (int x = 0; x < nw; x++) {
+		float f = (x + 0.5f) * rx - 0.5f;
+		int i = f > 0 ? (int)f : 0;
+		cols[x * 2] = (uint16_t)i;
+		cols[x * 2 + 1] = i + 1 < w ? (uint16_t)((f - i) * 256) : 0;
+	}
+	for (int y = 0; y < nh; y++) {
+		float f = (y + 0.5f) * ry - 0.5f;
+		int i = f > 0 ? (int)f : 0;
+		uint32_t fy = i + 1 < h ? (uint32_t)((f - i) * 256) : 0;
+		const uint32_t *a = p + (size_t)i * w, *b = fy ? a + w : a;
+		uint32_t *o = p + (size_t)y * nw;
+		for (int x = 0; x < nw; x++) {
+			uint32_t fx = cols[x * 2 + 1], w11 = fx * fy >> 8, w01 = fx - w11, w10 = fy - w11, w00 = 256 - fx - w10;
+			int k = cols[x * 2], k1 = fx ? k + 1 : k;
+			uint32_t rb = (a[k] & 0xff00ff) * w00 + (a[k1] & 0xff00ff) * w01 + (b[k] & 0xff00ff) * w10 + (b[k1] & 0xff00ff) * w11;
+			uint32_t ag = ((a[k] >> 8) & 0xff00ff) * w00 + ((a[k1] >> 8) & 0xff00ff) * w01 + ((b[k] >> 8) & 0xff00ff) * w10 +
+			              ((b[k1] >> 8) & 0xff00ff) * w11;
+			o[x] = (((rb + 0x800080) >> 8) & 0xff00ff) | ((ag + 0x800080) & 0xff00ff00);
+		}
+	}
+	free(cols);
+	d->w = nw;
+	d->h = nh;
+	d->stride = (size_t)nw * 4;
+	unsigned char *cut = realloc(d->pix, d->stride * nh);
+	if (cut)
+		d->pix = cut;
+}
+
 /*
- * Decode `data`. Returns 1 on success (for bounds: size known; otherwise d is filled), 0 on failure.
+ * Decode `data`, `scale` (at most 1) times its size after `sample`. Returns 1 on success (for bounds: size known; otherwise d is filled), 0 on failure.
  * ow/oh = ORIGINAL image size, mime = mime type or "".
  */
-static int atl_decode_buf(const unsigned char *data, size_t len, int sample, int bounds, int *ow, int *oh, char *mime, Decoded *d)
+static int atl_decode_buf(const unsigned char *data, size_t len, int sample, float scale, int bounds, int *ow, int *oh, char *mime, Decoded *d)
 {
-	int ok = 0;
+	int ok = 0, ch = scale < 1 ? 4 : 3;
 	*ow = *oh = 0;
 	mime[0] = 0;
 	memset(d, 0, sizeof *d);
@@ -421,11 +525,11 @@ static int atl_decode_buf(const unsigned char *data, size_t len, int sample, int
 	}
 
 	if (len > 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
-		ok = decode_jpeg(data, len, sample, bounds, ow, oh, d);
+		ok = decode_jpeg(data, len, sample, ch, bounds, ow, oh, d);
 		if (ok)
 			strcpy(mime, "image/jpeg");
 	} else if (len > 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) {
-		ok = decode_webp(data, len, sample, bounds, ow, oh, d);
+		ok = decode_webp(data, len, sample, ch, bounds, ow, oh, d);
 		if (ok)
 			strcpy(mime, "image/webp");
 	} else if (bounds && probe_png(data, len, ow, oh)) {
@@ -447,6 +551,8 @@ static int atl_decode_buf(const unsigned char *data, size_t len, int sample, int
 		}
 		ok = decode_pixbuf(data, len, sample, bounds, ow, oh, mime, d);
 	}
+	if (ok && !bounds && scale < 1)
+		scale_down(d, scale);
 
 	if (held)
 		lim_release();
@@ -537,12 +643,13 @@ static long jread(void *ctx, unsigned char *buf, size_t cap)
 	}
 }
 
-static jfieldID f_bounds, f_sample, f_outw, f_outh, f_outmime;
+static jfieldID f_bounds, f_sample, f_outw, f_outh, f_outmime, f_scaled, f_density, f_target, f_screen;
 static int log_enabled;
 
 static jlong JNICALL native_decode_stream(JNIEnv *env, jclass cls, jobject is, jbyteArray storage, jobject padding, jobject opts)
 {
 	int sample = 1, bounds = 0, ow = 0, oh = 0;
+	float scale = 1;
 	char mime[64];
 	JRead jr;
 	Decoded d;
@@ -555,6 +662,11 @@ static jlong JNICALL native_decode_stream(JNIEnv *env, jclass cls, jobject is, j
 		sample = (*env)->GetIntField(env, opts, f_sample);
 		if (sample < 1)
 			sample = 1;
+		if ((*env)->GetBooleanField(env, opts, f_scaled)) {
+			int density = (*env)->GetIntField(env, opts, f_density), target = (*env)->GetIntField(env, opts, f_target);
+			if (target > 0 && target < density && density != (*env)->GetIntField(env, opts, f_screen))
+				scale = (float)target / density;
+		}
 	}
 
 	jr.env = env;
@@ -575,7 +687,7 @@ static jlong JNICALL native_decode_stream(JNIEnv *env, jclass cls, jobject is, j
 	if (!data)
 		return 0;
 
-	int ok = atl_decode_buf(data, len, sample, bounds, &ow, &oh, mime, &d);
+	int ok = atl_decode_buf(data, len, sample, scale, bounds, &ow, &oh, mime, &d);
 	free(data);
 
 	if (opts && ok && ow > 0 && oh > 0) {
@@ -628,7 +740,11 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved)
 	f_outw = (*env)->GetFieldID(env, optc, "outWidth", "I");
 	f_outh = (*env)->GetFieldID(env, optc, "outHeight", "I");
 	f_outmime = (*env)->GetFieldID(env, optc, "outMimeType", "Ljava/lang/String;");
-	if (!f_bounds || !f_sample || !f_outw || !f_outh || !f_outmime) {
+	f_scaled = (*env)->GetFieldID(env, optc, "inScaled", "Z");
+	f_density = (*env)->GetFieldID(env, optc, "inDensity", "I");
+	f_target = (*env)->GetFieldID(env, optc, "inTargetDensity", "I");
+	f_screen = (*env)->GetFieldID(env, optc, "inScreenDensity", "I");
+	if (!f_bounds || !f_sample || !f_outw || !f_outh || !f_outmime || !f_scaled || !f_density || !f_target || !f_screen) {
 		(*env)->ExceptionClear(env);
 		fprintf(stderr, "atlbmpfix: Options fields not found\n");
 		return JNI_VERSION_1_6;
