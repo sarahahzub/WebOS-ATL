@@ -1,11 +1,14 @@
 """atlicon: webOS icon with an Android badge and a launch splash for an ATL wrapper app (Python stdlib only: the TV's
 python3 has no imaging library).
 
-  badge_icon(png_bytes, size=130)   -> PNG bytes: the app icon scaled into size x size, the ATL WebOS icon bottom right
-  splash(png, title=...)            -> PNG bytes: dark full-screen splash, "Starting <title>" on top, the icon in the middle
+  decode(png_bytes)                 -> (width, height, pixels), the picture the next two take
+  badge_icon(picture, size=130)     -> PNG bytes: the app icon scaled into size x size, the ATL WebOS icon bottom right
+  splash(picture, title=...)        -> PNG bytes: dark full-screen splash, "Starting <title>" on top, the icon in the middle
 
 PNG reader: 8/16-bit grey, grey+alpha, RGB, RGBA, 1/2/4/8-bit palette (tRNS), Adam7 interlace. Anything it can't read
 raises ValueError; callers keep the original icon then.
+
+libatlicon.so (native/atlicon) has the loops over many pixels. The Python loops give the same bytes where it does not load.
 
   python3 atlicon.py icon.png out-icon.png [out-splash.png [title]]
 """
@@ -19,6 +22,27 @@ BADGE_BG = (0x3D, 0xDC, 0x84)    # Android green (robot head)
 BADGE_EDGE = (0xFF, 0xFF, 0xFF)
 BADGE_DISC = (0x10, 0x1C, 0x26)  # dark disc behind the robot head (and its eyes)
 
+LIBRARY = "libatlicon.so"        # not atlicon.so: "import atlicon" would take it for the module
+_LIB = None
+
+
+def _native(name, *args):
+    """calls a function of LIBRARY (next to this file); bytearrays go as address and length. False: not done"""
+    global _LIB
+    try:
+        import ctypes
+        if _LIB is None:
+            _LIB = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), LIBRARY))
+        values = []
+        for a in args:
+            if isinstance(a, bytearray):
+                values += [(ctypes.c_ubyte * len(a)).from_buffer(a), ctypes.c_size_t(len(a))]
+            else:
+                values.append(a)
+        return getattr(_LIB, name)(*values) == 1
+    except (ImportError, OSError, AttributeError):
+        _LIB = _LIB or False
+        return False
 
 
 # ------------------------------------------------------------------------------------------------------------ PNG
@@ -33,6 +57,8 @@ def _paeth(a, b, c):
 def _unfilter(raw, w, h, bpp, bits_pp, off=0):
     """undo the PNG row filters of one (sub)image; returns (list of row bytearrays, bytes consumed)"""
     stride = (w * bits_pp + 7) // 8
+    if _native("atlicon_unfilter", raw, off, h, stride, bpp):
+        return [raw[p + 1:p + 1 + stride] for p in range(off, off + h * (stride + 1), stride + 1)], h * (stride + 1)
     rows, prev = [], bytearray(stride)
     p = off
     for _ in range(h):
@@ -100,7 +126,7 @@ def decode(data):
     n = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(ctype)
     if n is None or depth not in (1, 2, 4, 8, 16):
         raise ValueError("unsupported PNG type %s/%s" % (ctype, depth))
-    raw = zlib.decompress(b"".join(idat))
+    raw = bytearray(zlib.decompress(b"".join(idat)))
     bits_pp = depth * n
     bpp = max(1, bits_pp // 8)
     out = bytearray(w * h * 4)
@@ -136,6 +162,15 @@ def decode(data):
     if interlace == 0:
         rows, _ = _unfilter(raw, w, h, bpp, bits_pp)
         for y, line in enumerate(rows):
+            if depth == 8 and ctype in (2, 6) and tkey is None:  # most icons: the row as it is
+                o = y * w * 4
+                if ctype == 6:
+                    out[o:o + w * 4] = line
+                else:
+                    out[o:o + w * 4] = b"\xff" * (w * 4)
+                    for c in range(3):
+                        out[o + c:o + w * 4:4] = line[c::3]
+                continue
             s = _samples(line, w, depth, n)
             for x in range(w):
                 put(x, y, s, x * n)
@@ -156,7 +191,7 @@ def decode(data):
 
 
 def encode(w, h, rgba, rows=None):
-    """RGBA (straight alpha) -> PNG bytes; rows: optional list of ready row bytes (without filter byte)"""
+    """RGBA (straight alpha) -> PNG bytes; rows: optional, ready row bytes from top to bottom (without filter byte)"""
     def chunk(t, b):
         return struct.pack(">I", len(b)) + t + b + struct.pack(">I", zlib.crc32(t + b) & 0xFFFFFFFF)
     if rows is None:
@@ -181,8 +216,10 @@ def _premul(px):
 
 def resize(w, h, rgba, dw, dh):
     """area average (down) / bilinear (up) on premultiplied values -> straight RGBA bytearray dw x dh"""
-    src = _premul(rgba)
     out = bytearray(dw * dh * 4)
+    if _native("atlicon_resize", rgba, w, h, out, dw, dh):
+        return out
+    src = _premul(rgba)
     sx, sy = w / dw, h / dh
     for y in range(dh):
         fy0, fy1 = y * sy, (y + 1) * sy
@@ -348,9 +385,9 @@ def _draw_disc_badge(img, w, h):
             _over(img, w, px, py, BADGE_DISC, n_eye / t)
 
 
-def _fit(png, size, pad):
-    """decode, trim nothing, scale into size x size keeping aspect, centred, `pad` pixels of margin"""
-    w, h, px = decode(png)
+def _fit(picture, size, pad):
+    """trim nothing, scale into size x size keeping aspect, centred, `pad` pixels of margin"""
+    w, h, px = picture
     inner = size - 2 * pad
     if w >= h:
         dw, dh = inner, max(1, round(inner * h / w))
@@ -365,8 +402,8 @@ def _fit(png, size, pad):
     return out
 
 
-def badge_icon(png, size=130):
-    img = _fit(png, size, 0)
+def badge_icon(picture, size=130):
+    img = _fit(picture, size, 0)
     draw_badge(img, size, size)
     return encode(size, size, img)
 
@@ -420,6 +457,14 @@ def fit_text(text, maxw):
     return t.rstrip() + "\u2026"
 
 
+def text_rows(text, h, baseline):
+    """the first row draw_text draws in, and the one after the last"""
+    g = _font()[3]
+    boxes = [g.get(ord(c), g.get(0x3F)) for c in text]
+    top = max(0, min(baseline + b[2] for b in boxes))
+    return top, max(top, min(h, max(baseline + b[2] + b[4] for b in boxes)))
+
+
 def draw_text(img, w, h, text, cx, baseline, rgb):
     """text centred on cx with its baseline at `baseline`, alpha-blended into the RGBA image"""
     f = _font()
@@ -449,51 +494,78 @@ def draw_text(img, w, h, text, cx, baseline, rgb):
 TEXT = (0xE8, 0xEA, 0xF0)  # the manager splash's text colour
 
 
-def splash(png, w=1920, h=1080, icon=300, title=None, badge=True):
+def _background(w, h, y):
+    """row y: BG, a little lighter towards the middle (the manager splash's vignette)"""
+    row = bytearray(w * 4)
+    if _native("atlicon_background", row, w, h, y, *BG):
+        return row
+    cx, cy = w // 2, h // 2
+    dy = (y - cy) / float(cy)
+    for x in range(0, w, 8):
+        dx = (x - cx) / float(cx)
+        k = max(0.0, 1.0 - (dx * dx * 0.6 + dy * dy))
+        px = bytes((min(255, int(BG[0] + 10 * k)), min(255, int(BG[1] + 12 * k)), min(255, int(BG[2] + 16 * k)),
+                    255)) * 8
+        row[x * 4:(x + 8) * 4] = px[:(min(8, w - x)) * 4]
+    return row
+
+
+def _put(row, to, img, start, n):
+    """n pixels of img from pixel `start` on, over the opaque row from pixel `to` on"""
+    if _native("atlicon_over", row, to, img, start, n):
+        return
+    for i in range(n):
+        s, o = (start + i) * 4, (to + i) * 4
+        a = img[s + 3]
+        if a:
+            for k in range(3):
+                row[o + k] = (img[s + k] * a + row[o + k] * (255 - a)) // 255
+
+
+def splash(picture, w=1920, h=1080, icon=300, title=None, badge=True):
     """full-screen launch splash, in the manager's style: dark background with a soft light in the middle,
-    "Starting <title>" in big letters at the top, the app icon (from the APK's PNG, with the ATL badge) in the middle"""
-    sm = _fit(png, icon, 0)
+    "Starting <title>" in big letters at the top, the app icon (from the APK's PNG, with the ATL badge) in the middle.
+    Made row by row: the whole picture would take 8 MB."""
+    sm = _fit(picture, icon, 0)
     if badge:
         draw_badge(sm, icon, icon)
-    img = bytearray(w * h * 4)
-    cx, cy = w // 2, h // 2
-    for y in range(h):  # BG, a little lighter towards the middle (the manager splash's vignette)
-        dy = (y - cy) / float(cy)
-        base = y * w * 4
-        for x in range(0, w, 8):
-            dx = (x - cx) / float(cx)
-            k = max(0.0, 1.0 - (dx * dx * 0.6 + dy * dy))
-            px = bytes((min(255, int(BG[0] + 10 * k)), min(255, int(BG[1] + 12 * k)), min(255, int(BG[2] + 16 * k)),
-                        255)) * 8
-            img[base + x * 4:base + (x + 8) * 4] = px[:(min(8, w - x)) * 4]
     ox, oy = (w - icon) // 2, (h - icon) // 2 + 40
-    for yy in range(icon):
-        for xx in range(icon):
-            s = (yy * icon + xx) * 4
-            a = sm[s + 3]
-            if not a:
-                continue
-            o = ((oy + yy) * w + ox + xx) * 4
-            for k in range(3):
-                img[o + k] = (sm[s + k] * a + img[o + k] * (255 - a)) // 255
+
+    def row(y):
+        r = _background(w, h, y)
+        if oy <= y < oy + icon:
+            _put(r, ox, sm, (y - oy) * icon, icon)
+        return r
+
+    top = end = 0
     if title is not None and _font():
-        draw_text(img, w, h, fit_text("Starting " + title if title else "Starting", w - 240), cx, oy - 110, TEXT)
-    return encode(w, h, None, [bytes(img[y * w * 4:(y + 1) * w * 4]) for y in range(h)])
+        text, line = fit_text("Starting " + title if title else "Starting", w - 240), oy - 110
+        top, end = text_rows(text, h, line)
+        band = bytearray().join(row(y) for y in range(top, end))
+        draw_text(band, w, end - top, text, w // 2, line - top, TEXT)
+    return encode(w, h, None, (band[(y - top) * w * 4:(y - top + 1) * w * 4] if top <= y < end else row(y)
+                               for y in range(h)))
 
 
 # ------------------------------------------------------------------------------------------- wrapper integration
 def wrapper_art(icon_png, badge=True, want_splash=True, log=None, title=None):
     """(icon.png bytes, splash.png bytes or None) for a wrapper app; never raises (falls back to the plain icon)"""
     ic, sp = icon_png, None
+    try:
+        picture = decode(icon_png)
+    except Exception as e:  # unreadable PNG: keep the APK's icon as it is
+        if log:
+            log("atlicon: no badge, no splash:", repr(e))
+        return ic, sp
     if badge:
         try:
-            ic = badge_icon(icon_png)
-        except Exception as e:  # unreadable PNG: keep the APK's icon as it is
+            ic = badge_icon(picture)
+        except Exception as e:
             if log:
                 log("atlicon: no badge:", repr(e))
     if want_splash:
         try:
-            sp = splash(icon_png, title=title if title is not None else "", badge=badge)
+            sp = splash(picture, title=title if title is not None else "", badge=badge)
         except Exception as e:
             if log:
                 log("atlicon: no splash:", repr(e))
@@ -512,7 +584,7 @@ def appinfo_splash(info, has_splash):
     return info
 
 if __name__ == "__main__":
-    src = open(sys.argv[1], "rb").read()
+    src = decode(open(sys.argv[1], "rb").read())
     open(sys.argv[2], "wb").write(badge_icon(src))
     if len(sys.argv) > 3:
         open(sys.argv[3], "wb").write(splash(src, title=sys.argv[4] if len(sys.argv) > 4 else ""))

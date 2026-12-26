@@ -155,8 +155,9 @@ sh "$NAT/build.sh" "$B" > "$W/native.log" 2>&1       # atlvdec, atlfix32.so
 sh "$NAT/atlcbe/build.sh" "$B" > "$W/atlcbe.log" 2>&1 || { tail -20 "$W/atlcbe.log"; exit 1; }
 docker exec "$C" rm -rf /tmp/nrb-src /tmp/nrb-out
 docker cp "$NAT" "$C":/tmp/nrb-src
-docker exec -e SRC=/tmp/nrb-src "$C" sh /tmp/nrb-src/build32.sh /tmp/nrb-out >/dev/null   # atlimg, atlglprobe
+docker exec -e SRC=/tmp/nrb-src "$C" sh /tmp/nrb-src/build32.sh /tmp/nrb-out >/dev/null   # atlimg, libatlicon.so, atlglprobe
 docker cp "$C":/tmp/nrb-out/atlimg "$B/atlimg"
+docker cp "$C":/tmp/nrb-out/libatlicon.so "$B/libatlicon.so"
 # the GL driver check AppRun runs before each app (AppRun.in): in the runtime, next to the programs it checks for
 docker cp "$C":/tmp/nrb-out/atlglprobe "$RT/atl/bin/atlglprobe"; chmod 755 "$RT/atl/bin/atlglprobe"
 # The runtime ships libc.so.6 but not libpthread, librt or libdl, so on webOS 4 (glibc 2.24) the TV's
@@ -218,7 +219,7 @@ docker exec "$C" rm -rf /tmp/nrb-src /tmp/nrb-out /tmp/nrb-x
 echo "== stage"
 mkdir -p "$S/bin" "$S/run"; chmod 777 "$S/run"
 sh "$Z/stage-manager.sh" "$S/bin"
-cp "$B/nrui" "$B/xdgshim" "$B/atlfix32.so" "$B/atlimg" "$B/atlvdec" "$B/libatlcbe.so" "$S/bin/"
+cp "$B/nrui" "$B/xdgshim" "$B/atlfix32.so" "$B/atlimg" "$B/libatlicon.so" "$B/atlvdec" "$B/libatlcbe.so" "$S/bin/"
 cp "$Z/manager/run" "$S/bin/run.sh"   # the manager script; bin/run (the ELF above) execs it
 # USB jail config (rules 4-5): LG's signed dev-mode jail config for 10.3.x, so the manager's own
 # jail (and every wrapper app built from it) mounts the USB sticks webOS mounts itself at /tmp/usb.

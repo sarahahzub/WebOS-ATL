@@ -7,7 +7,7 @@ a "Starting <app>" splash; all apps share the runtime.
 
 - `build/`: build scripts and the manager's sources (`build/manager/`).
 - `xdgshim/`: the Wayland proxy between ATL and LG's compositor (its own README).
-- `../native/`: the TV helpers (atlvdec, atlcbe, atlfix32, atlimg, atlglprobe).
+- `../native/`: the TV helpers (atlvdec, atlcbe, atlfix32, atlimg, atlicon, atlglprobe).
 
 ## Manager source
 
