@@ -1,0 +1,79 @@
+Subject: [PATCH] View: the focus frame does not keep the frame clock running
+
+dpad_tick() was a tick callback, which asks for a frame 60 times a second for as long as it is added. It now runs before
+and after each frame the window draws, and once after the focus frame gets another view or another part of it.
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index b4260e3..6ec5fd7 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -2001,6 +2001,37 @@ static gboolean dpad_tick(GtkWidget *frame, GdkFrameClock *clock, gpointer data)
+ 	return G_SOURCE_CONTINUE;
+ }
+ 
++/* The frame looks at its view before and after each frame the window draws, and when it gets another view: whatever
++ * moves, hides or fades the view makes the window draw. A tick callback kept the frame clock at 60 Hz, with nothing
++ * moving, for as long as the app was open. */
++static void dpad_on_frame(GdkFrameClock *clock, gpointer frame)
++{
++	dpad_tick(frame, clock, NULL);
++}
++
++static void dpad_frame_realized(GtkWidget *frame, gpointer data)
++{
++	GdkFrameClock *clock = gtk_widget_get_frame_clock(frame);
++	if (clock && !g_signal_handler_find(clock, G_SIGNAL_MATCH_FUNC | G_SIGNAL_MATCH_DATA, 0, 0, NULL, dpad_on_frame, frame)) {
++		g_signal_connect_object(clock, "update", G_CALLBACK(dpad_on_frame), frame, 0);
++		g_signal_connect_object(clock, "after-paint", G_CALLBACK(dpad_on_frame), frame, 0);
++	}
++}
++
++static void dpad_frame_unrealized(GtkWidget *frame, gpointer data)
++{
++	GdkFrameClock *clock = gtk_widget_get_frame_clock(frame);
++	if (clock)
++		g_signal_handlers_disconnect_by_func(clock, dpad_on_frame, frame);
++}
++
++static void dpad_look_again(void)
++{
++	GdkFrameClock *clock = dpad_frame ? gtk_widget_get_frame_clock(dpad_frame) : NULL;
++	if (clock)
++		gdk_frame_clock_request_phase(clock, GDK_FRAME_CLOCK_PHASE_UPDATE);
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env, jobject this, jlong widget_ptr, jboolean on)
+ {
+ 	static gboolean css_done;
+@@ -2049,7 +2080,8 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env,
+ 		gtk_widget_set_halign(dpad_frame, GTK_ALIGN_START);
+ 		gtk_widget_set_valign(dpad_frame, GTK_ALIGN_START);
+ 		gtk_widget_set_opacity(dpad_frame, 0);
+-		gtk_widget_add_tick_callback(dpad_frame, dpad_tick, NULL, NULL);
++		g_signal_connect(dpad_frame, "realize", G_CALLBACK(dpad_frame_realized), NULL);
++		g_signal_connect(dpad_frame, "unrealize", G_CALLBACK(dpad_frame_unrealized), NULL);
+ 	}
+ 	GtkWidget *fp = gtk_widget_get_parent(dpad_frame);
+ 	if (fp != ov) {
+@@ -2063,6 +2095,7 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutline(JNIEnv *env,
+ 	dpad_glob_on = 0;
+ 	dpad_target = w;
+ 	g_object_weak_ref(G_OBJECT(w), dpad_target_gone, NULL);
++	dpad_look_again();
+ 	frame_trace("outline on %s (frame in %s %p, window %p, frame clock %p)", G_OBJECT_TYPE_NAME(w), G_OBJECT_TYPE_NAME(ov), (void *)ov,
+ 	            (void *)gtk_widget_get_native(ov), (void *)gtk_widget_get_frame_clock(dpad_frame));
+ }
+@@ -2076,6 +2109,7 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutlineGlobal(JNIEnv
+ 	dpad_glob_r = r;
+ 	dpad_glob_b = b;
+ 	dpad_glob_on = 1;
++	dpad_look_again();
+ }
+ 
+ /* the frame around a part of the view (android.atl.DpadFocus: Compose's focused item from getFocusedRect) */
+@@ -2098,4 +2132,5 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetDpadOutlineRect(JNIEnv *e
+ 	dpad_sub_w = vw;
+ 	dpad_sub_h = vh;
+ 	dpad_sub_on = 1;
++	dpad_look_again();
+ }
