@@ -49,6 +49,7 @@ all of them.
   `gone`, `backtop`. A local HTTP port carries `addJavascriptInterface` calls from the page (synchronous XHR).
 - Limits: one engine view per app; the engine window is shown only for a WebView of at least 60% of the screen in
   both directions (LG shows the layer full-screen); no `shouldInterceptRequest` or request headers.
+- **Bench without a TV:** `python3 atlcbe/bridgetest.py` runs the JavaScript bridge without the engine.
 - Diagnostics in `<app>/run/cbe/atlcbe.log` (`webview-helper.log` in the app's report): each start-up step once,
   the engine's vtable sizes against the layout, which `WebOSMainDelegate` slots the engine calls, and a crash report
   for the helper and the engine's subprocesses (signal, registers, the code addresses on the stack as
