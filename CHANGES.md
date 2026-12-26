@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.258
+
+- **Some apps with ads no longer close shortly after their start.** ATL WebOS prepares an app's code when you install it. For some apps this went wrong: they closed as soon as they asked for the advertising ID. Apps you have installed are prepared again after the update.
+- **Newer apps that ask for the TV's chip start.** Android answers "unknown" when there is no value, ATL WebOS gave none, and some apps closed at once.
+- **webOS 3: apps are installed completely.** The installer there left out the files that start an app. webOS 3 is still not officially supported.
+
 ## 0.2.257
 
 - **Animations come to their end.** An animation that was reversed or moved while it ran stood still and kept the processor busy, and so did the one for the focused card in Android TV apps, which 0.2.256 started. They now run and stop as on Android. The card itself is not zoomed yet: ATL WebOS cannot scale views.
