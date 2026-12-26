@@ -41,6 +41,7 @@ typedef void *gpointer;
 typedef unsigned long gulong;
 
 #define ATL_MAX_INPUT (96u * 1024 * 1024)
+#define ATL_MAX_PIXELS (768u * 1024 * 1024) /* bytes */
 #define GDK_MEMORY_R8G8B8A8_PREMULTIPLIED 2
 #define GDK_MEMORY_R8G8B8A8 5
 #define GDK_MEMORY_R8G8B8 7
@@ -246,7 +247,7 @@ static int decode_jpeg(const unsigned char *data, size_t len, int sample, int ch
 
 	int w = (int)ci.output_width, h = (int)ci.output_height;
 	size_t stride = (size_t)w * ch;
-	pix = malloc(stride * h);
+	pix = (uint64_t)stride * h > ATL_MAX_PIXELS ? NULL : malloc(stride * h);
 	if (!pix)
 		longjmp(je.jb, 1);
 	while (ci.output_scanline < ci.output_height) {
@@ -336,7 +337,7 @@ static int decode_png(const unsigned char *data, size_t len, int sample, int *ow
 	*oh = (int)im.height;
 	im.format = PNG_FORMAT_RGBA; /* expands palette/gray/16-bit, non-premultiplied like GDK_MEMORY_R8G8B8A8 */
 	size_t stride = PNG_IMAGE_ROW_STRIDE(im), sz = PNG_IMAGE_SIZE(im);
-	if (sz == 0 || sz > (size_t)768 * 1024 * 1024) {
+	if (sz == 0 || sz > ATL_MAX_PIXELS) {
 		png_image_free(&im);
 		return 0;
 	}
@@ -506,6 +507,14 @@ static void scale_down(Decoded *d, float scale)
 		d->pix = cut;
 }
 
+static int is_markup(const unsigned char *data, size_t len)
+{
+	size_t i = len >= 3 && !memcmp(data, "\xef\xbb\xbf", 3) ? 3 : 0;
+	while (i < len && strchr(" \t\r\n", data[i]) && data[i])
+		i++;
+	return i < len && data[i] == '<';
+}
+
 /*
  * Decode `data`, `scale` (at most 1) times its size after `sample`. Returns 1 on success (for bounds: size known; otherwise d is filled), 0 on failure.
  * ow/oh = ORIGINAL image size, mime = mime type or "".
@@ -542,6 +551,11 @@ static int atl_decode_buf(const unsigned char *data, size_t len, int sample, flo
 	} else if (bounds && probe_gif(data, len, ow, oh)) {
 		strcpy(mime, "image/gif");
 		ok = 1;
+	}
+	if (!ok && is_markup(data, len)) { /* an SVG, or a server's error page: no picture for Android's decoder either */
+		if (held)
+			lim_release();
+		return 0;
 	}
 	if (!ok) {
 		*ow = *oh = 0;
