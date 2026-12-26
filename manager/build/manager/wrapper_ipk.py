@@ -94,10 +94,11 @@ def write_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_
         with tarfile.open(fileobj=f, mode="w:gz", format=tarfile.USTAR_FORMAT, compresslevel=1) as tf:
             for dname in ("./usr", "./usr/palm", "./usr/palm/applications"):
                 tf.addfile(_ti(dname, 0o755, kind=tarfile.DIRTYPE))
+            # a folder comes before what is in it: webOS 3's installer leaves out bin/ if it comes before the app's folder
+            tf.addfile(_ti(base, 0o777, kind=tarfile.DIRTYPE, uid=mgr_uid, gid=mgr_gid))
             # bin/ 0777 as run/: the installer makes the app's files root's, and the manager replaces bin/run (the video
             # helper) there when it updates (upgrade_app_helpers); with 0755 apps it installed never got a new helper
             tf.addfile(_ti(base + "/bin", 0o777, kind=tarfile.DIRTYPE))
-            tf.addfile(_ti(base, 0o777, kind=tarfile.DIRTYPE, uid=mgr_uid, gid=mgr_gid))
             tf.addfile(_ti(base + "/run", 0o777, kind=tarfile.DIRTYPE))
             for name, b, mode in files:
                 tf.addfile(_ti(base + "/" + name, mode, len(b)), io.BytesIO(b))

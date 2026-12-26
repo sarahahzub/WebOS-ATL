@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -132,6 +134,21 @@ def settings():
     assert (st["DPAD"], st["HWDEC"], st["STARTUP"]) == ("mouse", "0", "speed"), st
 
 
+def package(root):
+    apk, ipk = root / "p.apk", root / "p.ipk"
+    apk.write_bytes(archive({"AndroidManifest.xml": b"x"}))
+    with patch.object(m, "jail_files", lambda: (False, "test")):
+        m.build_ipk(m.PREFIX + "pack", "T", str(apk), b"PNG", "a.b", True, str(ipk))
+    data = subprocess.run(["ar", "p", str(ipk), "data.tar.gz"], stdout=subprocess.PIPE, check=True).stdout
+    seen = {"."}
+    for ti in tarfile.open(fileobj=io.BytesIO(data)):  # webOS 3 leaves out what comes before its folder
+        name = os.path.normpath(ti.name)
+        assert (os.path.dirname(name) or ".") in seen, name
+        if ti.isdir():
+            seen.add(name)
+    assert any(d.endswith("/bin") for d in seen)
+
+
 def lights(root):
     log = root / "vdec.log"
     log.write_text("noise " * 50 + "\n" + "[1] atlvdec: OPEN codec=h264 1x1\nfirst frame presented\n" + "x\n" * 1000)
@@ -151,6 +168,7 @@ with tempfile.TemporaryDirectory() as tmp:
     bundles(root)
     running()
     settings()
+    package(root)
     lights(root)
 page = (MANAGER / "assets" / "manager.js").read_text()
 assert "[s.apps,s.legacy]" in page and re.search(r"const q=esc\(\(a\.title\|\|''\)\.replace\(", page)
