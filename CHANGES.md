@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.259
+
+- **Much less work for the processor while some apps play.** Apps that load over the network with Google's Cronet library kept several threads busy for nothing: a wait with a time limit ended at once and started again, about 20,000 times a second. In a video app on our test TV, playing took between one and a half and two processor cores. It now takes less than half of one.
+
 ## 0.2.258
 
 - **Some apps with ads no longer close shortly after their start.** ATL WebOS prepares an app's code when you install it. For some apps this went wrong: they closed as soon as they asked for the advertising ID. Apps you have installed are prepared again after the update.
