@@ -155,6 +155,9 @@ Each app's card on the manager page has these settings. They apply the next time
   is the regular compilation.
 - **CPU buffers:** **Low RAM** saves memory when the app draws on the CPU, but scrolling can be slower. **Auto** is
   the default.
+- **4K video:** **On** lets the app play video above 1080p on the TV's decoder (Hardware only). It needs more memory:
+  on a TV with little of it the app can stutter or close. Off by default.
+- **Microphone:** **On** lets the app record from a microphone the TV has or that is plugged into it. Off by default.
 - **Storage** (experimental): **USB** moves the app's APK and compiled code to a USB stick. The app then needs the
   stick to start. **Internal** moves them back.
 - **Reinstall** builds the app again with the current manager (do it after a manager update). **Uninstall** removes
