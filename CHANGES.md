@@ -2,6 +2,14 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.260
+
+- **A smaller download, and more free storage.** The package is about 10 MB smaller, on the TV too. Apps you install from now on take less room as well, because their code is stored once instead of twice: about a fifth less over the apps we tried. For an app you already have, install its APK again.
+- **Faster installs.** An app's icon and start picture are made about ten times faster. In our tests that saved one to two seconds for most apps, and more for apps with a very large icon.
+- **Less work and memory for pictures.** Pictures are decoded at the size an app asks for, not larger. An app that only shows a still screen no longer keeps the processor busy for the frame around the selected item.
+- **Fewer apps that close by themselves.** An app that reads the TV's ID the old way, or that uses an animation without a name, no longer closes.
+- **webOS 3: sound.** Apps were silent on TVs with the old sound server. Hardware video is prepared there but off by default. webOS 3 is still not officially supported.
+
 ## 0.2.259
 
 - **Much less work for the processor while some apps play.** Apps that load over the network with Google's Cronet library kept several threads busy for nothing: a wait with a time limit ended at once and started again, about 20,000 times a second. In a video app on our test TV, playing took between one and a half and two processor cores. It now takes less than half of one.
