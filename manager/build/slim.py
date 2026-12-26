@@ -3,6 +3,8 @@
 
   slim.py align ZIP...        stored entries start on 4 bytes, as zipalign does. Android maps an aligned resource
                               table; ATL copies one that is not, once for each resource manager of an app.
+  slim.py store JAR...        classes*.dex uncompressed on 4 bytes, so ART maps it from the jar. dex2oat writes a full copy
+                              of compressed dex into the .vdex next to its output, and the code is there twice.
   slim.py gaps KEEP DIR...    close the 64 KB gaps between the segments of 32-bit ARM libraries (webOS has 4 KB
                               pages). KEEP lists files that must stay as they are, one path per line.
   slim.py icu LIBRARY DATA    write the ICU data package in LIBRARY to DATA without the items the runtime has no
@@ -10,16 +12,20 @@
 """
 import os
 from pathlib import Path
+import re
 import struct
 import sys
 import zipfile
+import zlib
 
+DEX = re.compile(r"classes\d*\.dex")
 PAGE = 4096
 PT_LOAD = 1
 
 
-def align(path):
-    """Rewrite a zip with the same entries in the same order. Returns the number of entries moved into place."""
+def align(path, store=None):
+    """Rewrite a zip with the same entries in the same order. Returns the number of entries moved into place. Compressed
+    entries whose names match store are uncompressed."""
     raw = path.read_bytes()
     with zipfile.ZipFile(path) as z:
         entries, pos = z.infolist(), z.start_dir
@@ -29,21 +35,31 @@ def align(path):
         header = bytearray(raw[start:start + 30])
         flags, = struct.unpack_from("<H", header, 6)
         name_len, extra_len = struct.unpack_from("<HH", header, 26)
-        if flags & 8:
-            raise ValueError(f"{path}: {entry.filename} has a data descriptor")
         name = raw[start + 30:start + 30 + name_len]
         extra = raw[start + 30 + name_len:start + 30 + name_len + extra_len]
         body = start + 30 + name_len + extra_len
-        if entry.compress_type == zipfile.ZIP_STORED:
-            moved += body % 4 != 0
-            extra = bytes(-(len(out) + 30 + name_len) % 4)
-        struct.pack_into("<H", header, 28, len(extra))
+        content = raw[body:body + entry.compress_size]
         record_len = 46 + sum(struct.unpack_from("<HHH", raw, pos + 28))
         record = bytearray(raw[pos:pos + record_len])
+        if flags & 8:  # CRC and sizes behind the content; the directory has them too
+            struct.pack_into("<H", header, 6, flags & ~8)
+            struct.pack_into("<III", header, 14, entry.CRC, entry.compress_size, entry.file_size)
+            struct.pack_into("<H", record, 8, struct.unpack_from("<H", record, 8)[0] & ~8)
+        unpack = bool(store and entry.compress_type == zipfile.ZIP_DEFLATED and store.fullmatch(entry.filename))
+        if unpack:
+            content = zlib.decompress(content, -15)
+            struct.pack_into("<H", header, 8, zipfile.ZIP_STORED)
+            struct.pack_into("<I", header, 18, len(content))
+            struct.pack_into("<H", record, 10, zipfile.ZIP_STORED)
+            struct.pack_into("<I", record, 20, len(content))
+        if unpack or entry.compress_type == zipfile.ZIP_STORED:
+            moved += unpack or body % 4 != 0
+            extra = bytes(-(len(out) + 30 + name_len) % 4)
+        struct.pack_into("<H", header, 28, len(extra))
         struct.pack_into("<I", record, 42, len(out))
         directory += record
         pos += record_len
-        out += header + name + extra + raw[body:body + entry.compress_size]
+        out += header + name + extra + content
     end = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, len(entries), len(entries), len(directory), len(out), 0)
     replace(path, bytes(out + directory + end))
     with zipfile.ZipFile(path) as z:
@@ -184,6 +200,9 @@ def main(args):
     if args[:1] == ["align"] and len(args) > 1:
         for name in args[1:]:
             print(f"slim: {name}: {align(Path(name))} entries aligned")
+    elif args[:1] == ["store"] and len(args) > 1:
+        for name in args[1:]:
+            print(f"slim: {name}: {align(Path(name), DEX)} entries stored or aligned")
     elif args[:1] == ["gaps"] and len(args) > 2:
         print("slim: %d libraries without gaps, %d bytes less" % gaps(args[1], args[2:]))
     elif args[:1] == ["icu"] and len(args) == 3:

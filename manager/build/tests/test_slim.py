@@ -96,6 +96,39 @@ with tempfile.TemporaryDirectory() as td:
             assert e.compress_type or (e.header_offset + 30 + name + extra) % 4 == 0
     assert slim.align(apk) == 0
 
+    # A jar's dex uncompressed on 4 bytes, everything else as it was.
+    # Java's tools write the sizes behind the content, as zipfile does into a stream.
+    class Stream(io.BytesIO):
+        def seekable(self):
+            return False
+
+        def seek(self, *args):
+            raise io.UnsupportedOperation
+
+    jar, stream = root / "api-impl.jar", Stream()
+    with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n" * 5)
+        z.writestr(zipfile.ZipInfo("classes.dex", (2020, 1, 2, 3, 4, 6)), b"dex\n035\0" * 99, zipfile.ZIP_DEFLATED)
+        z.writestr("classes2.dex", b"dex\n035\0" * 50 + b"odd")
+        z.writestr("res/classes.dex.txt", b"text" * 50)
+    jar.write_bytes(stream.getvalue())
+    assert jar.read_bytes()[6] & 8
+    with zipfile.ZipFile(jar) as z:
+        before = [(e.filename, e.CRC, e.file_size, e.date_time) for e in z.infolist()]
+    assert slim.align(jar, slim.DEX) == 2
+    raw = jar.read_bytes()
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        assert z.testzip() is None
+        assert [(e.filename, e.CRC, e.file_size, e.date_time) for e in z.infolist()] == before
+        for e in z.infolist():
+            name, extra = struct.unpack_from("<HH", raw, e.header_offset + 26)
+            dex = e.filename in ("classes.dex", "classes2.dex")
+            assert (e.compress_type == zipfile.ZIP_STORED) == dex
+            assert not dex or (e.header_offset + 30 + name + extra) % 4 == 0
+            assert not e.flag_bits & 8 and not raw[e.header_offset + 6] & 8
+            assert raw[e.header_offset + 14:e.header_offset + 26] == struct.pack("<III", e.CRC, e.compress_size, e.file_size)
+    assert slim.align(jar, slim.DEX) == 0
+
     # ICU: the kept items under their names, in order, on 16 bytes.
     items = {"brkitr/thaidict.dict": b"words" * 9, "brkitr/word.brk": b"rules", "coll/de.res": b"de", "coll/root.res": b"root",
              "de.res": b"locale" * 5, "rbnf/en.res": b"spell", "translit/el.res": b"greek", "unit/en.res": b"metre",

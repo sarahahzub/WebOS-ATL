@@ -112,6 +112,7 @@ M=$(python3 "$Z/needed.py" "$RT/atl" | grep -v -e "^libjavascriptcore" -e "^libw
 python3 "$Z/prepare_runtime.py" "$RT"
 sh -n "$RT/AppRun"
 python3 "$Z/slim.py" align "$RT/atl/lib/java/dex/android_translation_layer/framework-res.apk"
+python3 "$Z/slim.py" store "$RT/atl/lib/java/dex/art/"*-hostdex.jar "$RT/atl/lib/java/dex/android_translation_layer/api-impl.jar"
 # ICU data without what no code of the runtime reads (slim.py). The library holds nothing but the data.
 ICU=$(cd "$RT/atl/sys/lib" && ls libicudata.so.*)
 python3 "$Z/slim.py" icu "$RT/atl/sys/lib/$ICU" "$W/icudt.dat"
