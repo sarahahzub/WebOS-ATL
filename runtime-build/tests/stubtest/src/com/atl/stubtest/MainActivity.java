@@ -247,13 +247,20 @@ public class MainActivity extends Activity {
 			check("hsv-requestRectangleOnScreen", a.hsv.getScrollX() >= 3200 - 1000 && a.hsv.getScrollX() <= 3000, a.hsv.getScrollX());
 			a.hsv.fullScroll(View.FOCUS_LEFT);
 			check("hsv-fullScroll", a.hsv.getScrollX() == 0, a.hsv.getScrollX());
-			h.postDelayed(new Done(), 800);
+			h.postDelayed(new Done(a), 800);
 		}
 	}
 
 	static class Done implements Runnable {
+		final MainActivity a;
+		Done(MainActivity a) { this.a = a; }
 		public void run() {
 			BitmapReadback.check();
+			try {
+				NetworkCalls.check(a);
+			} catch (InterruptedException e) {
+				check("network", false, e);
+			}
 			System.out.println("STUBTEST DONE pass=" + pass + " fail=" + fail);
 		}
 	}
