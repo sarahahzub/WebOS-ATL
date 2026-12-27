@@ -2024,7 +2024,8 @@ void flush_view(Ctx *c, jlong snapshot, bool last)
 			if (l.layer)
 				return;
 		SkIRect d = c->dirty;
-		sk_sp<SkPicture> pic = c->prec->finishRecordingAsPicture();
+		/* not as an SkPicture: that copies every layer below (Compose: the whole screen) into new pictures, each frame */
+		sk_sp<SkDrawable> pic = c->prec->finishRecordingAsDrawable();
 		c->canvas = nullptr;
 		c->prec.reset();
 		c->dirty = SkIRect::MakeEmpty();
