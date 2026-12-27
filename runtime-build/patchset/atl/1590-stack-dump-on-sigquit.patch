@@ -1,0 +1,90 @@
+Subject: [PATCH] SIGQUIT writes the stacks of all threads to the log
+
+kill -QUIT ended the app instead: the dump includes native stacks, and libunwind crashes on code without unwind
+tables. It now holds the Java stacks only. A thread that starts before the VM took the signal as well, and its default
+action ends the app; these threads now block it, as ART's own do.
+
+diff --git a/src/api-impl-jni/atl_pageout.c b/src/api-impl-jni/atl_pageout.c
+index 767a31f..47742d7 100644
+--- a/src/api-impl-jni/atl_pageout.c
++++ b/src/api-impl-jni/atl_pageout.c
+@@ -27,6 +27,8 @@
+ #include <time.h>
+ #include <unistd.h>
+ 
++#include "util.h"
++
+ #ifndef MADV_PAGEOUT
+ #define MADV_PAGEOUT 21
+ #endif
+@@ -177,6 +179,7 @@ static void *pageout_thread(void *arg)
+ {
+ 	int armed = 0;
+ 	long last_log = 0;
++	atl_block_vm_signals(); /* the library's constructor starts this thread, before main() */
+ 	while (1) {
+ 		long total, avail, swap_free;
+ 		meminfo(&total, &avail, &swap_free);
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index 2ec3f3d..c8548cf 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -4,6 +4,7 @@
+ #include <gtk/gtk.h>
+ 
+ #include <jni.h>
++#include <signal.h>
+ 
+ #include "defines.h"
+ #include "handle_cache.h"
+@@ -19,6 +20,19 @@ char *get_app_data_dir();
+ 
+ void prepare_main_looper(JNIEnv *env);
+ 
++/* ART waits for SIGQUIT (stack dump) and SIGUSR1 (collect garbage) in a thread of its own and blocks them, and SIGPIPE,
++ * in the threads it starts. A thread from before the VM would still take them, and their default action ends the app.
++ * Threads inherit the mask, so this comes before the first one starts. */
++static inline void atl_block_vm_signals(void)
++{
++	sigset_t set;
++	sigemptyset(&set);
++	sigaddset(&set, SIGPIPE);
++	sigaddset(&set, SIGQUIT);
++	sigaddset(&set, SIGUSR1);
++	pthread_sigmask(SIG_BLOCK, &set, NULL);
++}
++
+ /* we don't (currently?) install the headers for liblog */
+ typedef enum {
+ 	LOG_ID_MAIN = 0,
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 55d400b..ea212fe 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -185,7 +185,7 @@ JNIEnv *create_vm(char *api_impl_jar, char *apk_classpath, char *framework_res_a
+ 	JNIEnv *env;
+ 	JavaVMInitArgs args = {
+ 		.version = JNI_VERSION_1_6,
+-		.nOptions = 6,
++		.nOptions = 7,
+ 	};
+ 	JavaVMOption *options;
+ 
+@@ -227,6 +227,9 @@ JNIEnv *create_vm(char *api_impl_jar, char *apk_classpath, char *framework_res_a
+ 	// (e.g. NewGlobalRef with a pending exception). ATL_CHECKJNI=1 turns it back on for debugging.
+ 	options[4].optionString = getenv("ATL_CHECKJNI") ? "-Xcheck:jni" : "-Datl.checkjni=off";
+ 	options[5].optionString = (char *)atl_heap_option();
++	// kill -QUIT <pid> writes every thread's Java stack to the log, as on Android. Native stacks stay out:
++	// libunwind crashes on code without unwind tables, and the app with it.
++	options[6].optionString = "-XX:DumpNativeStackOnSigQuit:false";
+ 	if (jdwp_port) {
+ 		strncat(jdwp_option_string, jdwp_port, 5); // 5 chars is enough for a port number, and won't overflow our array
+ 		options[option_counter++].optionString = "-XjdwpProvider:internal";
+@@ -1370,6 +1373,7 @@ int main(int argc, char **argv)
+ 	int status;
+ 
+ 	atl_timing("main");
++	atl_block_vm_signals();
+ 	atl_malloc_arenas();
+ 
+ 	/* webosATL fix64 g3 round 6: line-buffered stdout, so ATL's printf lines (SurfaceView widget, EGL:::) reach the log
