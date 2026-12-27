@@ -24,13 +24,23 @@ def u32(b, o):
     return struct.unpack_from("<I", b, o)[0]
 
 
-def string_pool(b, o):
-    """ResStringPool at offset o -> list of str"""
-    hsz, size = u16(b, o + 2), u32(b, o + 4)
-    n, flags, sstart = u32(b, o + 8), u32(b, o + 16), u32(b, o + 20)
-    utf8 = flags & 0x100
-    out = []
-    for i in range(n):
+class _Strings:
+    """ResStringPool at offset o, each string decoded when it is asked for: a table has thousands, info() needs a few"""
+
+    def __init__(self, b, o):
+        self.b, self.o = b, o
+        self.header, self.size = u16(b, o + 2), u32(b, o + 4)
+        self.count = u32(b, o + 8)
+        self.utf8 = u32(b, o + 16) & 0x100
+        self.start = u32(b, o + 20)
+
+    def __len__(self):
+        return self.count
+
+    def __getitem__(self, i):
+        if i < 0 or i >= self.count:
+            raise IndexError(i)
+        b, o, hsz, sstart, utf8 = self.b, self.o, self.header, self.start, self.utf8
         p = o + sstart + u32(b, o + hsz + 4 * i)
         try:
             if utf8:
@@ -42,17 +52,22 @@ def string_pool(b, o):
                     p += 2
                 else:
                     p += 1
-                out.append(b[p:p + ln].decode("utf-8", "replace"))
+                return b[p:p + ln].decode("utf-8", "replace")
             else:
                 ln = u16(b, p)
                 p += 2
                 if ln & 0x8000:
                     ln = ((ln & 0x7FFF) << 16) | u16(b, p)
                     p += 2
-                out.append(b[p:p + 2 * ln].decode("utf-16-le", "replace"))
+                return b[p:p + 2 * ln].decode("utf-16-le", "replace")
         except (IndexError, struct.error):
-            out.append("")
-    return out, size
+            return ""
+
+
+def string_pool(b, o):
+    """ResStringPool at offset o -> list of str, its size"""
+    pool = _Strings(b, o)
+    return list(pool), pool.size
 
 
 def axml(b):
@@ -92,13 +107,14 @@ class Arsc:
     """resources.arsc: res id -> [(config dict, (type, data))], global strings"""
 
     def __init__(self, b):
-        self.entries = {}
+        self.data = b
+        self.types = {}
         self.strings = []
         o = u16(b, 2)
         while o + 8 <= len(b):
             t, size = u16(b, o), u32(b, o + 4)
             if t == 0x0001:
-                self.strings, _ = string_pool(b, o)
+                self.strings = _Strings(b, o)
             elif t == 0x0200:
                 self._package(b, o, size)
             if size < 8:
@@ -115,33 +131,41 @@ class Arsc:
             if size < 8:
                 break
             if t == 0x0201:
-                self._type(b, p, h, pid)
+                prefix = (pid << 8) | b[p + 8]
+                self.types.setdefault(prefix, []).append((p, h))
             p += size
 
-    def _type(self, b, p, h, pid):
-        tid, flags = b[p + 8], b[p + 9]
-        count, estart = u32(b, p + 12), u32(b, p + 16)
-        c = p + 20
-        csize = u32(b, c)
-        cfg = {"lang": b[c + 8:c + 10].rstrip(b"\0").decode("latin-1") if csize >= 12 else "",
-               "density": u16(b, c + 14) if csize >= 16 else 0}
-        offs = []
-        if flags & 0x01:  # sparse: (index u16, offset/4 u16)
-            for i in range(count):
-                idx, off = u16(b, p + h + 4 * i), u16(b, p + h + 4 * i + 2)
-                offs.append((idx, off * 4))
-        elif flags & 0x02:  # offset16
-            for i in range(count):
-                off = u16(b, p + h + 2 * i)
-                if off != 0xFFFF:
-                    offs.append((i, off * 4))
-        else:
-            for i in range(count):
-                off = u32(b, p + h + 4 * i)
-                if off != 0xFFFFFFFF:
-                    offs.append((i, off))
-        for idx, off in offs:
-            e = p + estart + off
+    @staticmethod
+    def _offset(b, table, flags, count, index):
+        """where entry index of a type starts, None if it has none"""
+        if flags & 1:  # sparse, sorted pairs of entry number and offset in words
+            lo, hi = 0, count
+            while lo < hi:
+                mid = (lo + hi) // 2
+                item, off = struct.unpack_from("<HH", b, table + 4 * mid)
+                if item == index:
+                    return off * 4
+                if item < index:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            return None
+        if index >= count:
+            return None
+        if flags & 2:
+            off = u16(b, table + 2 * index)
+            return None if off == 0xFFFF else off * 4
+        off = u32(b, table + 4 * index)
+        return None if off == 0xFFFFFFFF else off
+
+    def _entries(self, rid):
+        """[(config dict, (type, data))] of one resource, in the order of the table"""
+        b = self.data
+        for p, h in self.types.get(rid >> 16, ()):
+            off = self._offset(b, p + h, b[p + 9], u32(b, p + 12), rid & 0xFFFF)
+            if off is None:
+                continue
+            e = p + u32(b, p + 16) + off
             try:
                 esize, eflags = u16(b, e), u16(b, e + 2)
                 if eflags & 0x0001:  # complex (bag): not needed
@@ -153,13 +177,16 @@ class Arsc:
                     val = (b[v + 3], u32(b, v + 4))
             except (IndexError, struct.error):
                 continue
-            rid = (pid << 24) | (tid << 16) | idx
-            self.entries.setdefault(rid, []).append((cfg, val))
+            c = p + 20
+            csize = u32(b, c)
+            cfg = {"lang": b[c + 8:c + 10].rstrip(b"\0").decode("latin-1") if csize >= 12 else "",
+                   "density": u16(b, c + 14) if csize >= 16 else 0}
+            yield cfg, val
 
     def values(self, rid, depth=0):
         """[(cfg, (type, data))] following references"""
         out = []
-        for cfg, (t, d) in self.entries.get(rid, []):
+        for cfg, (t, d) in self._entries(rid):
             if t == 0x01 and depth < 5 and d != rid:
                 out += [(cfg, v) for _, v in self.values(d, depth + 1)]
             else:
