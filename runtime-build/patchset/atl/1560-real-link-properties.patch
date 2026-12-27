@@ -1,0 +1,140 @@
+Subject: [PATCH] LinkProperties: the interface and the DNS servers in use
+
+The interface was always eth0, on a TV with Wi-Fi too. It is now the one with the default route. A jail without
+/etc/resolv.conf listed no DNS servers; the TV's connection manager names them.
+
+diff --git a/src/api-impl/android/net/LinkProperties.java b/src/api-impl/android/net/LinkProperties.java
+index 796d619..cf95267 100644
+--- a/src/api-impl/android/net/LinkProperties.java
++++ b/src/api-impl/android/net/LinkProperties.java
+@@ -10,7 +10,35 @@ public class LinkProperties {
+ 	public LinkProperties() {}
+ 
+ 	public String getInterfaceName() {
+-		return "eth0";
++		try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader("/proc/net/route"))) {
++			return selectDefaultInterface(r);
++		} catch (java.io.IOException | SecurityException e) {
++			return null;
++		}
++	}
++
++	/* A connected link must identify the interface that actually carries the default route.
++	 * /proc/net/route lists IPv4 routes in host order. Ignore invalid, down, rejected and
++	 * non-default entries; prefer the lowest metric. Never invent an interface. */
++	static String selectDefaultInterface(java.io.BufferedReader reader) throws java.io.IOException {
++		String best = null, line;
++		long bestMetric = Long.MAX_VALUE;
++		while ((line = reader.readLine()) != null) {
++			String[] f = line.trim().split("\\s+");
++			if (f.length < 8 || !"00000000".equals(f[1]) || !"00000000".equals(f[7]) || "lo".equals(f[0]))
++				continue;
++			try {
++				int flags = Integer.parseInt(f[3], 16);
++				long metric = Long.parseLong(f[6]);
++				if ((flags & 1) != 0 && (flags & 0x200) == 0 && metric >= 0 && metric < bestMetric) {
++					best = f[0];
++					bestMetric = metric;
++				}
++			} catch (NumberFormatException e) {
++				// Skip a malformed row rather than losing all other valid routes.
++			}
++		}
++		return best;
+ 	}
+ 
+ 	public List getLinkAddresses() {
+@@ -27,14 +55,91 @@ public class LinkProperties {
+ 			String line;
+ 			while ((line = r.readLine()) != null) {
+ 				String[] f = line.trim().split("\\s+");
+-				if (f.length >= 2 && f[0].equals("nameserver") && f[1].matches("[0-9a-fA-F:.]+"))
+-					out.add(InetAddress.getByName(f[1]));
++				if (f.length >= 2 && f[0].equals("nameserver"))
++					addNumericAddress(out, f[1]);
+ 			}
+ 		} catch (Exception e) {
+ 		}
++		if (!out.isEmpty())
++			return out;
++
++		// On older webOS the app jail omits /etc/resolv.conf entirely. The public
++		// Connection Manager API is available to ordinary apps and supplies the
++		// actual resolver configuration. Query only the active network, not an
++		// assumed router or an unrelated interface. The command has a bounded timeout.
++		String iface = getInterfaceName();
++		if (iface == null)
++			return out;
++		Process proc = null;
++		try {
++			proc = new ProcessBuilder("/usr/bin/luna-send-pub", "-w", "750", "-n", "1",
++					"luna://com.palm.connectionmanager/getStatus", "{\"subscribe\":false}")
++					.redirectErrorStream(true).start();
++			StringBuilder json = new StringBuilder();
++			try (java.io.BufferedReader r = new java.io.BufferedReader(
++					new java.io.InputStreamReader(proc.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
++				String line;
++				while ((line = r.readLine()) != null) {
++					if (json.length() + line.length() > 32768)
++						return out;
++					json.append(line);
++				}
++			}
++			return parseStatusDns(json.toString(), iface);
++		} catch (Exception e) {
++			return out;
++		} finally {
++			if (proc != null)
++				proc.destroy();
++		}
++	}
++
++	static List<InetAddress> parseStatusDns(String json, String iface) {
++		ArrayList<InetAddress> out = new ArrayList<InetAddress>();
++		if (iface == null) return out;
++		String type;
++		if (iface.startsWith("wlan") || iface.startsWith("wlp") || iface.startsWith("wl"))
++			type = "wifi";
++		else if (iface.startsWith("eth") || iface.startsWith("en"))
++			type = "wired";
++		else
++			return out; // Not safe to associate a tunnel or unknown route with the physical link.
++		try {
++			org.json.JSONObject status = new org.json.JSONObject(json);
++			if (!status.optBoolean("returnValue")) return out;
++			org.json.JSONObject network = status.optJSONObject(type);
++			if (network == null || !"connected".equals(network.optString("state"))) return out;
++			for (String field : new String[] {"dns1", "dns2", "dns3"})
++				addNumericAddress(out, network.optString(field));
++		} catch (Exception e) {
++			// Failure or denial is an unknown DNS configuration, not a default DNS address.
++		}
+ 		return out;
+ 	}
+ 
++	private static void addNumericAddress(ArrayList<InetAddress> out, String value) {
++		if (value == null || value.isEmpty()) return;
++		try {
++			InetAddress address;
++			if (value.indexOf(':') >= 0 && value.matches("[0-9a-fA-F:.]+")) {
++				address = InetAddress.getByName(value); // Colon makes this an IPv6 literal.
++			} else {
++				String[] parts = value.split("\\.", -1);
++				if (parts.length != 4) return;
++				byte[] octets = new byte[4];
++				for (int i = 0; i < 4; i++) {
++					if (!parts[i].matches("[0-9]{1,3}")) return;
++					int n = Integer.parseInt(parts[i]);
++					if (n > 255) return;
++					octets[i] = (byte)n;
++				}
++				address = InetAddress.getByAddress(octets);
++			}
++			if (!out.contains(address)) out.add(address);
++		} catch (Exception e) {
++		}
++	}
++
+ 	public String getDomains() {
+ 		return null;
+ 	}
