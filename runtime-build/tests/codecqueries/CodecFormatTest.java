@@ -15,7 +15,15 @@ public class CodecFormatTest {
   standardRate.setFloat("frame-rate",29.97f);
   check("normal fractional frame rate",v.isFormatSupported(standardRate)&&list.findDecoderForFormat(standardRate)!=null);
   standardRate.setInteger("frame-rate",0);
-  check("zero frame rate rejected",!v.isFormatSupported(standardRate));
+  check("zero integer frame rate means unknown",v.isFormatSupported(standardRate)&&list.findDecoderForFormat(standardRate)!=null);
+  standardRate.setFloat("frame-rate",0f);
+  check("zero fractional frame rate means unknown",v.isFormatSupported(standardRate)&&list.findDecoderForFormat(standardRate)!=null);
+  standardRate.setFloat("frame-rate",-1f);
+  check("negative frame rate rejected",!v.isFormatSupported(standardRate)&&list.findDecoderForFormat(standardRate)==null);
+  standardRate.setFloat("frame-rate",Float.POSITIVE_INFINITY);
+  check("infinite frame rate rejected",!v.isFormatSupported(standardRate));
+  MediaFormat uhd=MediaFormat.createVideoFormat("video/avc",3840,2160);uhd.setInteger("frame-rate",0);
+  check("unknown rate does not bypass unsupported dimensions",!v.isFormatSupported(uhd)&&list.findDecoderForFormat(uhd)==null);
   standardRate.setFloat("frame-rate",Float.NaN);
   check("nonfinite frame rate rejected",!v.isFormatSupported(standardRate));
   MediaFormat huge=MediaFormat.createVideoFormat("video/avc",100000,100000);
