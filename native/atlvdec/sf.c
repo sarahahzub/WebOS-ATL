@@ -406,7 +406,7 @@ static unsigned long feeds_total;
 /* Mode B (proto.h): the app's audio track feeds this pipeline (esData 2) and its position is this pipeline's clock.
  * The clock is then the audio's: sf.c never holds it to line up video (that would stop the sound); video is moved on
  * the timeline instead, and only the track's play()/pause() start and stop the clock. */
-#define PAIR_MS 2500            /* after a Mode B OPEN, how long the Load waits for the audio track (ATLVDEC_SF_PAIR_MS) */
+#define PAIR_MS 2500            /* after a Mode B OPEN, how long the Load waits at most for the audio track (ATLVDEC_SF_PAIR_MS) */
 #define ALEAD_US 250000LL       /* audio fed at most this far ahead of the clock (ATLVDEC_SF_ALEAD_MS) */
 #define ACHUNK_US 40000LL       /* audio goes to the pipeline in pieces of at most this */
 #define AQ_MAX_BYTES (4u << 20)
@@ -426,6 +426,12 @@ static int a_enc = 1;
 static int64_t pair_deadline_ns, pw_due, pw_pts = INT64_MIN; /* the first frame shown while the Load waited */
 static int64_t pw_dec_max = INT64_MIN; /* and the decode-only ones released before it */
 static unsigned long pw_dec_n;
+/* The app shows frames one after another while the Load waits: its clock runs without a track, so the video has no
+ * sound (ExoPlayer shows one frame until its audio plays) and the Load waits no longer. After the whole wait the
+ * picture was 2.5 s behind the app's clock and lost frames for 20 s to come back to it. */
+#define SILENT_NS 300000000LL
+#define SILENT_GAP_NS 200000000LL /* a longer gap: paused, or another first frame */
+static int64_t pw_last_due, pw_run_ns;
 static unsigned a_gen;
 static int64_t a_base_out = -1; /* timeline us of this generation's first frame (-1: not placed yet) */
 static int64_t a_frames, a_fed_frames, a_fed_end_out;
@@ -1109,6 +1115,31 @@ static int load_failed; /* a Load that waited for the audio track failed, with a
 int sf_load_failed(void)
 {
 	return load_failed;
+}
+
+static void pair_reset(void)
+{
+	pw_pts = pw_dec_max = INT64_MIN;
+	pw_dec_n = 0;
+	pw_last_due = pw_run_ns = 0;
+}
+
+/* a frame released while the Load waits: the first shown one is placed once it is done */
+static void pair_due(int64_t due, int64_t pts)
+{
+	if (due) {
+		int64_t gap = due - pw_last_due;
+		pw_run_ns = gap > 0 && gap < SILENT_GAP_NS ? pw_run_ns + gap : 0;
+		pw_last_due = due;
+		if (pw_run_ns >= SILENT_NS)
+			pair_deadline_ns = 0;
+	}
+	if (pw_pts != INT64_MIN)
+		return;
+	if (due)
+		pw_due = due, pw_pts = pts;
+	else if (pw_dec_n++, pw_dec_max == INT64_MIN || pts > pw_dec_max)
+		pw_dec_max = pts;
 }
 
 int sf_audio_open(const struct avd_aopen *a, char *msg, size_t n)
@@ -1847,8 +1878,7 @@ static int do_load(int audio, char *msg, size_t n)
 		if (pw_pts != INT64_MIN)
 			b_due(pw_due, pw_pts);
 	}
-	pw_pts = pw_dec_max = INT64_MIN;
-	pw_dec_n = 0;
+	pair_reset();
 	return 0;
 }
 
@@ -1868,8 +1898,7 @@ int sf_open(const struct avd_open *o, const char *window_id, char *msg, size_t n
 	snprintf(wid, sizeof(wid), "%s", window_id ? window_id : "");
 	cur = *o;
 	hidden = 0; /* not in state_reset(): the app can hide the view while the Load waits for the audio track */
-	pw_pts = pw_dec_max = INT64_MIN;
-	pw_dec_n = 0;
+	pair_reset();
 	const char *off = getenv("ATLVDEC_SF_AUDIO");
 	if ((o->flags & AVD_OPEN_AUDIO) && !(off && !strcmp(off, "0"))) {
 		const char *e = getenv("ATLVDEC_SF_PAIR_MS");
@@ -1965,12 +1994,8 @@ void sf_flush(void);
 void sf_due(int64_t due, int64_t pts)
 {
 	if (!loaded) {
-		if (pair_wait && pw_pts == INT64_MIN) { /* Mode B: placed once the Load is done */
-			if (due)
-				pw_due = due, pw_pts = pts;
-			else if (pw_dec_n++, pw_dec_max == INT64_MIN || pts > pw_dec_max)
-				pw_dec_max = pts;
-		}
+		if (pair_wait)
+			pair_due(due, pts);
 		return;
 	}
 	if (mode_b) {
@@ -2088,8 +2113,7 @@ void sf_due(int64_t due, int64_t pts)
  * content is spliced after it, and the first due time aligns it (sf_due) */
 void sf_flush(void)
 {
-	pw_pts = pw_dec_max = INT64_MIN;
-	pw_dec_n = 0;
+	pair_reset();
 	if (!loaded)
 		return;
 	if (mode_b) {
@@ -2123,8 +2147,7 @@ void sf_hold(void)
 		sf_flush();
 		return;
 	}
-	pw_pts = pw_dec_max = INT64_MIN;
-	pw_dec_n = 0;
+	pair_reset();
 	b_flush(SEEK_SPLICE);
 }
 
@@ -2241,7 +2264,7 @@ void sf_area(int x, int y, int w, int h)
 void sf_unload(void)
 {
 	pair_wait = load_failed = 0;
-	pw_pts = INT64_MIN;
+	pair_reset();
 	if (a_attached || aq_n) {
 		a_attached = a_playing = 0;
 		while (aq_n)

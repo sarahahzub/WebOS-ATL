@@ -24,7 +24,8 @@ the picture of the same instant is what a viewer gets.
 
 Pass: the clock held while the audio ran out and played on after; |offset| median within 5 ms and max within 20 ms, outside the first 0.5 s after each start; no frame or audio
 piece late in the pipeline; the position never goes back and moves within 5 ms of the clock between reads while
-playing; a second track while one plays is refused; a video with no audio track loads video only after the wait."""
+playing; a second track while one plays is refused; a video with no audio track loads video only after the wait, or as soon as
+its frames are shown in a row."""
 import os
 import shutil
 import socket
@@ -412,6 +413,27 @@ def main():
         send(vs, AVD_CLOSE)
         vs.close()
         time.sleep(0.3)
+        # frames shown in a row without a track: no sound will come, the Load does not wait to the end. One shown frame
+        # alone is what a player with sound does before its track is there
+        for frames, want in ((14, "no"), (1, "ok")):
+            vs = connect(sock)
+            send(vs, AVD_OPEN, open_msg(3))
+            result(vs)
+            t0 = time.monotonic_ns()
+            for i in range(14):
+                send(vs, AVD_FEED, au(int(i * FRAME_US)), int(i * FRAME_US))
+                if i < frames:
+                    send(vs, AVD_DUE, struct.pack("<q", t0 + int(i * FRAME_US * 1000) + 30000000), int(i * FRAME_US))
+                time.sleep(FRAME_US / 1e6)
+            t = Track(cli)
+            t.cmd("V " + sock)
+            r = t.cmd("O %d 2 %d %d" % (RATE, RATE // 4, ENC))
+            print("a track %.2f s after the OPEN, %d frames shown -> %s" % ((time.monotonic_ns() - t0) / 1e9, frames, r))
+            ok &= r == want
+            t.close()
+            send(vs, AVD_CLOSE)
+            vs.close()
+            time.sleep(0.3)
     finally:
         p.terminate()
         p.wait(5)

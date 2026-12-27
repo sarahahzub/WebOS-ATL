@@ -82,7 +82,8 @@ struct avd_result {
 
 /* Mode B: the app's media audio goes into the video's Starfish pipeline (esData 2) and the AudioTrack's position is read
  * from that pipeline's clock, so picture and sound come from one clock as on Android. The helper loads the pipeline
- * when the audio track arrives (or after ATLVDEC_SF_PAIR_MS without one: video only, Mode A). One AudioTrack at a time
+ * when the audio track arrives (without one: video only, Mode A, once the app shows frames in a row or after
+ * ATLVDEC_SF_PAIR_MS). One AudioTrack at a time
  * connects to <socket>.a; others stay on ALSA. The clock is in <socket>.clock, written by the helper and mapped
  * read-only by ATL: a seqlock (seq odd while written; read until seq is even and the same before and after). */
 struct avd_aopen {
