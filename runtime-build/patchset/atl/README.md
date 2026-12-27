@@ -43,6 +43,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1590 | Music players: a crash and a leak in the sound decoders, no silent playback of prepared tracks |
 | 1610 | The app's frames come from the window's frame clock; `ATL_FRAME_STATS=1` logs them once a second |
 | 1620 | A layer recorded with Skia says that it is valid: Compose no longer records the whole screen for every frame |
+| 1650 | Transforming a path no longer leaks memory; `transform(matrix, out)` writes `out` |
 | 1660 | A view is drawn again when only the transparency, place or scale of one of its layers changed: Compose menus that fade in |
 
 ## Read or compare the source

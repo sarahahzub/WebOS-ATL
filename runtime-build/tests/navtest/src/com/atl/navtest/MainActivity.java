@@ -15,6 +15,36 @@ import android.widget.*;
  * navrun.sh can compare the path of the D-pad focus with Android's. */
 public class MainActivity extends Activity {
 	static void log(String s) { System.out.println("NT " + s); }
+
+	/* an animated shape transforms its path in every frame: that must not use more and more memory (it leaked about 1 KB
+	 * each time), and transform(matrix, out) must write out and leave the path alone */
+	static void paths() {
+		android.graphics.Path p = new android.graphics.Path(), out = new android.graphics.Path();
+		android.graphics.Matrix m = new android.graphics.Matrix();
+		m.setTranslate(5, 0);
+		long before = rssKb();
+		for (int i = 0; i < 30000; i++) {
+			p.reset();
+			p.addArc(0, 0, 10, 10, 0, 90);
+			for (int j = 0; j < 40; j++)
+				p.lineTo(j, j % 10);
+			p.transform(m);
+			p.transform(m, out);
+		}
+		long grown = rssKb() - before;
+		android.graphics.RectF a = new android.graphics.RectF(), b = new android.graphics.RectF();
+		p.computeBounds(a, true);
+		out.computeBounds(b, true);
+		log("paths: transformed " + (Math.round(b.left - a.left) == 5) + ", memory " + (grown < 15000 ? "stays" : "grows by " + grown + " KB"));
+	}
+
+	static long rssKb() {
+		try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader("/proc/self/statm"))) {
+			return Long.parseLong(r.readLine().split(" ")[1]) * 4;
+		} catch (java.io.IOException e) {
+			return 0;
+		}
+	}
 	LinearLayout root;
 	final Handler h = new Handler();
 	String last = "";
@@ -42,6 +72,7 @@ public class MainActivity extends Activity {
 
 	protected void onCreate(Bundle s) {
 		super.onCreate(s);
+		paths();
 		root = new LinearLayout(this); root.setOrientation(1);
 		setContentView(root);
 		screen(0);

@@ -1,0 +1,83 @@
+From 2ac094b4e8ef6078851a6496314cdae354b4759f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 23:53:38 -0600
+Subject: [PATCH] Path: transforming a path no longer leaks memory
+
+Path.transform() lost the path's builder with its point arrays, about 1 KB each time. An animated shape (a wavy progress bar)
+does that several times a frame: a music player grew by 8 MB a minute. An empty path and addArc() leaked too.
+transform(matrix, out) transformed out itself and not the path into out.
+---
+ src/api-impl-jni/graphics/android_graphics_Path.c |  7 ++-----
+ src/api-impl/android/graphics/Path.java           | 11 +++++++----
+ 2 files changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_Path.c b/src/api-impl-jni/graphics/android_graphics_Path.c
+index f1a93e1..ecf854e 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Path.c
++++ b/src/api-impl-jni/graphics/android_graphics_Path.c
+@@ -20,10 +20,7 @@ JNIEXPORT jlong JNICALL Java_android_graphics_Path_native_1create_1builder(JNIEn
+ 
+ JNIEXPORT jlong JNICALL Java_android_graphics_Path_native_1create_1path(JNIEnv *env, jclass this, jlong builder_ptr)
+ {
+-	GskPathBuilder *builder = _PTR(builder_ptr);
+-	if (!builder)
+-		builder = gsk_path_builder_new();
+-	return _INTPTR(gsk_path_builder_to_path(builder));
++	return _INTPTR(gsk_path_builder_to_path(_PTR(builder_ptr)));
+ }
+ 
+ JNIEXPORT jlong JNICALL Java_android_graphics_Path_native_1ref_1path(JNIEnv *env, jclass this, jlong path_ptr)
+@@ -165,6 +162,7 @@ void Java_android_graphics_Path_native_1add_1arc(JNIEnv *env, jclass this, jlong
+ 	Java_android_graphics_Path_native_1arc_1to(env, this, _INTPTR(arc_builder), left, top, right, bottom, start_angle_deg, sweep_angle_deg, true);
+ 	path = gsk_path_builder_free_to_path(arc_builder);
+ 	gsk_path_builder_add_path(builder, path);
++	gsk_path_unref(path);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_graphics_Path_native_1add_1path(JNIEnv *env, jclass this, jlong builder_ptr, jlong path_ptr, jlong matrix_ptr)
+@@ -192,7 +190,6 @@ JNIEXPORT jlong JNICALL Java_android_graphics_Path_native_1transform(JNIEnv *env
+ 		.matrix = matrix,
+ 	};
+ 	gsk_path_foreach(path, GSK_PATH_FOREACH_ALLOW_QUAD | GSK_PATH_FOREACH_ALLOW_CUBIC | GSK_PATH_FOREACH_ALLOW_CONIC, path_foreach_transform, &data);
+-	gsk_path_unref(path);
+ 	return _INTPTR(data.builder);
+ }
+ 
+diff --git a/src/api-impl/android/graphics/Path.java b/src/api-impl/android/graphics/Path.java
+index e28c6b6..6c05d6d 100644
+--- a/src/api-impl/android/graphics/Path.java
++++ b/src/api-impl/android/graphics/Path.java
+@@ -50,7 +50,7 @@ public class Path {
+ 	@UnsupportedAppUsage
+ 	public long getGskPath() {
+ 		if (path == 0) {
+-			path = native_create_path(builder);
++			path = native_create_path(getBuilder());
+ 		}
+ 		return path;
+ 	}
+@@ -200,15 +200,18 @@ public class Path {
+ 	}
+ 
+ 	public void transform(Matrix matrix) {
+-		builder = native_transform(getGskPath(), matrix.ni());
+-		path = 0;
++		transform(matrix, this);
+ 	}
+ 
++	/* out_path = this path, transformed; this path stays as it is unless it is out_path */
+ 	public void transform(Matrix matrix, Path out_path) {
+ 		if (out_path == null)
+ 			out_path = this;
+ 
+-		out_path.transform(matrix);
++		long transformed = native_transform(getGskPath(), matrix.ni());
++		out_path.reset(); // frees the builder and the path it had
++		out_path.builder = transformed;
++		out_path.fillType = fillType;
+ 	}
+ 
+ 	public void computeBounds(RectF bounds, boolean exact) {
+-- 
+2.56.0
+
