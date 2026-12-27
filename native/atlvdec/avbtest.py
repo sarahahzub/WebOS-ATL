@@ -169,10 +169,11 @@ class Player:
                 return
 
     def media_now_us(self):
+        before = time.monotonic_ns()
         pos_frames, _ = self.t.position()
         pos_us = pos_frames * 1e6 / RATE
         if self.playing:
-            self.clock.append((time.monotonic_ns(), pos_us))  # the track's own position (checked: smooth, forward)
+            self.clock.append(((before, time.monotonic_ns()), pos_us))  # the track's own position (checked: smooth, forward)
         if EXO_POLL:
             now = time.monotonic_ns()
             ts = getattr(self, "ts", None)
@@ -279,13 +280,25 @@ def analyse(logf, starts_ns, stops_ns=(), windows=()):
 
 
 def clock_check(samples):
-    back, worst = 0, 0.0
-    for (t0, p0), (t1, p1) in zip(samples, samples[1:]):
+    """(reads that went backwards, worst step off the clock in ms, times the position stood still for over 10 ms)"""
+    back, worst, stood, since = 0, 0.0, 0, None
+    pairs = list(zip(samples, samples[1:]))
+    still = [p1 == p0 > 0 for (_, p0), (_, p1) in pairs]
+    for k, (((_, a0), _), ((b1, _), _)) in enumerate(pairs):
+        since = (since or a0) if still[k] else None
+        if since and b1 - since > 10_000_000 and not (still[k - 1] and pairs[k - 1][1][0][0] - since > 10_000_000):
+            stood += 1
+    # a read takes until the client answers, longer on a busy machine: the position is from some time between its two
+    # times, and only what no time in between explains is the clock's
+    for k, (((b0, a0), p0), ((b1, a1), p1)) in enumerate(pairs):
         if p1 < p0:
             back += 1
-        if t1 - t0 < 50_000_000 and p0 > 0:  # consecutive reads while playing
-            worst = max(worst, abs((p1 - p0) - (t1 - t0) / 1000) / 1000)
-    return back, worst
+        if any(still[max(0, k - 1):k + 2]):
+            continue  # the sound ran out: it stops and goes on somewhere in these reads
+        if a1 - b0 < 50_000_000 and p0 > 0:  # consecutive reads while playing
+            step = (p1 - p0) * 1000
+            worst = max(worst, (step - (a1 - b0)) / 1e6, (b1 - a0 - step) / 1e6)
+    return back, worst, stood
 
 
 def main():
@@ -414,17 +427,17 @@ def main():
         else:
             cur.append((t_, q))
     segs.append(cur)
-    back, worst = 0, 0.0
+    back, worst, stood = 0, 0.0, 0
     for sgm in segs:
-        b, w = clock_check(sgm)
-        back, worst = back + b, max(worst, w)
+        b, w, s = clock_check(sgm)
+        back, worst, stood = back + b, max(worst, w), stood + s
     med = statistics.median(abs(v) for v in vals) if vals else 99
     mx = max(abs(v) for v in vals) if vals else 99
     print("A/V offset over %d markers (sound later = +): median |%.1f| ms, mean %+.1f ms, max |%.1f| ms; %d frames shown, "
           "%d late in the pipeline, %d from before a start shown, %d dropped by the app" % (
               len(vals), med, statistics.mean(vals) if vals else 0, mx, shown, late, early, getattr(pl, "dropped_app", 0)))
     print("  per second of content:", " ".join("%d:%+.1f" % (s, o) for o, s in offs))
-    print("position: %d reads, %d backwards, worst step off the clock %.2f ms" % (sum(len(s) for s in segs), back, worst))
+    print("position: %d reads, %d backwards, worst step off the clock %.2f ms, stood still %d times" % (sum(len(s) for s in segs), back, worst, stood))
     log = [l.strip() for l in open(os.path.join(tmp, "atlvdec.log")) if "Mode B" in l or "audio:" in l or "AOPEN" in l]
     for l in log[:24]:
         print("   ", l[:220])
@@ -432,6 +445,7 @@ def main():
     ran_out = [l for l in open(os.path.join(tmp, "atlvdec.log")) if "audio ran out" in l or "audio came again" in l]
     for l in ran_out[:4]:
         print("   ", l.strip()[:200])
+    ok &= stood <= sum("audio ran out" in l for l in ran_out)
     ok &= len(ran_out) >= 2 or os.environ.get("ATLVDEC_SF_UNDERRUN_MS") == "0"
     # with a stall the frames between the guessed start and the real one are shown (a guess cannot know them)
     # SFSTUB_PLAY_JUMP_MS: the stub's clock jumps past the first frames of each start, which come late (2 starts)
