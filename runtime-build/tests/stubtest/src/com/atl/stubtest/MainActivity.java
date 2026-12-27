@@ -68,6 +68,7 @@ public class MainActivity extends Activity {
 	CtrlCb ccb;
 	MediaSession session;
 	Reversed rev;
+	WebViewAnswers page;
 	HorizontalScrollView hsv;
 
 	@Override
@@ -106,6 +107,7 @@ public class MainActivity extends Activity {
 		} finally {
 			web.destroy();
 		}
+		page = new WebViewAnswers(this);
 		tests();
 		h.postDelayed(new Later(this), 1500);
 	}
@@ -256,6 +258,7 @@ public class MainActivity extends Activity {
 		Done(MainActivity a) { this.a = a; }
 		public void run() {
 			BitmapReadback.check();
+			a.page.check();
 			try {
 				NetworkCalls.check(a);
 			} catch (InterruptedException e) {

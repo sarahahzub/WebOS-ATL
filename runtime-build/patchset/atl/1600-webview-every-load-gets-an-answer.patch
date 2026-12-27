@@ -1,0 +1,307 @@
+Subject: [PATCH] WebView: every page load gets an answer
+
+Without a web engine that ATL can use, or when the engine ended or another WebView had it, a page load was dropped
+without a word, and apps waited for its answer for ever. Google's ad player works in a hidden WebView and never told the
+video player waiting for it that there are no ads. Such a load now fails as on Android: onPageStarted, onReceivedError,
+onPageFinished and, once per view, onRenderProcessGone. A script without a page answers null.
+
+Android calls onRenderProcessGone from 8 on and that player checks SDK_INT in it, so SDK_INT reads at least 26 during
+the call: ATL reports the oldest version the app accepts.
+
+diff --git a/src/api-impl/android/os/Build.java b/src/api-impl/android/os/Build.java
+index 13640d4..acf2fd8 100644
+--- a/src/api-impl/android/os/Build.java
++++ b/src/api-impl/android/os/Build.java
+@@ -206,7 +206,7 @@ public class Build {
+ 		 * The user-visible SDK version of the framework; its possible
+ 		 * values are defined in {@link Build.VERSION_CODES}.
+ 		 */
+-		public static final int SDK_INT;
++		public static int SDK_INT; // final on Android; WebView raises it for one call
+ 
+ 		/**
+ 		 * The user-visible SDK version of the framework in its raw String
+diff --git a/src/api-impl/android/webkit/CbeEngine.java b/src/api-impl/android/webkit/CbeEngine.java
+index b1971fc..030efd1 100644
+--- a/src/api-impl/android/webkit/CbeEngine.java
++++ b/src/api-impl/android/webkit/CbeEngine.java
+@@ -110,6 +110,7 @@ final class CbeEngine {
+ 	private final String data;
+ 	private WeakReference<WebView> owner = new WeakReference<WebView>(null);
+ 	private boolean shown;
++	private volatile boolean closed;  // the helper ended: no page loads any more
+ 	volatile String title, url;
+ 	volatile boolean canGoBack;
+ 	private int nextEval = 1;
+@@ -192,6 +193,14 @@ final class CbeEngine {
+ 				} catch (Exception e) {
+ 				}
+ 				System.err.println(TAG + "helper connection closed");
++				closed = true;
++				post(new Runnable() {
++					public void run() {
++						WebView v = owner.get();
++						if (v != null)
++							v.internalRendererGone(true);
++					}
++				}, 0);
+ 			}
+ 		};
+ 		t.setDaemon(true);
+@@ -250,17 +259,19 @@ final class CbeEngine {
+ 			send("bg", Integer.toHexString(argb));
+ 	}
+ 
+-	void load(WebView v, String u) {
+-		if (!claim(v))
+-			return;
++	/* false: the page does not load, another WebView shows the engine or the helper ended */
++	boolean load(WebView v, String u) {
++		if (closed || !claim(v))
++			return false;
+ 		url = u;
+ 		send("load", localOrigin(v, mapUrl(v, u)));
+ 		show(v);
++		return true;
+ 	}
+ 
+-	void loadData(WebView v, String baseUrl, String html) {
+-		if (!claim(v))
+-			return;
++	boolean loadData(WebView v, String baseUrl, String html) {
++		if (closed || !claim(v))
++			return false;
+ 		try {
+ 			File dir = new File(data, "pages");
+ 			dir.mkdirs();
+@@ -276,8 +287,10 @@ final class CbeEngine {
+ 			url = baseUrl;
+ 			send("load", "file://" + f.getAbsolutePath());
+ 			show(v);
++			return true;
+ 		} catch (Exception e) {
+ 			System.err.println(TAG + "loadData: " + e);
++			return false;
+ 		}
+ 	}
+ 
+@@ -622,9 +635,16 @@ final class CbeEngine {
+ 		send("hide", null);
+ 	}
+ 
+-	void evaluate(WebView v, String script, ValueCallback<String> cb) {
+-		if (!owns(v))
++	void evaluate(WebView v, String script, final ValueCallback<String> cb) {
++		if (closed || !owns(v)) {
++			if (cb != null)  // no page: the script has no result
++				post(new Runnable() {
++					public void run() {
++						cb.onReceiveValue("null");
++					}
++				}, 0);
+ 			return;
++		}
+ 		if (cb == null) {
+ 			send("js", oneLine(script));
+ 			return;
+@@ -875,6 +895,7 @@ final class CbeEngine {
+ 				}
+ 				case "gone":
+ 					System.err.println(TAG + "renderer gone");
++					v.internalRendererGone(true);
+ 					break;
+ 				}
+ 			}
+diff --git a/src/api-impl/android/webkit/RenderProcessGoneDetail.java b/src/api-impl/android/webkit/RenderProcessGoneDetail.java
+new file mode 100644
+index 0000000..545a8ac
+--- /dev/null
++++ b/src/api-impl/android/webkit/RenderProcessGoneDetail.java
+@@ -0,0 +1,6 @@
++package android.webkit;
++
++public abstract class RenderProcessGoneDetail {
++	public abstract boolean didCrash();
++	public abstract int rendererPriorityAtExit();
++}
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index d178d58..98a2b06 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -4,6 +4,7 @@ import android.content.Context;
+ import android.content.pm.PackageInfo;
+ import android.content.res.AssetManager;
+ import android.net.Uri;
++import android.os.Build;
+ import android.os.Handler;
+ import android.os.Looper;
+ import android.os.Message;
+@@ -417,6 +418,53 @@ public class WebView extends ViewGroup {
+ 		client.onReceivedError(this, new Request(url != null ? url : "", "GET", null, true), new LoadError(errorCode, description));
+ 	}
+ 
++	/* On Android every load ends in an answer: onPageFinished, after onReceivedError when it failed, and
++	 * onRenderProcessGone when the page has no process. A load that finds no web engine (none on this TV that ATL can
++	 * use, it did not start, or another WebView shows it) got none, and apps waited for ever: Google's ad player (IMA)
++	 * works in a hidden WebView and told the video player waiting for it neither "ads" nor "no ads". */
++	private static int withoutEngine;
++	private boolean rendererGone;
++
++	private void loadWithoutEngine(final String url) {
++		new Handler(looper).postDelayed(new Runnable() {
++			public void run() {
++				boolean blank = url == null || url.startsWith("about:");
++				if (!blank)
++					System.err.println("WebView: no web engine for " + url);
++				internalLoadChanged(2, blank ? "about:blank" : url);
++				if (!blank)
++					internalLoadFailed(url, WebViewClient.ERROR_UNKNOWN, "net::ERR_FAILED");
++				internalProgressChanged(100);
++				internalLoadChanged(3, blank ? "about:blank" : url);
++				if (!blank)
++					internalRendererGone(false);
++			}
++		}, withoutEngine++ == 0 ? 0 : 1000);  // an app that answers with a new WebView must not spin
++	}
++
++	/* the page's process ended (CbeEngine), or there never was one: said once, as on Android a WebView has no second */
++	void internalRendererGone(final boolean crashed) {
++		if (webViewClient == null || rendererGone)
++			return;
++		rendererGone = true;
++		/* Android makes this call from 8 on, and clients look at SDK_INT in it (IMA does nothing below 26). ATL reports
++		 * the oldest version the app accepts, which can be lower. */
++		int told = Build.VERSION.SDK_INT;
++		Build.VERSION.SDK_INT = Math.max(told, Build.VERSION_CODES.O);
++		try {
++			webViewClient.onRenderProcessGone(this, new RenderProcessGoneDetail() {
++				public boolean didCrash() {
++					return crashed;
++				}
++				public int rendererPriorityAtExit() {
++					return 2;  // RENDERER_PRIORITY_IMPORTANT
++				}
++			});
++		} finally {
++			Build.VERSION.SDK_INT = told;
++		}
++	}
++
+ 	// to be used by native code
+ 	void internalProgressChanged(int newProgress) {
+ 		progress = newProgress;
+@@ -851,8 +899,8 @@ public class WebView extends ViewGroup {
+ 	public void loadDataWithBaseURL(String baseUrl, String data, String mimeType, String encoding, String historyUrl) {
+ 		if (CBE) {
+ 			CbeEngine e = CbeEngine.get();
+-			if (e != null && data != null)
+-				e.loadData(this, baseUrl, "base64".equals(encoding) ? new String(Base64.decode(data, 0)) : data);
++			if (e == null || (data != null && !e.loadData(this, baseUrl, "base64".equals(encoding) ? new String(Base64.decode(data, 0)) : data)))
++				loadWithoutEngine(baseUrl);
+ 			return;
+ 		}
+ 		if ("base64".equals(encoding)) {
+@@ -866,6 +914,8 @@ public class WebView extends ViewGroup {
+ 		if (REAL) {
+ 			atlEnableIfShell();
+ 			native_loadDataWithBaseURL(widget, toEngineUrl(baseUrl), data, mimeType, encoding);
++		} else {
++			loadWithoutEngine(baseUrl);
+ 		}
+ 	}
+ 
+@@ -879,8 +929,8 @@ public class WebView extends ViewGroup {
+ 		lastUrl = url;
+ 		if (CBE) {
+ 			CbeEngine e = CbeEngine.get();
+-			if (e != null)
+-				e.load(this, url);
++			if (e == null || !e.load(this, url))
++				loadWithoutEngine(url);
+ 			return;
+ 		}
+ 		// webkit doesn't allow overwriting the file:// uri scheme. So we replace it with the android-asset:// scheme
+@@ -897,6 +947,8 @@ public class WebView extends ViewGroup {
+ 		if (REAL) {
+ 			atlEnableIfShell();
+ 			native_loadUrl(widget, appLoadUrl);
++		} else {
++			loadWithoutEngine(lastUrl);
+ 		}
+ 	}
+ 
+@@ -951,8 +1003,8 @@ public class WebView extends ViewGroup {
+ 		lastUrl = url;
+ 		if (CBE) {
+ 			CbeEngine e = CbeEngine.get();
+-			if (e != null)
+-				e.load(this, url);
++			if (e == null || !e.load(this, url))
++				loadWithoutEngine(url);
+ 			return;
+ 		}
+ 		// webkit doesn't allow overwriting the file:// uri scheme. So we replace it with the android-asset:// scheme
+@@ -969,6 +1021,8 @@ public class WebView extends ViewGroup {
+ 		if (REAL) {
+ 			atlEnableIfShell();
+ 			native_loadUrl(widget, appLoadUrl);
++		} else {
++			loadWithoutEngine(lastUrl);
+ 		}
+ 	}
+ 
+@@ -1098,15 +1152,25 @@ public class WebView extends ViewGroup {
+ 		loadDataWithBaseURL("about:blank", data, mimeType, encoding, "about:blank");
+ 	}
+ 
+-	public void evaluateJavascript(String script, ValueCallback<String> resultCallback) {
++	public void evaluateJavascript(String script, final ValueCallback<String> resultCallback) {
++		if (script == null)
++			return;
+ 		if (CBE) {
+ 			CbeEngine e = CbeEngine.get();
+-			if (e != null && script != null)
++			if (e != null) {
+ 				e.evaluate(this, script, resultCallback);
+-			return;
++				return;
++			}
+ 		}
+-		if (!REAL || script == null)
++		if (!REAL) {
++			if (resultCallback != null)  // no page: the script has no result
++				new Handler(looper).post(new Runnable() {
++					public void run() {
++						resultCallback.onReceiveValue("null");
++					}
++				});
+ 			return;
++		}
+ 		native_evaluateJavascript(widget, script, resultCallback);
+ 	}
+ 
+diff --git a/src/api-impl/android/webkit/WebViewClient.java b/src/api-impl/android/webkit/WebViewClient.java
+index 761de68..663aecc 100644
+--- a/src/api-impl/android/webkit/WebViewClient.java
++++ b/src/api-impl/android/webkit/WebViewClient.java
+@@ -68,4 +68,8 @@ public class WebViewClient {
+ 			cancelMsg.sendToTarget();
+ 	}
+ 	public void onReceivedLoginRequest(WebView view, String realm, String account, String args) {}
++	/* Android ends an app that answers false, ATL does not */
++	public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 9104e4f..4c7f75d 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -866,6 +866,7 @@ srcs = [
+ 	'android/webkit/JsPromptResult.java',
+ 	'android/webkit/JsResult.java',
+ 	'android/webkit/MimeTypeMap.java',
++	'android/webkit/RenderProcessGoneDetail.java',
+ 	'android/webkit/ServiceWorkerClient.java',
+ 	'android/webkit/ServiceWorkerController.java',
+ 	'android/webkit/ServiceWorkerWebSettings.java',
