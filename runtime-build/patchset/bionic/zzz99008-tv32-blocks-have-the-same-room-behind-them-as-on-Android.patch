@@ -1,0 +1,102 @@
+From 99472937322a78e22907d31390d55f9da621c8da Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:53:42 +0530
+Subject: [PATCH] tv32: blocks have the same room behind them as on Android
+
+Android's allocators round a size up to a multiple of 16, so code that writes a byte or two too many often works there.
+glibc keeps the size of the next block right behind the first one: the write damages it, and a later free() or malloc()
+ends the app with "free(): invalid pointer", "malloc(): invalid next size" and the like, each time somewhere else.
+Found in a video player library many apps use. Its licence check prints 20 times "%02X:" and the closing zero, 61 bytes,
+into 60: the app ended in most starts.
+
+bionic_malloc, bionic_calloc, bionic_realloc and bionic_reallocarray leave the bytes up to the next multiple of 16 free
+(up to 8 for the smallest blocks), and so does operator new of the old libstdc++.so. On average 12 bytes more per block
+of the app's own native code: 0.02 to 0.17 MB in the apps with the most of them.
+---
+ libc/libc.c                  | 20 ++++++++++++++------
+ libstdc++_standalone/new.cpp |  9 +++++++--
+ 2 files changed, 21 insertions(+), 8 deletions(-)
+
+diff --git a/libc/libc.c b/libc/libc.c
+index 1d51521..4dd568b 100644
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -1169,14 +1169,22 @@ size_t bionic_regerror(int errcode, const bionic_regex_t *preg, char *errbuf, si
+ /* from here on glibc may map a block of its own, which always starts 8 bytes after a page: do not try malloc first */
+ #define BIONIC_MALLOC_LARGE (64 * 1024)
+ 
+-/* glibc's block has a 4 byte header: with this size all of them are multiples of 16, and blocks cut one after another
+- * from the same memory stay aligned. Without it every second malloc() would have to be done again. */
++/* Android's allocators round a size up to a multiple of 16 (of 8 for the smallest) and keep nothing of their own in that
++ * rest, so a library that writes a little too far works there: a player's licence check prints 20 times "%02X:" and the
++ * closing zero into 60 bytes. glibc's data for the next block starts right behind this one, and the app aborts in some
++ * later free(). The same rest is free here. With glibc's 4 byte header the blocks are multiples of 16, and those cut one
++ * after another from the same memory stay aligned. Without it every second malloc() would have to be done again. */
+ static inline size_t bionic_malloc_round(size_t size)
+ {
+-	size_t n = ((size + 4 + BIONIC_MALLOC_ALIGN - 1) & ~(size_t)(BIONIC_MALLOC_ALIGN - 1)) - 4;
++	size_t n = ((size + BIONIC_MALLOC_ALIGN - 1) & ~(size_t)(BIONIC_MALLOC_ALIGN - 1)) + BIONIC_MALLOC_ALIGN - 4;
+ 	return n < size ? size : n;
+ }
+ 
++static inline size_t bionic_malloc_round_small(size_t size)
++{
++	return size <= 8 ? 8 : 16;
++}
++
+ static inline int bionic_malloc_aligned(const void *p)
+ {
+ 	return ((uintptr_t)p & (BIONIC_MALLOC_ALIGN - 1)) == 0;
+@@ -1185,7 +1193,7 @@ static inline int bionic_malloc_aligned(const void *p)
+ void *bionic_malloc(size_t size)
+ {
+ 	if (size < BIONIC_MALLOC_ALIGN)
+-		return malloc(size);
++		return malloc(bionic_malloc_round_small(size));
+ 	size = bionic_malloc_round(size);
+ 	if (size < BIONIC_MALLOC_LARGE) {
+ 		void *p = malloc(size);
+@@ -1206,7 +1214,7 @@ void *bionic_calloc(size_t count, size_t size)
+ 		return NULL;
+ 	}
+ 	if (bytes < BIONIC_MALLOC_ALIGN)
+-		return calloc(1, bytes);
++		return calloc(1, bionic_malloc_round_small(bytes));
+ 	bytes = bionic_malloc_round(bytes);
+ 	if (bytes < BIONIC_MALLOC_LARGE) {
+ 		void *p = calloc(1, bytes);
+@@ -1231,7 +1239,7 @@ void *bionic_realloc(void *old, size_t size)
+ 	if (old == NULL)
+ 		return bionic_malloc(size);
+ 	if (size < BIONIC_MALLOC_ALIGN)
+-		return realloc(old, size);
++		return realloc(old, size ? bionic_malloc_round_small(size) : 0);
+ 	size = bionic_malloc_round(size);
+ 	void *p = realloc(old, size);
+ 	if (bionic_malloc_aligned(p))
+diff --git a/libstdc++_standalone/new.cpp b/libstdc++_standalone/new.cpp
+index aa5ba0d..f3d6a5c 100644
+--- a/libstdc++_standalone/new.cpp
++++ b/libstdc++_standalone/new.cpp
+@@ -24,11 +24,16 @@
+ 
+ extern "C++" __attribute__((weak)) const std::nothrow_t std::nothrow = {};
+ 
+-// Android's 32-bit malloc aligns blocks of 16 bytes and more to 16, glibc's to 8 (see bionic_malloc in libc/libc.c)
++// Android's 32-bit malloc aligns blocks of 16 bytes and more to 16, glibc's to 8, and leaves the rest up to a multiple of
++// 16 free behind every block (see bionic_malloc in libc/libc.c)
+ static void* aligned_malloc(std::size_t size) {
+ #ifndef __LP64__
++    std::size_t room = size <= 8 ? 8 : (size + 15) & ~(std::size_t)15;
++    if (room < size)
++        room = size;
+     if (size >= 16)
+-        return memalign(16, size);
++        return memalign(16, room);
++    size = room;
+ #endif
+     return malloc(size);
+ }
+-- 
+2.43.0
+

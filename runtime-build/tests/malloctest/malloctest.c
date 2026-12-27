@@ -1,5 +1,6 @@
 /* malloctest: bionic_malloc/calloc/realloc of libc_bio.so (32-bit): blocks of 16 bytes and more are divisible by 16, as
- * on Android, keep their contents, and calloc clears them. Linked against the runtime's own libc_bio.so.0:
+ * on Android, keep their contents, and calloc clears them. The bytes behind a block up to the next multiple of 16 (8 for
+ * the smallest) belong to it, too: every block is written up to there. Linked against the runtime's own libc_bio.so.0:
  *   arm-linux-gnueabi-gcc -O2 -o malloctest malloctest.c <rt>/atl/lib/libc_bio.so.0 -lpthread
  * "malloctest speed" compares the time with glibc's functions. */
 #include <malloc.h>
@@ -57,9 +58,10 @@ static void *worker(void *arg)
 		free(own);
 		CHECK(b[k].p, "no memory for %zu", n);
 		CHECK(n < 16 || !((uintptr_t)b[k].p & 15), "%p for %zu bytes (op %d)", (void *)b[k].p, n, op);
-		CHECK(malloc_usable_size(b[k].p) >= n, "usable size below %zu", n);
+		size_t room = n <= 8 ? 8 : (n + 15) & ~(size_t)15;
+		CHECK(malloc_usable_size(b[k].p) >= room, "usable size of %zu bytes below %zu", n, room);
 		b[k].n = n; b[k].v = (unsigned char)rnd(&s);
-		memset(b[k].p, b[k].v, n);
+		memset(b[k].p, b[k].v, malloc_usable_size(b[k].p) >= room ? room : n);
 	}
 	for (int k = 0; k < N; k++) free(b[k].p);
 	return NULL;
