@@ -1,0 +1,272 @@
+From ab474e1c8a21ea373e237dab9181f3c49ed3bf9b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 17:34:16 -0600
+Subject: [PATCH] Choreographer: the app's frames come from the window's frame
+ clock
+
+They came from a 10 ms timer: about 93 a second for 60 shown, at times that had nothing to do with the screen's. They now
+run in the update phase of the window's frame, and what they invalidate is drawn in that same frame. A hidden window
+gets 10 a second. ATL_VSYNC=0 brings the timer back.
+
+A frame with an earlier time than the last one returned without another being scheduled, and the app stood still from
+then on. It now runs at the last one's time.
+
+With extra logging (ATL_SKIA_ROOT_STATS=1) a line for each second with frames says how many the app made, how many were
+painted, the longest gap, the app's work, the Java memory allocated and the time spent collecting it.
+---
+ .../views/android_view_ViewTreeObserver.c     | 65 ++++++++++++
+ src/api-impl-jni/widgets/WrapperWidget.c      |  4 +-
+ src/api-impl-jni/widgets/WrapperWidget.h      |  1 +
+ src/api-impl/android/graphics/Path.java       |  2 +-
+ src/api-impl/android/view/Choreographer.java  | 99 +++++++++++++++++--
+ 5 files changed, 159 insertions(+), 12 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_ViewTreeObserver.c b/src/api-impl-jni/views/android_view_ViewTreeObserver.c
+index dedbf32..68cc0d9 100644
+--- a/src/api-impl-jni/views/android_view_ViewTreeObserver.c
++++ b/src/api-impl-jni/views/android_view_ViewTreeObserver.c
+@@ -106,3 +106,68 @@ JNIEXPORT void JNICALL Java_android_view_ViewTreeObserver_native_1set_1have_1pre
+ 		fprintf(stderr, "Java_android_view_ViewTreeObserver_native_1set_1have_1predraw_1listeners: invalid state: have_listeners: %d, signal_handle: 0x%016w64x\n", have_listeners, signal_handle);
+ 	}
+ }
++
++/* Choreographer: the app's animations run once per frame of the window, in its update phase, as Android runs them at
++ * the display's vsync. They ran on a 10 ms timer: up to 100 times a second for at most 60 frames shown, at times that had
++ * nothing to do with the screen's. */
++gboolean atl_in_app_frame;
++static GdkFrameClock *choreo_clock;
++static gboolean choreo_wanted;
++static int choreo_paints;
++
++static void choreo_update(GdkFrameClock *clock, gpointer user_data)
++{
++	static jclass cls;
++	static jmethodID frame;
++	if (!choreo_wanted)
++		return;
++	choreo_wanted = FALSE;
++	JNIEnv *env = get_jni_env();
++	if (!frame) {
++		cls = _REF((*env)->FindClass(env, "android/view/Choreographer"));
++		frame = (*env)->GetStaticMethodID(env, cls, "onDisplayFrame", "(J)V");
++	}
++	atl_in_app_frame = TRUE;
++	(*env)->CallStaticVoidMethod(env, cls, frame, (jlong)gdk_frame_clock_get_frame_time(clock) * 1000);
++	atl_in_app_frame = FALSE;
++	if ((*env)->ExceptionCheck(env))
++		atl_describe_exception(env, __func__);
++}
++
++static void choreo_paint(GdkFrameClock *clock, gpointer user_data)
++{
++	choreo_paints++;
++}
++
++static GdkFrameClock *choreo_window_clock(void)
++{
++	GdkFrameClock *clock = window && gtk_widget_get_mapped(window) ? gtk_widget_get_frame_clock(window) : NULL;
++	if (!clock || clock == choreo_clock)
++		return clock;
++	if (choreo_clock) {
++		g_signal_handlers_disconnect_by_func(choreo_clock, choreo_update, NULL);
++		g_signal_handlers_disconnect_by_func(choreo_clock, choreo_paint, NULL);
++		g_object_unref(choreo_clock);
++	}
++	choreo_clock = g_object_ref(clock);
++	g_signal_connect(clock, "update", G_CALLBACK(choreo_update), NULL);
++	g_signal_connect(clock, "paint", G_CALLBACK(choreo_paint), NULL);
++	return clock;
++}
++
++/* main thread; false: no window on screen that has frames */
++JNIEXPORT jboolean JNICALL Java_android_view_Choreographer_nativeRequestFrame(JNIEnv *env, jclass this_class)
++{
++	GdkFrameClock *clock = choreo_window_clock();
++	if (!clock)
++		return JNI_FALSE;
++	choreo_wanted = TRUE;
++	gdk_frame_clock_request_phase(clock, GDK_FRAME_CLOCK_PHASE_UPDATE);
++	return JNI_TRUE;
++}
++
++JNIEXPORT jint JNICALL Java_android_view_Choreographer_nativePaints(JNIEnv *env, jclass this_class)
++{
++	choreo_window_clock();
++	return choreo_paints;
++}
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 05da660..4eeead2 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -597,7 +597,9 @@ static guint queue_queue_redraw(GtkWidget *widget)
+ 
+ void wrapper_widget_queue_draw(WrapperWidget *wrapper)
+ {
+-	if (wrapper->draw_method) {
++	if (wrapper->draw_method && atl_in_app_frame) {
++		atl_queue_draw_chain(GTK_WIDGET(wrapper)); /* the update phase, before layout and paint: in this very frame */
++	} else if (wrapper->draw_method) {
+ 		/* schedule the call to gtk_widget_queue_draw for a future event loop pass in case we're currently inside the snapshot */
+ 		/* GTK+ uses G_PRIORITY_HIGH_IDLE + 10 for resizing operations, and G_PRIORITY_HIGH_IDLE + 20 for redrawing operations. */
+ 		g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, G_SOURCE_FUNC(queue_queue_redraw), g_object_ref(wrapper), NULL);
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 435079f..b1be3c1 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -48,6 +48,7 @@ GtkWidget *wrapper_widget_new(void);
+ void wrapper_widget_set_child(WrapperWidget *parent, GtkWidget *child);
+ void wrapper_widget_set_jobject(WrapperWidget *wrapper, JNIEnv *env, jobject jobj);
+ void wrapper_widget_queue_draw(WrapperWidget *wrapper);
++extern gboolean atl_in_app_frame; /* Choreographer's frame runs (android_view_ViewTreeObserver.c) */
+ void atl_queue_draw_chain(GtkWidget *widget);
+ void wrapper_widget_set_layout_params(WrapperWidget *wrapper, int width, int height);
+ void wrapper_widget_set_background(WrapperWidget *wrapper, GdkPaintable *paintable);
+diff --git a/src/api-impl/android/graphics/Path.java b/src/api-impl/android/graphics/Path.java
+index 576679a..e28c6b6 100644
+--- a/src/api-impl/android/graphics/Path.java
++++ b/src/api-impl/android/graphics/Path.java
+@@ -266,7 +266,7 @@ public class Path {
+ 	public void incReserve(int additionalPoints) {}
+ 
+ 	public boolean isConvex() {
+-		Log.w("Path", "STUB: isConvex");
++		/* false is always safe: the caller then clips with the path itself */
+ 		return false;
+ 	}
+ 
+diff --git a/src/api-impl/android/view/Choreographer.java b/src/api-impl/android/view/Choreographer.java
+index 9e6ab5e..9908a5c 100644
+--- a/src/api-impl/android/view/Choreographer.java
++++ b/src/api-impl/android/view/Choreographer.java
+@@ -401,9 +401,92 @@ public final class Choreographer {
+ 			return USE_FRAME_TIME ? mLastFrameTimeNanos : System.nanoTime();
+ 		}
+ 	}
++	/* The main thread's frames come from the window's frame clock (Android: from the display's vsync). ATL_VSYNC=0: from a
++	 * 10 ms timer, as for every other thread. */
++	private static final boolean VSYNC = !"0".equals(System.getenv("ATL_VSYNC"));
++	private static final long NO_FRAME_MS = 100; /* a window that is hidden gets none: the app goes on slowly */
++
++	private static native boolean nativeRequestFrame();
++	private static native int nativePaints();
++
++	private void requestDisplayFrame() {
++		mHandler.removeMessages(MSG_DO_FRAME);
++		Message msg = mHandler.obtainMessage(MSG_DO_FRAME);
++		msg.setAsynchronous(true);
++		mHandler.sendMessageDelayed(msg, nativeRequestFrame() ? NO_FRAME_MS : sFrameDelay);
++	}
++
++	/* native: the window's next frame begins */
++	private static void onDisplayFrame(long frameTimeNanos) {
++		final Choreographer main = getInstance();
++		main.mHandler.removeMessages(MSG_DO_FRAME);
++		try {
++			if (!main.waitForFocusLayout())
++				main.doFrame(frameTimeNanos, 0);
++		} catch (final Throwable t) { /* the app's: thrown where an uncaught exception of a callback goes */
++			main.mHandler.postAtFrontOfQueue(new Runnable() {
++				@Override
++				public void run() { Choreographer.<RuntimeException>rethrow(t); }
++			});
++		}
++	}
++
++	@SuppressWarnings("unchecked")
++	private static <T extends Throwable> void rethrow(Throwable t) throws T { throw (T)t; }
++
++	/* one line for each second with frames: in extra logging (ATL_SKIA_ROOT_STATS=1), or alone with ATL_FRAME_STATS=1 */
++	private static final boolean STATS = "1".equals(System.getenv("ATL_SKIA_ROOT_STATS")) || "1".equals(System.getenv("ATL_FRAME_STATS"));
++	private long statsStart, statsWork, statsLongest, statsGap, statsLast;
++	private int statsFrames, statsPaints, statsLate;
++	private String statsGc = "0", statsGcMs = "0", statsBytes = "0";
++
++	private static long since(String now, String before) { return Long.parseLong(now) - Long.parseLong(before); }
++
++	private void stats(long start, long end) {
++		if (statsStart == 0 || start - statsLast > 1000000000L) { /* a new animation */
++			statsStart = start;
++			statsWork = statsLongest = statsGap = 0;
++			statsFrames = statsLate = 0;
++			statsPaints = nativePaints();
++			statsGc = dalvik.system.VMDebug.getRuntimeStat("art.gc.gc-count");
++			statsGcMs = dalvik.system.VMDebug.getRuntimeStat("art.gc.gc-time");
++			statsBytes = dalvik.system.VMDebug.getRuntimeStat("art.gc.bytes-allocated");
++		} else {
++			long gap = start - statsLast;
++			statsGap = Math.max(statsGap, gap);
++			if (gap > 25000000L)
++				statsLate++;
++		}
++		statsLast = start;
++		statsFrames++;
++		statsWork += end - start;
++		statsLongest = Math.max(statsLongest, end - start);
++		if (end - statsStart < 1000000000L)
++			return;
++		String gc = dalvik.system.VMDebug.getRuntimeStat("art.gc.gc-count"), ms = dalvik.system.VMDebug.getRuntimeStat("art.gc.gc-time"),
++		       bytes = dalvik.system.VMDebug.getRuntimeStat("art.gc.bytes-allocated");
++		Runtime r = Runtime.getRuntime();
++		System.out.println("AtlFrames: " + (end - statsStart) / NANOS_PER_MS + " ms: " + statsFrames + " app frames, "
++		                   + (nativePaints() - statsPaints) + " painted, " + statsLate + " late, longest gap " + statsGap / NANOS_PER_MS
++		                   + " ms; app work " + statsWork / statsFrames / 1000 + " us a frame, longest " + statsLongest / 1000 + " us; Java "
++		                   + since(bytes, statsBytes) / 1024 + " KB allocated, " + since(gc, statsGc) + " GCs " + since(ms, statsGcMs)
++		                   + " ms, heap " + ((r.totalMemory() - r.freeMemory()) >> 20) + "/" + (r.totalMemory() >> 20) + " MB");
++		statsStart = 0;
++	}
++
+ 	private void scheduleFrameLocked(long now) {
+ 		if (!mFrameScheduled) {
+ 			mFrameScheduled = true;
++			if (VSYNC && mLooper == Looper.getMainLooper()) {
++				if (isRunningOnLooperThreadLocked()) {
++					requestDisplayFrame();
++				} else {
++					Message msg = mHandler.obtainMessage(MSG_DO_SCHEDULE_VSYNC);
++					msg.setAsynchronous(true);
++					mHandler.sendMessageAtFrontOfQueue(msg);
++				}
++				return;
++			}
+ 			final long nextFrameTime = Math.max(
+ 			    mLastFrameTimeNanos / NANOS_PER_MS + sFrameDelay, now);
+ 			if (DEBUG) {
+@@ -437,20 +520,17 @@ public final class Choreographer {
+ 				}
+ 				frameTimeNanos = startNanos - lastFrameOffset;
+ 			}
+-			if (frameTimeNanos < mLastFrameTimeNanos) {
+-				if (DEBUG) {
+-					Log.d(TAG, "Frame time appears to be going backwards.  May be due to a "
+-					           + "previously skipped frame.  Waiting for next vsync.");
+-				}
+-				//scheduleVsyncLocked();
+-				return;
+-			}
++			/* The window's clock can be a little ahead of now. A frame that returned here stayed "scheduled", and no other ever
++			 * came: the app froze. */
++			frameTimeNanos = Math.max(frameTimeNanos, mLastFrameTimeNanos);
+ 			mFrameScheduled = false;
+ 			mLastFrameTimeNanos = frameTimeNanos;
+ 		}
+ 		doCallbacks(Choreographer.CALLBACK_INPUT, frameTimeNanos);
+ 		doCallbacks(Choreographer.CALLBACK_ANIMATION, frameTimeNanos);
+ 		doCallbacks(Choreographer.CALLBACK_TRAVERSAL, frameTimeNanos);
++		if (STATS && mLooper == Looper.getMainLooper())
++			stats(startNanos, System.nanoTime());
+ 		if (DEBUG) {
+ 			final long endNanos = System.nanoTime();
+ 			Log.d(TAG, "Frame " + frame + ": Finished, took " + (endNanos - startNanos) * 0.000001f + " ms, latency " + (startNanos - frameTimeNanos) * 0.000001f + " ms.");
+@@ -604,8 +684,7 @@ public final class Choreographer {
+ 					doFrame(System.nanoTime(), 0);
+ 					break;
+ 				case MSG_DO_SCHEDULE_VSYNC:
+-					Log.d(TAG, "VSYNC not supported!");
+-					//doScheduleVsync();
++					requestDisplayFrame();
+ 					break;
+ 				case MSG_DO_SCHEDULE_CALLBACK:
+ 					doScheduleCallback(msg.arg1);
+-- 
+2.56.0
+
