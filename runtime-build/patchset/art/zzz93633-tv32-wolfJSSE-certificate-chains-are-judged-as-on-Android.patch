@@ -1,0 +1,157 @@
+From faf50bb156b35bfc3047328d212785c57a363ebd Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:23:57 +0530
+Subject: [PATCH] wolfJSSE: certificate chains are judged as on Android
+
+Trust managers get the certificates as the server sent them. A certificate
+that belongs to no chain, one sent twice or a root signed by an older root
+no longer make a connection fail.
+---
+ .../jsse/WolfSSLInternalVerifyCb.java         | 75 ++-----------------
+ .../provider/jsse/WolfSSLTrustX509.java       | 25 +++++--
+ 2 files changed, 25 insertions(+), 75 deletions(-)
+
+diff --git a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLInternalVerifyCb.java b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLInternalVerifyCb.java
+index 8c2a0ef0..57e71c96 100644
+--- a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLInternalVerifyCb.java
++++ b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLInternalVerifyCb.java
+@@ -117,16 +117,14 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
+                 x509certs = null;
+             }
+ 
+-            /* tv32: a trust manager is handed the peer certificate first and the certificate
+-             * authorities after it (X509TrustManager.checkServerTrusted). wolfSSL's store keeps the
+-             * chain the other way round, root first, so an app that installs its own
+-             * X509TrustManager (certificate pinning, Conscrypt-style wrappers) was given the root as
+-             * the peer: wolfJSSE's own manager, which starts at the leaf, then verified the real
+-             * peer certificate as an intermediate and rejected a chain native wolfSSL had just
+-             * accepted ("verify problem on certificate (error code: -329)" for every request of
+-             * Instagram, which installs its own manager). */
+-            if (x509certs != null && x509certs.length > 1) {
+-                x509certs = orderLeafFirst(x509certs);
++            /* tv32: a trust manager is handed the certificates as the server sent them, its own one
++             * first (X509TrustManager.checkServerTrusted). wolfSSL_X509_STORE_GetCerts() lists them
++             * the other way round. The first one must be the certificate whose key the server has
++             * proven to own. */
++            for (int i = 0, j = certs.length - 1; x509certs != null && i < j; i++, j--) {
++                X509Certificate c = x509certs[i];
++                x509certs[i] = x509certs[j];
++                x509certs[j] = c;
+             }
+ 
+             /* get authType from the peer certificate */
+@@ -175,61 +173,4 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
+         /* continue handshake, verification succeeded */
+         return 1;
+     }
+-
+-    /**
+-     * Order a peer certificate chain with the peer certificate first.
+-     *
+-     * The peer is the certificate that issued none of the others; the rest follow it by issuer.
+-     * Certificates that are not part of that chain keep their order at the end, so none is lost.
+-     *
+-     * @param certs peer certificate chain, in any order
+-     *
+-     * @return the same certificates, peer first
+-     */
+-    private static X509Certificate[] orderLeafFirst(X509Certificate[] certs) {
+-
+-        java.util.List<X509Certificate> left =
+-            new java.util.ArrayList<X509Certificate>(java.util.Arrays.asList(certs));
+-        X509Certificate leaf = null;
+-
+-        for (X509Certificate cand : left) {
+-            boolean issuedAnother = false;
+-            for (X509Certificate other : left) {
+-                if (other != cand && other.getIssuerX500Principal().equals(
+-                        cand.getSubjectX500Principal())) {
+-                    issuedAnother = true;
+-                    break;
+-                }
+-            }
+-            if (!issuedAnother) {
+-                leaf = cand;
+-                break;
+-            }
+-        }
+-        /* every certificate issued another one (a loop, or one certificate repeated): leave it */
+-        if (leaf == null) {
+-            return certs;
+-        }
+-
+-        java.util.List<X509Certificate> out =
+-            new java.util.ArrayList<X509Certificate>(left.size());
+-        X509Certificate curr = leaf;
+-        while (curr != null) {
+-            out.add(curr);
+-            left.remove(curr);
+-            X509Certificate next = null;
+-            for (X509Certificate cand : left) {
+-                if (cand.getSubjectX500Principal().equals(curr.getIssuerX500Principal())) {
+-                    next = cand;
+-                    break;
+-                }
+-            }
+-            curr = next;
+-        }
+-        out.addAll(left);
+-
+-        return out.toArray(new X509Certificate[out.size()]);
+-    }
+-
+ }
+-
+diff --git a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLTrustX509.java b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLTrustX509.java
+index a64af290..de765c7e 100644
+--- a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLTrustX509.java
++++ b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLTrustX509.java
+@@ -145,7 +145,8 @@ public class WolfSSLTrustX509 implements X509TrustManager {
+             retChain = chain;
+         }
+ 
+-        return chain;
++        /* tv32: certificates the server sends along that belong to no chain are left out */
++        return retChain;
+     }
+ 
+     /**
+@@ -335,7 +336,12 @@ public class WolfSSLTrustX509 implements X509TrustManager {
+         /* Walk backwards down list of intermediate CA certs, verify each one
+          * based on trusted certs we already have loaded in the CertManager,
+          * then once verified load the intermediate into the CertManager
+-         * as a root that can be used to verify our peer cert. */
++         * as a root that can be used to verify our peer cert.
++         *
++         * tv32: one that does not verify, or is no certificate authority, is not loaded, and the
++         * chain ends before it: the certificate it has issued must verify by the KeyStore alone.
++         * So a server may send a root we have under its older issuer (cross-signed), and a
++         * server's own certificate is not accepted as the issuer of another one. */
+ 
+         for (int i = sortedCerts.length-1; i > 0; i--) {
+ 
+@@ -345,12 +351,15 @@ public class WolfSSLTrustX509 implements X509TrustManager {
+                 sortedCerts[i].getSubjectX500Principal().getName());
+ 
+             byte[] encoded = sortedCerts[i].getEncoded();
+-            ret = cm.CertManagerVerifyBuffer(encoded, encoded.length,
+-                    WolfSSL.SSL_FILETYPE_ASN1);
+-            if (ret != WolfSSL.SSL_SUCCESS) {
+-                cm.free();
+-                throw new CertificateException("Failed to verify " +
+-                    "intermediate chain cert");
++            boolean[] usage = sortedCerts[i].getKeyUsage();
++            if (sortedCerts[i].getBasicConstraints() < 0 ||
++                (usage != null && (usage.length < 6 || !usage[5])) ||
++                cm.CertManagerVerifyBuffer(encoded, encoded.length,
++                    WolfSSL.SSL_FILETYPE_ASN1) != WolfSSL.SSL_SUCCESS) {
++                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
++                    "Not verified, chain ends before it");
++                sortedCerts = Arrays.copyOf(sortedCerts, i);
++                continue;
+             }
+ 
+             /* Load chain cert as trusted CA */
+-- 
+2.43.0
+
