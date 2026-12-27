@@ -14,6 +14,13 @@ TV_PREFIX = b"/tmp/atlnr"
 WAITING = ("libc.so.6", "libcrypto.so.3")
 RANDOM_WAIT = b"\0/dev/random\0"
 READY = b"\0/dev/null\0\0\0"
+# GTK exports a texture it has rendered as a dmabuf where the driver offers it. LG's PowerVR driver of webOS 7
+# (1.15) offers it, but asked for the memory layout of an image made from a texture it reads a null pointer: the
+# app ended with its first frame, when the start picture's check has the window rendered to a texture, or with the first
+# frame of an OpenGL view. GTK now looks for a name no driver has and hands the texture on as it is, as it does with
+# every driver without the extension (Mali).
+EXPORT = b"\0EGL_MESA_image_dma_buf_export\0"
+NO_EXPORT = b"\0EGL_NONE_image_dma_buf_export\0"
 
 
 def relocate(path):
@@ -67,6 +74,7 @@ def prepare(root):
             if path != app:
                 relocate(path)
     skip_random_wait(root / "atl/sys/lib")
+    replace_once(root / "atl/sys/lib/libgtk-4.so.1", EXPORT, NO_EXPORT)
     app.write_text(launcher(TV_PREFIX.decode()), encoding="utf-8")
     app.chmod(0o755)
 
