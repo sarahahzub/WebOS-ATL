@@ -296,6 +296,24 @@ def main():
     st, reply = h.ask(AVD_OPEN, open_msg(1, True))
     h.stop()
     check("3.9 diagnostic ACB route", st == 0 and "starfish" in reply, reply)
+    # Request hardware video plus the paired Starfish audio mode.
+    audio_open = bytearray(open_msg(1, True))
+    struct.pack_into("<I", audio_open, 12, 3)  # AVD_OPEN_AHEAD | AVD_OPEN_AUDIO
+    audio_open = bytes(audio_open)
+    for version, overrides, expect_audio, label in [
+        ("3.9.3", {"ATLVDEC_LEGACY_ACB": "1"}, False, "3.9 opt-in defaults to separate audio"),
+        ("3.9.3", {"ATLVDEC_LEGACY_ACB": "1", "ATLVDEC_SF_AUDIO": "1"}, True, "3.9 explicit paired audio preserved"),
+        ("3.9.3", {"ATLVDEC_LEGACY_ACB": "1", "ATLVDEC_SF_AUDIO": "0"}, False, "3.9 explicit separate audio preserved"),
+        ("4.4.3", {}, True, "4.4 default paired audio unchanged"),
+        ("4.4.3", {"ATLVDEC_SF_AUDIO": "0"}, False, "4.4 explicit separate audio preserved"),
+    ]:
+        fs(root, version, "m16p", True)
+        h = Helper(exe, root, caps, dict(conf, **overrides))
+        try:
+            st, reply = h.ask(AVD_OPEN, audio_open)
+            check(label, st == 0 and "starfish" in reply and ("ahead audio" in reply) == expect_audio, reply)
+        finally:
+            h.stop()
     check_plane(exe, root, caps, env, check)
     fs(root, "5.5.0", "m16p", True)
     h = Helper(exe, root, caps, dict(env, ATLVDEC_LUNA="0", ATLVDEC_BACKEND="ndl"))

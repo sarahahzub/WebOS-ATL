@@ -1339,6 +1339,13 @@ int main(int argc, char **argv)
 	}
 	ssguard_start(a.sun_path, getenv("APPID")); /* screen saver guard while a video plays (ssguard.c) */
 	caps_probe();
+	/* webOS 3.9: the picture through ACB works, but paired Starfish audio
+	 * repeatedly starves. Use the ordinary AudioTrack output unless the
+	 * setting says otherwise. */
+	if (caps.webos == 3 && legacy_plane() && getenv("ATLVDEC_SF_AUDIO") == NULL) {
+		setenv("ATLVDEC_SF_AUDIO", "0", 0);
+		LOG("legacy webOS 3 ACB: defaulting to separate AudioTrack output");
+	}
 #ifndef NDL_STUB
 	/* load libplayerAPIs and query the decoders now (~0.65 s on a 43UR7500): ATL waits only 300 ms for the HELLO
 	 * reply, and a first probe inside reply_hello missed that and sent VP9 to FFmpeg (seen on the TV 2026-11-02) */
