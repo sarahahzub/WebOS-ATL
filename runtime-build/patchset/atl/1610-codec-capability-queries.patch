@@ -1,0 +1,166 @@
+--- a/src/api-impl/android/media/MediaFormat.java
++++ b/src/api-impl/android/media/MediaFormat.java
+@@ -80,8 +80,33 @@
+ 		map.remove(name);
+ 	}
+ 
++	private static final String FEATURE_PREFIX = "feature-";
++
+ 	public Set<String> getKeys() {
+-		return map.keySet();
++		return new AtlFormatKeySet(map, false);
++	}
++
++	public Set<String> getFeatures() {
++		return new AtlFormatKeySet(map, true);
++	}
++
++	public boolean containsFeature(String name) {
++		return map.containsKey(FEATURE_PREFIX + java.util.Objects.requireNonNull(name));
++	}
++
++	public boolean getFeatureEnabled(String name) {
++		Object value = map.get(FEATURE_PREFIX + java.util.Objects.requireNonNull(name));
++		if (!(value instanceof Number))
++			throw new IllegalArgumentException("feature not specified");
++		return ((Number)value).intValue() != 0;
++	}
++
++	public void setFeatureEnabled(String name, boolean enabled) {
++		map.put(FEATURE_PREFIX + java.util.Objects.requireNonNull(name), enabled ? 1 : 0);
++	}
++
++	public void removeFeature(String name) {
++		map.remove(FEATURE_PREFIX + java.util.Objects.requireNonNull(name));
+ 	}
+ 
+ 	public ByteBuffer getByteBuffer(String name) {
+--- a/src/api-impl/android/media/MediaCodecInfo.java
++++ b/src/api-impl/android/media/MediaCodecInfo.java
+@@ -134,6 +134,45 @@
+ 		}
+ 
+ 		public boolean isFormatSupported(MediaFormat format) {
++			if (format == null || mime == null)
++				return false;
++			String requestedMime = format.getString(MediaFormat.KEY_MIME, null);
++			if (requestedMime != null && !mime.equalsIgnoreCase(requestedMime))
++				return false;
++			/* Never advertise secure/tunneled/other features a codec does not actually implement. */
++			for (String feature : format.getFeatures()) {
++				boolean enabled = format.getFeatureEnabled(feature);
++				if (enabled ? !isFeatureSupported(feature) : isFeatureRequired(feature))
++					return false;
++			}
++			if (isVideo()) {
++				VideoCapabilities video = getVideoCapabilities();
++				boolean hasW = format.containsKey(MediaFormat.KEY_WIDTH);
++				boolean hasH = format.containsKey(MediaFormat.KEY_HEIGHT);
++				int w = format.getInteger(MediaFormat.KEY_WIDTH, -1);
++				int h = format.getInteger(MediaFormat.KEY_HEIGHT, -1);
++				if (hasW && !video.getSupportedWidths().contains(w)) return false;
++				if (hasH && !video.getSupportedHeights().contains(h)) return false;
++				if (hasW && hasH && !video.isSizeSupported(w, h)) return false;
++				if (format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
++					double rate = format.getFloat(MediaFormat.KEY_FRAME_RATE, Float.NaN);
++					if (!(rate > 0 && rate <= video.getSupportedFrameRates().getUpper())) return false;
++					if (hasW && hasH && !video.areSizeAndRateSupported(w, h, rate)) return false;
++				}
++			} else {
++				AudioCapabilities audio = getAudioCapabilities();
++				if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
++					int rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE, -1);
++					boolean inRange = false;
++					for (Range<Integer> r : audio.getSupportedSampleRateRanges())
++						if (r.contains(rate)) inRange = true;
++					if (!inRange) return false;
++				}
++				if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
++					int count = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT, -1);
++					if (count < audio.getMinInputChannelCount() || count > audio.getMaxInputChannelCount()) return false;
++				}
++			}
+ 			return true;
+ 		}
+ 
+--- a/src/api-impl/android/media/MediaCodecList.java
++++ b/src/api-impl/android/media/MediaCodecList.java
+@@ -25,7 +25,16 @@
+ 	}
+ 
+ 	public String findDecoderForFormat(MediaFormat format) {
+-		return format == null ? null : decoderFor(format.getString(MediaFormat.KEY_MIME));
++		if (format == null) return null;
++		String mime = format.getString(MediaFormat.KEY_MIME, null);
++		if (mime == null) return null;
++		for (MediaCodecInfo info : getCodecInfos()) {
++			if (info == null || info.isEncoder()) continue;
++			for (String type : info.getSupportedTypes())
++				if (mime.equalsIgnoreCase(type) && info.getCapabilitiesForType(type).isFormatSupported(format))
++					return info.getName();
++		}
++		return null;
+ 	}
+ 
+ 	static boolean hwdec() {
+--- /dev/null
++++ b/src/api-impl/android/media/AtlFormatKeySet.java
+@@ -0,0 +1,58 @@
++package android.media;
++
++import java.util.AbstractSet;
++import java.util.ArrayList;
++import java.util.Iterator;
++import java.util.Map;
++
++/* Android MediaFormat exposes separate, removal-backed key and feature views. */
++final class AtlFormatKeySet extends AbstractSet<String> {
++    private static final String PREFIX = "feature-";
++    private final Map<String, Object> map;
++    private final boolean features;
++    AtlFormatKeySet(Map<String, Object> map, boolean features) {
++        this.map = map;
++        this.features = features;
++    }
++    private boolean matches(String key) {
++        return key != null && key.startsWith(PREFIX) == features;
++    }
++    private String storage(Object key) {
++        if (!(key instanceof String)) return null;
++        String s = (String)key;
++        if (!features && s.startsWith(PREFIX)) return null;
++        return features ? PREFIX+s : s;
++    }
++    @Override public boolean contains(Object key) {
++        String s = storage(key);
++        return s != null && map.containsKey(s);
++    }
++    @Override public boolean remove(Object key) {
++        String s = storage(key);
++        if (s == null || !map.containsKey(s)) return false;
++        map.remove(s);
++        return true;
++    }
++    @Override public int size() {
++        int n = 0;
++        for (String key : map.keySet()) if (matches(key)) n++;
++        return n;
++    }
++    @Override public Iterator<String> iterator() {
++        ArrayList<String> names = new ArrayList<>();
++        for (String key : map.keySet())
++            if (matches(key)) names.add(features ? key.substring(PREFIX.length()) : key);
++        final Iterator<String> it = names.iterator();
++        return new Iterator<String>() {
++            private String last;
++            private boolean removable;
++            public boolean hasNext() { return it.hasNext(); }
++            public String next() { last=it.next(); removable=true; return last; }
++            public void remove() {
++                if (!removable) throw new IllegalStateException();
++                AtlFormatKeySet.this.remove(last);
++                removable=false;
++            }
++        };
++    }
++}
