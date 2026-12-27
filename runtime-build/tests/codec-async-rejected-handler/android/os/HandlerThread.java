@@ -1,0 +1,1 @@
+package android.os; public class HandlerThread extends Thread {public HandlerThread(String s){super(s);}public Object getLooper(){return new Object();}public boolean quitSafely(){return true;} public void run(){}}
