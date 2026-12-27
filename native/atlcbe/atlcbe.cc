@@ -64,9 +64,11 @@ namespace {
 #define STR "NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
 struct Engine {
   void (*wvb_ctor)(void*, bool, int, int);  // Chrome 79+: WebViewBase(bool alt_storage_path, int w, int h)
-  void (*wvb_ctor_old)(void*, int, int);    // Chrome 53/68: WebViewBase(int w, int h)
+  void (*wvb_ctor_old)(void*, int, int);    // Chrome 68: WebViewBase(int w, int h)
+  void (*wvb_ctor_default)(void*);          // webOS 4.5 / Chrome 53: WebViewBase()
   void (*wvb_init)(void*, const S&, const S&, const S&, const S&, const S&, bool);
   void (*wvb_init_mode)(void*, const S&, const S&, const S&, const S&, const S&, int, int, bool, int, bool);  // 68
+  void (*wvb_init_4x)(void*, const S&, const S&, const S&, const S&, const S&, int, int, bool, bool);  // webOS 4.5 / Chrome 53
   void (*load_url)(void*, const S&);
   void (*run_js)(void*, const S&);
   void (*viewport)(void*, int, int);
@@ -120,8 +122,10 @@ struct Sym {
 const Sym kSyms[] = {
     ONE(wvb_ctor, "_ZN5webos11WebViewBaseC2Ebii", 2),
     ONE(wvb_ctor_old, "_ZN5webos11WebViewBaseC2Eii", 2),
+    ONE(wvb_ctor_default, "_ZN5webos11WebViewBaseC2Ev", 2),
     ONE(wvb_init, "_ZN5webos11WebViewBase10InitializeERK" STR "S8_S8_S8_S8_b", 3),
     ONE(wvb_init_mode, "_ZN5webos11WebViewBase10InitializeERK" STR "S8_S8_S8_S8_iibNS0_11WebViewModeEb", 3),
+    ONE(wvb_init_4x, "_ZN5webos11WebViewBase10InitializeERK" STR "S8_S8_S8_S8_iibb", 3),
     F(load_url, "_ZN5webos11WebViewBase7LoadUrlERK" STR),
     F(run_js, "_ZN5webos11WebViewBase13RunJavaScriptERK" STR),
     F(viewport, "_ZN5webos11WebViewBase15SetViewportSizeEii"),
@@ -791,11 +795,16 @@ void layout_check() {
   stat(di.dli_fname ? di.dli_fname : "/usr/lib/libcbe.so", &st);
   int wvb = vt_words(E.wvb_vtable), waw = vt_words(E.waw_vtable);
   int del = vt_words(dlsym(RTLD_DEFAULT, "_ZTVN5webos17WebOSMainDelegateE"));
+  const char* ctor = E.wvb_ctor ? "(bool,int,int)"
+                     : E.wvb_ctor_old ? "(int,int)"
+                     : E.wvb_ctor_default ? "()" : "none";
+  const char* init = E.wvb_init ? "6 args"
+                     : E.wvb_init_mode ? "11 args (WebViewMode)"
+                     : E.wvb_init_4x ? "9 args (iibb)" : "none";
   logf("engine %s (%lld bytes, mtime %lld, at %p): vtable words WebViewBase %d (layout %d), WebAppWindowBase %d "
        "(layout %d), WebOSMainDelegate %d; constructor %s, Initialize %s, WebOSMain %s",
        di.dli_fname ? di.dli_fname : "?", (long long)st.st_size, (long long)st.st_mtime, di.dli_fbase, wvb,
-       g_layout->vt_words, waw, g_layout->win_words, del, E.wvb_ctor ? "(bool,int,int)" : "(int,int)",
-       E.wvb_init ? "6 args" : "11 args (WebViewMode)", E.wom_ctor ? "C++" : "C");
+       g_layout->vt_words, waw, g_layout->win_words, del, ctor, init, E.wom_ctor ? "C++" : "C");
   if ((wvb > 0 && wvb != g_layout->vt_words) || (waw > 0 && waw != g_layout->win_words))
     logf("WARNING: this engine's vtables differ from layout %s: this webOS version needs its own layout",
          g_layout->name);
@@ -830,8 +839,10 @@ void* new_view() {
   step("view: WebViewBase constructor");
   if (E.wvb_ctor)
     E.wvb_ctor(p, false, 1920, 1080);
-  else
+  else if (E.wvb_ctor_old)
     E.wvb_ctor_old(p, 1920, 1080);
+  else
+    E.wvb_ctor_default(p);
   step("view: our handlers into its vtable");
   memcpy(g_vt, E.wvb_vtable, g_layout->vt_words * sizeof(void*));
   for (const Slot* s = g_layout->slots; s->index >= 0; ++s)
@@ -1275,8 +1286,10 @@ int create_view(void*) {
   step("view: Initialize");
   if (E.wvb_init)
     E.wvb_init(g_view, S(O.appid), S(O.app_path), S("default"), S(""), S(""), false);
-  else
+  else if (E.wvb_init_mode)
     E.wvb_init_mode(g_view, S(O.appid), S(O.app_path), S("default"), S(""), S(""), 1920, 1080, false, 0, false);
+  else
+    E.wvb_init_4x(g_view, S(O.appid), S(O.app_path), S("default"), S(""), S(""), 1920, 1080, false, false);
   step("view: SetViewportSize");
   E.viewport(g_view, 1920, 1080);
   step("view: SetBackgroundColor, SetAllowLocalResourceLoad, SetSpatialNavigationEnabled");
