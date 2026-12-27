@@ -6,6 +6,14 @@ import sys
 
 BUILD_PREFIX = b"/tmp/atl32"
 TV_PREFIX = b"/tmp/atlnr"
+# A kernel before 3.17 has no getrandom(). glibc's arc4random and OpenSSL then open /dev/random, only to wait until the
+# kernel's generator is ready, and read /dev/urandom. The sandbox of webOS 3 offers /dev/urandom alone: glibc ended
+# every program at its first XML file (expat's hash key; "cannot get entropy for arc4random") and OpenSSL refused
+# every connection. Apps start long after the generator is ready, so the wait gets a device that is always readable.
+# Newer kernels never come this way.
+WAITING = ("libc.so.6", "libcrypto.so.3")
+RANDOM_WAIT = b"\0/dev/random\0"
+READY = b"\0/dev/null\0\0\0"
 
 
 def relocate(path):
@@ -28,6 +36,18 @@ def relocate(path):
                     pos = data.find(BUILD_PREFIX, pos + len(BUILD_PREFIX))
 
 
+def replace_once(path, old, new):
+    data = path.read_bytes()
+    if data.count(old) != 1 or len(old) != len(new):
+        raise ValueError(f"Expected {old} once in {path}")
+    path.write_bytes(data.replace(old, new))
+
+
+def skip_random_wait(libraries):
+    for name in WAITING:
+        replace_once(libraries / name, RANDOM_WAIT, READY)
+
+
 def launcher(prefix):
     template = Path(__file__).with_name("AppRun.in").read_text(encoding="utf-8")
     if "@PREFIX@" not in template:
@@ -46,9 +66,14 @@ def prepare(root):
             path = Path(directory, name)
             if path != app:
                 relocate(path)
+    skip_random_wait(root / "atl/sys/lib")
     app.write_text(launcher(TV_PREFIX.decode()), encoding="utf-8")
     app.chmod(0o755)
 
 
 if __name__ == "__main__":
-    prepare(Path(sys.argv[1]))
+    # prepare_runtime.py ROOT, or prepare_runtime.py random-wait DIR for the libraries of the bundled Python
+    if sys.argv[1] == "random-wait":
+        skip_random_wait(Path(sys.argv[2]))
+    else:
+        prepare(Path(sys.argv[1]))

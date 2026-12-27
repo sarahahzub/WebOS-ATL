@@ -214,6 +214,7 @@ docker exec "$C" /usr/bin/python3.13 /tmp/pyz.py /tmp/pyz-src
 docker exec "$C" rm -rf /tmp/pyz.py /tmp/pyz-src
 docker exec "$C" rm -rf /tmp/py3.tgz; docker exec "$C" tar czf /tmp/py3.tgz -C /tmp py3
 docker cp "$C":/tmp/py3.tgz "$W/py3.tgz"; mkdir -p "$W/py3x"; tar xzf "$W/py3.tgz" -C "$W/py3x"
+python3 "$Z/prepare_runtime.py" random-wait "$W/py3x/py3/lib"   # as the runtime's, so the package holds one copy
 docker exec "$C" rm -rf /tmp/mkpy3.sh /tmp/py3.tgz
 docker exec "$C" rm -rf /tmp/nrb-src /tmp/nrb-out /tmp/nrb-x
 echo "== stage"
