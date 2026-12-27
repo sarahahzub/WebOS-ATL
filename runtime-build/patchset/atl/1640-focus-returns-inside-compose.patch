@@ -1,0 +1,168 @@
+From e474ac39913d236a60d31cbafaf2f20a1ef050cb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 19:34:27 -0600
+Subject: [PATCH] DpadFocus: the focus inside a Compose view returns to where
+ it was lost
+
+Compose drops the focus when the focused item is rebuilt, for example a list row whose song starts. The next arrow put it on
+the first row again, so a remote could not go from one song to the next. The runtime now moves it back to its last place
+before the arrow is handled. OK only shows it there: it clicks nothing that had no frame.
+---
+ src/api-impl-jni/widgets/WrapperWidget.c | 25 +++++++++
+ src/api-impl/android/atl/DpadFocus.java  | 71 ++++++++++++++++++++++++
+ 2 files changed, 96 insertions(+)
+
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 4eeead2..0d36510 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -914,6 +914,27 @@ gboolean atl_ime_keyboard_enter(guint keycode, gboolean down);
+ jobject atl_route_key(JNIEnv *, GtkEventControllerKey *, guint, guint, GdkModifierType, int);
+ void atl_route_taken(GtkEventControllerKey *);
+ 
++/* android.atl.DpadFocus.lostKey: a Compose view that lost its inner focus gets it back before an arrow or OK is handled */
++static gboolean lost_focus_key(JNIEnv *env, jobject view, guint keyval, gboolean down)
++{
++	static jclass cls;
++	static jmethodID lost;
++	gboolean ok = keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_ISO_Enter;
++	if (!ok && keyval != GDK_KEY_Left && keyval != GDK_KEY_Right && keyval != GDK_KEY_Up && keyval != GDK_KEY_Down)
++		return FALSE;
++	if (!lost) {
++		cls = _REF((*env)->FindClass(env, "android/atl/DpadFocus"));
++		lost = (*env)->GetStaticMethodID(env, cls, "lostKey", "(Landroid/view/View;ZZ)Z");
++	}
++	jboolean r = (*env)->CallStaticBooleanMethod(env, cls, lost, view, ok, down);
++	if ((*env)->ExceptionCheck(env)) {
++		atl_describe_exception(env, __func__);
++		(*env)->ExceptionClear(env);
++		return FALSE;
++	}
++	return r;
++}
++
+ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, WrapperWidget *wrapper)
+ {
+ 	JNIEnv *env = get_jni_env();
+@@ -923,6 +944,8 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval,
+ 		return FALSE;
+ 	if (dpad_focus_inside(env, wrapper->jobj)) /* the window's dispatch brings it here in order */
+ 		return FALSE;
++	if (lost_focus_key(env, wrapper->jobj, keyval, TRUE))
++		return TRUE;
+ 
+ 	jobject key_event = atl_route_key(env, controller, keyval, keycode, state, ACTION_DOWN);
+ 	if (!key_event) return TRUE;
+@@ -958,6 +981,8 @@ static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval,
+ 		return FALSE;
+ 	if (dpad_focus_inside(env, wrapper->jobj))
+ 		return FALSE;
++	if (lost_focus_key(env, wrapper->jobj, keyval, FALSE))
++		return TRUE;
+ 
+ 	jobject key_event = atl_route_key(env, controller, keyval, keycode, state, ACTION_UP);
+ 	if (!key_event) return TRUE;
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index 8c65166..60d9a55 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -724,6 +724,15 @@ public final class DpadFocus {
+ 			return false;
+ 		if (current != null && (!keyable(current) || !within(current, root)))
+ 			set(null, 0);
++		if (current == null && seenIn != null && within(seenIn.get(), root) && restoreLost(seenIn.get())) {
++			if (d != 0) { /* an UP alone: GTK's own navigation took the DOWN */
++				long now = SystemClock.uptimeMillis();
++				current.dispatchKeyEvent(down ? e : new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0));
++			} else {
++				okShown = down && isConfirm(code);
++			}
++			return true;
++		}
+ 		if (current == null && focusNear(root, d)) {
+ 			confirmDownTaken = down; /* an OK only shows where the focus went: it must not click a view the user did not pick */
+ 			return true;
+@@ -1429,6 +1438,12 @@ public final class DpadFocus {
+ 				Rect r = innerRect(v);
+ 				boolean same = r == null ? innerLast == null : r.equals(innerLast);
+ 				innerLast = r;
++				if (r != null && v == current) {
++					if (seenIn == null || seenIn.get() != v)
++						seenIn = new java.lang.ref.WeakReference<View>(v);
++					seen = r;
++					seenMoving = !same;
++				}
+ 				innerStable = same ? Math.min(5, innerStable + 1) : 0;
+ 				if (!same)
+ 					innerShown = false;
+@@ -1443,11 +1458,67 @@ public final class DpadFocus {
+ 		}
+ 	};
+ 
++	/* Compose drops the focus inside its view when the focused item is rebuilt (a list row whose song starts), and gives it to
++	 * the first item with the next key: the second song of a list could not be reached. The focus goes back to where it was
++	 * before that key is handled: with arrows from the first item to the old place, as Compose offers no other way. */
++	private static java.lang.ref.WeakReference<View> seenIn;
++	private static Rect seen; /* the last inner focus of seenIn */
++	private static boolean seenMoving; /* it was lost while it moved: the page slid away */
++	private static int toward(Rect at, Rect to) { /* never LEFT: it could turn down a slider on a screen that has changed */
++		if (at.right <= to.left)
++			return KeyEvent.KEYCODE_DPAD_RIGHT;
++		return at.bottom <= to.centerY() ? KeyEvent.KEYCODE_DPAD_DOWN : at.top >= to.centerY() ? KeyEvent.KEYCODE_DPAD_UP : 0;
++	}
++	private static boolean okShown;
++	/* native: an arrow or OK for a view that holds the key focus; true: it is not passed on. OK only shows where the focus is:
++	 * neither its down nor its up may click something that had no frame */
++	public static boolean lostKey(View v, boolean ok, boolean down) {
++		if (ok && okShown) {
++			okShown = down;
++			return true;
++		}
++		return down && restoreLost(v) && (okShown = ok);
++	}
++	private static boolean restoreLost(View v) {
++		if (!ENABLED || current != null || v == null || seenIn == null || seenIn.get() != v || seenMoving || !valid(v) || innerRect(v) != null)
++			return false;
++		Rect to = seen;
++		if (!v.atlGtkFocused())
++			set(v, View.FOCUS_DOWN);
++		Rect at = innerRect(v);
++		for (int i = 0, last = 0; i < 16; i++) {
++			int code = at == null ? KeyEvent.KEYCODE_DPAD_DOWN : toward(at, to);
++			if (code == 0 || (last != 0 && code != last && (code <= KeyEvent.KEYCODE_DPAD_DOWN) == (last <= KeyEvent.KEYCODE_DPAD_DOWN)))
++				break; /* there, or past it */
++			long now = SystemClock.uptimeMillis();
++			v.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0));
++			v.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0));
++			Rect next = innerRect(v);
++			if (next == null || next.equals(at))
++				break;
++			last = at == null ? 0 : code;
++			at = next;
++		}
++		if (traceLeft > 0)
++			trace("lost focus of " + name(v) + " at " + to.toShortString() + " -> " + at);
++		if (at == null || !Rect.intersects(at, to)) { /* another page: from its first item, as without a place */
++			seenIn = null;
++			v.clearFocus();
++			set(null, View.FOCUS_DOWN);
++			return false;
++		}
++		set(v, View.FOCUS_DOWN);
++		scheduleInner();
++		return true;
++	}
++
+ 	static void set(View v, int d) {
+ 		View old = current;
+ 		if (old == v)
+ 			return;
+ 		current = v;
++		if (v != null)
++			seenIn = null;
+ 		/* a Compose view that already holds the native focus never
+ 		 * activates its inner focus. AndroidComposeView.requestFocus() returns at once when
+ 		 * isFocused() — and ATL's isFocused() is true once the view holds the GTK focus, which
+-- 
+2.56.0
+
