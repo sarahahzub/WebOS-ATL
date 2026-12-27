@@ -2,6 +2,19 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.261
+
+- **webOS 7 with a PowerVR graphics chip.** Apps closed with their first picture there. They should now stay open.
+- **webOS 3.** On some TVs only the start picture came and then everything closed. ATL WebOS and its apps should now start there, and secure connections work. With hardware video switched on, the sound now plays through the app's own output. webOS 3 is still not officially supported, so reports from such TVs help.
+- **webOS 4.5: apps made of web pages.** They found no usable web engine on that version and now open.
+- **Videos.** A video opened right after another one with a different kind of sound had no picture. It now plays. A video without sound starts at once and no longer loses frames in its first seconds.
+- **Smoother apps.** Apps made with Jetpack Compose drew their whole screen again for every frame. They now draw only what changed, in step with the screen.
+- **Remote control.** Text fields, switches, sliders and drop-down lists can be reached and used with the arrow keys and OK, and the focus stays in its place when the selected item goes away.
+- **Music players.** Fixed a crash when a song starts, a leak with every song, and prepared songs that played silently.
+- **Fewer apps that wait for ever or close by themselves.** An app whose ads cannot load goes on to the video, and small memory errors that Android forgives no longer end an app.
+- **Secure connections.** Fewer servers are refused, because their certificates are checked as on Android.
+- **Less memory and faster installs.** An app's icon no longer stays in memory while the app runs, and apps with large resource files are read much faster.
+
 ## 0.2.260
 
 - **A smaller download, and more free storage.** The package is about 10 MB smaller, on the TV too. Apps you install from now on take less room as well, because their code is stored once instead of twice: about a fifth less over the apps we tried. For an app you already have, install its APK again.
