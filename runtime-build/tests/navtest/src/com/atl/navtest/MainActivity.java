@@ -75,9 +75,26 @@ public class MainActivity extends Activity {
 		paths();
 		root = new LinearLayout(this); root.setOrientation(1);
 		setContentView(root);
-		screen(0);
-		h.post(poll);
-		log("READY");
+		texts(0, 0);
+	}
+
+	/* paints and text layouts that nobody uses any more give their native memory back (they never did: 2 KB each) */
+	void texts(final int round, final long first) {
+		for (int i = 0; i < 6000; i++)
+			new android.text.StaticLayout("some text " + i, new android.text.TextPaint(), 500, android.text.Layout.Alignment.ALIGN_NORMAL, 1, 0, false).getHeight();
+		System.gc();
+		System.runFinalization();
+		h.postDelayed(new Runnable() { public void run() {
+			if (round < 3) {
+				texts(round + 1, round == 0 ? rssKb() : first);
+				return;
+			}
+			long grown = rssKb() - first;
+			log("texts: memory " + (grown < 15000 ? "stays" : "grows by " + grown + " KB"));
+			screen(0);
+			h.post(poll);
+			log("READY");
+		} }, 400);
 	}
 
 	public boolean onKeyDown(int code, KeyEvent e) {

@@ -45,6 +45,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1620 | A layer recorded with Skia says that it is valid: Compose no longer records the whole screen for every frame |
 | 1650 | Transforming a path no longer leaks memory; `transform(matrix, out)` writes `out` |
 | 1660 | A view is drawn again when only the transparency, place or scale of one of its layers changed: Compose menus that fade in |
+| 1670 | Paints and text layouts give their native memory back when nobody uses them any more |
 
 ## Read or compare the source
 
