@@ -40,6 +40,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1350 | The buffers of an EGL surface follow the size of its view, and video behind them stays in its place |
 | 1360 | The window starts with the size of the display, so a dialog that opens before the first frame gets the whole screen |
 | 1370 | An activity and a dialog of the same size draw into buffers of their own; one that leaves the screen passes its buffer on |
+| 1590 | Music players: a crash and a leak in the sound decoders, no silent playback of prepared tracks |
 | 1610 | The app's frames come from the window's frame clock; `ATL_FRAME_STATS=1` logs them once a second |
 | 1620 | A layer recorded with Skia says that it is valid: Compose no longer records the whole screen for every frame |
 | 1660 | A view is drawn again when only the transparency, place or scale of one of its layers changed: Compose menus that fade in |

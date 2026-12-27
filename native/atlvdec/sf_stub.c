@@ -225,7 +225,17 @@ static void *presenter(void *arg)
 	return NULL;
 }
 
-void _ZN17StarfishMediaAPIsC1EPKc(void *self, const char *uid) { (void)self, (void)uid; }
+/* a second object in one process kills it, as on the TV ("LSRegisterPubPriv FAILED", see sf_need_fresh) */
+void _ZN17StarfishMediaAPIsC1EPKc(void *self, const char *uid)
+{
+	(void)self, (void)uid;
+	static int n;
+	const char *e = getenv("ATLVDEC_SF_SAMEPROC");
+	if (n++ && !(e && !strcmp(e, "1"))) {
+		S("second constructor in this process: abort\n");
+		abort();
+	}
+}
 void _ZN17StarfishMediaAPIsD1Ev(void *self) { (void)self; S("destructor\n"); }
 void _ZN17StarfishMediaAPIs16notifyForegroundEv(void *self) { (void)self; }
 
@@ -238,8 +248,8 @@ int _ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_PvES2_(void *self, const char *payloa
 {
 	(void)self;
 	S("Load %.1200s\n", payload);
-	const char *no = getenv("SFSTUB_NO_LOAD"); /* 1: refuse every Load, dv: one with Dolby Vision */
-	if (no && (strcmp(no, "dv") || strstr(payload, "DolbyHdrInfo")))
+	const char *no = getenv("SFSTUB_NO_LOAD"); /* 1: refuse every Load, dv: one with Dolby Vision, pcm: one with sound */
+	if (no && (!strcmp(no, "dv") ? strstr(payload, "DolbyHdrInfo") : !strcmp(no, "pcm") ? strstr(payload, "pcmInfo") : payload))
 		return 0;
 	const char *r = getenv("SFSTUB_RATE"), *l = getenv("SFSTUB_LOG"), *cp = getenv("SFSTUB_CAP");
 	pthread_mutex_lock(&m);

@@ -483,6 +483,9 @@ static struct {
 } ast;
 static int64_t err_f_ns;
 static int err_n;
+/* a segment without a track (lone_due): its frames count from here, the last one released and its place, it runs alone */
+static int64_t lone_from_ns, lone_last_ns, lone_out;
+static int lone_ran;
 
 static struct {
 	unsigned long dues, timed, corrections, holds, resyncs, feeds, full, errors, lead;
@@ -567,8 +570,17 @@ static void do_pause(int64_t now, const char *why)
 	acb_play_pending = 0;
 	if (!playing)
 		return;
-	if (!mode_b || seg.live) /* Mode B before a frame was presented: the pipeline has not started, the clock stays */
+	if (!mode_b || seg.live) { /* Mode B before a frame was presented: the pipeline has not started, the clock stays */
+		int64_t from = hold_k_us;
 		hold_k_us = pos_out_us(now);
+		/* no frame reported since the Play: the clock is a guess, and the pipeline may still wait for a frame (up to
+		 * 1 s ahead was seen, and the next video that far off). Its own position then, where it is between the two */
+		if (mode_b && A.playtime && !clock_samples()) {
+			int64_t pt = A.playtime(obj) / 1000;
+			if (pt >= from && pt < hold_k_us)
+				hold_k_us = pt;
+		}
+	}
 	int rc = A.pause(obj);
 	playing = 0;
 	ssguard_state(0);
@@ -686,7 +698,6 @@ static void state_reset(void)
 {
 	playing = replayed = realign = acb_play_pending = 0;
 	ssguard_state(0);
-	hidden = 0;
 	hold_at_us = 0;
 	play_at_ns = hold_k_us = c_guess_ns = 0;
 	a_starved = 0;
@@ -1093,6 +1104,12 @@ static int pcm_rate_ok(uint32_t r)
 }
 
 static int do_load(int audio, char *msg, size_t n);
+static int load_failed; /* a Load that waited for the audio track failed, with and without it */
+
+int sf_load_failed(void)
+{
+	return load_failed;
+}
 
 int sf_audio_open(const struct avd_aopen *a, char *msg, size_t n)
 {
@@ -1110,7 +1127,7 @@ int sf_audio_open(const struct avd_aopen *a, char *msg, size_t n)
 		if (do_load(1, msg, n)) {
 			char m2[160];
 			LOG("Mode B: the Load with audio failed (%s): video only", msg);
-			if (do_load(0, m2, sizeof(m2)))
+			if ((load_failed = !!do_load(0, m2, sizeof(m2))))
 				LOG("Load failed: %s", m2);
 			return -4;
 		}
@@ -1373,6 +1390,8 @@ static void seg_open(int load, int how)
 	seg.key_pts = seg.dec_max = seg.anchor_pts = INT64_MIN;
 	seg.open_ns = now;
 	seg.audio_free = 1;
+	lone_from_ns = lone_last_ns = 0;
+	lone_ran = 0;
 	seg.dec_hi = clk >= 2000 ? clk - 1000 : 0; /* the Load's: at 0, where the clock starts */
 	seg.dec_lo = seg.dec_hi > DEC_ROOM_US ? seg.dec_hi - DEC_ROOM_US : 0;
 	pthread_mutex_lock(&mu);
@@ -1503,10 +1522,72 @@ static int cmp64(const void *a, const void *b)
 	return x < y ? -1 : x > y;
 }
 
+/* Mode B without a track in the pipeline: the audio track starts and stops the clock, but the next video on a loaded
+ * pipeline can have none, or one this pipeline does not take (44.1 kHz after 48 kHz, mono, AC-3): it plays on ALSA. The
+ * clock then stood still for good: sound, and a black or frozen picture. Such a video runs on the app's release times
+ * alone: it starts LONE_WAIT after the first shown frame (its track may still come) and holds when they stop. */
+#define LONE_WAIT_NS 500000000LL
+
+/* it starts up to a second after its due times: b_due moves it onto them, at 2x. A move cut short by a pause was measured
+ * against the due times before it: its rest put every later frame behind the clock, dropped, and with no frame shown
+ * nothing was measured again. For the same reason the move starts here when the clock ran past the last released frame */
+static void lone_align(void)
+{
+	seg.guessed = 1;
+	seg.aligned = seg.late = seg.err_n = 0;
+	corr_left_us = hold_k_us > lone_out ? hold_k_us - lone_out : 0;
+	corr_fast = corr_left_us > 0;
+	corr_until_pts = corr_left_us ? INT64_MAX : INT64_MIN;
+}
+
+static void lone_due(int64_t now, int64_t due, int64_t pts)
+{
+	if (seg.anchor_pts == INT64_MIN)
+		return;
+	if (due) { /* also while a track plays: it can go away without a pause, and the clock runs on */
+		int64_t out = ring_find(pts);
+		lone_out = out == INT64_MIN ? pts + shift_us : out;
+		lone_last_ns = now;
+	}
+	if (a_attached) {
+		lone_from_ns = 0;
+		lone_ran = 0;
+		return;
+	}
+	if (!due)
+		return;
+	if (!lone_from_ns)
+		lone_from_ns = now;
+	if (!lone_ran && now - lone_from_ns <= LONE_WAIT_NS)
+		return;
+	seg.audio_free = 0; /* the clock is past the segment's start: a track that comes now starts at the clock */
+	if (!playing) {
+		lone_ran = 1;
+		lone_align();
+		do_play(now, "no audio track in this pipeline: the video runs alone");
+	}
+}
+
+/* the app stopped releasing frames (paused): hold before the pipeline runs past the last one, as Mode A. A track that
+ * went away without a pause leaves the clock running: it is held only after LONE_GAP, as the app may be replacing the
+ * track, and the picture plays on meanwhile. */
+#define LONE_GAP_NS 1000000000LL
+static void lone_tick(int64_t now)
+{
+	int64_t fu = frame_us ? frame_us : 33367, quiet = 5 * fu * 1000 / 2 > 100000000LL ? 5 * fu * 1000 / 2 : 100000000LL;
+	if (!playing || a_attached || seg.anchor_pts == INT64_MIN || !lone_last_ns || pos_out_us(now) <= lone_out + fu ||
+	    now - lone_last_ns <= (lone_ran ? quiet : LONE_GAP_NS))
+		return;
+	lone_ran = 1; /* the next frame starts it again at once */
+	do_pause(now, "the app stopped releasing frames");
+	lone_align();
+}
+
 static void b_due(int64_t due, int64_t pts)
 {
 	int64_t now = mono_ns();
 	st.dues++;
+	lone_due(now, due, pts);
 	if (seg.anchor_pts == INT64_MIN) {
 		if (!due) {
 			seg.dec_released++;
@@ -1693,6 +1774,10 @@ static void close_plane(void)
 static int do_load(int audio, char *msg, size_t n)
 {
 	const struct avd_open *o = &cur;
+	if (sf_need_fresh()) { /* a refused Load, tried again without its sound or Dolby Vision: a second object kills us */
+		snprintf(msg, n, "Starfish Load refused the stream, and this process had its one pipeline");
+		return -1;
+	}
 	if (use_acb && acb_start(getenv("APPID"), msg, n))
 		return -1;
 	constructed++;
@@ -1782,6 +1867,7 @@ int sf_open(const struct avd_open *o, const char *window_id, char *msg, size_t n
 		return -1;
 	snprintf(wid, sizeof(wid), "%s", window_id ? window_id : "");
 	cur = *o;
+	hidden = 0; /* not in state_reset(): the app can hide the view while the Load waits for the audio track */
 	pw_pts = pw_dec_max = INT64_MIN;
 	pw_dec_n = 0;
 	const char *off = getenv("ATLVDEC_SF_AUDIO");
@@ -1806,10 +1892,15 @@ int sf_is_loaded(void)
 	return loaded;
 }
 
+static int hdr_kind(uint32_t transfer) /* what setHdrInfo declares with the Load: HDR10, HLG or nothing */
+{
+	return transfer == 16 || transfer == 18 ? (int)transfer : 0;
+}
+
 int sf_same_stream(const struct avd_open *o)
 {
 	return (loaded || pair_wait) && o->codec == cur.codec && o->width == cur.width && o->height == cur.height &&
-	       o->dolby_profile == cur.dolby_profile;
+	       o->dolby_profile == cur.dolby_profile && hdr_kind(o->transfer) == hdr_kind(cur.transfer);
 }
 
 void sf_reuse(void)
@@ -2077,7 +2168,7 @@ void sf_tick(void)
 		char m[160];
 		pair_wait = 0;
 		LOG("Mode B: no audio track came: video only (the app's sound stays on ALSA)");
-		if (do_load(0, m, sizeof(m)))
+		if ((load_failed = !!do_load(0, m, sizeof(m))))
 			LOG("Load failed: %s", m);
 	}
 	if (!loaded)
@@ -2105,9 +2196,10 @@ void sf_tick(void)
 		replayed = 1;
 		LOG("Play after loadCompleted -> %d", A.play(obj) & 0xFF);
 	}
-	if (mode_b)
+	if (mode_b) {
 		b_tick(now);
-	else if (playing && rel_ns && !realign) { /* the app stopped releasing: hold before the pipeline runs past its last frame */
+		lone_tick(now);
+	} else if (playing && rel_ns && !realign) { /* the app stopped releasing: hold before the pipeline runs past its last frame */
 		int64_t fu = frame_us ? frame_us : 33367, pos = pos_out_us(now);
 		int64_t quiet = 5 * fu * 1000 / 2 > 100000000LL ? 5 * fu * 1000 / 2 : 100000000LL;
 		if (pos > rel_out + fu && now - rel_ns > quiet)
@@ -2148,7 +2240,7 @@ void sf_area(int x, int y, int w, int h)
 
 void sf_unload(void)
 {
-	pair_wait = 0;
+	pair_wait = load_failed = 0;
 	pw_pts = INT64_MIN;
 	if (a_attached || aq_n) {
 		a_attached = a_playing = 0;

@@ -1,0 +1,269 @@
+From d078c90c467ee560cd559ea8e9fc87d81b11e21b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 17:34:16 -0600
+Subject: [PATCH] MediaCodec, AudioTrack: a crash, a leak and silent playback
+ in music players
+
+- The first sound a software decoder gave out could end the app ("free(): invalid pointer"): av_channel_layout_copy frees
+  what its target holds, and the target was an uninitialized variable.
+- Every sound decoder kept about 80 KB after its release (the resampler).
+- A track that was filled but not played started by itself: a player that prepares the next songs had them all running
+  silently, each write after an underrun, at twice the speed. Tracks now start at play().
+- After an underrun a player that writes 20 ms at a time without waiting ran dry again at every write. It now starts
+  again with 100 ms.
+- The ALSA period callback is only added for an app that listens: it turned off the PCM's lock.
+---
+ .../audio/android_media_AudioTrack.c          | 105 +++++++++++-------
+ .../media/android_media_MediaCodec.c          |   4 +-
+ src/api-impl/android/media/AudioTrack.java    |   1 +
+ 3 files changed, 70 insertions(+), 40 deletions(-)
+
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+index 62e8359..6ab7841 100644
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -335,7 +335,13 @@ static void alsa_setup(JNIEnv *env, jobject this, jint rate, jint channel_config
+ 	snd_pcm_uframes_t start_frames = app_frames < buffer_size_as_uframes_t ? app_frames : buffer_size_as_uframes_t;
+ 	if (period_size && start_frames >= period_size)
+ 		start_frames = (start_frames / period_size) * period_size;
+-	snd_pcm_sw_params_set_start_threshold(pcm_handle, sw_params, start_frames ? start_frames : period_size);
++	if (!start_frames)
++		start_frames = period_size;
++	/* never by itself: a track that was filled but not played yet (a player that prepares the next song) stays silent
++	 * until play(). track_start() starts it. */
++	snd_pcm_uframes_t boundary;
++	if (snd_pcm_sw_params_get_boundary(sw_params, &boundary) == 0)
++		snd_pcm_sw_params_set_start_threshold(pcm_handle, sw_params, boundary);
+ 	snd_pcm_sw_params_set_avail_min(pcm_handle, sw_params, period_size);
+ 
+ 	snd_pcm_sw_params(pcm_handle, sw_params);
+@@ -367,13 +373,28 @@ static void alsa_setup(JNIEnv *env, jobject this, jint rate, jint channel_config
+ 		printf("AudioTrack: PCM '%s' (%s), %u Hz, buffer %lu frames (%lu ms, the app asked for %lu), period %lu frames, "
+ 		       "starts at %lu frames\n", snd_pcm_name(pcm_handle), snd_pcm_type_name(snd_pcm_type(pcm_handle)), tmp,
+ 		       (unsigned long)got_buffer, tmp ? (unsigned long)(got_buffer * 1000 / tmp) : 0, (unsigned long)app_frames,
+-		       (unsigned long)got_period, (unsigned long)(start_frames ? start_frames : period_size));
++		       (unsigned long)got_period, (unsigned long)start_frames);
+ 	}
+ 
+ 	_SET_LONG_FIELD(this, "pcm_handle", _INTPTR(pcm_handle));
+ 	_SET_LONG_FIELD(this, "params", _INTPTR(params));
+ 	_SET_INT_FIELD(this, "channels", channels_out);
+ 	_SET_INT_FIELD(this, "period_time", period_time);
++	_SET_INT_FIELD(this, "start_frames", start_frames);
++}
++
++/* frames written to a PCM that does not run yet */
++static snd_pcm_sframes_t frames_waiting(snd_pcm_t *pcm_handle)
++{
++	snd_pcm_uframes_t buffer, period;
++	snd_pcm_sframes_t room = snd_pcm_avail_update(pcm_handle);
++	return room >= 0 && snd_pcm_get_params(pcm_handle, &buffer, &period) == 0 ? (snd_pcm_sframes_t)buffer - room : 0;
++}
++
++static void track_start(snd_pcm_t *pcm_handle, snd_pcm_sframes_t enough)
++{
++	if (snd_pcm_state(pcm_handle) == SND_PCM_STATE_PREPARED && frames_waiting(pcm_handle) >= enough)
++		snd_pcm_start(pcm_handle);
+ }
+ 
+ /* tv32 Mode B (atl_avb.c): the track's audio goes into the hardware video's pipeline, and its position comes from that
+@@ -407,7 +428,7 @@ static snd_pcm_t *avb_fallback(JNIEnv *env, jobject this, struct avb_track *t)
+ 	return _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
+ }
+ 
+-static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume, gboolean nonblocking, int channels);
++static int write_frames(JNIEnv *env, jobject this, snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume);
+ 
+ /* A pending track: made in Mode B while no hardware video was open. ExoPlayer makes its AudioTrack before the video
+  * decoder, and fills it before play(). Its writes are held here (nothing of it has played) until it is decided where it
+@@ -445,7 +466,7 @@ static snd_pcm_t *avb_to_alsa(JNIEnv *env, jobject this, struct avb_track *t)
+ 	alsa_setup(env, this, t->rate, t->cfg, t->bytes);
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
+ 	if (pcm_handle && t->held_frames)
+-		write_frames(pcm_handle, t->held, t->held_frames, 1.0f, FALSE, t->ch);
++		write_frames(env, this, pcm_handle, t->held, t->held_frames, 1.0f);
+ 	avb_held_free(t);
+ 	free(t);
+ 	return pcm_handle;
+@@ -653,38 +674,27 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play(JNIEnv *env, j
+ 
+ 	// FIXME - this callback should probably be set up elsewhere
+ 
+-	JavaVM *jvm;
+-	(*env)->GetJavaVM(env, &jvm);
+-
+-	struct jni_callback_data *callback_data = malloc(sizeof(struct jni_callback_data));
+-	callback_data->jvm = jvm;
+-	callback_data->this = _REF(this);
+-	callback_data->this_class = _REF(_CLASS(this));
+-	callback_data->listener = _REF(_GET_OBJ_FIELD(this, "periodic_update_listener", "Landroid/media/AudioTrack$OnPlaybackPositionUpdateListener;"));
+-	callback_data->period_time = period_time;
+-
+-	// microseconds to milliseconds
+-	//g_timeout_add (period_time / 1000, G_SOURCE_FUNC(helper_loop), callback_data);
+-
+ 	/*--↓*/
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
+ 
+-	snd_async_handler_t *pcm_callback;
+-
+-	/* once per track: every play() after a pause added another handler (and leaked its callback data) */
+-	if (!_GET_INT_FIELD(this, "async_handler_added")) {
++	/* once per track: every play() after a pause added another handler (and leaked its callback data). Only for an app
++	 * that listens: alsa-lib turns the PCM's lock off for it (snd_pcm_async) and keeps the handlers of all PCMs in one
++	 * list without a lock, while players write, ask for the position and release on different threads. */
++	jobject listener = _GET_OBJ_FIELD(this, "periodic_update_listener", "Landroid/media/AudioTrack$OnPlaybackPositionUpdateListener;");
++	if (listener && !_GET_INT_FIELD(this, "async_handler_added")) {
++		snd_async_handler_t *pcm_callback;
++		struct jni_callback_data *callback_data = malloc(sizeof(struct jni_callback_data));
++		(*env)->GetJavaVM(env, &callback_data->jvm);
++		callback_data->this = _REF(this);
++		callback_data->this_class = _REF(_CLASS(this));
++		callback_data->listener = _REF(listener);
++		callback_data->period_time = period_time;
+ 		ignore_stray_sigio();
+ 		snd_async_add_pcm_handler(&pcm_callback, pcm_handle, periodic_update_callback, callback_data);
+ 		_SET_INT_FIELD(this, "async_handler_added", 1);
+-	} else {
+-		_UNREF(callback_data->this);
+-		_UNREF(callback_data->this_class);
+-		if (callback_data->listener)
+-			_UNREF(callback_data->listener);
+-		free(callback_data);
+ 	}
+ 	/* resume a paused stream; a prepared one (new, or flushed) starts only when audio is queued, else
+-	 * snd_pcm_start would underrun at once; an empty one starts by itself at the first writes (start threshold) */
++	 * snd_pcm_start would underrun at once; an empty one starts at the first writes (write_frames) */
+ 	snd_pcm_state_t st = snd_pcm_state(pcm_handle);
+ 	if (st == SND_PCM_STATE_PAUSED) {
+ 		if (snd_pcm_pause(pcm_handle, FALSE) < 0) {
+@@ -694,9 +704,7 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play(JNIEnv *env, j
+ 	}
+ 	if (st == SND_PCM_STATE_SETUP || st == SND_PCM_STATE_XRUN)
+ 		snd_pcm_prepare(pcm_handle);
+-	snd_pcm_sframes_t queued = 0;
+-	if (snd_pcm_state(pcm_handle) == SND_PCM_STATE_PREPARED && snd_pcm_delay(pcm_handle, &queued) == 0 && queued > 0)
+-		snd_pcm_start(pcm_handle);
++	track_start(pcm_handle, 1);
+ 	null_clock_pause(pcm_handle, FALSE);
+ 	track_stats_restart(pcm_handle);
+ 	/*--↑*/
+@@ -808,18 +816,28 @@ static void track_stats_release(snd_pcm_t *pcm_handle)
+ 	g_mutex_unlock(&track_stats_lock);
+ }
+ 
+-static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume, gboolean nonblocking, int channels)
++static int write_frames(JNIEnv *env, jobject this, snd_pcm_t *pcm_handle, const void *buffer, int frames_to_write, float volume)
+ {
++	int channels = _GET_INT_FIELD(this, "channels");
+ 	if (!pcm_handle || channels <= 0)
+ 		return -3; /* AudioTrack.ERROR_INVALID_OPERATION */
++	gboolean real = snd_pcm_type(pcm_handle) != SND_PCM_TYPE_NULL;
++	gboolean playing = _GET_INT_FIELD(this, "playbackState") == android_media_AudioTrack_PLAYSTATE_PLAYING;
++	gboolean app_waits = _GET_INT_FIELD(this, "write_nonblocking") == 0;
++	/* AOSP: a track that does not play takes what fits and returns, or the write would wait for ever */
++	gboolean nonblocking = !app_waits || !playing;
++	jint start_frames = _GET_INT_FIELD(this, "start_frames");
+ 	/* WRITE_NON_BLOCKING: only what fits now, and nothing when there is no room (the app tries again later). An
+ 	 * underrun (-EPIPE) goes on to the write below, which recovers the PCM. The "null" PCM keeps its own clock below. */
+-	if (nonblocking && pcm_handle && snd_pcm_type(pcm_handle) != SND_PCM_TYPE_NULL) {
++	if (nonblocking && real) {
+ 		snd_pcm_sframes_t room = snd_pcm_avail(pcm_handle);
+ 		if (room >= 0 && room < frames_to_write)
+ 			frames_to_write = room;
+-		if (frames_to_write <= 0)
++		if (frames_to_write <= 0) {
++			if (playing)
++				track_start(pcm_handle, start_frames);
+ 			return 0;
++		}
+ 	}
+ 	if (volume != 1.f) {
+ 		for (int i = 0; i < frames_to_write * channels; i++)
+@@ -836,8 +854,17 @@ static int write_frames(snd_pcm_t *pcm_handle, const void *buffer, int frames_to
+ 		xrun = TRUE;
+ 		snd_pcm_recover(pcm_handle, frames_written, 1);
+ 		frames_written = snd_pcm_writei(pcm_handle, buffer, frames_to_write);
+-		snd_pcm_start(pcm_handle);
++		/* A player hands over 20 ms at a time without waiting: started with only that, the PCM ran dry before the
++		 * next write, at every write, and took the audio at twice its speed. It starts again with 100 ms. An app that
++		 * waits in write() may have nothing more to say: at once. */
++		jint again = app_waits ? 1 : _GET_INT_FIELD(this, "period_time") / 1000 * _GET_INT_FIELD(this, "sampleRateInHz") / 1000 * 2;
++		if (again < start_frames) {
++			start_frames = again;
++			_SET_INT_FIELD(this, "start_frames", start_frames);
++		}
+ 	}
++	if (playing && real)
++		track_start(pcm_handle, start_frames);
+ 	if (frames_written < 0) {
+ 		/* once the handle is in a bad state every write fails, so this used to print per buffer: 6361 lines in one
+ 		 * session, which rotated the 512 KB log and took the record of what the app had been doing with it. */
+@@ -866,9 +893,8 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1write___3BIIF(JNIEn
+ 		pcm_handle = r == -2 ? _PTR(_GET_LONG_FIELD(this, "pcm_handle")) : avb_fallback(env, this, t);
+ 	}
+ 
+-	gboolean nonblocking = _GET_INT_FIELD(this, "write_nonblocking") != 0;
+ 	jbyte *buffer = _GET_BYTE_ARRAY_ELEMENTS(audio_data);
+-	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_bytes, frames_to_write, volume, nonblocking, _GET_INT_FIELD(this, "channels"));
++	snd_pcm_sframes_t frames_written = write_frames(env, this, pcm_handle, buffer + offset_in_bytes, frames_to_write, volume);
+ 	_RELEASE_BYTE_ARRAY_ELEMENTS(audio_data, buffer);
+ 
+ 	return frames_written;
+@@ -888,9 +914,8 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1write___3SIIF(JNIEn
+ 		pcm_handle = r == -2 ? _PTR(_GET_LONG_FIELD(this, "pcm_handle")) : avb_fallback(env, this, t);
+ 	}
+ 
+-	gboolean nonblocking = _GET_INT_FIELD(this, "write_nonblocking") != 0;
+ 	jshort *buffer = (*env)->GetShortArrayElements(env, audio_data, NULL);
+-	snd_pcm_sframes_t frames_written = write_frames(pcm_handle, buffer + offset_in_shorts, frames_to_write, volume, nonblocking, _GET_INT_FIELD(this, "channels"));
++	snd_pcm_sframes_t frames_written = write_frames(env, this, pcm_handle, buffer + offset_in_shorts, frames_to_write, volume);
+ 	(*env)->ReleaseShortArrayElements(env, audio_data, buffer, 0);
+ 
+ 	return frames_written;
+@@ -966,6 +991,8 @@ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1getPlaybackHeadPosi
+ 	if (delay >= 0)
+ 		return delay;
+ 
++	if (snd_pcm_state(pcm_handle) == SND_PCM_STATE_PREPARED) /* not started: all of it waits */
++		return frames_waiting(pcm_handle);
+ 	/* The delay query itself can reveal an underrun. PulseAudio still
+ 	 * reports output latency in XRUN, even though the PCM queue is empty. */
+ 	int rc = snd_pcm_delay(pcm_handle, &delay);
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index c6007a6..e9e342f 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -1255,7 +1255,7 @@ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1dequeueOutputBuffer
+ 			printf("ctx->sample_fmt = %d\n", codec_ctx->sample_fmt);
+ 
+ 			/* at most stereo out: Android's mixer, and the app's AudioTrack (getOutputFormat), are stereo */
+-			AVChannelLayout out_layout;
++			AVChannelLayout out_layout = {0}; /* av_channel_layout_copy frees what it holds: stack leftovers crashed the app */
+ 			if (codec_ctx->ch_layout.nb_channels > 2)
+ 				out_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
+ 			else
+@@ -1535,6 +1535,8 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1release(JNIEnv *env
+ 		fprintf(stderr, "ATL_HWDEC: released (%lu AUs fed)\n", hw->fed);
+ 		g_idle_add(hwdec_close_idle, hw);
+ 	}
++	if (ctx->codec->codec_type == AVMEDIA_TYPE_AUDIO)
++		swr_free(&ctx->audio.swr);
+ 	if (ctx->codec->codec_type == AVMEDIA_TYPE_VIDEO)
+ 		av_free(ctx->video.extradata);
+ 	if (ctx->codec->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.sws) {
+diff --git a/src/api-impl/android/media/AudioTrack.java b/src/api-impl/android/media/AudioTrack.java
+index 87c9e8e..95d5583 100644
+--- a/src/api-impl/android/media/AudioTrack.java
++++ b/src/api-impl/android/media/AudioTrack.java
+@@ -49,6 +49,7 @@ public class AudioTrack {
+ 	long params;
+ 	int channels;
+ 	int period_time;
++	int start_frames; // the native side starts playing with this much queued, once play() was called
+ 	// mostly
+ 	static int frames;
+ 	OnPlaybackPositionUpdateListener periodic_update_listener;
+-- 
+2.56.0
+
