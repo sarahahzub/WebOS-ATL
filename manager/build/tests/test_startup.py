@@ -49,7 +49,15 @@ with tempfile.TemporaryDirectory() as td:
             (Path(tmp) / m._art_name(apk, ext)).write_bytes(data)
         return True
     m._dex2oat = compile_app
+    real, ram = open, []
+    m.open = lambda f, *a, **k: real(ram[0], *a, **k) if f == '/proc/meminfo' else real(f, *a, **k)
+    for kb, mode in ((2296900, 'speed'), (1200000, 'normal')):  # nothing chosen: by the TV's RAM
+        ram[:] = [d / 'meminfo']
+        ram[0].write_text('MemTotal: %d kB\n' % kb)
+        assert m.startup_mode(app) == mode
+    del m.open
     assert m.set_startup(app, 'speed')[0]
+    assert m.startup_mode(app) == 'speed'
     assert m.read_settings(app)['STARTUP'] == 'speed'
     m._dex2oat = lambda *args: False
     assert not m.set_startup(app, 'normal')[0]
