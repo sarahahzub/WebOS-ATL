@@ -11,6 +11,7 @@ grep -aq "FT END" $H/app.log || { echo "FAIL the frames stopped"; pkill -KILL -f
 pkill -KILL -f "frametest-run/app/app.apk"
 tr -cd '[:print:]\t\n' < $H/app.log > "$OUT.log"
 grep -aq "FT layer kept true" "$OUT.log" || { echo "FAIL a recorded layer is not kept"; exit 1; }
+grep -aq "FT layer change drawn true" "$OUT.log" || { echo "FAIL a view is not drawn again when only its layer changed"; exit 1; }
 grep -a '^ *AtlFrames' "$OUT.log" | tail -n +4 | awk '{ms+=$2; f+=$4; p+=$7; l+=$9; w+=$17*$4; k+=$25; for(i=1;i<=NF;i++) if($i=="GCs"){g+=$(i-1); gm+=$(i+1)}}
 	END {if (!ms) {print "FAIL no AtlFrames lines"; exit 1}
 	printf "%.1f app frames/s, %.1f painted/s, %.1f late/s, %.2f GCs/s, GC %.1f%% of the time\n", f*1000/ms, p*1000/ms, l*1000/ms, g*1000/ms, gm*100/ms

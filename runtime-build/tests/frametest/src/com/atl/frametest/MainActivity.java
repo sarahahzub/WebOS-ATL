@@ -16,7 +16,7 @@ public class MainActivity extends Activity {
 	class Mover extends View implements Choreographer.FrameCallback {
 		final Paint paint = new Paint();
 		final long end = SystemClock.uptimeMillis() + SECONDS * 1000;
-		int frames;
+		int frames, draws;
 		long x;
 		Object[] garbage;
 
@@ -37,10 +37,21 @@ public class MainActivity extends Activity {
 			if (SystemClock.uptimeMillis() < end)
 				Choreographer.getInstance().postFrameCallback(this);
 			else
+				postDelayed(new Runnable() { public void run() { layerChange(); } }, 500); /* its last frame is drawn */
+		}
+
+		/* what Compose does when only a layer's transparency or place changed: the view must be drawn again */
+		void layerChange() {
+			final int before = draws;
+			getParent().onDescendantInvalidated(this, this);
+			postDelayed(new Runnable() { public void run() {
+				System.out.println("FT layer change drawn " + (draws > before));
 				System.out.println("FT END " + frames);
+			} }, 500);
 		}
 
 		protected void onDraw(Canvas canvas) {
+			draws++;
 			canvas.drawRect(x, 20, x + 200, 60, paint);
 		}
 	}
