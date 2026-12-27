@@ -1,0 +1,46 @@
+From 79c85c2a4ea6c58448000d87c2a9d8149efc4681 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 23:28:59 -0600
+Subject: [PATCH] tv32: the native heap is counted at most four times a second
+
+ART asks for the size of the native heap at every 128th native allocation, to decide about a garbage collection. Android's
+allocator answers at once; glibc's mallinfo() visits every free chunk. A music player with synchronised lyrics (a regex
+Matcher per word) spent 4 to 6 % of its main thread there on a webOS TV.
+
+The count is kept for 250 ms. What Java registers itself, such as the pixels of a bitmap, is still added exactly.
+---
+ art/runtime/gc/heap.cc | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/art/runtime/gc/heap.cc b/art/runtime/gc/heap.cc
+index ff53f789..e06a9b78 100644
+--- a/art/runtime/gc/heap.cc
++++ b/art/runtime/gc/heap.cc
+@@ -2654,6 +2654,15 @@ void Heap::TraceHeapSize(size_t heap_size) {
+ size_t Heap::GetNativeBytes() {
+   size_t malloc_bytes;
+ #if defined(__BIONIC__) || defined(__GLIBC__)
++  // glibc's mallinfo() visits every free chunk of every arena: milliseconds once the heap has pieces, and this runs for
++  // every 128th native allocation (each regex Matcher is one). The count is kept for 250 ms; bitmaps register their size.
++  static std::atomic<uint64_t> counted_at{0};
++  static std::atomic<size_t> counted{0};
++  const uint64_t now = NanoTime();
++  const uint64_t at = counted_at.load(std::memory_order_acquire);
++  if (at != 0 && now - at < MsToNs(250)) {
++    return counted.load(std::memory_order_relaxed) + native_bytes_registered_.load(std::memory_order_relaxed);
++  }
+   size_t mmapped_bytes;
+   struct mallinfo mi = mallinfo();
+   // In spite of the documentation, the jemalloc version of this call seems to do what we want,
+@@ -2672,6 +2681,8 @@ size_t Heap::GetNativeBytes() {
+   if (mmapped_bytes > malloc_bytes) {
+     malloc_bytes = mmapped_bytes;
+   }
++  counted.store(malloc_bytes, std::memory_order_relaxed);
++  counted_at.store(now, std::memory_order_release);
+ #else
+   // We should hit this case only in contexts in which GC triggering is not critical. Effectively
+   // disable GC triggering based on malloc().
+-- 
+2.56.0
+
