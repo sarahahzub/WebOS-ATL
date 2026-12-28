@@ -196,6 +196,55 @@ def check_wrapper(root, apk):
         assert not (root / alternate / "run/gpu-off").exists() and not (root / alternate / "run/gpu-failed").exists()
 
 
+def check_left_folder(root):
+    """webOS 3 keeps the folder of a removed app, with the run/ of an app that was opened"""
+    pkg = "org.demo.left"
+    name = m.app_id_for(pkg)
+    folder = root / name
+
+    def remover(method, args, fin, timeout, poll):
+        assert method.endswith("/dev/remove") and not poll()
+        for f in ("appinfo.json", "apk.conf", "app.apk"):
+            (folder / f).unlink()
+        assert poll()
+        return '{"id":"%s","statusValue":31,"details":{"state":"removed"}}' % name
+
+    def put():
+        (folder / "run").mkdir(parents=True, exist_ok=True)
+        (folder / "apk.conf").write_text("PKG=%s\n" % pkg)
+        (folder / "appinfo.json").write_text('{"title":"Demo","version":"1.0.1"}')
+        (folder / "app.apk").write_bytes(b"x")
+        (folder / "run/private").mkdir(exist_ok=True)
+        (folder / "run/private/f").write_text("old")
+
+    rmtree = m.shutil.rmtree
+    with patch.object(m, "lunapub", return_value=""), patch.object(m, "lunapub_until", remover), \
+            patch.object(m, "detect_usb_drives", return_value=[]), patch.object(m, "cleanup_helper_sync"), \
+            patch.object(m.time, "sleep", side_effect=AssertionError("must not wait")):
+        put()
+        assert m.remove_app(name) == (True, "removed") and not folder.exists()  # the manager may delete the rest
+        put()
+        assert name in [a["id"] for a in m.installed()]
+        with patch.object(m.shutil, "rmtree", lambda p, **k: None):  # it may not
+            assert m.remove_app(name) == (True, "removed")
+    assert (folder / "run/private/f").exists() and not m.app_there(name)
+    assert name not in [a["id"] for a in m.installed()]
+    assert m.app_id_for(pkg) == name  # free again, also the third time
+    (folder / "apk.conf").write_text("PKG=org.other\n")
+    assert m.app_id_for(pkg) != name
+    (folder / "apk.conf").unlink()
+    if os.getuid():
+        folder.chmod(0)
+        assert m.app_there(name)  # cannot be read: not taken for empty
+        folder.chmod(0o755)
+    with patch.object(m.shutil, "rmtree", lambda p, **k: None):
+        m._run_afresh(name)
+    assert not list((folder / "run").iterdir()) and (folder / "run").stat().st_mode & 0o777 == 0o777
+    assert len(list(folder.glob("run.old-*/private/f"))) == 1
+    m._run_afresh(name)
+    rmtree(folder)
+
+
 def check_transfers():
     class Broken(io.BytesIO):
         def read(self, n):
@@ -293,9 +342,10 @@ with tempfile.TemporaryDirectory() as td:
     m.jail_files = lambda: (None, "unavailable")
     m.log = m.status = lambda *args: None
     check_wrapper(root, check_splits(root))
+    check_left_folder(root)
     (root / "compact").mkdir()
     check_compact(root / "compact")
     check_transfers()
     m.jail_files = lambda: (True, "")
     check_move(root)
-    print("PASS: split selection, code stored once, streaming IPK, install state, IDs, interrupted transfers and USB rollback")
+    print("PASS: split selection, code stored once, streaming IPK, install state, IDs, removed apps, interrupted transfers and USB rollback")

@@ -248,10 +248,36 @@ def lunapub(uri, payload, n=1, wait_ms=0, timeout=60):
 
 
 # ------------------------------------------------------------------ apps
+def app_there(appid):
+    """the app is installed. webOS 3 removes only the files that were in the app's package: its folder stays, with the
+    run/ of an app that was opened, and often only root may delete that"""
+    try:
+        names = os.listdir(os.path.join(APPS, appid))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True  # not known
+    return any(n in names for n in ("appinfo.json", "apk.conf", "app.apk"))
+
+
+def _run_afresh(appid):
+    """an app installed into the folder of a removed one starts without its state, which may be another user's by now"""
+    run = os.path.join(APPS, appid, "run")
+    old = "%s.old-%d" % (run, time.time())
+    try:
+        os.rename(run, old)
+        os.mkdir(run)
+        os.chmod(run, 0o777)
+    except OSError as e:
+        log("the removed %s's run folder stays in use:" % appid, repr(e))
+        return
+    shutil.rmtree(old, ignore_errors=True)  # the rest is the app's own: run.sh
+
+
 def installed():
     out = []
     for d in sorted(os.listdir(APPS)):
-        if not d.startswith(PREFIX):
+        if not d.startswith(PREFIX) or not app_there(d):
             continue
         conf = {}
         try:
@@ -1867,7 +1893,7 @@ def app_id_for(pkg):
     available = None
     for name in (primary, alternate):
         folder = os.path.join(APPS, name)
-        if not os.path.lexists(folder):
+        if not os.path.lexists(folder) or not app_there(name):
             available = available or name
             continue
         try:
@@ -2163,7 +2189,8 @@ def install_apk(apk_path, src, resources=None, compact=False):
             log("install %s: GPU on again (run/gpu-off removed)" % appid)
     except OSError:
         pass
-    if not os.path.isdir(os.path.join(APPS, appid)):
+    left = os.path.isdir(os.path.join(APPS, appid)) and not app_there(appid)
+    if left or not os.path.isdir(os.path.join(APPS, appid)):
         _waited(appid)  # of an earlier install that was removed on the TV's home screen
     if helper_moved(appid):
         return queue_usb_apk(appid, apk_path, resources)
@@ -2196,6 +2223,8 @@ def install_apk(apk_path, src, resources=None, compact=False):
     failed = re.search(r'"state"\s*:\s*"[^"]*fail[^"]*"|"errorText"\s*:\s*"[^"]+|"returnValue"\s*:\s*false', out, re.I)
     ok = not failed and (app_version(appid) == ver or re.search(r'"state"\s*:\s*"installed"', out))
     if ok:
+        if left:
+            _run_afresh(appid)
         if old_usb and not os.path.islink(os.path.join(APPS, appid, "app.apk")):
             storage_files.remove_tree(old_usb)
         status("preparing %s (native libraries, compiled code)" % title)
@@ -2300,10 +2329,11 @@ def remove_app(appid, allow_legacy=False):
     lunapub("luna://com.webos.applicationManager/dev/closeByAppId", {"id": appid}, timeout=20)
     fin = lambda t: re.search(r'"state"\s*:\s*"(removed|.*fail.*)"', t) or '"errorText"' in t
     out = lunapub_until("luna://com.webos.appInstallService/dev/remove", {"id": appid, "subscribe": True}, fin,
-                        timeout=180, poll=lambda: not os.path.isdir(os.path.join(APPS, appid)))
+                        timeout=180, poll=lambda: not app_there(appid))
     log("dev/remove", appid, out.replace("\n", " ")[-400:])
     for _ in range(20):
-        if not os.path.isdir(os.path.join(APPS, appid)):
+        if not app_there(appid):
+            shutil.rmtree(os.path.join(APPS, appid), ignore_errors=True)  # what webOS 3 leaves, as far as it may
             _waited(appid)
             _rm, left = _remove_usb_trees(appid)
             cleanup_helper_sync()

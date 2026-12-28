@@ -9,6 +9,8 @@ M=$(dirname "$D")/@MANAGER@
 R=$D/run
 ulimit -c 0
 umask 022  # manager reads the launcher logs
+# the state of an app that was removed from this folder (nrmgr.py, _run_afresh)
+for f in "$D"/run.old-*; do [ -d "$f" ] && rm -rf "$f" 2>/dev/null < /dev/null & done
 # a toast names the problem on the TV (best effort: luna-send may be absent in the jail); the log line stays either way
 toast() { for b in luna-send-pub luna-send; do command -v $b >/dev/null 2>&1 && $b -n 1 luna://com.webos.notification/createToast "{\"sourceId\":\"$ID\",\"message\":\"$1\"}" >/dev/null 2>&1 && return 0; done; return 0; }
 title() { T=$(sed -n 's/.*"title"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$D/appinfo.json" 2>/dev/null | head -1); [ -n "$T" ] || T="$ID"; printf '%s' "$T" | tr -d '"\'; }
