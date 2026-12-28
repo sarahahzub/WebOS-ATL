@@ -1,0 +1,1 @@
+Run: python3 run.py <patched ATL src/api-impl-jni/media/android_media_MediaExtractor.c> <output-dir>. Compile exact fd_read/fd_seek code using UBSan and exercise safe invalid-range rejection and normal file reads/seek. Seven checks, no protected media. Requires prior 1670-extractor-fd-seek-position.patch.

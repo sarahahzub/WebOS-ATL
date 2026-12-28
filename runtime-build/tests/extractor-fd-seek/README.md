@@ -1,0 +1,1 @@
+Run: python3 run.py <patched ATL src/api-impl-jni/media/android_media_MediaExtractor.c> <output-dir>. The exact fd_seek implementation is compiled with a minimal standalone struct and exercised against an actual POSIX temporary file and duplicated descriptor. No FFmpeg, TV or media required. The baseline fails three checks; the patch passes all seven.
