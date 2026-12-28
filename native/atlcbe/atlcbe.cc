@@ -1474,9 +1474,10 @@ extern "C" __attribute__((visibility("default"))) int atlcbe_main(int argc, char
                       "--ignore-gpu-blacklist", "--enable-threaded-compositing", "--enable-neva-ime",
                       "--autoplay-policy=no-user-gesture-required", "--force-low-end-device-mode",
                       "--enable-features=NetworkServiceInProcess2", "--user-agent-suffix=SmartTV",
-                      // no passkeys, as in Android's WebView: LG's engine offers them, but no request is ever answered
-                      // (not even after its timeout), and a sign-in page that asks for one waits forever
-                      "--disable-blink-features=WebAuth"};
+                      // no passkeys and no Bluetooth, as in Android's WebView: LG's engine offers both to pages, but
+                      // credentials.get({publicKey}) and bluetooth.getAvailability() are never answered, and Google's
+                      // sign-in page waits for the answer
+                      "--disable-blink-features=WebAuth,WebBluetooth"};
   for (const char* s : sw)
     args[na++] = s;
   static char a_nl[640];
