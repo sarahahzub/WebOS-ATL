@@ -75,6 +75,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1905 | A native activity keeps its picture when the app shows a view |
 | 1910 | `PopupWindow.update`, popups outside the window, no background without a theme |
 | 1910 | `postInvalidateDelayed`, `onVisibilityAggregated`, `onWindowVisibilityChanged`, `addContentView`, `setImageURI`, volume steps and muting |
+| 1910 | `postInvalidateDelayed`, `onVisibilityAggregated`, `onWindowVisibilityChanged`, `addContentView`, `setImageURI` |
 | 1915 | `AudioTrack`: the old stereo constant, channel and format getters |
 | 1920 | Shared storage under its fixed names (`/sdcard`, `/storage/emulated/0`, ...) |
 | 1920 | `CookieManager` reads and clears the cookies of the TV's web engine, so sign-in pages give the app its session |
