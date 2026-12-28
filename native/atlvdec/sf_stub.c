@@ -20,7 +20,8 @@
  * SFSTUB_PLAY_JUMP_MS=<n>: after a flush, the clock starts n ms ahead of where it was held (the TV's pipeline: up to
  * ~210 ms, "the clock started -195 ms after Play"). SFSTUB_CB_LATE_MS=<n>: after each start of the clock, the first
  * FRAMEREADY reports come late, n ms, then n/2, n/4 ... (a busy TV at a start): the helper's clock estimate, the earliest
- * report, moves after the app took its audio timestamp. */
+ * report, moves after the app took its audio timestamp.
+ * With SFSTUB_WEBOS4 (ACB): SFSTUB_ERROR=1 reports an error before loadCompleted, SFSTUB_NEVER_LOADED=1 never sends that. */
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <stdint.h>
@@ -202,8 +203,12 @@ static void *presenter(void *arg)
 			if (getenv("SFSTUB_WEBOS4")) {
 				c(0x04, 0, "{\"width\":1280}", x);
 				c(0x07, 0, "{\"channels\":2}", x);
-				S("LOADCOMPLETED\n");
-				c(0x16, 0, NULL, x);
+				if (getenv("SFSTUB_ERROR"))
+					c(0x13, 5, "stub error", x);
+				if (!getenv("SFSTUB_NEVER_LOADED")) {
+					S("LOADCOMPLETED\n");
+					c(0x16, 0, NULL, x);
+				}
 			} else
 				c(1, 0, "{\"loadCompleted\":true}", x);
 		}

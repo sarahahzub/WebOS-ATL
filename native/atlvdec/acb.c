@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* webOS 4 has Starfish but no wl_webos_foreign exported window. ACB connects
+/* webOS 3 and 4 have Starfish but no wl_webos_foreign exported window. ACB connects
  * the player's media ID to the TV's video sink. Keep this dependency optional
  * even on 4.x and never pass the NDL v2 ABI to an NDL v1 library.
  *
@@ -10,6 +10,7 @@
 #include <stdio.h>
 
 #include "acb.h"
+#include "caps.h"
 
 void avd_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define LOG(...) avd_log("starfish: ACB " __VA_ARGS__)
@@ -68,11 +69,11 @@ int acb_probe(void *player, char *why, size_t n)
 		REQUIRE(destroy, destroy);
 #undef REQUIRE
 		api.audio = dlsym(h, "AcbAPI_setMediaAudioData");
-		LOG("webOS 4 video plane available");
+		LOG("video plane available");
 	}
 out:
 	if (missing)
-		return snprintf(why, n, "webOS 4 video needs %s", missing), -1;
+		return snprintf(why, n, "video on webOS 3 and 4 needs %s", missing), -1;
 	return 0;
 }
 
@@ -110,8 +111,14 @@ int acb_bind(void *player, char *why, size_t n)
 void acb_place(const int area[4])
 {
 	bool full = !area[0] && !area[1] && area[2] == 1920 && area[3] == 1080;
-	int rc = api.window(id, area[0], area[1], area[2], area[3], full, &task);
-	LOG("display %d,%d %dx%d -> %d", area[0], area[1], area[2], area[3], rc);
+	int a[4];
+	/* places count in the TV's menu layer. On models where it is smaller than 1920x1080 LG makes them 1.5 times
+	 * bigger, whatever its size (1366x768 there): they are for 1280x720. */
+	int small = !full && caps.osd_w > 0 && caps.osd_w < 1920;
+	for (int i = 0; i < 4; i++)
+		a[i] = small ? area[i] * 2 / 3 : area[i];
+	int rc = api.window(id, a[0], a[1], a[2], a[3], full, &task);
+	LOG("display %d,%d %dx%d%s -> %d", a[0], a[1], a[2], a[3], small ? " (of 1280x720)" : "", rc);
 }
 
 static void set_state(int next)

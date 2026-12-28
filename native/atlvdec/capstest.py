@@ -10,7 +10,9 @@ getConfigs (ATLVDEC_LUNA), then checks the JSON it writes for ATL (ATLVDEC_CAPS)
   2. a second start on the same firmware reuses the TV's flags without asking again; a new firmware asks;
   3. a k5lp TV whose jail lacks /dev/rtkmem: no hardware video (HELLO "none", OPEN refused), and with it: works;
   4. webOS 4.4: NDL v2 is never called (OPEN in release-time mode refused), Starfish uses ACB without a window ID;
-  5. Dolby Vision: declared in the Load on a TV that has it, left out elsewhere, HDR10 when the TV refuses it."""
+  5. webOS 3.4: the first video on LG's player is a trial; two failures turn hardware video off;
+  6. a small picture is placed in the TV's menu layer;
+  7. Dolby Vision: declared in the Load on a TV that has it, left out elsewhere, HDR10 when the TV refuses it."""
 import json
 import os
 import shutil
@@ -172,6 +174,91 @@ def check_plane(exe, root, caps, env, check):
           '"windowId":"win1"' in log.read_text().rsplit("[sf-stub] Load ", 1)[-1], reply)
 
 
+def check_trial(exe, root, caps, env, check):
+    """webOS 3: the first video on LG's player is a trial, kept beside the capabilities file"""
+    build_plane(root)
+    fs(root, "3.4.3", "k2l", True)
+    kept = Path(caps + ".player")
+    config = dict(env, ATLVDEC_LUNA="0", ATLVDEC_LINGER="0", SFSTUB_WEBOS4="1", ATLVDEC_TRIAL_MS="500",
+                  ATLVDEC_WINID_FILE=os.path.join(root, "missing"))
+
+    def video(frames=130, kill=False, **extra):
+        """one start of the helper with one video of `frames` frames: accepted, what is kept while it plays, and after it"""
+        h = Helper(exe, root, caps, dict(config, **extra))
+        with sftest.connect(h.sock) as sock:
+            st, _ = msg(sock, AVD_OPEN, sftest.open_v2(w=1280, h=720, fps_milli=100000))
+            start = time.monotonic_ns() + 100000000
+            during = kept.read_text().split()[0] if kept.exists() else ""
+            for i in range(frames if not st else 0):
+                try:
+                    sftest.send(sock, sftest.AVD_FEED, sftest.au(i * 10000), i * 10000)
+                    sftest.send(sock, sftest.AVD_DUE, struct.pack("<q", start + i * 10000000), i * 10000)
+                except OSError:
+                    break
+                time.sleep(.01)
+            try:
+                again = msg(sock, AVD_HELLO)[1]
+            except OSError:
+                again = sock.recv(80)[20:].split(b"\0")[0].decode()  # what it said before it hung up
+            if kill:
+                h.p.kill()
+        h.stop()
+        return st == 0, during, kept.read_text().split()[0] if kept.exists() else "", again
+
+    ready, none, failed = "atlvdec 2 starfish", "atlvdec 2 none", "the TV's player failed"  # then the helper hangs up
+    a = video(20)
+    check("3.4 a video closed early proves nothing", a[:3] == (True, "1", "") and a[3].startswith(ready), str(a))
+    a = video()
+    check("3.4 a video that plays ends the trial", a[:3] == (True, "1", "-1"), str(a))
+    a = video(5, kill=True)
+    check("3.4 no trial after that", a[:3] == (True, "-1", "-1"), str(a))
+    fs(root, "3.4.4", "k2l", True)
+    a = video(5, kill=True)
+    check("3.4 other firmware: a new trial, a hang counts", a[:3] == (True, "1", "1"), str(a))
+    a = video(SFSTUB_NEVER_LOADED="1")
+    check("3.4 a player that never loads is given up", a == (True, "2", "2", failed), str(a))
+    a = video()
+    check("3.4 after two failures: software at once", a == (False, "2", "2", none)
+          and json.loads(Path(caps).read_text())["backend"] == "none", str(a))
+    a = video(5, ATLVDEC_LEGACY_ACB="1")
+    check("3.4 forced on", a[0] and a[3].startswith(ready), str(a))
+    kept.unlink(missing_ok=True)
+    a = video(SFSTUB_ERROR="1")
+    check("3.4 an error ends hardware video for this start", a == (True, "1", "1", failed), str(a))
+    a = video(SFSTUB_NO_LOAD="1")
+    check("3.4 a refused Load too", a[0] is False and a[2:] == ("2", none), str(a))
+    kept.unlink(missing_ok=True)
+    a = video(5, kill=True)
+    b = video()
+    check("3.4 it plays after one hang", a[2] == "1" and b[:3] == (True, "2", "-1"), "%s %s" % (a, b))
+    kept.unlink(missing_ok=True)
+    fs(root, "4.4.3", "o18", True)
+    a = video(5)
+    check("4.4 has no trial", a[:3] == (True, "", ""), str(a))
+
+
+def check_places(exe, root, caps, env, check):
+    """a picture smaller than the screen on models with a smaller menu layer (tv.model.osdResolution, width << 12 | height)"""
+    log = Path(root, "helper.log")
+    for width, height, placed in [(1920, 1080, "window 160 90 1600 900 0"), (1366, 768, "window 106 60 1066 600 0"), (0, 0, "window 160 90 1600 900 0")]:
+        if os.path.exists(caps):
+            os.unlink(caps)
+        reply = json.dumps({"returnValue": True, "configs": {"tv.model.supportHDR": True, "tv.model.osdResolution": width << 12 | height}})
+        config = dict(env, ATLVDEC_LUNA="echo '%s'" % reply, ATLVDEC_LINGER="0", SFSTUB_WEBOS4="1", ATLVDEC_WINID_FILE=os.path.join(root, "missing"))
+        for start in ("asked", "kept"):
+            if start == "kept":
+                config["ATLVDEC_LUNA"] = "0"
+            h = Helper(exe, root, caps, config)
+            wait_caps(caps, lambda j: j["tv"]["known"])
+            with sftest.connect(h.sock) as sock:
+                msg(sock, AVD_OPEN, sftest.open_v2(w=1280, h=720))
+                sftest.send(sock, sftest.AVD_AREA, struct.pack("<4i", 160, 90, 1600, 900))
+                time.sleep(.1)
+            h.stop()
+            trace = log.read_text().rsplit("acb-stub create", 1)[-1]
+            check("4.4 menu layer %d (%s)" % (width, start), placed in trace and "window 0 0 1920 1080 1" in trace)
+
+
 def check_dolby(exe, root, caps, env, check):
     log = Path(root, "helper.log")
 
@@ -284,26 +371,27 @@ def main():
     j = json.load(open(caps))
     check("webOS 4.4: NDL v2 refused", st != 0 and "webOS 5" in m, "%d %s" % (st, m))
     check("webOS 4.4: caps ndlV2 false", j["ndlV2"] is False and j["webos"] == 4, str(j))
-    # webOS 3: do not advertise a new route by default. Only the explicit
-    # diagnostic option uses the existing ACB plane path on webOS 3.
+    # webOS 3: the same route as webOS 4, unless it is turned off
     fs(root, "3.9.3", "m16p", True)
-    conf = dict(env, ATLVDEC_LUNA="0", ATLVDEC_WINID_FILE="", SFSTUB_WEBOS4="1")
+    conf = dict(env, ATLVDEC_LUNA="0", ATLVDEC_WINID_FILE=os.path.join(root, "missing"), SFSTUB_WEBOS4="1")
     h = Helper(exe, root, caps, conf)
-    st, hello = h.ask(AVD_HELLO)
-    h.stop()
-    check("3.9 no window: hardware not offered by default", st == 0 and hello == "atlvdec 2 none", hello)
-    h = Helper(exe, root, caps, dict(conf, ATLVDEC_LEGACY_ACB="1"))
     st, reply = h.ask(AVD_OPEN, open_msg(1, True))
     h.stop()
-    check("3.9 diagnostic ACB route", st == 0 and "starfish" in reply, reply)
+    check("3.9 ACB route", st == 0 and "starfish" in reply, reply)
+    h = Helper(exe, root, caps, dict(conf, ATLVDEC_LEGACY_ACB="0"))
+    _, hello = h.ask(AVD_HELLO)
+    started = time.monotonic()
+    st, reply = h.ask(AVD_OPEN, open_msg(1, True))
+    h.stop()
+    check("3.9 turned off: refused at once", hello == "atlvdec 2 none" and st != 0 and time.monotonic() - started < 2, reply)
     # Request hardware video plus the paired Starfish audio mode.
     audio_open = bytearray(open_msg(1, True))
     struct.pack_into("<I", audio_open, 12, 3)  # AVD_OPEN_AHEAD | AVD_OPEN_AUDIO
     audio_open = bytes(audio_open)
     for version, overrides, expect_audio, label in [
-        ("3.9.3", {"ATLVDEC_LEGACY_ACB": "1"}, False, "3.9 opt-in defaults to separate audio"),
-        ("3.9.3", {"ATLVDEC_LEGACY_ACB": "1", "ATLVDEC_SF_AUDIO": "1"}, True, "3.9 explicit paired audio preserved"),
-        ("3.9.3", {"ATLVDEC_LEGACY_ACB": "1", "ATLVDEC_SF_AUDIO": "0"}, False, "3.9 explicit separate audio preserved"),
+        ("3.9.3", {}, False, "3.9 defaults to separate audio"),
+        ("3.9.3", {"ATLVDEC_SF_AUDIO": "1"}, True, "3.9 explicit paired audio preserved"),
+        ("3.9.3", {"ATLVDEC_SF_AUDIO": "0"}, False, "3.9 explicit separate audio preserved"),
         ("4.4.3", {}, True, "4.4 default paired audio unchanged"),
         ("4.4.3", {"ATLVDEC_SF_AUDIO": "0"}, False, "4.4 explicit separate audio preserved"),
     ]:
@@ -315,6 +403,8 @@ def main():
         finally:
             h.stop()
     check_plane(exe, root, caps, env, check)
+    check_trial(exe, root, caps, env, check)
+    check_places(exe, root, caps, env, check)
     fs(root, "5.5.0", "m16p", True)
     h = Helper(exe, root, caps, dict(env, ATLVDEC_LUNA="0", ATLVDEC_BACKEND="ndl"))
     st, m = h.ask(AVD_OPEN, open_msg(1, False))

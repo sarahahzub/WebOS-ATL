@@ -14,11 +14,11 @@ const char *sf_codecs(void);                     /* "h264 hevc vp9 av1" (what th
 int sf_limit(uint32_t codec, int *w, int *h, int *fps); /* 1: the TV's decoder for it is known, and its largest size */
 int sf_has_hdr(void);                            /* setHdrInfo is there (HDR10/HLG metadata reaches the pipeline) */
 int sf_codec_ok(uint32_t codec);                 /* the codec can go to Starfish on this TV */
-/* load for this stream; window_id = exported window or NULL for webOS 4 ACB. 0 ok, else msg says why */
+/* load for this stream; window_id = exported window or NULL for ACB (webOS 3, 4). 0 ok, else msg says why */
 int sf_need_fresh(void);                          /* a pipeline was built in this process: the next needs a fresh one */
 int sf_open(const struct avd_open *o, const char *window_id, char *msg, size_t n);
 int sf_is_loaded(void);
-int sf_load_failed(void);                        /* the Load that waited for the audio track failed (until sf_unload) */
+int sf_load_failed(void);                        /* the Load that waited for the audio track, or a trial (caps.h), failed (until sf_unload) */
 int sf_same_stream(const struct avd_open *o);    /* loaded with this codec + size (linger reuse) */
 void sf_reuse(void);                             /* a new client takes over the loaded pipeline: splice + hold */
 int sf_feed(const void *buf, uint32_t len, int64_t pts_us); /* 0 accepted, 1 full (retry later), -1 error */

@@ -1,0 +1,284 @@
+From a6794a43f51832e056899bc8307972f83d07dd06 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:00:56 +0530
+Subject: [PATCH] MediaCodec: a video goes on in software when the TV's player
+ fails
+
+The hardware video helper can find out that the TV's player does not work only
+after it has taken the video. It says so now and hangs up. A MediaCodec then
+continues with FFmpeg from the next input that can be decoded by itself; output
+buffers the app still holds from before are recognised by a mark. An NDK codec
+reports an error, on which players use their own decoder.
+---
+ .../media/android_media_MediaCodec.c          | 119 ++++++++++++++----
+ src/libandroid/media.c                        |  13 +-
+ 2 files changed, 106 insertions(+), 26 deletions(-)
+
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index e9e342f..ad685fe 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -85,6 +85,7 @@ _Static_assert(sizeof(struct avd_open2) == 56, "avd_open layout");
+ 
+ #include "../audio/atl_avb.h"
+ 
++#define HW_TOKEN "atlhwtk" /* marks an output buffer of the hardware session, which FFmpeg may have followed */
+ #define HW_WINDOW 4
+ #define HW_MAX_AUS 24
+ #define HW_MAX_BYTES (8 << 20)
+@@ -101,6 +102,7 @@ struct hwdec {
+ 	pthread_mutex_t lock; /* fd writes: codec thread + main thread (AREA) */
+ 	int fd;
+ 	gboolean dead, closed, debug;
++	gboolean gave_up; /* the helper said that the TV's player failed: FFmpeg goes on (hwdec_to_software) */
+ 	struct hw_au *aus; /* unsent, decode order */
+ 	int n_aus, cap_aus;
+ 	size_t bytes;
+@@ -118,6 +120,7 @@ struct hwdec {
+ 	gboolean hevc;
+ 	gboolean base_layer; /* Dolby Vision as HDR10: Dolby's NAL units are left out */
+ 	gboolean vp9;   /* frames as they are (VP9, AV1, VP8): no Annex-B parsing, no csd */
++	uint32_t codec; /* as in OPEN */
+ 	gboolean mpeg2; /* MPEG-2 video: a picture start code (00 00 01 00) makes an AU a picture */
+ 	gboolean ahead; /* protocol-2 helper: AUs at queue time, AVD_DUE with the frame's pts at release */
+ 	gboolean avb;   /* tv32 Mode B: the helper takes the app's audio into this stream's pipeline (atl_avb.c) */
+@@ -174,13 +177,19 @@ static int hw_write_all(int fd, const void *p, size_t n)
+ 	return 0;
+ }
+ 
++static int hw_result(int fd, int timeout_ms, char *msg, size_t n);
++
+ static void hw_send(struct hwdec *hw, uint32_t type, const void *a, size_t alen, const void *b, size_t blen, int64_t pts)
+ {
+ 	pthread_mutex_lock(&hw->lock);
+ 	if (!hw->dead && hw->fd >= 0) {
+ 		struct avd_hdr h = {type, alen + blen, pts};
+ 		if (hw_write_all(hw->fd, &h, sizeof(h)) || (alen && hw_write_all(hw->fd, a, alen)) || (blen && hw_write_all(hw->fd, b, blen))) {
+-			fprintf(stderr, "ATL_HWDEC: helper connection lost (%s); video stops\n", strerror(errno));
++			int err = errno;
++			char msg[64];
++			hw->gave_up = hw_result(hw->fd, 20, msg, sizeof(msg)) != -1000;
++			fprintf(stderr, "ATL_HWDEC: helper connection lost (%s); %s\n", hw->gave_up ? msg : strerror(err),
++			        hw->gave_up ? "FFmpeg goes on" : "video stops");
+ 			hw->dead = TRUE;
+ 		} else if (hw->debug) {
+ 			fprintf(stderr, "ATL_HWDEC: -> type %u len %zu pts %" PRId64 "\n", type, alen + blen, pts);
+@@ -550,6 +559,7 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 	hw->base_layer = hevc && ctx->hw_dolby < 0;
+ 	hw->vp9 = vp9 || av1 || vp8; /* whole frames (AV1: temporal units), no csd in front */
+ 	hw->mpeg2 = mpeg2;
++	hw->codec = o.o.codec;
+ 	hw->ahead = strstr(rmsg, " ahead") != NULL;
+ 	hw->avb = hw->ahead && strstr(rmsg, " audio") != NULL;
+ 	if (hw->avb)
+@@ -673,6 +683,7 @@ static jint hwdec_dequeue(JNIEnv *env, struct hwdec *hw, jobject buffer, jobject
+ 	uint8_t *raw = get_nio_buffer(env, buffer, &array_ref, &array);
+ 	memcpy(raw, &token, sizeof(token));
+ 	memcpy(raw + 8, &tok_pts, sizeof(tok_pts)); /* output buffers are 8 KiB */
++	memcpy(raw + 16, HW_TOKEN, sizeof(HW_TOKEN));
+ 	release_nio_buffer(env, array_ref, array);
+ 	_SET_INT_FIELD(buffer_info, "offset", 0);
+ 	_SET_INT_FIELD(buffer_info, "size", sizeof(token));
+@@ -734,6 +745,80 @@ static void hwdec_release(JNIEnv *env, struct hwdec *hw, jobject buffer, jboolea
+ 	}
+ }
+ 
++/* FFmpeg can start with this input. H.264 always: it shows nothing before a picture it can decode. */
++static gboolean hw_key_input(const struct hwdec *hw, const uint8_t *b, size_t n)
++{
++	if (hw->vp9) { /* VP9, AV1 (a sequence header, maybe after a temporal delimiter) or VP8 */
++		if (hw->codec == 4)
++			return n > 2 && ((b[0] >> 3 & 15) == 1 || ((b[0] >> 3 & 15) == 2 && (b[2] >> 3 & 15) == 1));
++		if (hw->codec == 6)
++			return n && !(b[0] & 1);
++		return n && !(b[0] >> ((b[0] & 0x30) == 0x30 ? 1 : 2) & 3); /* show_existing_frame, frame_type */
++	}
++	if (!hw->hevc && !hw->mpeg2)
++		return TRUE;
++	for (size_t i = 0; i + 5 < n; i++) {
++		if (b[i] || b[i + 1] || b[i + 2] != 1)
++			continue;
++		int t = b[i + 3] >> 1 & 0x3f;
++		if (hw->hevc ? (t >= 16 && t <= 21) || (t >= 32 && t <= 34) : !b[i + 3] && (b[i + 5] >> 3 & 7) == 1)
++			return TRUE;
++		i += 2;
++	}
++	return FALSE;
++}
++
++/* the app is done with the hardware session */
++static void hwdec_end(struct ATL_codec_context *ctx)
++{
++	struct hwdec *hw = ctx->hw;
++	ctx->hw = NULL;
++	hw_send(hw, AVD_CLOSE, NULL, 0, NULL, 0, 0);
++	pthread_mutex_lock(&hw->lock);
++	hw->closed = TRUE;
++	close(hw->fd);
++	hw->fd = -1;
++	pthread_mutex_unlock(&hw->lock);
++	hwdec_clear(hw);
++	free(hw->aus);
++	free(hw->csd);
++	hw->aus = NULL;
++	hw->csd = NULL;
++	fprintf(stderr, "ATL_HWDEC: released (%lu AUs fed)\n", hw->fed);
++	g_idle_add(hwdec_close_idle, hw);
++}
++
++static void software_threads(AVCodecContext *codec_ctx)
++{
++	const char *nt = getenv("ATL_SWDEC_THREADS");
++	codec_ctx->thread_count = nt ? atoi(nt) : 0;
++	codec_ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
++}
++
++/* the TV's player failed after the video had started: FFmpeg takes over from this input on */
++static gboolean hwdec_to_software(JNIEnv *env, struct ATL_codec_context *ctx, jobject buffer)
++{
++	struct hwdec *hw = ctx->hw;
++	if (!hw->gave_up || hw->closed || !buffer)
++		return FALSE;
++	jarray array_ref;
++	jbyte *array;
++	int size = get_nio_buffer_size(env, buffer);
++	const uint8_t *data = get_nio_buffer(env, buffer, &array_ref, &array);
++	gboolean key = size > 0 && hw_key_input(hw, data, size);
++	release_nio_buffer(env, array_ref, array);
++	if (!key)
++		return FALSE;
++	software_threads(ctx->codec);
++	if (avcodec_open2(ctx->codec, ctx->codec->codec, NULL) < 0) {
++		hw->gave_up = FALSE;
++		return FALSE;
++	}
++	fprintf(stderr, "ATL_HWDEC: FFmpeg takes over\n");
++	hwdec_end(ctx);
++	return TRUE;
++}
++
+ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1set_1video_1size(JNIEnv *env, jobject this, jlong codec, jint width, jint height)
+ {
+ 	struct ATL_codec_context *ctx = _PTR(codec);
+@@ -1126,11 +1211,8 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1video(JN
+ 	 * stream then took longer per frame than its frame interval on the TV-class CPU, so the decoder fell behind,
+ 	 * ExoPlayer dropped the late frames and rebuffered. Decode with FFmpeg's frame + slice threads on all cores
+ 	 * (thread_count 0 = auto), as AOSP's software codecs do. ATL_SWDEC_THREADS=<n> sets the count. */
+-	if (!codec_ctx->hw_device_ctx) {
+-		const char *nt = getenv("ATL_SWDEC_THREADS");
+-		codec_ctx->thread_count = nt ? atoi(nt) : 0;
+-		codec_ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+-	}
++	if (!codec_ctx->hw_device_ctx)
++		software_threads(codec_ctx);
+ 	if (!surface_view_widget && surface_obj) {
+ 		jobject st = _GET_OBJ_FIELD(surface_obj, "surfaceTexture", "Landroid/graphics/SurfaceTexture;");
+ 		if (st && _GET_LONG_FIELD(st, "nativePtr")) {
+@@ -1169,7 +1251,7 @@ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1queueInputBuffer(JN
+ 	struct ATL_codec_context *ctx = _PTR(codec);
+ 	AVCodecContext *codec_ctx = ctx->codec;
+ 	AVPacket *pkt = NULL;
+-	if (ctx->hw)
++	if (ctx->hw && !hwdec_to_software(env, ctx, buffer))
+ 		return hwdec_queue(env, ctx->hw, buffer, presentationTimeUs);
+ 	if (codec_ctx->codec_type == AVMEDIA_TYPE_VIDEO && ctx->video.discard) {
+ 		if (buffer)
+@@ -1235,6 +1317,7 @@ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1dequeueOutputBuffer
+ 			// set the buffer to NULL, so we don't try to render it
+ 			uint8_t *raw_buffer = get_nio_buffer(env, buffer, &array_ref, &array);
+ 			*((AVFrame **)raw_buffer) = NULL;
++			raw_buffer[16] = 0;
+ 			release_nio_buffer(env, array_ref, array);
+ 			return 0;
+ 		}
+@@ -1318,6 +1401,7 @@ JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1dequeueOutputBuffer
+ 		// copy frame pointer into data buffer to be read by releaseOutputBuffer function
+ 		uint8_t *raw_buffer = get_nio_buffer(env, buffer, &array_ref, &array);
+ 		*((AVFrame **)raw_buffer) = frame;
++		raw_buffer[16] = 0; /* no HW_TOKEN */
+ 		release_nio_buffer(env, array_ref, array);
+ 		_SET_INT_FIELD(buffer_info, "offset", 0);
+ 		_SET_INT_FIELD(buffer_info, "size", sizeof(AVFrame *));
+@@ -1433,7 +1517,7 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1releaseOutputBuffer
+ 		if (ctx->video.pixels)
+ 			return;
+ 		AVFrame **raw_buffer = get_nio_buffer(env, buffer, &array_ref, &array);
+-		frame = *raw_buffer;
++		frame = memcmp((char *)raw_buffer + 16, HW_TOKEN, sizeof(HW_TOKEN)) ? *raw_buffer : NULL;
+ 		*raw_buffer = NULL;
+ 		release_nio_buffer(env, array_ref, array);
+ 
+@@ -1518,23 +1602,8 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1flush(JNIEnv *env,
+ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1release(JNIEnv *env, jobject this, jlong codec)
+ {
+ 	struct ATL_codec_context *ctx = _PTR(codec);
+-	if (ctx->hw) {
+-		struct hwdec *hw = ctx->hw;
+-		ctx->hw = NULL;
+-		hw_send(hw, AVD_CLOSE, NULL, 0, NULL, 0, 0);
+-		pthread_mutex_lock(&hw->lock);
+-		hw->closed = TRUE;
+-		close(hw->fd);
+-		hw->fd = -1;
+-		pthread_mutex_unlock(&hw->lock);
+-		hwdec_clear(hw);
+-		free(hw->aus);
+-		free(hw->csd);
+-		hw->aus = NULL;
+-		hw->csd = NULL;
+-		fprintf(stderr, "ATL_HWDEC: released (%lu AUs fed)\n", hw->fed);
+-		g_idle_add(hwdec_close_idle, hw);
+-	}
++	if (ctx->hw)
++		hwdec_end(ctx);
+ 	if (ctx->codec->codec_type == AVMEDIA_TYPE_AUDIO)
+ 		swr_free(&ctx->audio.swr);
+ 	if (ctx->codec->codec_type == AVMEDIA_TYPE_VIDEO)
+diff --git a/src/libandroid/media.c b/src/libandroid/media.c
+index 2ddf55b..6da0b9b 100644
+--- a/src/libandroid/media.c
++++ b/src/libandroid/media.c
+@@ -537,6 +537,7 @@ struct ndk_hwdec {
+ 	GCond cond; /* a free input slot, or an output token, appeared */
+ 	int fd;
+ 	gboolean dead, closed, debug;
++	gboolean gave_up; /* the helper said that the TV's player failed: an error, so that the app uses its own decoder */
+ 	gboolean hevc, vp9, ahead;
+ 	struct ndk_in_slot in[NDK_IN_SLOTS];
+ 	struct ndk_au *aus; /* unsent, decode order (non-ahead mode) */
+@@ -619,14 +620,20 @@ static int ndk_hw_write_all(int fd, const void *p, size_t n)
+ 	return 0;
+ }
+ 
++static int ndk_hw_result(int fd, int timeout_ms, char *msg, size_t n);
++
+ /* lock must be held */
+ static void ndk_hw_send_locked(struct ndk_hwdec *hw, uint32_t type, const void *a, size_t alen, const void *b, size_t blen, int64_t pts)
+ {
+ 	if (!hw->dead && hw->fd >= 0) {
+ 		struct ndk_avd_hdr h = {type, alen + blen, pts};
+ 		if (ndk_hw_write_all(hw->fd, &h, sizeof(h)) || (alen && ndk_hw_write_all(hw->fd, a, alen)) || (blen && ndk_hw_write_all(hw->fd, b, blen))) {
+-			fprintf(stderr, "ATL_HWDEC_NDK: helper connection lost (%s); video stops\n", strerror(errno));
++			int err = errno;
++			char msg[64];
++			hw->gave_up = ndk_hw_result(hw->fd, 20, msg, sizeof(msg)) != -1000;
++			fprintf(stderr, "ATL_HWDEC_NDK: helper connection lost (%s); video stops\n", hw->gave_up ? msg : strerror(err));
+ 			hw->dead = TRUE;
++			g_cond_broadcast(&hw->cond);
+ 		} else if (hw->debug) {
+ 			fprintf(stderr, "ATL_HWDEC_NDK: -> type %u len %zu pts %" PRId64 "\n", type, alen + blen, pts);
+ 		}
+@@ -1651,6 +1658,10 @@ ssize_t AMediaCodec_dequeueOutputBuffer(AMediaCodec *c, AMediaCodecBufferInfo *i
+ 			g_mutex_unlock(&hw->lock);
+ 			return -1;
+ 		}
++		if (hw->gave_up) {
++			g_mutex_unlock(&hw->lock);
++			return AMEDIA_ERROR_UNKNOWN;
++		}
+ 		if (!c->format_sent && ndk_hwdec_has_token_locked(hw)) {
+ 			/* AOSP reports the output format before the first buffer; players set up their output on it
+ 			 * (VLC drops every buffer that comes first) */
+-- 
+2.43.0
+

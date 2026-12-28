@@ -14,8 +14,8 @@
  *     only, so NDL is used only on webOS 5+ with v2's entry points present;
  *   - the TV's own flags through luna (com.webos.service.config/getConfigs, as LG's webOSTV.js deviceInfo() and
  *     Kodi's WebOSTVPlatformConfig read them): tv.model.supportHDR (HDR10/HLG), tv.config.supportDolbyHDRContents
- *     (Dolby Vision), tv.model.edidType containing "dts" (DTS), tv.config.supportDolbyTVATMOS, tv.hw.panelResolution
- *     and tv.hw.ddrSize. Asked in the background (luna-send-pub can take seconds); kept from the earlier file of the
+ *     (Dolby Vision), tv.model.edidType containing "dts" (DTS), tv.config.supportDolbyTVATMOS, tv.hw.panelResolution,
+ *     tv.hw.ddrSize and tv.model.osdResolution (width << 12 | height). Asked in the background (luna-send-pub can take seconds); kept from the earlier file of the
  *     same firmware.
  * The per-codec decoder limits come from the Starfish probe (sf.c, smp::util::getMaxVideoResolution).
  *
@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "caps.h"
@@ -168,6 +169,8 @@ static int parse_tv(const char *js, int from_luna)
 	caps.uhd = caps.panel[0] ? !strcmp(caps.panel, "UD") || !strcmp(caps.panel, "8K") : -1;
 	if (!json_val(js, from_luna ? "tv.hw.ddrSize" : "ddrMB", v, sizeof(v)))
 		caps.ddr_mb = (int)ddr_mb(v);
+	if (!json_val(js, from_luna ? "tv.model.osdResolution" : "osdW", v, sizeof(v)))
+		caps.osd_w = from_luna ? atoi(v) >> 12 : atoi(v);
 	caps.tv_known = 1;
 	pthread_mutex_unlock(&cmu);
 	return 0;
@@ -180,7 +183,7 @@ static const char *luna_cmd(void)
 		return *c && strcmp(c, "0") ? c : NULL;
 	return "luna-send-pub -n 1 -w 4000 luna://com.webos.service.config/getConfigs "
 	       "'{\"configNames\":[\"tv.model.supportHDR\",\"tv.config.supportDolbyHDRContents\",\"tv.config.supportDolbyTVATMOS\","
-	       "\"tv.model.edidType\",\"tv.hw.panelResolution\",\"tv.hw.ddrSize\"]}' 2>/dev/null";
+	       "\"tv.model.edidType\",\"tv.hw.panelResolution\",\"tv.hw.ddrSize\",\"tv.model.osdResolution\"]}' 2>/dev/null";
 }
 
 static void *ask_tv(void *arg)
@@ -198,16 +201,106 @@ static void *ask_tv(void *arg)
 		LOG("the TV's flags: no answer from getConfigs (exit %d, %.120s)", rc, k ? b : "nothing");
 		return NULL;
 	}
-	LOG("the TV's flags: HDR10 %d, Dolby Vision %d, DTS %d (%s), Atmos %d, panel %s, %d MB", caps.hdr10, caps.dolby_vision,
-	    caps.dts, caps.edid, caps.atmos, caps.panel, caps.ddr_mb);
+	LOG("the TV's flags: HDR10 %d, Dolby Vision %d, DTS %d (%s), Atmos %d, panel %s, %d MB, menu layer %d", caps.hdr10,
+	    caps.dolby_vision, caps.dts, caps.edid, caps.atmos, caps.panel, caps.ddr_mb, caps.osd_w);
 	caps_write(NULL);
 	return NULL;
+}
+
+enum { NO_TRIAL, TRIAL_OPEN, TRIAL_RUNS };
+static int trial, trial_fails, player_off; /* player_off: failed in this process, whatever is still allowed */
+static char trial_stamp[96];
+#define TRIAL_FAILS 2
+
+/* "<failures in a row, -1 once passed> <firmware, this helper's size and time>" beside ATLVDEC_CAPS */
+static const char *trial_file(void)
+{
+	static char p[512];
+	const char *f = getenv("ATLVDEC_CAPS");
+	if (!f || !*f)
+		return NULL;
+	snprintf(p, sizeof(p), "%s.player", f);
+	return p;
+}
+
+static void trial_write(int fails)
+{
+	const char *f = trial_file();
+	if (!f)
+		return;
+	if (!fails) {
+		unlink(f);
+		return;
+	}
+	FILE *o = fopen(f, "w");
+	if (!o || fprintf(o, "%d %s\n", fails, trial_stamp) < 0 || fflush(o) || fsync(fileno(o))) /* the TV may hang next */
+		LOG("cannot write %s", f);
+	if (o)
+		fclose(o);
+}
+
+static void trial_read(void)
+{
+	const char *f = trial_file(), *always = getenv("ATLVDEC_LEGACY_ACB");
+	if (caps.webos != 3 || (always && !strcmp(always, "1")))
+		return;
+	struct stat st = {0};
+	stat("/proc/self/exe", &st);
+	snprintf(trial_stamp, sizeof(trial_stamp), "%s %lld %lld", caps.fw, (long long)st.st_size, (long long)st.st_mtime);
+	trial = TRIAL_OPEN;
+	char b[160] = "";
+	FILE *o = f ? fopen(f, "r") : NULL;
+	if (o) {
+		if (!fgets(b, sizeof(b), o))
+			b[0] = 0;
+		fclose(o);
+	}
+	b[strcspn(b, "\n")] = 0;
+	char *s = strchr(b, ' ');
+	if (!s || strcmp(s + 1, trial_stamp))
+		return;
+	trial_fails = atoi(b);
+	if (trial_fails < 0)
+		trial = NO_TRIAL, trial_fails = 0;
+	else if (trial_fails >= TRIAL_FAILS)
+		LOG("LG's player failed %d times on this TV: video in software", trial_fails);
+}
+
+int caps_trial_runs(void)
+{
+	return trial == TRIAL_RUNS;
+}
+
+int caps_player_ok(void)
+{
+	return !player_off && trial_fails < TRIAL_FAILS;
+}
+
+void caps_trial(int step)
+{
+	if (trial == NO_TRIAL || (step != TRIAL_START && trial != TRIAL_RUNS))
+		return;
+	if (step == TRIAL_START) {
+		trial = TRIAL_RUNS;
+		trial_write(trial_fails + 1);
+		return;
+	}
+	if (step == TRIAL_FAILED) {
+		trial_fails++;
+		player_off = 1;
+		LOG("LG's player failed (%d of %d): video in software from now on", trial_fails, TRIAL_FAILS);
+	}
+	trial = step == TRIAL_PASSED ? NO_TRIAL : TRIAL_OPEN;
+	if (step == TRIAL_PASSED)
+		LOG("LG's player works on this TV");
+	trial_write(step == TRIAL_PASSED ? -1 : trial_fails);
 }
 
 void caps_probe(void)
 {
 	probe_files();
 	probe_ndl();
+	trial_read();
 	const char *f = getenv("ATLVDEC_CAPS");
 	char old[8192] = "", fw[32] = "";
 	if (f && *f) {
@@ -225,7 +318,8 @@ void caps_probe(void)
 	LOG("webOS %s (%d), SoC %s, jail %s, NDL API %d%s, TV flags %s", caps.fw[0] ? caps.fw : "?", caps.webos,
 	    caps.machine[0] ? caps.machine : "?", caps.jail_ok ? "ok" : "lacks /dev/rtkmem: hardware video off", caps.ndl,
 	    caps.ndl == 2 && !caps.ndl_v2_ok ? " (not used: webOS older than 5)" : "", caps.tv_known ? "from the last start" : "asked");
-	if (!caps.tv_known && f && *f) {
+	int no_osd = tv && !strstr(tv, "\"osdW\":"); /* a file from before it was asked */
+	if ((!caps.tv_known || no_osd) && f && *f) {
 		pthread_t t;
 		pthread_attr_t a;
 		pthread_attr_init(&a);
@@ -300,6 +394,8 @@ void caps_write(const char *backend)
 	}
 	if (caps.ddr_mb)
 		PUT(",\"ddrMB\":%d", caps.ddr_mb);
+	if (caps.tv_known)
+		PUT(",\"osdW\":%d", caps.osd_w);
 	PUT("}}\n");
 #undef PUT
 	pthread_mutex_unlock(&cmu);

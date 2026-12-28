@@ -276,6 +276,9 @@ static long long ev_displayed_all, ev_dropped_all; /* since the Load (stats() re
 /* The callback owns its strings only until it returns. Keep at most the
  * current format of each track and call ACB on the main thread, outside mu. */
 static int use_acb, acb_play_pending;
+static int ev_error;                       /* the pipeline reported an error (trial_tick) */
+static int64_t offered_ns;                 /* when the first AU was offered to it */
+static unsigned offered, taken;            /* AUs offered to it, and taken */
 static char *ev_video, *ev_audio;
 
 static void on_event(int type, long long num, const char *str, void *ctx)
@@ -328,6 +331,8 @@ static void on_event(int type, long long num, const char *str, void *ctx)
 	if (strstr(s, "endOfStream"))
 		ev_eos = 1;
 	int refused = type == 18 && !ev_first_frame;
+	if (type == 18 || type == 19)
+		ev_error = 1;
 	pthread_mutex_unlock(&mu);
 	/* some events (e.g. 44 on webOS 10, about every 0.5-5 s) carry a binary struct, not text: don't log the bytes */
 	int text = *s == '{' || *s == '[';  /* JSON may hold UTF-8 */
@@ -993,6 +998,11 @@ static const char *feed_es(const void *buf, uint32_t len, int64_t out_us, int es
 	memset(reply, 0, sizeof(reply));
 	A.feed(reply, obj, json);
 	const char *result = *(const char *const *)reply;
+	if (es == 1) {
+		if (!offered++)
+			offered_ns = mono_ns();
+		taken += result && strstr(result, "Ok");
+	}
 	if (A.legacy_feed_dtor && result) {
 		static char legacy_result[128];
 		snprintf(legacy_result, sizeof(legacy_result), "%s", result);
@@ -1832,10 +1842,13 @@ static int do_load(int audio, char *msg, size_t n)
 	}
 	pthread_mutex_lock(&mu);
 	ev_epoch = ++epoch;
-	ev_load_completed = ev_unload_completed = ev_first_frame = ev_eos = 0;
+	ev_load_completed = ev_unload_completed = ev_first_frame = ev_eos = ev_error = 0;
+	offered = taken = 0;
 	fr_n = fr_i = 0;
 	ev_displayed = ev_dropped = ev_frameready = 0;
 	pthread_mutex_unlock(&mu);
+	if (use_acb)
+		caps_trial(TRIAL_START);
 	int64_t t = mono_ns();
 	int ok = A.load(ob, payload, on_event, (void *)(uintptr_t)epoch) & 0xFF;
 	LOG("Load -> %d (%.1f ms)", ok, (mono_ns() - t) / 1e6);
@@ -1844,6 +1857,7 @@ static int do_load(int audio, char *msg, size_t n)
 		ev_epoch = 0;
 		pthread_mutex_unlock(&mu);
 		close_plane();
+		caps_trial(cur.dolby_profile ? TRIAL_CLOSED : TRIAL_FAILED);
 		if (cur.dolby_profile == 8) { /* its base layer is HDR10, HLG or SDR: every HEVC decoder shows it */
 			LOG("Load refused with Dolby Vision: once more without it");
 			cur.dolby_profile = 0;
@@ -2185,6 +2199,28 @@ static void stats(int64_t now, int force)
 	st.last_ns = now;
 }
 
+/* the first video on webOS 3 (caps.h): given up when the pipeline reports an error or has not loaded TRIAL_LOAD_NS after
+ * the first AU, although it was offered enough of them; it works when it played for TRIAL_PLAY_NS */
+#define TRIAL_LOAD_NS 8000000000LL
+#define TRIAL_PLAY_NS 10000000000LL
+static void trial_tick(int64_t now, int completed)
+{
+	if (!caps_trial_runs() || !offered)
+		return;
+	pthread_mutex_lock(&mu);
+	int error = ev_error, shown = ev_first_frame;
+	pthread_mutex_unlock(&mu);
+	const char *e = getenv("ATLVDEC_TRIAL_MS"); /* tests: both times */
+	int64_t t = now - offered_ns, ms = e ? atoll(e) * 1000000LL : 0;
+	if (error || (!completed && offered >= 15 && t > (ms ? ms : TRIAL_LOAD_NS))) {
+		LOG("%s", error ? "the pipeline reported an error" : "the pipeline does not load");
+		caps_trial(TRIAL_FAILED);
+		load_failed = 1;
+	} else if (completed && shown && taken >= 100 && t > (ms ? ms : TRIAL_PLAY_NS)) {
+		caps_trial(TRIAL_PASSED);
+	}
+}
+
 void sf_tick(void)
 {
 	if (pair_wait && mono_ns() >= pair_deadline_ns) {
@@ -2210,6 +2246,7 @@ void sf_tick(void)
 	ev_video = ev_audio = NULL;
 	pthread_mutex_unlock(&mu);
 	if (use_acb) {
+		trial_tick(now, lc);
 		acb_update(lc, video, audio);
 		free(video);
 		free(audio);
@@ -2298,6 +2335,7 @@ void sf_unload(void)
 	close_plane();
 	if (done)
 		A.dtor(obj);
+	caps_trial(TRIAL_CLOSED);
 	LOG("Unload -> %d, %s (%.1f ms)", rc, done ? "destroyed" : "no UnloadCompleted: object kept", (mono_ns() - t) / 1e6);
 	obj = NULL; /* the block itself is never freed */
 	mode_b = 0;

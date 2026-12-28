@@ -35,7 +35,8 @@ enum {
 	AVD_APLAY = 11,  /* AudioTrack.play() */
 	AVD_APAUSE = 12, /* AudioTrack.pause() */
 	AVD_AFLUSH = 13, /* AudioTrack.flush(): queued audio dropped, the position starts again at 0 in generation + 1 */
-	AVD_RESULT = 16, /* helper->ATL: struct avd_result */
+	AVD_RESULT = 16, /* helper->ATL: struct avd_result. Without a question before it: the TV's player failed after the OPEN,
+	                  * the helper hangs up and ATL decodes the rest in software */
 	AVD_EVENT = 17,  /* helper->ATL: int32 kind (async, informational) */
 };
 

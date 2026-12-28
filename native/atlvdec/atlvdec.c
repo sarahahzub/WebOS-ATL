@@ -610,13 +610,14 @@ static int own_video_win(void)
 	return f && *f;
 }
 
-/* Experiment: webOS 3 uses ACB like webOS 4, but the older compositor
- * does not supply an exported window. Keep this route explicitly opt-in
- * until tested on actual 3.x hardware. No change to NDL v1. */
+/* webOS 3 and 4: the compositor exports no window, ACB places the picture. On webOS 3 as long as LG's player works
+ * there (caps.h); ATLVDEC_LEGACY_ACB=0 leaves it out, 1 uses it whatever happened before. */
 static int legacy_plane(void)
 {
 	const char *opt = getenv("ATLVDEC_LEGACY_ACB");
-	return caps.webos == 4 || (caps.webos == 3 && opt && !strcmp(opt, "1"));
+	if (caps.webos != 3)
+		return caps.webos == 4;
+	return opt && *opt ? !strcmp(opt, "1") : caps_player_ok();
 }
 /* Capability reporting and OPEN must agree on how to display the picture. */
 static int starfish_ready(char *why, size_t n)
@@ -625,6 +626,8 @@ static int starfish_ready(char *why, size_t n)
 		return snprintf(why, n, "this TV's jail lacks /dev/rtkmem (Homebrew Channel 0.8+ repairs it)"), 0;
 	if (!strcmp(backend_env(), "ndl"))
 		return snprintf(why, n, "ATLVDEC_BACKEND=ndl"), 0;
+	if (caps.webos == 3 && !legacy_plane()) /* no window will come: say so at once */
+		return snprintf(why, n, "LG's player is off on this TV"), 0;
 	if (!legacy_plane() && !atlwin_file() && !own_video_win())
 		return snprintf(why, n, "no exported ATL window (VIDEO_EXPORT off)"), 0;
 	return !sf_available(legacy_plane(), why, n);
@@ -1094,9 +1097,11 @@ static void sf_feed_msg(void *buf, uint32_t len, int64_t pts)
 	sq[sq_n++] = (struct pend){c, len, pts, 0};
 }
 
-/* The Load of a video that waited for its audio track runs after the client got its "ok ... ahead", so its failure
- * cannot be answered any more: the picture stayed black. NDL plays the stream instead: its AUs, which come ahead of
- * playback, wait in sq, and each frame the app releases feeds them up to that frame, as a protocol 1 client does. */
+/* The Load of a video that waited for its audio track runs after the client got its "ok ... ahead", as does the trial of
+ * the first video on webOS 3, so its failure cannot be answered any more: the picture stayed black. NDL plays the stream
+ * instead: its AUs, which come ahead of playback, wait in sq, and each frame the app releases feeds them up to that
+ * frame, as a protocol 1 client does. Without NDL the client is told, and decodes in software. */
+static int gave_up;
 static void sf_check(void)
 {
 	char msg[160] = "";
@@ -1110,6 +1115,10 @@ static void sf_check(void)
 	if (rc) {
 		sq_drop();
 		memset(&info, 0, sizeof(info)); /* or every AU tried the Load again, which holds this thread up */
+		char why[160];
+		if (!caps.ndl_v2_ok && !starfish_ready(why, sizeof(why)))
+			caps_write("none");
+		gave_up = 1;
 	} else if (area.w > 0 && area.h > 0)
 		area_changed();
 }
@@ -1418,6 +1427,11 @@ int main(int argc, char **argv)
 			sf_tick();
 			sf_check();
 		}
+		if (gave_up && cl >= 0) {
+			reply(cl, -5, "the TV's player failed");
+			shutdown(cl, SHUT_RDWR); /* its end is read below */
+		}
+		gave_up = 0;
 		linger_tick();
 		ndl_guard();
 		area_tick();
