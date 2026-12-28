@@ -85,5 +85,15 @@ esac
     args = launch("demo name.apk", "-l", "Main", ATL_GL="sw").splitlines()
     assert args[-3:] == ["demo name.apk", "-l", "Main"]
     assert f"-Xcompiler:{prefix}/atl/bin/dex2oat-nr" in args
+
+    def first_libraries(asked):
+        paths = [a for a in launch("arg", ATL_GL=asked).splitlines() if a.endswith(":/usr/lib:/lib")]
+        return paths[0].split(":")[0] if paths else ""
+
+    assert first_libraries("lg").endswith("/wl") and first_libraries("").endswith("/wl") and not first_libraries("sw")
+    loader.write_text(loader.read_text().replace("wl_swap=ok", "wl_swap=failed"))
+    for kept in Path(td).glob("prefix-lg-gl-*/probe.txt"):
+        kept.unlink()
+    assert not first_libraries("lg").endswith("/wl")  # not proven to draw: ours, as before
     assert launch("arg", ATL_GL="sw", ATL_EXEC="nrui").splitlines()[-2:] == ["nrui", "arg"]
 print("Runtime relocation, GL probe, launcher and manager entry points passed")
