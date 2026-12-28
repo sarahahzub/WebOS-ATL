@@ -9,7 +9,7 @@
  * Here the outermost view of a window (WrapperWidget.c calls atlskia_root_begin/render/end around its snapshot) has
  * its whole widget tree snapshotted as usual, and the GSK render nodes GTK made are drawn by Skia into one surface,
  * which goes to GTK as one texture:
- *   - views that draw through SkiaCanvas record an SkPicture instead of drawing pixels (Ctx::pic): GTK gets a 1x1
+ *   - views that draw through SkiaCanvas record a drawable instead of drawing pixels (Ctx::pic): GTK gets a 1x1
  *     placeholder texture that carries the picture, and the picture is played back here at its place in the tree;
  *   - what GTK draws itself (labels, images, buttons, CSS backgrounds and borders, shadows) is drawn from its render
  *     nodes: colors, gradients, borders, textures, Pango glyphs (the same font file and glyph ids Pango chose), paths,
@@ -333,11 +333,11 @@ sk_sp<SkImage> shared_image(void *texture, int w, int h)
 	return SkImages::RasterFromPixmap(pm, [](const void *, void *b) { gtk.bytes_unref(b); }, bytes);
 }
 
-/* ---- views' pictures: a 1x1 texture GTK keeps in the view's render node, carrying the SkPicture ---- */
+/* ---- views' pictures: a 1x1 texture GTK keeps in the view's render node, carrying its recording ---- */
 
-void pic_unref(P p) { ((SkPicture *)p)->unref(); }
+void pic_unref(P p) { ((SkDrawable *)p)->unref(); }
 
-void append_picture(Ctx *c, void *snapshot, sk_sp<SkPicture> pic, SkIRect at)
+void append_picture(Ctx *c, void *snapshot, sk_sp<SkDrawable> pic, SkIRect at)
 {
 	static const uint32_t clear = 0;
 	P bytes = gsk.bytes_new_static(&clear, 4);
@@ -551,12 +551,12 @@ float sigma(float blur_radius) { return blur_radius / 2.0f; } /* GSK's blur radi
 
 void draw_texture(Frame &f, P texture, const SkRect &dst, const SkSamplingOptions &so)
 {
-	SkPicture *pic = (SkPicture *)gsk.get_qdata(texture, gsk.q_pic);
+	SkDrawable *pic = (SkDrawable *)gsk.get_qdata(texture, gsk.q_pic);
 	if (pic) {
 		f.pictures++;
 		f.k->save();
 		f.k->clipRect(dst);
-		f.k->drawPicture(pic);
+		f.k->drawDrawable(pic);
 		f.k->restore();
 		return;
 	}
