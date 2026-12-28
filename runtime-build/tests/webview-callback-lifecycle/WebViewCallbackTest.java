@@ -73,6 +73,23 @@ public class WebViewCallbackTest {
     check("disconnect during evaluation registration answers once", racingValues.equals(Arrays.asList("null")));
     check("disconnect during evaluation registration leaves no callback or write", race.pending() == 0 && race.written == 0);
 
+    CbeFixture beforeClaim = new CbeFixture() {
+      @Override synchronized boolean claim(WebView v) { simulateReadEnd(); return super.claim(v); }
+    };
+    beforeClaim.owner = new java.lang.ref.WeakReference<WebView>(null);
+    check("first load rejects claim if helper closed before claim", !beforeClaim.load(beforeClaim.view, "https://example.invalid/"));
+    beforeClaim.flushCallbacks();
+    check("no command sent after close before first claim", beforeClaim.written == 0);
+
+    CbeFixture afterClaim = new CbeFixture() {
+      @Override synchronized boolean claim(WebView v) { boolean ok = super.claim(v); simulateReadEnd(); return ok; }
+    };
+    afterClaim.owner = new java.lang.ref.WeakReference<WebView>(null);
+    afterClaim.load(afterClaim.view, "https://example.invalid/");
+    afterClaim.flushCallbacks();
+    check("close after successful first claim reports renderer loss", afterClaim.view.gone == 1);
+    check("no command sent after close after claim", afterClaim.written == 0);
+
     CbeFixture n = new CbeFixture();
     ArrayList<String> otherValues = new ArrayList<>();
     n.evaluate(new WebView(), "1+1", otherValues::add);

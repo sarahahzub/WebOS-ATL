@@ -1,11 +1,19 @@
-Subject: [PATCH] WebView: complete pending evaluations when helper disconnects
+From 20a8e4d52c752abd3952a3e959ed4681a44eea52 Mon Sep 17 00:00:00 2001
+From: Charly <charly@localhost>
+Date: Mon, 28 Dec 2026 15:21:41 +0100
+Subject: [PATCH] WebView: complete pending JavaScript callbacks on helper
+ disconnect
 
-A lost helper connection must not keep JavaScript callbacks alive forever. Drain pending evaluations once with null, including write/flush failure, and prevent registration after the connection closes.
+Host reproduction on the CbeEngine API: callbacks remain pending on EOF or transport write failure. Complete them once with null, close transport and report renderer loss. Make ownership claims and callback registration atomic with disconnection so an initial load cannot claim a dead helper. Normal results remain unchanged; not yet tested on TV.
+---
+ src/api-impl/android/webkit/CbeEngine.java | 75 ++++++++++++++++------
+ 1 file changed, 57 insertions(+), 18 deletions(-)
 
 diff --git a/src/api-impl/android/webkit/CbeEngine.java b/src/api-impl/android/webkit/CbeEngine.java
+index 030efd1..de18a0a 100644
 --- a/src/api-impl/android/webkit/CbeEngine.java
 +++ b/src/api-impl/android/webkit/CbeEngine.java
-@@ -192,15 +192,7 @@
+@@ -192,15 +192,7 @@ final class CbeEngine {
  						event(line);
  				} catch (Exception e) {
  				}
@@ -22,7 +30,7 @@ diff --git a/src/api-impl/android/webkit/CbeEngine.java b/src/api-impl/android/w
  			}
  		};
  		t.setDaemon(true);
-@@ -222,13 +214,44 @@
+@@ -222,13 +214,45 @@ final class CbeEngine {
  		}
  	}
  
@@ -31,12 +39,14 @@ diff --git a/src/api-impl/android/webkit/CbeEngine.java b/src/api-impl/android/w
 +	 * a concurrent write error can both reach this method; only the first one completes them. */
 +	private void connectionClosed() {
 +		final ArrayList<ValueCallback<String>> pending;
++		final WebView rendererOwner;
 +		synchronized (evals) {
 +			if (closed)
 +				return;
 +			closed = true;
 +			pending = new ArrayList<ValueCallback<String>>(evals.values());
 +			evals.clear();
++			rendererOwner = owner.get();
 +		}
 +		System.err.println(TAG + "helper connection closed");
 +		try {
@@ -47,10 +57,9 @@ diff --git a/src/api-impl/android/webkit/CbeEngine.java b/src/api-impl/android/w
 +			post(new Runnable() {
 +				public void run() { cb.onReceiveValue("null"); }
 +			}, 0);
-+		final WebView v = owner.get();
-+		if (v != null)
++		if (rendererOwner != null)
 +			post(new Runnable() {
-+				public void run() { v.internalRendererGone(true); }
++				public void run() { rendererOwner.internalRendererGone(true); }
 +			}, 0);
 +	}
 +
@@ -67,7 +76,35 @@ diff --git a/src/api-impl/android/webkit/CbeEngine.java b/src/api-impl/android/w
  		}
  	}
  
-@@ -650,9 +673,18 @@
+@@ -239,14 +263,20 @@ final class CbeEngine {
+ 
+ 	/* the WebView that shows the engine; false if another live, attached WebView already has it */
+ 	synchronized boolean claim(WebView v) {
+-		WebView cur = owner.get();
+-		if (cur != null && cur != v && cur.isAttachedToWindow() && cur.getVisibility() == android.view.View.VISIBLE)
+-			return false;
+-		if (cur != v) {
+-			owner = new WeakReference<WebView>(v);
+-			System.err.println(TAG + "engine view now belongs to " + v);
++		/* The closed flag and the owner must be checked/assigned together. Otherwise a first
++		 * load can claim an already disconnected helper and miss its renderer-loss notification. */
++		synchronized (evals) {
++			if (closed)
++				return false;
++			WebView cur = owner.get();
++			if (cur != null && cur != v && cur.isAttachedToWindow() && cur.getVisibility() == android.view.View.VISIBLE)
++				return false;
++			if (cur != v) {
++				owner = new WeakReference<WebView>(v);
++				System.err.println(TAG + "engine view now belongs to " + v);
++			}
++			return true;
+ 		}
+-		return true;
+ 	}
+ 
+ 	boolean owns(WebView v) {
+@@ -650,9 +680,18 @@ final class CbeEngine {
  			return;
  		}
  		int id;
@@ -88,3 +125,6 @@ diff --git a/src/api-impl/android/webkit/CbeEngine.java b/src/api-impl/android/w
  		}
  		send("js", "(function(){var r;try{r=" + oneLine(script) + ";}catch(e){r=null}" +
  		           "if(r===undefined)r=null;window.atlBridge&&atlBridge.call('__jsr',{i:" + id + ",v:r});})()");
+-- 
+2.53.0
+

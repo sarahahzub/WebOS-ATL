@@ -4,7 +4,7 @@ out = pathlib.Path(sys.argv[2])
 out.mkdir(parents=True, exist_ok=True)
 
 def method(name, required=True):
-    m = re.search(r"(?ms)^\t(?:private )?(?:synchronized )?void " + name + r"\([^\n]*\) \{.*?^\t\}", source)
+    m = re.search(r"(?ms)^\t(?:private )?(?:synchronized )?(?:void|boolean) " + name + r"\([^\n]*\) \{.*?^\t\}", source)
     if not m and required:
         raise SystemExit("method missing: " + name)
     return m.group() if m else ""
@@ -28,15 +28,18 @@ import java.util.*;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 
+class android { static class view { static class View { static final int VISIBLE = 0; } } }
 class WebView {
   int gone;
+  boolean isAttachedToWindow() { return false; }
+  int getVisibility() { return android.view.View.VISIBLE; }
   void internalRendererGone(boolean crashed) { gone++; }
 }
 interface ValueCallback<T> { void onReceiveValue(T value); }
 class CbeFixture {
   static final String TAG = "fixture: ";
   final WebView view = new WebView();
-  final WeakReference<WebView> owner = new WeakReference<WebView>(view);
+  WeakReference<WebView> owner = new WeakReference<WebView>(view);
   final ArrayDeque<Runnable> posted = new ArrayDeque<Runnable>();
   boolean failWrite, failFlush, disconnectDuringOwns;
   int written;
@@ -51,11 +54,15 @@ class CbeFixture {
   };
   boolean owns(WebView v) { if (disconnectDuringOwns) { disconnectDuringOwns = false; simulateReadEnd(); } return owner.get() == v; }
   String oneLine(String s) { return s; }
+  String url;
+  String mapUrl(WebView v, String s) { return s; }
+  String localOrigin(WebView v, String s) { return s; }
+  void show(WebView v) {}
   void post(Runnable r, long delay) { posted.add(r); }
   void flushCallbacks() { while (!posted.isEmpty()) posted.removeFirst().run(); }
   int pending() { synchronized (evals) { return evals.size(); } }
   void simulateReply(int id, final String json) {
-""" + reply + "\n  }\n  void simulateReadEnd() {\n" + m.group(1) + "\n  }\n" + "\n".join(members) + "\n" + "\n".join(method(n, n != "connectionClosed") for n in ("send", "evaluate", "connectionClosed")) + "\n}\n"
+""" + reply + "\n  }\n  void simulateReadEnd() {\n" + m.group(1) + "\n  }\n" + "\n".join(members) + "\n" + "\n".join(method(n, n != "connectionClosed") for n in ("send", "evaluate", "connectionClosed", "claim", "load")) + "\n}\n"
 (out / "CbeFixture.java").write_text(fixture)
 subprocess.run(["javac", "-d", str(out), str(out / "CbeFixture.java"), str(pathlib.Path(__file__).with_name("WebViewCallbackTest.java"))], check=True)
 subprocess.run(["java", "-cp", str(out), "WebViewCallbackTest"], check=True)
