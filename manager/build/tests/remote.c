@@ -2,7 +2,51 @@
 #include "xdgshim.h"
 #include <assert.h>
 #include <sys/socket.h>
+#include <stdlib.h>
 #include <unistd.h>
+static void hold(const char *text)
+{
+	FILE *f = fopen(cfg.hold_path, "w");
+	assert(f && fputs(text, f) >= 0 && fclose(f) == 0);
+}
+/* webOS tells the window that it is hidden */
+static void hidden(int fd)
+{
+	uint32_t m[3] = {77, 12u << 16 | WL_WEBOS_SHELL_SURFACE_STATE_CHANGED, WL_WEBOS_SHELL_SURFACE_STATE_MINIMIZED};
+	assert(write(fd, m, sizeof m) == sizeof m);
+	assert(pump(&srv, &cli, 0) >= 0);
+}
+/* a web page of the app in front (webOS 3) is not Home */
+static void web_page(void)
+{
+	int s[2], c[2];
+	uint32_t m[8];
+	char path[] = "/tmp/holdXXXXXX";
+	assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, s) == 0 && socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, c) == 0);
+	close(mkstemp(path));
+	cfg.hold_path = path;
+	cfg.home_close = 5;
+	srv.fd = s[0];
+	cli.fd = c[0];
+	home.obj = 77;
+	settype(77, T_XTOP);
+	hold("hold\n");
+	home.since = now_s() - 100;
+	home_check();
+	assert(now_s() - home.since < 1 && read(s[1], m, sizeof m) < 0 && read(c[1], m, sizeof m) < 0);
+	hold("raise\n");
+	home_check();
+	assert(read(s[1], m, sizeof m) == 12 && m[0] == 77 && (m[1] & 0xffff) == WL_WEBOS_SHELL_SURFACE_SET_STATE && m[2] == WL_WEBOS_SHELL_SURFACE_STATE_FULLSCREEN);
+	home_check();
+	assert(read(s[1], m, sizeof m) < 0);
+	hidden(s[1]); /* the page came late, over the window that was just back */
+	home_check();
+	assert(read(s[1], m, sizeof m) == 12 && read(c[1], m, sizeof m) < 0);
+	unlink(path);
+	home.since = now_s() - 100;
+	home_check();
+	assert(read(c[1], m, sizeof m) == 8 && m[0] == 77 && (m[1] & 0xffff) == XDG_TOPLEVEL_CLOSE && home.closed_at > 0);
+}
 int main(void)
 {
 	ptr.mouse = 0;
@@ -41,5 +85,6 @@ int main(void)
 	assert(write(f[1], "ime show\n", 9) == 9);
 	ti_fifo_read();
 	assert(ime.tm_shown && ime.tm_id == 25);
-	puts("remote routing and keyboard FIFO OK");
+	web_page();
+	puts("remote routing, keyboard FIFO and web pages OK");
 }

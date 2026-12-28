@@ -23,6 +23,8 @@ int main(int argc, char **argv)
 	cfg.group_name = getenv("XDGSHIM_GROUP") && *getenv("XDGSHIM_GROUP") ? getenv("XDGSHIM_GROUP") : NULL;
 	cfg.shown_path = getenv("XDGSHIM_SHOWN") && *getenv("XDGSHIM_SHOWN") ? getenv("XDGSHIM_SHOWN") : NULL;
 	if (cfg.shown_path) unlink(cfg.shown_path); /* a stale marker of the last run */
+	cfg.hold_path = getenv("XDGSHIM_HOLD") && *getenv("XDGSHIM_HOLD") ? getenv("XDGSHIM_HOLD") : NULL;
+	if (cfg.hold_path) unlink(cfg.hold_path);
 	cfg.export_path = getenv("XDGSHIM_EXPORT") && *getenv("XDGSHIM_EXPORT") ? getenv("XDGSHIM_EXPORT") : NULL;
 	cfg.export_type = getenv("XDGSHIM_EXPORT_TYPE") ? atoi(getenv("XDGSHIM_EXPORT_TYPE")) : 0;
 	cfg.no_unmute = getenv("XDGSHIM_NOUNMUTE") && !strcmp(getenv("XDGSHIM_NOUNMUTE"), "1");

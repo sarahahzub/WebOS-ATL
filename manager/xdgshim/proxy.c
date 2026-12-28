@@ -4,10 +4,7 @@
 #include "xdgshim.h"
 
 struct side cli, srv;
-static struct {
-	double since, closed_at;
-	uint32_t obj;
-} home; /* close on Home (home_check) */
+struct home_state home;
 /* the app's first toplevel (its card) and the dialogs open over it (GTK's file and folder pickers for Android's
  * OPEN_DOCUMENT and OPEN_DOCUMENT_TREE). webOS minimizes the card when a dialog goes full screen over it, and that
  * was taken for Home: the app was closed 3 s after a picker opened (mpvEx). While a dialog is open the card's
@@ -688,6 +685,7 @@ static int on_event(const uint32_t *m, uint32_t size, const int *fds, int nfds)
 					        now_s(),
 					        cfg.home_close > 0 ? ": the app closes if it stays hidden" : "");
 				home.since = now_s();
+				home.raised = 0;
 				home.obj = obj;
 			} else {
 				if (home.since)
@@ -788,16 +786,41 @@ void connect_srv(const char *target)
 	if (connect(srv.fd, (void *)&sa, sizeof sa) < 0) die("connect compositor");
 }
 
+/* XDGSHIM_HOLD=<file> (webOS 3): the app's WebView is another webOS app there (manager/build/manager/atlweb.py), which
+ * hides this window while its page is in front. The file is there as long as that is so: not Home. "raise" in it: the
+ * page is done and this window comes back, once each time it was hidden. */
+static int web_page_in_front(void)
+{
+	char s[8] = "";
+	int fd = cfg.hold_path ? open(cfg.hold_path, O_RDONLY | O_CLOEXEC) : -1;
+	if (fd < 0) return 0;
+	if (read(fd, s, sizeof s - 1) < 0) s[0] = 0;
+	close(fd);
+	if (!strncmp(s, "raise", 5) && !home.raised) {
+		struct mb b;
+		home.raised = 1;
+		fprintf(stderr, "xdgshim: %.2f the web page is done: this window comes back\n", now_s());
+		mb_start(&b, home.obj, WL_WEBOS_SHELL_SURFACE_SET_STATE);
+		mb_u(&b, WL_WEBOS_SHELL_SURFACE_STATE_FULLSCREEN);
+		mb_send(&b, &srv);
+	}
+	return 1;
+}
+
 /* Close on Home: when webOS minimizes the window (Home, another app), the Android app is never told (no
  * onPause/onStop): it kept playing sound in the background, and starting it again did nothing, because webOS only
  * asks a running app to come back and nothing raises the ATL window. A window that stays minimized for
  * cfg.home_close seconds gets xdg_toplevel.close, as the close event of webOS does (GTK closes, ATL exits); if the
  * app is still connected 10 s later, xdgshim exits, which drops its Wayland connection. The next start is a fresh one.
  */
-static void home_check(void)
+void home_check(void)
 {
 	if (!home.since || cfg.home_close <= 0) return;
 	double t = now_s();
+	if (!home.closed_at && web_page_in_front()) {
+		home.since = t;
+		return;
+	}
 	if (!home.closed_at && t - home.since >= cfg.home_close) {
 		struct mb b;
 		fprintf(stderr, "xdgshim: %.2f window hidden for %.0f s: closing the app\n", t, t - home.since);
