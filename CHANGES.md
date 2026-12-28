@@ -2,6 +2,18 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.262
+
+- **webOS 3.4 with a PowerVR graphics chip.** The picture was garbled, because the graphics driver refused the programs that draw it. It should now be right, still drawn by the graphics chip. If a driver refuses them on another TV, the app starts again without the graphics chip.
+- **webOS 3: Flutter, Unity and other OpenGL apps.** They closed with their first picture and should now stay open.
+- **webOS 3: hardware video.** Videos started five seconds late and the processor decoded them. They now use LG's own player, without a switch. If it does not work on a TV, the video goes on in software. webOS 3 is still not officially supported, so reports from such TVs help.
+- **webOS 3: removing apps.** A removed app stayed in the list with "remove failed", and later could not be installed again. Both are fixed.
+- **webOS 4: small videos on TVs below full HD.** A video that does not fill the screen should now be at its right place and size.
+- **Smoother apps that need less memory.** Apps made with Jetpack Compose draw faster. Moving shapes and texts no longer take more and more memory while an app runs.
+- **The screen stays on when an app asks for it.** The TV's screen saver no longer comes up over games and slide shows.
+- **Apps know the TV better.** They see its real volume, sound output, USB devices and network connection, and they notice when the network goes away and comes back. They also get exact answers about which videos the TV can play.
+- **Two new switches on an app's page.** One allows videos above full HD, the other the microphone. Both are off by default.
+
 ## 0.2.261
 
 - **webOS 7 with a PowerVR graphics chip.** Apps closed with their first picture there. They should now stay open.
