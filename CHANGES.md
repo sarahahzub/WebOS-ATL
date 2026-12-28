@@ -2,6 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.263
+
+An experimental version for TVs with webOS 3. On newer TVs there is no reason to install it.
+
+- **webOS 3: web pages inside apps.** Sign-in and help pages stayed empty, and apps that load something in a hidden page waited for it for ever, because webOS 3 had no web engine that ATL WebOS could use. The TV's own browser now shows these pages, through a small web app that ATL WebOS installs by itself. It is tested only without a TV so far, so please report how it goes.
+- **Media files.** Apps that read a part of a file, or read with a buffer that is too small, get the right data or an error, as on Android.
+
 ## 0.2.262
 
 - **webOS 3.4 with a PowerVR graphics chip.** The picture was garbled, because the graphics driver refused the programs that draw it. It should now be right, still drawn by the graphics chip. If a driver refuses them on another TV, the app starts again without the graphics chip.
