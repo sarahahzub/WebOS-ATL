@@ -49,7 +49,7 @@ FINE = ("", 0)
 OLD, STAMP = "", "0.1\nTV 1\n"  # run/gpu-off as launchers before this rule wrote it, and as this one does
 
 
-def play(steps, before=None, limit=60, shim=30, late=0):
+def play(steps, before=None, limit=60, shim=30, late=0, conf=""):
     """starts one after the other in the same app folder; a step is (GPU outcome, CPU outcome, seconds) or a new version of
     ATL WebOS or the TV's software. Returns (the ways it ran, how many toasts, what the app remembers)"""
     with tempfile.TemporaryDirectory(prefix="go") as td:
@@ -60,14 +60,14 @@ def play(steps, before=None, limit=60, shim=30, late=0):
         script = RUN.replace("@MANAGER@", "io.test").replace("M=$(dirname \"$D\")/io.github.sarahahzub.webosatl\n",
                                                              "M=$(dirname \"$D\")/io.test\n")
         for old, new in (("/tmp/xdg", str(td / "x")), ("/tmp/atlnr", str(td / "nr")), ("b - a < 60", "b - a < %s" % limit),
-                         ("while sleep 60", "while sleep %s" % limit), ("/etc/os-release /proc/version", str(td / "tv"))):
+                         ("while sleep 60", "while sleep %s" % limit), ("for t in 5 5 10 20", "for t in 1 1 1"), ("/etc/os-release /proc/version", str(td / "tv"))):
             assert old in script, old
             script = script.replace(old, new)
         for path, text in ((app / "bin/run.sh", script), (manager / "rt/AppRun", APPRUN), (manager / "bin/xdgshim", SHIM),
                            (td / "path/luna-send-pub", TOAST)):
             path.write_text(text)
             path.chmod(0o755)
-        (app / "apk.conf").write_text("PKG=org.demo\n")
+        (app / "apk.conf").write_text("PKG=org.demo\n" + conf)
         (app / "appinfo.json").write_text('{"title": "Demo"}')
         (app / "app.apk").write_text("")
         versions = {"ATL": lambda v: (manager / "appinfo.json").write_text('{\n  "id": "io.test",\n  "version": "%s"\n}\n' % v),
@@ -102,6 +102,7 @@ def step(gpu=FINE, cpu=FINE, seconds=0):
     return gpu, cpu, seconds
 
 
+SHADER = "Gsk-CRITICAL **: 11:20:07.112: Failed to load shader program: Compilation failure in shader gskgputexture.\n"
 CRASH = ("", 139)
 BAD = step(CRASH)  # fails on the GPU, runs on the CPU
 OFF, FAILED = {"gpu-off": STAMP}, {"gpu-failed": ""}
@@ -113,6 +114,8 @@ cases = {  # name: (the starts, what must come out[, more arguments])
     "an exception on a GL thread": ([step((GLTHREAD, 10))], (["gpu", "cpu"], 1, FAILED)),
     "GTK lost the display": ([step((FLUSH, 1))], (["gpu", "cpu"], 1, FAILED)),
     "both an exception and GTK's": ([step((OWN + FLUSH, 10))], (["gpu", "cpu"], 1, FAILED)),
+    "the driver refuses GTK's programs": ([step((SHADER, 0), seconds=4)], (["gpu", "cpu"], 1, FAILED)),
+    "refused programs, an OpenGL app": ([step((SHADER, 0), seconds=2.5)], (["gpu"], 0, {}), dict(conf="ENV_ATL_GL=lg\n")),
     "a native crash": ([BAD], (["gpu", "cpu"], 1, FAILED)),
     "a native crash after an exception": ([step((OWN, 139))], (["gpu", "cpu"], 1, FAILED)),
     "a native crash later": ([step(CRASH, seconds=2.5)], (["gpu"], 0, {}), dict(limit=1)),

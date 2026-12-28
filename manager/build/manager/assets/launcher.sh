@@ -283,6 +283,21 @@ if [ "$XL" = true ]; then
 	  } >> "$L" 2>&1 ) < /dev/null > /dev/null 2>&1 &
 fi
 @LOG_TRIM@
+# a GPU whose driver refuses GTK's programs paints nothing, and the window shows what was in the memory before. The app
+# itself runs on, so it is ended here and the rule below starts it again on the CPU.
+if [ "$GPUENV" = ATL_GPU_WL=1 ]; then
+	case " $EXTRA" in *" ATL_GL=lg "*) ;; *)
+		( for t in 5 5 10 20; do
+			sleep $t
+			kill -0 $ATL 2>/dev/null || exit 0
+			if grep -a -q "Failed to load shader program" "$R/app.log" 2>/dev/null; then
+				o "the TV's GPU driver refuses GTK's programs"
+				kill $ATL; sleep 2; kill -9 $ATL
+				exit 0
+			fi
+		done ) < /dev/null > /dev/null 2>&1 &
+	esac
+fi
 ( while sleep 60; do trim; cbetrim; [ "$GPUENV" = ATL_GPU_WL=1 ] && rm -f "$R/gpu-failed"; done ) < /dev/null > /dev/null 2>&1 &
 TRIM=$!
 # the helper must not outlive the app: one stuck in NDL holds the TV's only video decoder
@@ -345,7 +360,7 @@ fi
 # or a JNI abort ends the app on the CPU too (issue #17), and so does its own uncaught exception (exit code 10),
 # unless that is about EGL or OpenGL
 early() { awk -v a="$GT0" -v b="$(up)" 'BEGIN { exit !(b - a < 60) }'; }
-if [ -n "${BADEND:-}" ] && [ "$GPUENV" = ATL_GPU_WL=1 ] && grep -a -q -E "GPU through the Wayland window|Error flushing display" "$R/app.log" 2>/dev/null &&
+if [ -n "${BADEND:-}" ] && [ "$GPUENV" = ATL_GPU_WL=1 ] && grep -a -q -E "GPU through the Wayland window|Error flushing display|Failed to load shader program" "$R/app.log" 2>/dev/null &&
    ! grep -a -q -E "ATL: root cause .*UnsatisfiedLinkError|JNI DETECTED ERROR|Failed anonymous mmap|heap.cc:[0-9]+\] Check failed" "$R/app.log" 2>/dev/null &&
    ! { [ "${RC:-}" = 10 ] && grep -a -q "hacky_uncaught_exception_handler: Thread" "$R/app.log" &&
        ! sed -n '/hacky_uncaught_exception_handler: Thread/,$p' "$R/app.log" | grep -a -q -E "EGL|egl[A-Z]|GLES|GLException|opengl|OpenGL|Error flushing display"; } &&
