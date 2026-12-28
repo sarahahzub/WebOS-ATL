@@ -132,6 +132,27 @@ with tempfile.TemporaryDirectory() as d, patch.object(atlweb.Helper, 'launcher')
     h.do_bg('ff000000')
     assert told() == ('hold', front * 3)
 
+    # a page that was on screen and left it is stopped: the next one needs a new start of the web app, itself it does not
+    sent, h.launches = [], []
+    h.page = type('P', (), {'send': lambda self, **o: sent.append(o['cmd'])})()
+    h.on_visible(False)
+    h.do_hide('')
+    h.on_visible(True)
+    h.on_visible(False)
+    h.step('done', 0)
+    assert h.stopped() and not sent
+    h.do_js('1')
+    assert h.queue == ['1'] and not sent, 'kept until the page goes on'
+    h.do_show('')
+    h.on_visible(False)
+    assert sent == ['js'] and not h.queue and [x['id'] for x in h.launches] == front
+    h.do_hide('')
+    h.on_visible(True)
+    h.launches = []
+    h.do_load('http://a.b/c')
+    assert sent == ['js'] and h.page is None and h.stage == 'starting' and not h.stopped()
+    assert h.launches == [None, {'id': atlweb.WEB_ID, 'preload': 'full', 'keepAlive': True}]
+
     # a page waits for the app's answer; what nobody waits for is not kept
     sent = []
     with patch.object(h, 'emit', sent.append):

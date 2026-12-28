@@ -18,6 +18,8 @@ A page is hidden until its WebView is on screen and it has something to show: th
 xdgshim both: the app stays open under its page, and asks webOS for its place in front again. The app itself is never
 launched for that: webOS 3 ends and restarts a native app that does not register with it. A WebView with a transparent
 background stays hidden: it is a layer over the app's own picture, such as a video.
+webOS stops a page 0.25 s after it left the screen (enableBackgroundRun counts only for overlay windows), but not one that
+never was there: so for the next page the web app starts anew then.
 """
 import base64
 import binascii
@@ -197,6 +199,7 @@ class Helper:
         self.front = ""                     # "": hidden, "wanted" (nothing to show yet), "opening", "shown"
         self.front_until = 0                # when we stop waiting for the page to be on screen
         self.hidden = True                  # what the page says
+        self.seen = False                   # the page was on screen since the web app started
         self.raise_until = 0                # the app's window is asked back until then
         self.launches, self.launched = [], threading.Condition()
         threading.Thread(target=self.launcher, daemon=True).start()
@@ -255,20 +258,25 @@ class Helper:
             self.emit("aborted " + url)
             return
         self.emit("started")
-        if self.page:
+        if self.page and not self.stopped():
             self.go()
-        elif self.shut:
+        elif self.page or self.shut:
             self.restart()
         else:
             self.start()
 
     def start(self):
         """in the background: with preload, webOS leaves a web app that runs already as it is"""
+        self.seen = False
         self.step("starting", START_SECONDS)
         self.launch({"id": WEB_ID, "preload": "full", "keepAlive": True})
 
+    def stopped(self):
+        """webOS runs nothing in a page that was on screen and is not now"""
+        return self.seen and self.front not in ("opening", "shown")
+
     def do_js(self, js):
-        if self.page and self.stage in ("open", "done"):
+        if self.page and self.stage in ("open", "done") and not self.stopped():
             self.page.send(cmd="js", js=js)
             return
         self.queue.append(js)
@@ -314,8 +322,8 @@ class Helper:
             if was in ("opening", "shown"):
                 self.app_back()
         elif not self.front:
-            self.front = "wanted"
-            if self.nav and self.stage in SHOWS:
+            stopped, self.front = self.stopped(), "wanted"
+            if self.nav and (self.stage in SHOWS or stopped):
                 self.to_front()
 
     def to_front(self):
@@ -528,9 +536,12 @@ class Helper:
 
     def on_visible(self, hidden):
         self.hidden = bool(hidden)
+        self.seen = self.seen or not hidden
         if not hidden and self.front in ("opening", "shown"):
             self.front = "shown"
             self.write_hold("hold")
+            if self.stage in ("open", "done"):
+                self.flush()                # what came while it was stopped
         elif not hidden:                    # it came late, or from the list of open apps
             self.app_back()
         elif self.front == "shown":         # Home or another app, not us
@@ -541,6 +552,8 @@ class Helper:
             self.drop_hold()
 
     def flush(self):
+        if self.stopped():
+            return
         q, self.queue = self.queue, []
         for js in q:
             self.page.send(cmd="js", js=js)
@@ -561,7 +574,11 @@ class Helper:
                     self.drop_hold()
                 if self.front == "opening" and self.page and self.front_until and now > self.front_until:
                     self.front_until = 0
-                    if self.hidden:         # it may still come (on_visible), but Home is Home again
+                    if self.hidden and self.seen and not self.again:
+                        self.log("the page does not come back: opened anew")
+                        self.again = True
+                        self.restart()
+                    elif self.hidden:       # it may still come (on_visible), but Home is Home again
                         self.log("the page is not on screen")
                         self.drop_hold()
                     else:                   # it was there all the time
@@ -574,7 +591,9 @@ class Helper:
 
     def nothing_came(self):
         self.log("nothing came: " + self.stage)
-        if self.stage == "starting" and not self.again:  # up, with a page that does not let us in
+        if self.page and self.stopped() and self.stage in ("blank", "page", "direct"):  # hidden while it was loading
+            self.restart()
+        elif self.stage == "starting" and not self.again:  # up, with a page that does not let us in
             self.again = True
             self.restart()
         elif self.stage == "starting":
@@ -632,7 +651,9 @@ class Helper:
 
     def restart(self):
         """the web app ends and starts again; the app's window is in front meanwhile"""
-        self.shut = False
+        self.log("the web app starts anew")
+        self.shut = self.seen = False
+        self.page = None
         if self.front in ("opening", "shown"):
             self.front = "wanted"
             self.app_back()
