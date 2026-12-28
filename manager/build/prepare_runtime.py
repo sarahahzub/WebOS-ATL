@@ -2,6 +2,7 @@
 import mmap
 import os
 from pathlib import Path
+import re
 import sys
 
 BUILD_PREFIX = b"/tmp/atl32"
@@ -21,6 +22,11 @@ READY = b"\0/dev/null\0\0\0"
 # every driver without the extension (Mali).
 EXPORT = b"\0EGL_MESA_image_dma_buf_export\0"
 NO_EXPORT = b"\0EGL_NONE_image_dma_buf_export\0"
+# LG's PowerVR driver of webOS 3 (1.6) cannot compute a constant shift of an unsigned by a signed number: it refuses the
+# whole program without a reason. Every OpenGL program of GTK has "1u << 2", so nothing was drawn and the window showed
+# what was in the memory before. "1u<<2u" is the same number, and as long.
+SHIFT = re.compile(rb"\(1u << (\d+)\)")
+UNSIGNED_SHIFT = rb"(1u<<\1u )"
 
 
 def relocate(path):
@@ -50,6 +56,13 @@ def replace_once(path, old, new):
     path.write_bytes(data.replace(old, new))
 
 
+def shift_by_unsigned(path):
+    data, count = SHIFT.subn(UNSIGNED_SHIFT, path.read_bytes())
+    if not count or re.search(rb"\d+u *(<<|>>) *\d+\b", data):
+        raise ValueError(f"Expected GTK's OpenGL programs in {path}")
+    path.write_bytes(data)
+
+
 def skip_random_wait(libraries):
     for name in WAITING:
         replace_once(libraries / name, RANDOM_WAIT, READY)
@@ -74,7 +87,9 @@ def prepare(root):
             if path != app:
                 relocate(path)
     skip_random_wait(root / "atl/sys/lib")
-    replace_once(root / "atl/sys/lib/libgtk-4.so.1", EXPORT, NO_EXPORT)
+    gtk = root / "atl/sys/lib/libgtk-4.so.1"
+    replace_once(gtk, EXPORT, NO_EXPORT)
+    shift_by_unsigned(gtk)
     app.write_text(launcher(TV_PREFIX.decode()), encoding="utf-8")
     app.chmod(0o755)
 

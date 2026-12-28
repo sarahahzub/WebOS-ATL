@@ -27,9 +27,18 @@ with tempfile.TemporaryDirectory() as td:
     for path in waiting:
         path.write_bytes(b"\n\0\0/dev/random\0/dev/urandom\0\0")
     gtk = waiting[0].with_name("libgtk-4.so.1")
-    gtk.write_bytes(b"modifiers\0\0" + runtime.EXPORT + b"\0EGL_KHR")
+    program = b"#define A (1u << 2)\n#define B (1u << 10)\nuint c = d >> 16u;\n"
+    gtk.write_bytes(b"modifiers\0\0" + runtime.EXPORT + b"\0EGL_KHR\0" + program)
     runtime.prepare(root)
-    assert gtk.read_bytes() == b"modifiers\0\0\0EGL_NONE_image_dma_buf_export\0\0EGL_KHR"
+    assert gtk.read_bytes() == (b"modifiers\0\0\0EGL_NONE_image_dma_buf_export\0\0EGL_KHR\0"
+                                b"#define A (1u<<2u )\n#define B (1u<<10u )\nuint c = d >> 16u;\n")
+    for program in (b"", b"(1u << 2) + (4u >> 1)"):  # no programs, or a shift in another spelling: stop the build
+        gtk.write_bytes(program)
+        try:
+            runtime.shift_by_unsigned(gtk)
+            raise AssertionError(program)
+        except ValueError:
+            assert gtk.read_bytes() == program
     for path in waiting:
         assert path.read_bytes() == b"\n\0\0/dev/null\0\0\0/dev/urandom\0\0"
     try:
