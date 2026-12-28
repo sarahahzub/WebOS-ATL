@@ -1,0 +1,134 @@
+From 102c4f2445e189c9848a70e838d562e7fc1f74bc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 00:18:42 -0600
+Subject: [PATCH] Paint, Layout: the native part is freed with the object
+
+Neither class had a finalizer, so every Paint and every text layout of an app stayed in memory: about 1 KB for a line of text.
+A music player with moving titles and lyrics made about 9 a second. The main thread frees them, because Pango objects share
+fonts and caches with those it draws with.
+---
+ .../graphics/android_graphics_Paint.c         | 20 +++++++++++++++++--
+ src/api-impl-jni/text/android_text_Layout.c   | 11 ++++++++++
+ src/api-impl/android/graphics/Paint.java      | 12 +++++++++++
+ src/api-impl/android/text/Layout.java         | 12 +++++++++++
+ 4 files changed, 53 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index f7167b5..7d73bed 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -28,14 +28,30 @@ JNIEXPORT jlong JNICALL Java_android_graphics_Paint_native_1clone(JNIEnv *env, j
+ 	return _INTPTR(clone);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1recycle(JNIEnv *env, jclass clazz, jlong paint_ptr)
++static void paint_free(gpointer data)
+ {
+-	struct AndroidPaint *paint = _PTR(paint_ptr);
++	struct AndroidPaint *paint = data;
+ 	gsk_stroke_free(paint->gsk_stroke);
+ 	pango_font_description_free(paint->font);
+ 	g_free(paint);
+ }
+ 
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1recycle(JNIEnv *env, jclass clazz, jlong paint_ptr)
++{
++	paint_free(_PTR(paint_ptr));
++}
++
++static gboolean paint_free_now(gpointer data)
++{
++	return G_SOURCE_REMOVE; /* paint_free is the source's destroy function */
++}
++
++/* from the finalizer's thread: the main thread can still be drawing with the paint of an object that just died */
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1recycle_1later(JNIEnv *env, jclass clazz, jlong paint_ptr)
++{
++	g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, paint_free_now, _PTR(paint_ptr), paint_free);
++}
++
+ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1color(JNIEnv *env, jclass clazz, jlong paint_ptr, jint color)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index c2867ad..40234e9 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -625,3 +625,14 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1free(JNIEnv *env, jclass
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	g_object_unref(pango_layout);
+ }
++
++static gboolean layout_free_now(gpointer data)
++{
++	return G_SOURCE_REMOVE; /* g_object_unref is the source's destroy function */
++}
++
++/* from the finalizer's thread: Pango objects share fonts and caches with those the main thread uses */
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1free_1later(JNIEnv *env, jclass class, jlong layout)
++{
++	g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, layout_free_now, _PTR(layout), g_object_unref);
++}
+diff --git a/src/api-impl/android/graphics/Paint.java b/src/api-impl/android/graphics/Paint.java
+index acffe5e..b22cdb6 100644
+--- a/src/api-impl/android/graphics/Paint.java
++++ b/src/api-impl/android/graphics/Paint.java
+@@ -595,6 +595,17 @@ public class Paint {
+ 		return false;
+ 	}
+ 
++	@Override
++	protected void finalize() throws Throwable {
++		try {
++			if (paint != 0)
++				native_recycle_later(paint);
++			paint = 0;
++		} finally {
++			super.finalize();
++		}
++	}
++
+ 	public void reset() {
+ 		native_recycle(paint);
+ 		paint = native_create();
+@@ -611,6 +622,7 @@ public class Paint {
+ 	private static native void native_set_font(long paint, String family, int weight, boolean italic);
+ 	private static native long native_clone(long paint);
+ 	private static native void native_recycle(long paint);
++	private static native void native_recycle_later(long paint);
+ 	private static native void native_set_color(long paint, int color);
+ 	private static native int native_get_color(long paint);
+ 	private static native void native_set_alpha(long paint, int alpha);
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index bdee357..71908d2 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -79,6 +79,17 @@ public class Layout {
+ 			native_set_alignment(layout, align == Alignment.ALIGN_CENTER ? 1 : (align == Alignment.ALIGN_OPPOSITE || align == Alignment.ALIGN_RIGHT) ? 2 : 0);
+ 	}
+ 
++	@Override
++	protected void finalize() throws Throwable {
++		try {
++			if (layout != 0)
++				native_free_later(layout);
++			layout = 0;
++		} finally {
++			super.finalize();
++		}
++	}
++
+ 	/* Span kinds for native_set_spans; the native side turns each into a Pango attribute */
+ 	private static final int SPAN_COLOR = 0; // value: ARGB
+ 	private static final int SPAN_SIZE = 1; // value: text size in px * 1024 (Pango units)
+@@ -452,6 +463,7 @@ public class Layout {
+ 	protected native int native_get_offset_for_horizontal(long layout, int line, float x);
+ 	protected static native float native_get_desired_width(long layout);
+ 	protected static native void native_free(long layout);
++	private static native void native_free_later(long layout);
+ 	private static native boolean native_draw_text_line(long ctx, String text, float x, float y, long paint);
+ 
+ 	/** ATL: text on a SkiaCanvas (its native context, with the paint set), y is the baseline; false: not drawn */
+-- 
+2.56.0
+
