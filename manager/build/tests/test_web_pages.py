@@ -38,9 +38,10 @@ assert script == get('page.js') and '@' not in re.sub(r'/\*.*?\*/', '', script, 
 assert 'ws://127.0.0.1:%d/%s/ws' % (conf['port'], conf['token']) in script
 assert atlweb.web_ipk(b'icon') != atlweb.web_ipk(b'icon'), 'every TV has its own key'
 assert info['handlesRelaunch'] is False, 'or webOS shows it only once'
+assert info['vendorExtension'] == {'allowCrossDomain': False}, 'or each page may read all other sites'
 shipped = json.dumps(info, sort_keys=True) + get('index.html') + atlweb._web('page.js')
-assert (atlweb.VERSION, hashlib.sha256(shipped.encode()).hexdigest()[:16]) == ('1.0.0', '8bb0890b6d54347b'), \
-    'the web app changed: raise atlweb.VERSION (once 1.0.0 is released), then this pin'
+assert (atlweb.VERSION, hashlib.sha256(shipped.encode()).hexdigest()[:16]) == ('1.0.1', '5b4f854d52a6a470'), \
+    'the web app changed: raise atlweb.VERSION (once 1.0.1 is released), then this pin'
 
 # only on webOS 3, once, and not in the list of Android apps
 for release, there, want in (('3.4.3', None, 1), ('3.9.3', '0.9.0', 1), ('3.9.3', atlweb.VERSION, 0), ('4.4.2', None, 0),

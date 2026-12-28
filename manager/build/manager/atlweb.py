@@ -42,7 +42,7 @@ import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_ID = "io.github.sarahahzub.webosatl.app.web"
-VERSION = "1.0.0"                           # a change of web/ or of web_ipk needs a new one: TVs that have it install it again
+VERSION = "1.0.1"                           # a change of web/ or of web_ipk needs a new one: TVs that have it install it again
 SAM = "luna://com.webos.applicationManager/"
 WEB_SCHEMES = ("http", "https", "file", "data", "about", "blob", "javascript", "chrome")
 DOCTYPE = re.compile(rb"(?is)^((?:\s|\xef\xbb\xbf|<!--.*?-->)*(?:<!doctype[^>]*>)?)")
@@ -50,6 +50,7 @@ START_SECONDS, BLANK_SECONDS, PAGE_SECONDS, ANSWER_SECONDS = 12, 8, 25, 5
 FRONT_SECONDS, RAISE_SECONDS, LOST_SECONDS = 10, 3, 4
 ERROR_PAGE = re.compile(r"(?i)data:text/html,chromewebdata|chrome-error:|file:.*/loaderror\.html")  # the browser's, WebAppMgr's
 HISTORY = 50                                # entries the browser keeps
+ANY_SITE = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Private-Network: true\r\n"
 SHOWS = ("direct", "open", "done", "")      # stages in which the web app has something to show ("": an error)
 
 
@@ -72,7 +73,8 @@ def web_ipk(icon):
             "title": "ATL web pages", "icon": "icon.png", "largeIcon": "icon.png", "visible": False,
             "noSplashOnLaunch": True, "enableBackgroundRun": True, "disableBackHistoryAPI": True,
             "handlesRelaunch": False,       # so that each launch brings it to the front, not only the first
-            "trustLevel": "netcast", "vendorExtension": {"allowCrossDomain": True}}
+            "trustLevel": "netcast",
+            "vendorExtension": {"allowCrossDomain": False}}  # True lets each page read all other sites, with their cookies
     script = page_script(port, token).encode()
     base = "./usr/palm/applications/" + WEB_ID
     files = [("./usr", None), ("./usr/palm", None), ("./usr/palm/applications", None), (base, None),
@@ -675,21 +677,21 @@ class Helper:
             elif path == "ws" and "sec-websocket-key" in fields:
                 self.websocket(c, fields["sec-websocket-key"], body)
             elif method == "OPTIONS":
-                self.answer(c, "200 OK", b"")
+                self.answer(c, "200 OK", b"", more=ANY_SITE)
             elif path == "leave":  # another Android app opens a web page
                 self.answer(c, "200 OK", b"")
                 self.log("another app takes the web app over")
                 self.drop_hold()
                 self.emit("gone")
                 os._exit(0)
-            elif path.startswith("call/"):
+            elif path.startswith("call/"):  # from pages of any site: the only answer they may read
                 n = int(fields.get("content-length", 0))
                 while len(body) < n:
                     more = c.recv(65536)
                     if not more:
                         return
                     body += more
-                self.answer(c, "200 OK", self.call(urllib.parse.unquote(path[5:]), body.decode("utf-8", "replace")).encode())
+                self.answer(c, "200 OK", self.call(urllib.parse.unquote(path[5:]), body.decode("utf-8", "replace")).encode(), more=ANY_SITE)
             elif path.startswith("f/"):
                 self.file(c, urllib.parse.unquote(path[2:].partition("?")[0]), fields.get("range"))
             elif path.startswith("d/") and "html" in self.kind:
@@ -708,9 +710,7 @@ class Helper:
 
     @staticmethod
     def answer(c, status, body, kind="text/plain; charset=utf-8", more=""):
-        c.sendall(("HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store\r\n"
-                   "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\n"
-                   "Access-Control-Allow-Private-Network: true\r\n%sConnection: close\r\n\r\n"
+        c.sendall(("HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store\r\n%sConnection: close\r\n\r\n"
                    % (status, kind, len(body), more)).encode() + body)
 
     def ours(self, html):

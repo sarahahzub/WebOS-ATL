@@ -6,6 +6,7 @@
   var A = {}, home = location.protocol === 'file:' && location.pathname.slice(-'@START@'.length) === '@START@';
   var ws = null, waiting = [], lost = 0, was = false, shut = false, nav = 0, scripts = [], title;
   var pushes = 0, timer, went = false, pushState = history.pushState, close = window.close;
+  var WS = '@WS@', HTTP = '@HTTP@';  // not in a function that a page can print
   var WEB = {http: 1, https: 1, file: 1, data: 1, about: 1, blob: 1, javascript: 1, chrome: 1};
   Object.defineProperty(window, '__atl', {value: A});
 
@@ -14,7 +15,7 @@
     if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); else waiting.push(o);
   }
   function connect() {
-    try { ws = new WebSocket('@WS@'); } catch (x) { shut = true; return; }  // the page's security policy
+    try { ws = new WebSocket(WS); } catch (x) { shut = true; return; }  // the page's security policy
     ws.onopen = function () {
       lost = 0;
       was = true;
@@ -115,7 +116,7 @@
     var m = /^\s*([a-z][a-z0-9+.-]*):/i.exec(u || '');
     return !!m && !WEB[m[1].toLowerCase()];
   }
-  function link(u) { if (shut) location.href = '@HTTP@link?' + encodeURIComponent(u); else say({ev: 'link', url: u}); }
+  function link(u) { if (shut) location.href = HTTP + 'link?' + encodeURIComponent(u); else say({ev: 'link', url: u}); }
   function pending() { if (A.seen) onChange(A.seen.takeRecords()); }  // frames' links come before what the page does next
   function onClick(e) {
     var a = e.target, u;
@@ -199,7 +200,7 @@
       if (name !== '__jsr') {
         try {
           x = new XMLHttpRequest();
-          x.open('POST', '@HTTP@call/' + encodeURIComponent(name), false);
+          x.open('POST', HTTP + 'call/' + encodeURIComponent(name), false);
           x.send(body);
           return x.responseText;
         } catch (e) {}  // this page may not ask: the app still gets the call, without an answer for the page
