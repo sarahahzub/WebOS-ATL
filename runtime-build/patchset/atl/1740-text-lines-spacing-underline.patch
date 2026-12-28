@@ -1,0 +1,573 @@
+From 728014a947be5a4f05775485989ba684c144b69d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 17:46:25 -0600
+Subject: [PATCH] Text: line limits, ellipsis, letter spacing, underline and
+ strike-through
+
+A TextView showed all its lines whatever maxLines, singleLine and ellipsize said, and pushed the rest of the page away. It
+now has its lines, with an ellipsis where the text is cut, and at least minLines of them.
+
+Paint's letter spacing, underline and strike-through did nothing. The text layout has them now, so measured and drawn text
+agree, and with them an app's own spans (Compose's links) and TextView's paint flags. Paint said a letter spacing of 1 and
+a horizontal scale of 0 instead of 0 and 1, and TextPaint.reset() reset nothing.
+---
+
+diff --git a/src/api-impl-jni/graphics/AndroidPaint.h b/src/api-impl-jni/graphics/AndroidPaint.h
+index efabc28..15642b2 100644
+--- a/src/api-impl-jni/graphics/AndroidPaint.h
++++ b/src/api-impl-jni/graphics/AndroidPaint.h
+@@ -27,6 +27,8 @@ struct AndroidPaint {
+ 	float shader_cx, shader_cy, shader_radius; /* radial center + radius */
+ 	GskColorStop shader_stops[ATL_MAX_GRADIENT_STOPS];
+ 	int shader_nstops;
++	float letter_spacing; /* in the text's size */
++	bool underline, strike;
+ };
+ 
+ /* the weight of a font for Android's 1..1000. The runtime's fonts are normal and bold: for a weight in between fontconfig
+@@ -39,3 +41,5 @@ static inline PangoWeight atl_pango_weight(int weight)
+ /* android_text_Layout.c: a text in the paint's font, kept for the next call; read only, unref after use */
+ PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring text);
+ void atl_join_lines(PangoLayout *layout);
++/* a new layout gets the paint's font, letter spacing and lines */
++void atl_layout_set_paint(PangoLayout *layout, const struct AndroidPaint *paint);
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index 8a6a020..89ebd0d 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -237,7 +237,7 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawText(JNIEnv *env,
+ 	GdkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+ 	PangoLayout *layout = pango_layout_new(atl_pango_context());
+-	pango_layout_set_font_description(layout, paint->font);
++	atl_layout_set_paint(layout, paint);
+ 	atl_pango_layout_set_jstring(env, layout, text);
+ 	atl_join_lines(layout);
+ 	PangoRectangle rect;
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index 88bf637..c21c6c6 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -221,6 +221,14 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1font(JNIEnv *env
+ 	pango_font_description_set_style(paint->font, italic ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
+ }
+ 
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1text_1look(JNIEnv *env, jclass clazz, jlong paint_ptr, jfloat letter_spacing, jboolean underline, jboolean strike)
++{
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	paint->letter_spacing = letter_spacing;
++	paint->underline = underline;
++	paint->strike = strike;
++}
++
+ JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1get_1text_1size(JNIEnv *env, jclass clazz, jlong paint_ptr)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index 1cb8b40..2e6e6b1 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -1,4 +1,5 @@
+ #include <dlfcn.h>
++#include <math.h>
+ #include <gtk/gtk.h>
+ #include <pango/pango.h>
+ 
+@@ -45,11 +46,27 @@ static int atl_index_to_offset(PangoLayout *layout, int index)
+ 	return atl_utf16_len_of(pango_layout_get_text(layout), index);
+ }
+ 
++void atl_layout_set_paint(PangoLayout *layout, const struct AndroidPaint *paint)
++{
++	pango_layout_set_font_description(layout, paint->font);
++	if (paint->letter_spacing == 0 && !paint->underline && !paint->strike)
++		return;
++	PangoAttrList *attrs = pango_attr_list_new();
++	if (paint->letter_spacing != 0)
++		pango_attr_list_insert(attrs, pango_attr_letter_spacing_new(roundf(paint->letter_spacing * pango_font_description_get_size(paint->font))));
++	if (paint->underline)
++		pango_attr_list_insert(attrs, pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
++	if (paint->strike)
++		pango_attr_list_insert(attrs, pango_attr_strikethrough_new(TRUE));
++	pango_layout_set_attributes(layout, attrs);
++	pango_attr_list_unref(attrs);
++}
++
+ JNIEXPORT jlong JNICALL Java_android_text_Layout_native_1constructor(JNIEnv *env, jobject object, jstring text, jlong paint, jint width)
+ {
+ 	struct AndroidPaint *android_paint = _PTR(paint);
+ 	PangoLayout *layout = pango_layout_new(atl_pango_context());
+-	pango_layout_set_font_description(layout, android_paint->font);
++	atl_layout_set_paint(layout, android_paint);
+ 	atl_pango_layout_set_jstring(env, layout, text);
+ 	pango_layout_set_width(layout, width == -1 ? -1 : width * PANGO_SCALE);
+ 	return _INTPTR(layout);
+@@ -84,7 +101,8 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1replacements(JNIEnv
+ 
+ /* Character spans from Layout.spanAttributes: {start, end, kind, value} per span, UTF-16 offsets. Kinds: 0 colour
+  * (ARGB), 1 absolute size (Pango units), 2 bold, 3 italic, 4 underline, 5 strikethrough,
+- * 6 weight, 7 family (0 sans serif, 1 serif, 2 monospace, from 3: the app's own). A span colour sets its
++ * 6 weight, 7 family (0 sans serif, 1 serif, 2 monospace, from 3: the app's own), 8 letter spacing (Pango units).
++ * Underline and strikethrough have a value: 1 on, 0 off. A span colour sets its
+  * own alpha too, because GTK's renderer otherwise takes the alpha of the colour the layout is drawn with. */
+ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1spans(JNIEnv *env, jclass class, jlong layout, jintArray spans)
+ {
+@@ -118,10 +136,13 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1spans(JNIEnv *env,
+ 				a[0] = pango_attr_style_new(PANGO_STYLE_ITALIC);
+ 				break;
+ 			case 4:
+-				a[0] = pango_attr_underline_new(PANGO_UNDERLINE_SINGLE);
++				a[0] = pango_attr_underline_new(v ? PANGO_UNDERLINE_SINGLE : PANGO_UNDERLINE_NONE);
+ 				break;
+ 			case 5:
+-				a[0] = pango_attr_strikethrough_new(TRUE);
++				a[0] = pango_attr_strikethrough_new(v != 0);
++				break;
++			case 8:
++				a[0] = pango_attr_letter_spacing_new(s[i + 3]);
+ 				break;
+ 			case 6:
+ 				a[0] = pango_attr_weight_new(atl_pango_weight(s[i + 3]));
+@@ -335,6 +356,8 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw(JNIEnv *env, jobjec
+ struct text_key {
+ 	char *text;
+ 	PangoFontDescription *font;
++	float letter_spacing;
++	bool underline, strike;
+ };
+ 
+ static guint text_key_hash(gconstpointer p)
+@@ -346,7 +369,8 @@ static guint text_key_hash(gconstpointer p)
+ static gboolean text_key_equal(gconstpointer a, gconstpointer b)
+ {
+ 	const struct text_key *x = a, *y = b;
+-	return !strcmp(x->text, y->text) && pango_font_description_equal(x->font, y->font);
++	return !strcmp(x->text, y->text) && pango_font_description_equal(x->font, y->font) &&
++	       x->letter_spacing == y->letter_spacing && x->underline == y->underline && x->strike == y->strike;
+ }
+ 
+ static void text_key_free(gpointer p)
+@@ -385,7 +409,7 @@ PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring te
+ 			older = g_hash_table_new_full(text_key_hash, text_key_equal, text_key_free, g_object_unref);
+ 		}
+ 		str = (*env)->GetStringUTFChars(env, text, NULL);
+-		struct text_key key = {(char *)str, paint->font};
++		struct text_key key = {(char *)str, paint->font, paint->letter_spacing, paint->underline, paint->strike};
+ 		PangoLayout *found = g_hash_table_lookup(newer, &key);
+ 		if (!found) {
+ 			gpointer old_key, value;
+@@ -400,7 +424,7 @@ PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring te
+ 		}
+ 	}
+ 	PangoLayout *layout = pango_layout_new(atl_pango_context());
+-	pango_layout_set_font_description(layout, paint->font);
++	atl_layout_set_paint(layout, paint);
+ 	atl_pango_layout_set_jstring(env, layout, text);
+ 	atl_join_lines(layout);
+ 	if (cached) {
+@@ -413,6 +437,9 @@ PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring te
+ 		struct text_key *key = g_new(struct text_key, 1);
+ 		key->text = g_strdup(str);
+ 		key->font = pango_font_description_copy(paint->font);
++		key->letter_spacing = paint->letter_spacing;
++		key->underline = paint->underline;
++		key->strike = paint->strike;
+ 		g_hash_table_insert(newer, key, g_object_ref(layout));
+ 		(*env)->ReleaseStringUTFChars(env, text, str);
+ 	}
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index 8b9b5df..6e36578 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -117,6 +117,35 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextSizePx(JNIEnv
+ 	pango_attr_list_unref(attrs);
+ }
+ 
++static gboolean attr_is_look(PangoAttribute *attr, gpointer data)
++{
++	return attr->klass->type == PANGO_ATTR_LETTER_SPACING || attr->klass->type == PANGO_ATTR_UNDERLINE || attr->klass->type == PANGO_ATTR_STRIKETHROUGH;
++}
++
++/* ellipsize: 0 no limit, 1 start, 2 middle, 3 end, with at most so many lines; letter spacing in pixels */
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setLook(JNIEnv *env, jclass clazz, jlong widget_ptr, jint ellipsize, jint lines, jfloat letter_spacing, jboolean underline, jboolean strike)
++{
++	GtkWidget *box = _PTR(widget_ptr);
++	if (!GTK_IS_BOX(box) && !GTK_IS_BUTTON(box))
++		return;
++	GtkLabel *label = box_get_label(env, box);
++	gtk_label_set_ellipsize(label, (PangoEllipsizeMode)ellipsize);
++	gtk_label_set_lines(label, ellipsize ? lines : -1);
++	PangoAttrList *old_attrs = gtk_label_get_attributes(label);
++	PangoAttrList *attrs = old_attrs ? pango_attr_list_copy(old_attrs) : pango_attr_list_new();
++	PangoAttrList *gone = pango_attr_list_filter(attrs, attr_is_look, NULL);
++	if (gone)
++		pango_attr_list_unref(gone);
++	if (letter_spacing != 0)
++		pango_attr_list_insert(attrs, pango_attr_letter_spacing_new(roundf(letter_spacing * PANGO_SCALE)));
++	if (underline)
++		pango_attr_list_insert(attrs, pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
++	if (strike)
++		pango_attr_list_insert(attrs, pango_attr_strikethrough_new(TRUE));
++	gtk_label_set_attributes(label, attrs);
++	pango_attr_list_unref(attrs);
++}
++
+ static gboolean attr_is_font(PangoAttribute *attr, gpointer data)
+ {
+ 	return attr->klass->type == PANGO_ATTR_FAMILY || attr->klass->type == PANGO_ATTR_WEIGHT;
+diff --git a/src/api-impl/android/graphics/Paint.java b/src/api-impl/android/graphics/Paint.java
+index acffe5e..f5a34b3 100644
+--- a/src/api-impl/android/graphics/Paint.java
++++ b/src/api-impl/android/graphics/Paint.java
+@@ -25,6 +25,8 @@ public class Paint {
+ 	private Typeface typeface;
+ 	private boolean fakeBold;
+ 	private float skewX;
++	private float letterSpacing, textScaleX = 1;
++	private boolean underline, strike;
+ 
+ 	public Paint() {
+ 		paint = native_create();
+@@ -50,6 +52,10 @@ public class Paint {
+ 		this.typeface = src.typeface;
+ 		this.fakeBold = src.fakeBold;
+ 		this.skewX = src.skewX;
++		this.letterSpacing = src.letterSpacing;
++		this.textScaleX = src.textScaleX;
++		this.underline = src.underline;
++		this.strike = src.strike;
+ 	}
+ 
+ 	public void setColor(int color) {
+@@ -205,6 +211,8 @@ public class Paint {
+ 	public void setFlags(int flags) {
+ 		if ((flags & ANTI_ALIAS_FLAG) != 0)
+ 			setAntiAlias(true);
++		setFakeBoldText((flags & FAKE_BOLD_TEXT_FLAG) != 0);
++		setTextLook(letterSpacing, (flags & UNDERLINE_TEXT_FLAG) != 0, (flags & STRIKE_THRU_TEXT_FLAG) != 0);
+ 	}
+ 
+ 	public void setStyle(Style style) {
+@@ -327,7 +335,19 @@ public class Paint {
+ 		}
+ 	}
+ 
+-	public /*native*/ int getFlags() { return 0; }
++	public int getFlags() {
++		return (isAntiAlias() ? ANTI_ALIAS_FLAG : 0) | (fakeBold ? FAKE_BOLD_TEXT_FLAG : 0) |
++		       (underline ? UNDERLINE_TEXT_FLAG : 0) | (strike ? STRIKE_THRU_TEXT_FLAG : 0);
++	}
++
++	private void setTextLook(float letterSpacing, boolean underline, boolean strike) {
++		if (letterSpacing == this.letterSpacing && underline == this.underline && strike == this.strike)
++			return;
++		this.letterSpacing = letterSpacing;
++		this.underline = underline;
++		this.strike = strike;
++		native_set_text_look(paint, letterSpacing, underline, strike);
++	}
+ 
+ 	public /*native*/ int getHinting() { return 0; }
+ 	public /*native*/ void setHinting(int mode) {}
+@@ -339,8 +359,10 @@ public class Paint {
+ 
+ 	public /*native*/ void setLinearText(boolean linearText) {}
+ 	public /*native*/ void setSubpixelText(boolean subpixelText) {}
+-	public /*native*/ void setUnderlineText(boolean underlineText) {}
+-	public /*native*/ void setStrikeThruText(boolean strikeThruText) {}
++	public void setUnderlineText(boolean underlineText) { setTextLook(letterSpacing, underlineText, strike); }
++	public void setStrikeThruText(boolean strikeThruText) { setTextLook(letterSpacing, underline, strikeThruText); }
++	public boolean isUnderlineText() { return underline; }
++	public boolean isStrikeThruText() { return strike; }
+ 	public void setFakeBoldText(boolean fakeBoldText) {
+ 		if (fakeBoldText != fakeBold) {
+ 			fakeBold = fakeBoldText;
+@@ -358,8 +380,9 @@ public class Paint {
+ 		return native_get_text_size(paint);
+ 	}
+ 
+-	public /*native*/ float getTextScaleX() { return 0; }
+-	public /*native*/ void setTextScaleX(float scaleX) {}
++	public float getTextScaleX() { return textScaleX; }
++	/* ponytail: kept, not drawn; Pango cannot stretch a font in one direction */
++	public void setTextScaleX(float scaleX) { textScaleX = scaleX; }
+ 	public float getTextSkewX() { return skewX; }
+ 	public void setTextSkewX(float skewX) {
+ 		if (skewX != this.skewX) {
+@@ -402,7 +425,7 @@ public class Paint {
+ 		return null;
+ 	}
+ 
+-	public void setLetterSpacing(float spacing) {}
++	public void setLetterSpacing(float spacing) { setTextLook(spacing, underline, strike); }
+ 
+ 	public enum Cap {
+ 		/**
+@@ -571,7 +594,7 @@ public class Paint {
+ 		return l != null ? l : Locale.getDefault();
+ 	}
+ 
+-	public float getLetterSpacing() { return 1.0f; }
++	public float getLetterSpacing() { return letterSpacing; }
+ 
+ 	public Style getStyle() {
+ 		return Style.values[native_get_style(paint)];
+@@ -605,9 +628,13 @@ public class Paint {
+ 		typeface = null;
+ 		fakeBold = false;
+ 		skewX = 0;
++		letterSpacing = 0;
++		textScaleX = 1;
++		underline = strike = false;
+ 	}
+ 
+ 	private static native long native_create();
++	private static native void native_set_text_look(long paint, float letter_spacing, boolean underline, boolean strike);
+ 	private static native void native_set_font(long paint, String family, int weight, boolean italic);
+ 	private static native long native_clone(long paint);
+ 	private static native void native_recycle(long paint);
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index 69190b9..7991703 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -88,6 +88,7 @@ public class Layout {
+ 	private static final int SPAN_STRIKE = 5;
+ 	private static final int SPAN_WEIGHT = 6;
+ 	private static final int SPAN_FAMILY = 7; /* 0 sans serif, 1 serif, 2 monospace, from 3: the app's own */
++	private static final int SPAN_LETTER_SPACING = 8; // value: px * 1024
+ 
+ 	/*
+ 	 * The character spans Android applies to a run of text, as {start, end, kind, value} (UTF-16 offsets), in the
+@@ -99,7 +100,7 @@ public class Layout {
+ 		CharacterStyle[] spans = spanned.getSpans(0, spanned.length(), CharacterStyle.class);
+ 		if (spans == null || spans.length == 0)
+ 			return new int[0];
+-		int[] out = new int[spans.length * 20];
++		int[] out = new int[spans.length * 32];
+ 		int n = 0;
+ 		for (CharacterStyle span : spans) {
+ 			int start = spanned.getSpanStart(span), end = spanned.getSpanEnd(span);
+@@ -127,9 +128,9 @@ public class Layout {
+ 					out[n++] = start; out[n++] = end; out[n++] = SPAN_ITALIC; out[n++] = 0;
+ 				}
+ 			} else if (span instanceof UnderlineSpan) {
+-				out[n++] = start; out[n++] = end; out[n++] = SPAN_UNDERLINE; out[n++] = 0;
++				out[n++] = start; out[n++] = end; out[n++] = SPAN_UNDERLINE; out[n++] = 1;
+ 			} else if (span instanceof StrikethroughSpan) {
+-				out[n++] = start; out[n++] = end; out[n++] = SPAN_STRIKE; out[n++] = 0;
++				out[n++] = start; out[n++] = end; out[n++] = SPAN_STRIKE; out[n++] = 1;
+ 			} else if (span instanceof TypefaceSpan || !(span instanceof ReplacementSpan || span.getClass().getName().startsWith("android."))) {
+ 				n = paintSpan(span, paint, out, n, start, end);
+ 			}
+@@ -170,6 +171,15 @@ public class Layout {
+ 		if (p.getTextSize() != paint.getTextSize() && p.getTextSize() > 0) {
+ 			out[n++] = start; out[n++] = end; out[n++] = SPAN_SIZE; out[n++] = Math.round(p.getTextSize() * 1024);
+ 		}
++		if (p.isUnderlineText() != paint.isUnderlineText()) {
++			out[n++] = start; out[n++] = end; out[n++] = SPAN_UNDERLINE; out[n++] = p.isUnderlineText() ? 1 : 0;
++		}
++		if (p.isStrikeThruText() != paint.isStrikeThruText()) {
++			out[n++] = start; out[n++] = end; out[n++] = SPAN_STRIKE; out[n++] = p.isStrikeThruText() ? 1 : 0;
++		}
++		if (p.getLetterSpacing() != paint.getLetterSpacing()) {
++			out[n++] = start; out[n++] = end; out[n++] = SPAN_LETTER_SPACING; out[n++] = Math.round(p.getLetterSpacing() * p.getTextSize() * 1024);
++		}
+ 		return n;
+ 	}
+ 
+diff --git a/src/api-impl/android/text/TextPaint.java b/src/api-impl/android/text/TextPaint.java
+index 7cee5e3..783b36a 100644
+--- a/src/api-impl/android/text/TextPaint.java
++++ b/src/api-impl/android/text/TextPaint.java
+@@ -69,8 +69,6 @@ public class TextPaint extends Paint {
+ 		underlineThickness = tp.underlineThickness;
+ 	}
+ 
+-	public void reset() {}
+-
+ 	/**
+ 	 * Defines a custom underline for this Paint.
+ 	 * @param color underline solid color
+@@ -82,7 +80,4 @@ public class TextPaint extends Paint {
+ 		underlineThickness = thickness;
+ 	}
+ 
+-	public float getLetterSpacing() {
+-		return 1.0f;
+-	}
+ }
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index dc760df..1cf7e8c 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -88,6 +88,8 @@ public class TextView extends View {
+ 				if (aa.hasValue(com.android.internal.R.styleable.TextAppearance_textSize)) {
+ 					ctorTextSize(aa.getDimensionPixelSize(com.android.internal.R.styleable.TextAppearance_textSize, 10));
+ 				}
++				if (aa.hasValue(com.android.internal.R.styleable.TextAppearance_letterSpacing))
++					paint.setLetterSpacing(aa.getFloat(com.android.internal.R.styleable.TextAppearance_letterSpacing, 0));
+ 				atlFontFromStyle(aa, com.android.internal.R.styleable.TextAppearance_fontFamily, com.android.internal.R.styleable.TextAppearance_textStyle);
+ 				aa.recycle();
+ 			}
+@@ -107,6 +109,13 @@ public class TextView extends View {
+ 				maxLines = a.getInt(com.android.internal.R.styleable.TextView_lines, Integer.MAX_VALUE);
+ 			if (a.getBoolean(com.android.internal.R.styleable.TextView_singleLine, false))
+ 				maxLines = 1;
++			if (a.hasValue(com.android.internal.R.styleable.TextView_minLines))
++				atlMinLines = a.getInt(com.android.internal.R.styleable.TextView_minLines, 1);
++			int cut = a.getInt(com.android.internal.R.styleable.TextView_ellipsize, 0); /* 0 none, start, middle, end, marquee */
++			if (cut > 0 && cut <= 4)
++				atlEllipsize = TextUtils.TruncateAt.values()[cut - 1];
++			if (a.hasValue(com.android.internal.R.styleable.TextView_letterSpacing))
++				paint.setLetterSpacing(a.getFloat(com.android.internal.R.styleable.TextView_letterSpacing, 0));
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_gravity))
+ 				gravity = a.getInt(com.android.internal.R.styleable.TextView_gravity, gravity);
+ 			/* TextView size limits, applied in onMeasure like AOSP */
+@@ -155,6 +164,7 @@ public class TextView extends View {
+ 		a.recycle();
+ 		haveCustomMeasure = false;
+ 		atlCtorDone = true;
++		atlApplyLook();
+ 		atlApplyGravity();
+ 	}
+ 
+@@ -403,6 +413,8 @@ public class TextView extends View {
+ 		 * set the label to that absolute size. The old native_setTextSize(size) read the SP value as Pango
+ 		 * points and drew programmatic sizes at (resolution / 72) of the SP value instead of density * SP. */
+ 		native_setTextSizePx(atlTextSizePx);
++		if (paint != null && paint.getLetterSpacing() != 0)
++			atlApplyLook();
+ 		atlLookChanged();
+ 	}
+ 	private native void native_setTextSize(float size);
+@@ -520,7 +532,7 @@ public class TextView extends View {
+ 	public void setHintTextColor(int i) {}
+ 	public void setLinkTextColor(ColorStateList colorStateList) {}
+ 
+-	public void setSingleLine() { maxLines = 1; }
++	public void setSingleLine() { setSingleLine(true); }
+ 	public void setSelection(int i) {}
+ 	public void setSelection(int i, int j) {}
+ 
+@@ -532,11 +544,37 @@ public class TextView extends View {
+ 		return 0;
+ 	}
+ 
+-	public void setEllipsize(TextUtils.TruncateAt truncateAt) {}
++	private TextUtils.TruncateAt atlEllipsize;
++	private int atlMinLines;
++
++	public void setEllipsize(TextUtils.TruncateAt truncateAt) {
++		if (truncateAt == atlEllipsize)
++			return;
++		atlEllipsize = truncateAt;
++		atlApplyLook();
++		requestLayout();
++	}
++
++	/* The label's lines and where it is cut, letter spacing and lines under and through the text. A text that is not to be
++	 * cut with an ellipsis gets one too when it has too many lines: GtkLabel limits its lines only so. */
++	private void atlApplyLook() {
++		if (!atlCtorDone || widget == 0 || this instanceof EditText)
++			return;
++		int cut = maxLines == Integer.MAX_VALUE || maxLines <= 0 ? 0 : atlEllipsize == TextUtils.TruncateAt.START ? 1 : atlEllipsize == TextUtils.TruncateAt.MIDDLE ? 2 : 3;
++		native_setLook(widget, cut, maxLines, paint.getLetterSpacing() * atlTextSizePx, paint.isUnderlineText(), paint.isStrikeThruText());
++		atlLookChanged();
++	}
++	private static native void native_setLook(long widget, int ellipsize, int lines, float letterSpacing, boolean underline, boolean strike);
+ 
+ 	public void setTextAppearance(Context context, int appearance) {}
+ 
+-	public void setMaxLines(int maxLines) { this.maxLines = maxLines; }
++	public void setMaxLines(int maxLines) {
++		if (this.maxLines == maxLines)
++			return;
++		this.maxLines = maxLines;
++		atlApplyLook();
++		requestLayout();
++	}
+ 
+ 	public void setMinWidth(int minWidth) { atlMinWidth = minWidth; requestLayout(); }
+ 	public void setMaxWidth(int maxWidth) { atlMaxWidth = maxWidth; requestLayout(); }
+@@ -566,6 +604,8 @@ public class TextView extends View {
+ 		super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+ 		int minW = Math.max(atlMinWidth, getSuggestedMinimumWidth());
+ 		int minH = Math.max(atlMinHeight, getSuggestedMinimumHeight());
++		if (atlMinLines > 1)
++			minH = Math.max(minH, atlMinLines * getLineHeight());
+ 		if (wMode != MeasureSpec.EXACTLY && getMeasuredWidth() < minW) {
+ 			int w = (wMode == MeasureSpec.AT_MOST) ? Math.min(minW, wSize) : minW;
+ 			if (w > getMeasuredWidth())
+@@ -732,7 +772,7 @@ public class TextView extends View {
+ 		return Color.CYAN;
+ 	}
+ 
+-	public void setSingleLine(boolean singleLine) { if (singleLine) maxLines = 1; }
++	public void setSingleLine(boolean singleLine) { setMaxLines(singleLine ? 1 : Integer.MAX_VALUE); }
+ 
+ 	public int getCompoundPaddingLeft() { return 0; }
+ 
+@@ -742,7 +782,7 @@ public class TextView extends View {
+ 		setHint(getContext().getResources().getText(resId));
+ 	}
+ 
+-	public float getLetterSpacing() { return 0.f; }
++	public float getLetterSpacing() { return paint.getLetterSpacing(); }
+ 
+ 	/* the *WithIntrinsicBounds setters were no-ops and getCompoundDrawables*() returned four
+ 	 * nulls, so icons set from code (and AppCompat's drawableStartCompat, which goes through these) never showed */
+@@ -813,23 +853,34 @@ public class TextView extends View {
+ 
+ 	public void setRawInputType(int type) {}
+ 
+-	public TextUtils.TruncateAt getEllipsize() { return null; }
++	public TextUtils.TruncateAt getEllipsize() { return atlEllipsize; }
+ 
+-	public void setLines(int lines) { maxLines = lines; }
++	public void setLines(int lines) {
++		atlMinLines = lines;
++		setMaxLines(lines);
++	}
+ 
+ 	public int getMinLines() {
+ 		return -1;
+ 	}
+ 
+-	public void setMinLines(int lines) {}
++	public void setMinLines(int lines) {
++		atlMinLines = lines;
++		requestLayout();
++	}
+ 
+ 	public void setSelectAllOnFocus(boolean selectAllOnFocus) {}
+ 
+ 	public int getCompoundDrawablePadding() { return atlCompoundPadding; }
+ 
+-	public int getPaintFlags() { return 0; }
++	public int getPaintFlags() { return paint.getFlags(); }
+ 
+-	public void setPaintFlags(int flags) {}
++	public void setPaintFlags(int flags) {
++		if (paint.getFlags() == flags)
++			return;
++		paint.setFlags(flags);
++		atlApplyLook();
++	}
+ 
+ 	/* AOSP: round(font spacing * multiplier + extra) of the text paint (was always 10) */
+ 	public int getLineHeight() {
+@@ -911,7 +962,13 @@ public class TextView extends View {
+ 
+ 	public void setFreezesText(boolean freezesText) {}
+ 
+-	public void setLetterSpacing(float letterSpacing) {}
++	public void setLetterSpacing(float letterSpacing) {
++		if (paint.getLetterSpacing() == letterSpacing)
++			return;
++		paint.setLetterSpacing(letterSpacing);
++		atlApplyLook();
++		requestLayout();
++	}
+ 
+ 	public void setMarqueeRepeatLimit(int marqueeLimit) {}
+ 

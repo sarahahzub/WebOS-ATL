@@ -1,0 +1,156 @@
+From d65def53f93de5320768c183614ca4fef788b21a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 20:28:14 -0600
+Subject: [PATCH] Dialogs darken what is behind them as their theme and the app
+ say
+
+Always 50 % before. A sheet that draws its own dimming and turns the window's off was twice as dark as on Android.
+Window.setDimAmount, FLAG_DIM_BEHIND, backgroundDimEnabled and backgroundDimAmount.
+---
+
+diff --git a/src/api-impl-jni/app/android_app_Dialog.c b/src/api-impl-jni/app/android_app_Dialog.c
+index f73f3ef..9068ca3 100644
+--- a/src/api-impl-jni/app/android_app_Dialog.c
++++ b/src/api-impl-jni/app/android_app_Dialog.c
+@@ -21,7 +21,11 @@ static gboolean inline_enabled(void)
+ 		on = e ? strcmp(e, "0") != 0 : getenv("ATL_IS_TELEVISION") != NULL;
+ 		if (on) {
+ 			GtkCssProvider *css = gtk_css_provider_new();
+-			gtk_css_provider_load_from_string(css, ".atl-dialog-scrim { background-color: rgba(0,0,0,0.5); }");
++			GString *rules = g_string_new(NULL); /* one class for each amount of dimming */
++			for (int i = 0; i <= 100; i++)
++				g_string_append_printf(rules, ".atl-dim-%d { background-color: rgba(0,0,0,%d.%02d); }", i, i / 100, i % 100);
++			gtk_css_provider_load_from_string(css, rules->str);
++			g_string_free(rules, TRUE);
+ 			gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+ 		}
+ 	}
+@@ -85,6 +89,23 @@ static void on_scrim_pressed(GtkGestureClick *g, int n, double x, double y, GtkW
+ 		atl_describe_exception(env, __func__);
+ }
+ 
++static void scrim_dim(GtkWindow *dialog, GtkWidget *scrim)
++{
++	char name[16];
++	snprintf(name, sizeof(name), "atl-dim-%d", CLAMP(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(dialog), "atl-dim")), 0, 100));
++	gtk_widget_set_css_classes(scrim, (const char *[]){name, NULL});
++}
++
++/* amount: 0 to 1, how much what is behind the dialog is darkened */
++JNIEXPORT void JNICALL Java_android_app_Dialog_nativeSetDim(JNIEnv *env, jobject this, jlong ptr, jfloat amount)
++{
++	GtkWindow *dialog = GTK_WINDOW(_PTR(ptr));
++	g_object_set_data(G_OBJECT(dialog), "atl-dim", GINT_TO_POINTER((int)(amount * 100 + 0.5f)));
++	GtkWidget *scrim = g_object_get_data(G_OBJECT(dialog), "atl-inline-scrim");
++	if (scrim)
++		scrim_dim(dialog, scrim);
++}
++
+ static void inline_show(GtkWindow *dialog)
+ {
+ 	if (g_object_get_data(G_OBJECT(dialog), "atl-inline-scrim"))
+@@ -92,7 +113,7 @@ static void inline_show(GtkWindow *dialog)
+ 	GtkWidget *overlay = g_object_get_data(G_OBJECT(window), "atl-overlay");
+ 	GtkWidget *child = gtk_window_get_child(dialog);
+ 	GtkWidget *scrim = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+-	gtk_widget_add_css_class(scrim, "atl-dialog-scrim");
++	scrim_dim(dialog, scrim);
+ 	gtk_widget_set_halign(scrim, GTK_ALIGN_FILL);
+ 	gtk_widget_set_valign(scrim, GTK_ALIGN_FILL);
+ 	GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+diff --git a/src/api-impl/android/app/Dialog.java b/src/api-impl/android/app/Dialog.java
+index d9538d7..1e4e305 100644
+--- a/src/api-impl/android/app/Dialog.java
++++ b/src/api-impl/android/app/Dialog.java
+@@ -31,6 +31,7 @@ public class Dialog implements Window.Callback, DialogInterface {
+ 	private native void nativeClose(long ptr);
+ 	private native boolean nativeIsShowing(long ptr);
+ 	private native void nativeSetCanceledOnTouchOutside(long ptr, boolean cancel);
++	private native void nativeSetDim(long ptr, float amount);
+ 
+ 	private Context context;
+ 	private Window window;
+@@ -45,12 +46,34 @@ public class Dialog implements Window.Callback, DialogInterface {
+ 		nativePtr = nativeInit(window.getDecorView().widget);
+ 
+ 		window.set_native_window(nativePtr);
++		atlThemeDim(themeResId != 0);
+ 	}
+ 
+ 	public Dialog(Context context) {
+ 		this(context, 0);
+ 	}
+ 
++	public void atlApplyDim() {
++		LayoutParams lp = window.getAttributes();
++		nativeSetDim(nativePtr, (lp.flags & LayoutParams.FLAG_DIM_BEHIND) != 0 ? lp.dimAmount : 0);
++	}
++
++	/* AOSP PhoneWindow.generateLayout: a dialog darkens what is behind it as its theme says, until the app says otherwise */
++	private void atlThemeDim(boolean ownTheme) {
++		Context context = this.context;
++		TypedValue theme = new TypedValue();
++		if (!ownTheme && context.getTheme().resolveAttribute(android.R.attr.dialogTheme, theme, true) && theme.resourceId != 0)
++			context = new android.view.ContextThemeWrapper(context, theme.resourceId);
++		else if (!ownTheme)
++			context = new android.view.ContextThemeWrapper(context, android.R.style.Theme_Dialog);
++		TypedArray a = context.obtainStyledAttributes(new int[] {android.R.attr.backgroundDimAmount, android.R.attr.windowIsFloating, android.R.attr.backgroundDimEnabled});
++		LayoutParams lp = window.getAttributes();
++		lp.dimAmount = a.getFloat(0, 0.5f);
++		if (a.getBoolean(2, a.getBoolean(1, false)))
++			lp.flags |= LayoutParams.FLAG_DIM_BEHIND;
++		a.recycle();
++	}
++
+ 	/* as on Android (Window.setLayout/setAttributes -> WindowManager.updateViewLayout), a size
+ 	 * change while the dialog is shown resizes it. show() reads the size once, so the common "show(), then
+ 	 * getWindow().setLayout(MATCH_PARENT, ...)" (and DialogFragment.onStart overrides, which run after the dialog's
+@@ -237,6 +260,7 @@ public class Dialog implements Window.Callback, DialogInterface {
+ 
+ 				getWindow().getDecorView().internalSetDefaultMeasureSpec(widthMeasureSpec, heightMeasureSpec);
+ 
++				atlApplyDim();
+ 				nativeShow(nativePtr);
+ 				android.atl.DpadFocus.windowShown(getWindow().getDecorView(), Dialog.this); /* AOSP: the shown window's first focus */
+ 				/* a Dialog has no measure/layout driver. Activities get EXACTLY specs
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index a8e3f41..a89051c 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -113,9 +113,13 @@ public class Window {
+ 			remove_gtk_background(native_window);
+ 	}
+ 
+-	public void addFlags(int flags) {}
+-	public void setFlags(int flags, int mask) {}
+-	public void clearFlags(int flags) {}
++	public void addFlags(int flags) { setFlags(flags, flags); }
++	public void clearFlags(int flags) { setFlags(0, flags); }
++	public void setFlags(int flags, int mask) {
++		params.flags = params.flags & ~mask | flags & mask;
++		if (atl_dialog != null && atl_dialog.isShowing())
++			atl_dialog.atlApplyDim();
++	}
+ 
+ 	public final Callback getCallback() {
+ 		return this.callback;
+@@ -217,6 +221,7 @@ public class Window {
+ 		if (params.screenBrightness != -1)
+ 			set_screen_brightness(params.screenBrightness);
+ 		this.params = params;
++		setFlags(0, 0);
+ 		setLayout(params.width, params.height);
+ 	}
+ 
+@@ -311,7 +316,10 @@ public class Window {
+ 
+ 	public void setWindowAnimations(int resId) {}
+ 
+-	public void setDimAmount(float dimAmount) {}
++	public void setDimAmount(float dimAmount) {
++		params.dimAmount = dimAmount;
++		setFlags(0, 0);
++	}
+ 
+ 	private native void set_title(long native_window, String title);
+ 	public native void take_input_queue(long native_window, InputQueue.Callback callback, InputQueue queue);

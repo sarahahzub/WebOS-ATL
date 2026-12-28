@@ -1,0 +1,132 @@
+From 6a4b8d60b41eb1fa51c0e9e7ad533838afa815fe Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 20:11:12 -0600
+Subject: [PATCH] Shader.setLocalMatrix moves gradients
+
+Only pictures used as a fill had a matrix; that of a gradient was dropped, so shimmers and sweeps stood still. Also
+Shader.getLocalMatrix(Matrix).
+---
+
+diff --git a/src/api-impl/android/graphics/BitmapShader.java b/src/api-impl/android/graphics/BitmapShader.java
+index 8c80273..3407ceb 100644
+--- a/src/api-impl/android/graphics/BitmapShader.java
++++ b/src/api-impl/android/graphics/BitmapShader.java
+@@ -5,7 +5,6 @@ public class BitmapShader extends Shader {
+ 	Bitmap bitmap;
+ 	private TileMode tileX;
+ 	private TileMode tileY;
+-	private Matrix localMatrix;
+ 
+ 	public BitmapShader(Bitmap bitmap, TileMode tileX, TileMode tileY) {
+ 		this.bitmap = bitmap;
+@@ -13,17 +12,6 @@ public class BitmapShader extends Shader {
+ 		this.tileY = tileY;
+ 	}
+ 
+-	/* AOSP stores the tile modes and the local matrix.
+-	 * ATL dropped both (setLocalMatrix was an empty no-op), so every
+-	 * shader fill ignored the app's scale/translate. */
+-	public void setLocalMatrix(Matrix matrix) {
+-		localMatrix = matrix == null ? null : new Matrix(matrix);
+-	}
+-
+-	public Matrix getLocalMatrix() {
+-		return localMatrix;
+-	}
+-
+ 	public Bitmap getBitmap() {
+ 		return bitmap;
+ 	}
+diff --git a/src/api-impl/android/graphics/Paint.java b/src/api-impl/android/graphics/Paint.java
+index 3c12bb9..61869a2 100644
+--- a/src/api-impl/android/graphics/Paint.java
++++ b/src/api-impl/android/graphics/Paint.java
+@@ -266,6 +266,8 @@ public class Paint {
+ 
+ 	public Shader setShader(Shader shader) {
+ 		this.shader = shader;
++		if (shader != null)
++			shader.atlPaint = this;
+ 		// hand linear/radial gradients to the native paint so the GSK
+ 		// renderer can paint them. Previously the shader was Java-only and the
+ 		// native side filled with the paint color (Color.BLACK for gradient
+@@ -273,10 +275,16 @@ public class Paint {
+ 		// fallback; only CLAMP is rendered (MIRROR/REPEAT fall back to it).
+ 		if (shader instanceof LinearGradient) {
+ 			LinearGradient g = (LinearGradient) shader;
+-			native_set_shader_linear(paint, g.x0, g.y0, g.x1, g.y1, g.colors, g.positions);
++			float[] p = {g.x0, g.y0, g.x1, g.y1};
++			if (g.getLocalMatrix() != null)
++				g.getLocalMatrix().mapPoints(p);
++			native_set_shader_linear(paint, p[0], p[1], p[2], p[3], g.colors, g.positions);
+ 		} else if (shader instanceof RadialGradient) {
+ 			RadialGradient g = (RadialGradient) shader;
+-			native_set_shader_radial(paint, g.x, g.y, g.radius, g.colors, g.positions);
++			float[] p = {g.x, g.y};
++			if (g.getLocalMatrix() != null)
++				g.getLocalMatrix().mapPoints(p);
++			native_set_shader_radial(paint, p[0], p[1], g.getLocalMatrix() != null ? g.getLocalMatrix().mapRadius(g.radius) : g.radius, g.colors, g.positions);
+ 		} else {
+ 			native_clear_shader(paint);
+ 		}
+diff --git a/src/api-impl/android/graphics/Shader.java b/src/api-impl/android/graphics/Shader.java
+index 63fc603..1798b64 100644
+--- a/src/api-impl/android/graphics/Shader.java
++++ b/src/api-impl/android/graphics/Shader.java
+@@ -42,7 +42,23 @@ public class Shader {
+ 		return sign != 0 ? -v : v;
+ 	}
+ 
+-	public void setLocalMatrix(Matrix matrix) {}
++	private Matrix localMatrix;
++	/* ponytail: the paint it was given to last: one shader in several paints moves in that one only, on GTK's canvas */
++	Paint atlPaint;
+ 
+-	protected void copyLocalMatrix(Shader dest) {}
++	public void setLocalMatrix(Matrix matrix) {
++		localMatrix = matrix == null || matrix.isIdentity() ? null : new Matrix(matrix);
++		if (atlPaint != null && atlPaint.getShader() == this)
++			atlPaint.setShader(this);
++	}
++
++	public boolean getLocalMatrix(Matrix matrix) {
++		if (localMatrix != null)
++			matrix.set(localMatrix);
++		return localMatrix != null;
++	}
++
++	public Matrix getLocalMatrix() { return localMatrix; }
++
++	protected void copyLocalMatrix(Shader dest) { dest.setLocalMatrix(localMatrix); }
+ }
+diff --git a/src/api-impl/android/graphics/SkiaPaint.java b/src/api-impl/android/graphics/SkiaPaint.java
+index 0c98156..2febc1e 100644
+--- a/src/api-impl/android/graphics/SkiaPaint.java
++++ b/src/api-impl/android/graphics/SkiaPaint.java
+@@ -137,6 +137,12 @@ public final class SkiaPaint {
+ 	}
+ 
+ 	private static long packShader(Shader s, float[] fp, int[] ip) {
++		if (s != null && s.getLocalMatrix() != null) {
++			fp[FP_HAS_LOCAL] = 1f;
++			float[] v = new float[9];
++			s.getLocalMatrix().getValues(v);
++			System.arraycopy(v, 0, fp, FP_LOCAL, 9);
++		}
+ 		if (s instanceof LinearGradient) {
+ 			LinearGradient g = (LinearGradient)s;
+ 			if (!stops(g.colors, g.positions, fp, ip))
+@@ -171,13 +177,6 @@ public final class SkiaPaint {
+ 			ip[IP_SHADER] = 4;
+ 			fp[FP_TILE_X] = tile(b.getTileX());
+ 			fp[FP_TILE_Y] = tile(b.getTileY());
+-			Matrix lm = b.getLocalMatrix();
+-			if (lm != null) {
+-				fp[FP_HAS_LOCAL] = 1f;
+-				float[] v = new float[9];
+-				lm.getValues(v);
+-				System.arraycopy(v, 0, fp, FP_LOCAL, 9);
+-			}
+ 			return bm.getTexture();
+ 		}
+ 		return 0;

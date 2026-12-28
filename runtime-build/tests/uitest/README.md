@@ -19,6 +19,31 @@ Use `UITEST_CASE=spinners` to check drop-down lists with a background.
 
 Use `UITEST_CASE=animations` to check animations that are reversed, moved on or end themselves while they run.
 
+Use `UITEST_CASE=transforms` to check scaled and turned views, with pivots, animations and an app's own fields of the
+same names.
+
+Use `UITEST_CASE=textlook` to check texts cut after some lines, letter spacing, and lines under and through text.
+
+Use `UITEST_CASE=seen` to check what views hear about being seen, and views that ask for their next frame.
+
+Use `UITEST_CASE=drawables` to check pictures with levels, frames and animated parts, and in-between colours.
+
+Use `UITEST_CASE=dialogfocus` to check that the focus frame is seen in a dialog.
+
+Use `UITEST_CASE=viewanimations` to check the animations of `android.view.animation` and their listeners.
+
+Use `UITEST_CASE=memory` to check that what an app let go of is collected while it does nothing.
+
+Use `UITEST_CASE=bars` to check the colours of progress bars and sliders.
+
+Use `UITEST_CASE=textstate` to check what texts, check boxes and scroll views answer: colours, lines, line spacing, padding.
+
+Use `UITEST_CASE=calls` to check calls that had no native: skewed matrices, system keys, OpenGL ES 1 with a perspective and buffers.
+
+Use `UITEST_CASE=pictures` to check tints, colour filters and scale types of ImageView.
+
+Use `UITEST_CASE=clips` to check rounded corners (views cut off at their outline), clip bounds and shadows.
+
 Use `UITEST_CASE=hiddenviews` to check views that ask for frames while they are hidden: the window must not be drawn
 for them, and they must show their latest content once they are visible again.
 
@@ -52,6 +77,12 @@ alone. A long text wrapped with `Paint.breakText` must take no more than a momen
 
 Use `UITEST_CASE=typeface` to check bold text: the stem of a bold letter must cover more than a normal one, for every
 way an app can ask for it (paint, fake bold, spans, text view).
+
+Use `UITEST_CASE=appfont` to check a font the app brings along, as icon fonts are: on a canvas, in a text view, in an icon
+that is scaled, and its bounds. Run it with `ATL_SKIA=1` and without.
+
+Use `UITEST_CASE=viewevents` to check what an app is told about its views: layout and attach listeners, the parent of
+a view in an overlay, the size of a `Space`.
 
 Use `UITEST_CASE=earlydialog` to check a full-window dialog that opens before the activity's first frame. Run it with
 `UISIZE=` (no `-w`/`-h`): ATL must take the size of the display by itself.

@@ -1,0 +1,499 @@
+From 0794d6413c74d64cc4c27a17e2b4d8a336ff84f6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 15:37:21 -0600
+Subject: [PATCH] Text: the app's own fonts
+
+A font file of an app gave only its weight and slant, and the text came in the system's font. Icon fonts, whose letters are
+in no other font, showed nothing or a foreign character. Typeface and Font now give the file to fontconfig, and Pango
+measures and draws with it: Paint, Layout and its spans, TextView. Each thread has a Pango font map of its own, which takes
+new fonts before its next text.
+
+Paint.getTextBounds() is the drawn shape, as on Android, not the height of the line.
+---
+
+diff --git a/meson.build b/meson.build
+index 9452ce7..e5f062b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -234,7 +234,7 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   dependencies: [
+                                                                         extra_deps,
+                                                                   	dependency('gtk4', version: '>=4.14'), dependency('gl'), dependency('egl'), dependency('wayland-client'), dependency('jni'),
+-                                                                  	dependency('libportal'), dependency('sqlite3'), dependency('libavcodec', version: '>=59'), dependency('libdrm'),
++                                                                  	dependency('libportal'), dependency('pangoft2'), dependency('fontconfig'), dependency('sqlite3'), dependency('libavcodec', version: '>=59'), dependency('libdrm'),
+                                                                   	dependency('gudev-1.0'), dependency('libswscale'), dependency('libsecret-1'),
+                                                                         libart_dep, wayland_protos_dep
+                                                                   ],
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index 71e3e01..8a6a020 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -236,7 +236,7 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawText(JNIEnv *env,
+ {
+ 	GdkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+-	PangoLayout *layout = pango_layout_new(gtk_widget_get_pango_context(window));
++	PangoLayout *layout = pango_layout_new(atl_pango_context());
+ 	pango_layout_set_font_description(layout, paint->font);
+ 	atl_pango_layout_set_jstring(env, layout, text);
+ 	atl_join_lines(layout);
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index f7167b5..88bf637 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -193,6 +193,20 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1text_1size(JNIEn
+ 	pango_font_description_set_absolute_size(paint->font, roundf(size * PANGO_SCALE));
+ }
+ 
++JNIEXPORT jint JNICALL Java_android_graphics_Typeface_native_1add_1font(JNIEnv *env, jclass clazz, jstring path)
++{
++	const char *file = (*env)->GetStringUTFChars(env, path, NULL);
++	int place = atl_app_font_add(file);
++	(*env)->ReleaseStringUTFChars(env, path, file);
++	return place;
++}
++
++JNIEXPORT jstring JNICALL Java_android_graphics_Typeface_native_1font_1family(JNIEnv *env, jclass clazz, jint place)
++{
++	const char *family = atl_app_font_family(place);
++	return family ? (*env)->NewStringUTF(env, family) : NULL;
++}
++
+ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1font(JNIEnv *env, jclass clazz, jlong paint_ptr, jstring family, jint weight, jboolean italic)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+@@ -234,13 +248,13 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1get_1text_1bounds(JNI
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+ 	PangoLayout *layout = atl_text_layout(env, paint, text_ptr);
+-	PangoRectangle rect;
+-	pango_layout_get_pixel_extents(layout, NULL, &rect);
+-	rect.y -= (float)pango_layout_get_baseline(layout) / PANGO_SCALE;
++	PangoRectangle rect, line;
++	pango_layout_get_pixel_extents(layout, &rect, &line); /* Android's bounds are the drawn shape, not the line */
++	rect.y -= pango_layout_get_baseline(layout) / PANGO_SCALE;
+ 	if (paint->alignment == PANGO_ALIGN_CENTER)
+-		rect.x -= rect.width / 2.f;
++		rect.x -= line.width / 2;
+ 	else if (paint->alignment == PANGO_ALIGN_RIGHT)
+-		rect.x -= rect.width;
++		rect.x -= line.width;
+ 	_SET_INT_FIELD(bounds, "left", rect.x);
+ 	_SET_INT_FIELD(bounds, "top", rect.y);
+ 	_SET_INT_FIELD(bounds, "right", rect.x + rect.width);
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index c2867ad..1cb8b40 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -84,7 +84,7 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1replacements(JNIEnv
+ 
+ /* Character spans from Layout.spanAttributes: {start, end, kind, value} per span, UTF-16 offsets. Kinds: 0 colour
+  * (ARGB), 1 absolute size (Pango units), 2 bold, 3 italic, 4 underline, 5 strikethrough,
+- * 6 weight, 7 family (0 sans serif, 1 serif, 2 monospace). A span colour sets its
++ * 6 weight, 7 family (0 sans serif, 1 serif, 2 monospace, from 3: the app's own). A span colour sets its
+  * own alpha too, because GTK's renderer otherwise takes the alpha of the colour the layout is drawn with. */
+ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1spans(JNIEnv *env, jclass class, jlong layout, jintArray spans)
+ {
+@@ -126,9 +126,11 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1spans(JNIEnv *env,
+ 			case 6:
+ 				a[0] = pango_attr_weight_new(atl_pango_weight(s[i + 3]));
+ 				break;
+-			case 7:
+-				a[0] = pango_attr_family_new(s[i + 3] == 1 ? "serif" : s[i + 3] == 2 ? "monospace" : "sans-serif");
++			case 7: {
++				const char *own = s[i + 3] >= 3 ? atl_app_font_family(s[i + 3] - 3) : NULL;
++				a[0] = pango_attr_family_new(own ? own : s[i + 3] == 1 ? "serif" : s[i + 3] == 2 ? "monospace" : "sans-serif");
+ 				break;
++			}
+ 		}
+ 		for (int k = 0; k < 2; k++) {
+ 			if (!a[k])
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index d57d2d3..71d4fa7 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -1,3 +1,7 @@
++#include <fontconfig/fontconfig.h>
++#include <pango/pangocairo.h>
++#include <pango/pangofc-fontmap.h>
++
+ #include <dlfcn.h>
+ #include <math.h>
+ #include <pthread.h>
+@@ -496,8 +500,68 @@ static GPrivate atl_pango_thread_context = G_PRIVATE_INIT(g_object_unref);
+ static GMutex atl_pango_main_font_lock;
+ static PangoFontDescription *atl_pango_main_font;
+ 
++/* Fonts of the app (Typeface.native_add_font). fontconfig keeps them for the whole process, but every thread has a Pango
++ * font map of its own with a copy of the list: it takes a new one before its next text. The lock keeps fontconfig's list
++ * from growing while a map copies it. */
++static GMutex app_fonts_lock;
++static GPtrArray *app_fonts; /* the families; what a Typeface knows is its place here */
++static int app_fonts_added;
++
++void atl_app_fonts_sync(void)
++{
++	static __thread int seen;
++	if (g_atomic_int_get(&app_fonts_added) == seen)
++		return;
++	g_mutex_lock(&app_fonts_lock);
++	seen = app_fonts_added;
++	PangoFontMap *map = pango_cairo_font_map_get_default();
++	pango_fc_font_map_set_config(PANGO_FC_FONT_MAP(map), NULL);
++	pango_fc_font_map_set_config(PANGO_FC_FONT_MAP(map), FcConfigGetCurrent());
++	PangoFontFamily **families;
++	int n;
++	pango_font_map_list_families(map, &families, &n); /* copies the list now */
++	g_free(families);
++	g_mutex_unlock(&app_fonts_lock);
++}
++
++/* the place of the file's family, -1 if it is no font */
++int atl_app_font_add(const char *path)
++{
++	int faces = 0, place = -1;
++	FcChar8 *family = NULL;
++	FcPattern *font = FcFreeTypeQuery((const FcChar8 *)path, 0, NULL, &faces);
++	if (!font)
++		return -1;
++	g_mutex_lock(&app_fonts_lock);
++	if (FcPatternGetString(font, FC_FAMILY, 0, &family) == FcResultMatch &&
++	    FcConfigAppFontAddFile(FcConfigGetCurrent(), (const FcChar8 *)path)) {
++		if (!app_fonts)
++			app_fonts = g_ptr_array_new();
++		for (guint i = 0; i < app_fonts->len && place < 0; i++)
++			if (!strcmp(app_fonts->pdata[i], (const char *)family))
++				place = i;
++		if (place < 0) {
++			place = app_fonts->len;
++			g_ptr_array_add(app_fonts, g_strdup((const char *)family));
++		}
++		g_atomic_int_inc(&app_fonts_added);
++	}
++	g_mutex_unlock(&app_fonts_lock);
++	FcPatternDestroy(font);
++	return place;
++}
++
++const char *atl_app_font_family(int place)
++{
++	g_mutex_lock(&app_fonts_lock);
++	const char *family = app_fonts && place >= 0 && place < (int)app_fonts->len ? app_fonts->pdata[place] : NULL;
++	g_mutex_unlock(&app_fonts_lock);
++	return family; /* never freed */
++}
++
+ PangoContext *atl_pango_context(void)
+ {
++	atl_app_fonts_sync();
+ 	if (!main_thread_id || g_thread_self() == main_thread_id) {
+ 		PangoContext *context = gtk_widget_get_pango_context(window);
+ 		atl_pango_main_resolution = pango_cairo_context_get_resolution(context);
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index c8548cf..019ad9f 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -100,4 +100,8 @@ GVariant *intent_serialize(JNIEnv *env, jobject intent);
+ jobject intent_deserialize(JNIEnv *env, GVariant *variant);
+ const char *intent_actionname_from_type(int type);
+ 
++void atl_app_fonts_sync(void);
++int atl_app_font_add(const char *path);
++const char *atl_app_font_family(int place);
++
+ #endif
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index ff826c5..8b9b5df 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -5,6 +5,7 @@
+ #include "../util.h"
+ 
+ #include "WrapperWidget.h"
++#include "../graphics/AndroidPaint.h"
+ 
+ #include "../generated_headers/android_widget_TextView.h"
+ 
+@@ -116,6 +117,34 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextSizePx(JNIEnv
+ 	pango_attr_list_unref(attrs);
+ }
+ 
++static gboolean attr_is_font(PangoAttribute *attr, gpointer data)
++{
++	return attr->klass->type == PANGO_ATTR_FAMILY || attr->klass->type == PANGO_ATTR_WEIGHT;
++}
++
++/* a font of the app itself, family NULL: GTK's, with the weight the widget's style classes give */
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setAppFont(JNIEnv *env, jclass clazz, jlong widget_ptr, jstring family, jint weight)
++{
++	GtkWidget *box = GTK_WIDGET(_PTR(widget_ptr));
++	if (!GTK_IS_BOX(box)) /* subclasses with their own widget (Button, EditText, ...) */
++		return;
++	GtkLabel *label = box_get_label(env, box);
++	PangoAttrList *old_attrs = gtk_label_get_attributes(label);
++	PangoAttrList *attrs = old_attrs ? pango_attr_list_copy(old_attrs) : pango_attr_list_new();
++	PangoAttrList *gone = pango_attr_list_filter(attrs, attr_is_font, NULL);
++	if (gone)
++		pango_attr_list_unref(gone);
++	if (family) {
++		const char *name = (*env)->GetStringUTFChars(env, family, NULL);
++		atl_app_fonts_sync();
++		pango_attr_list_insert(attrs, pango_attr_family_new(name));
++		pango_attr_list_insert(attrs, pango_attr_weight_new(atl_pango_weight(weight)));
++		(*env)->ReleaseStringUTFChars(env, family, name);
++	}
++	gtk_label_set_attributes(label, attrs);
++	pango_attr_list_unref(attrs);
++}
++
+ /* non-virtual entry for TextView.setTextSize(int, float) when it is re-entered from a subclass */
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextSize(JNIEnv *env, jobject this, jfloat size)
+ {
+diff --git a/src/api-impl/android/graphics/Typeface.java b/src/api-impl/android/graphics/Typeface.java
+index 2f4b209..07eb575 100644
+--- a/src/api-impl/android/graphics/Typeface.java
++++ b/src/api-impl/android/graphics/Typeface.java
+@@ -49,13 +49,19 @@ public class Typeface {
+ 
+ 	public long native_instance = 0; // directly accessed by androidx
+ 
+-	private final String family; // for Pango: "serif", "monospace" or null, the default font
++	private final String family; // for Pango: "serif", "monospace", the app's own font or null, the default font
++	private final int appFont; // the family's place in the list of the app's own fonts, -1: it is none
+ 	private final int baseWeight; // of the family, what a style is applied to
+ 	private final int weight;
+ 	private final boolean italic;
+ 
+ 	private Typeface(String family, int baseWeight, int weight, boolean italic) {
++		this(family, -1, baseWeight, weight, italic);
++	}
++
++	private Typeface(String family, int appFont, int baseWeight, int weight, boolean italic) {
+ 		this.family = family;
++		this.appFont = appFont;
+ 		this.baseWeight = baseWeight;
+ 		this.weight = weight;
+ 		this.italic = italic;
+@@ -110,7 +116,7 @@ public class Typeface {
+ 			typeface = DEFAULT;
+ 		if (typeface.getStyle() == style)
+ 			return typeface;
+-		return new Typeface(typeface.family, typeface.baseWeight, styled(typeface.baseWeight, style), (style & ITALIC) != 0);
++		return new Typeface(typeface.family, typeface.appFont, typeface.baseWeight, styled(typeface.baseWeight, style), (style & ITALIC) != 0);
+ 	}
+ 
+ 	/* API 28: family with a weight (1..1000) and italic flag */
+@@ -121,7 +127,7 @@ public class Typeface {
+ 			family = DEFAULT;
+ 		if (family.weight == weight && family.italic == italic)
+ 			return family;
+-		return new Typeface(family.family, family.baseWeight, weight, italic);
++		return new Typeface(family.family, family.appFont, family.baseWeight, weight, italic);
+ 	}
+ 
+ 	public static Typeface createFromFile(String path) {
+@@ -136,13 +142,62 @@ public class Typeface {
+ 		}
+ 	}
+ 
+-	/** the default font in the weight and slant of a font file */
++	/** a font file: its own font, or the default one in its weight and slant if fontconfig cannot read it */
+ 	static Typeface fromFont(InputStream in) throws IOException {
+-		int style = android.graphics.fonts.Font.atlReadStyle(in);
++		byte[] data = atlRead(in);
++		int style = android.graphics.fonts.Font.atlReadStyle(new java.io.ByteArrayInputStream(data));
+ 		int weight = style & 0xffff;
+-		return new Typeface(null, weight, weight, (style >> 16) != 0);
++		int font = atlAddFont(data);
++		return new Typeface(font >= 0 ? native_font_family(font) : null, font, weight, weight, (style >> 16) != 0);
+ 	}
+ 
++	/* the places of the font files added so far, by their file's name */
++	private static final Map<String, Integer> addedFonts = new ArrayMap<String, Integer>();
++
++	/** Tells fontconfig about a font of the app: icon fonts (their letters are in no other font) and the app's own look.
++	 *  fontconfig wants a file, and an app's fonts are in its apk: it is kept in the cache folder, named by its contents. */
++	public static int atlAddFont(byte[] data) {
++		java.util.zip.CRC32 crc = new java.util.zip.CRC32();
++		crc.update(data);
++		String name = Long.toHexString(crc.getValue()) + "-" + data.length;
++		synchronized (addedFonts) {
++			Integer font = addedFonts.get(name);
++			if (font == null) {
++				font = -1;
++				try {
++					android.app.Application app = android.app.ActivityThread.currentApplication(); // null in its own constructor
++					File dir = new File(app != null ? app.getCacheDir() : new File(System.getProperty("java.io.tmpdir", "/tmp")), "atl-fonts");
++					File file = new File(dir, name);
++					if (file.length() != data.length) {
++						dir.mkdirs();
++						File part = File.createTempFile(name, null, dir);
++						try (java.io.FileOutputStream out = new java.io.FileOutputStream(part)) {
++							out.write(data);
++						}
++						part.renameTo(file); // never a file that is half written
++					}
++					font = native_add_font(file.getPath());
++				} catch (IOException | RuntimeException e) {
++					android.util.Log.w("Typeface", "the app's font cannot be used: " + e);
++				}
++				addedFonts.put(name, font);
++			}
++			return font;
++		}
++	}
++
++	/** all of a stream */
++	public static byte[] atlRead(InputStream in) throws IOException {
++		java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(Math.max(8192, in.available()));
++		byte[] part = new byte[8192];
++		for (int n; (n = in.read(part)) > 0;)
++			out.write(part, 0, n);
++		return out.toByteArray();
++	}
++
++	private static native int native_add_font(String path);
++	private static native String native_font_family(int place);
++
+ 	public int getStyle() {
+ 		return (weight >= 600 ? BOLD : 0) | (italic ? ITALIC : 0);
+ 	}
+@@ -159,6 +214,11 @@ public class Typeface {
+ 		return italic;
+ 	}
+ 
++	/** the family's place in the list of the app's own fonts, -1: it is none */
++	public int atlAppFont() {
++		return appFont;
++	}
++
+ 	/** the font family for Pango, null: the default one */
+ 	public String atlFamily() {
+ 		return family;
+@@ -221,7 +281,8 @@ public class Typeface {
+ 				s = family.getFont(0).getStyle();
+ 			if (s == null)
+ 				return DEFAULT;
+-			return new Typeface(null, s.getWeight(), s.getWeight(), s.getSlant() == android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC);
++			int font = family != null && family.getSize() > 0 ? family.getFont(0).atlAppFont() : -1;
++			return new Typeface(font >= 0 ? native_font_family(font) : null, font, s.getWeight(), s.getWeight(), s.getSlant() == android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC);
+ 		}
+ 	}
+ 
+diff --git a/src/api-impl/android/graphics/fonts/Font.java b/src/api-impl/android/graphics/fonts/Font.java
+index df3f16c..5fc853c 100644
+--- a/src/api-impl/android/graphics/fonts/Font.java
++++ b/src/api-impl/android/graphics/fonts/Font.java
+@@ -13,7 +13,7 @@ import java.io.InputStream;
+ import java.nio.ByteBuffer;
+ 
+ /*
+- * ATL draws text with the system fonts, so a Font only keeps its style. This lets
++ * A Font keeps its style and its place in the list of the app's fonts (Typeface.atlAddFont). This lets
+  * androidx TypefaceCompatApi29Impl (ResourcesCompat.getFont for res/font files) get a Typeface instead of null.
+  */
+ public final class Font {
+@@ -21,8 +21,10 @@ public final class Font {
+ 	private final int ttcIndex;
+ 	private final File file;
+ 	private final ByteBuffer buffer;
++	private final int appFont;
+ 
+-	private Font(FontStyle style, int ttcIndex, File file, ByteBuffer buffer) {
++	private Font(FontStyle style, int ttcIndex, File file, ByteBuffer buffer, int appFont) {
++		this.appFont = appFont;
+ 		this.style = style;
+ 		this.ttcIndex = ttcIndex;
+ 		this.file = file;
+@@ -30,6 +32,7 @@ public final class Font {
+ 	}
+ 
+ 	public FontStyle getStyle() { return style; }
++	public int atlAppFont() { return appFont; }
+ 	public int getTtcIndex() { return ttcIndex; }
+ 	public FontVariationAxis[] getAxes() { return null; }
+ 	public File getFile() { return file; }
+@@ -97,6 +100,7 @@ public final class Font {
+ 		private int ttcIndex;
+ 		private File file;
+ 		private ByteBuffer buffer;
++		private int appFont = -1;
+ 
+ 		public Builder(ByteBuffer buffer) { this.buffer = buffer; }
+ 		public Builder(File file) { this.file = file; }
+@@ -122,6 +126,7 @@ public final class Font {
+ 			ttcIndex = font.ttcIndex;
+ 			file = font.file;
+ 			buffer = font.buffer;
++			appFont = font.appFont;
+ 		}
+ 
+ 		public Builder setWeight(int weight) {
+@@ -145,12 +150,16 @@ public final class Font {
+ 		public Font build() {
+ 			int own = FontStyle.FONT_WEIGHT_NORMAL;
+ 			try (InputStream font = in != null ? in : buffer != null ? stream(buffer) : file != null ? new FileInputStream(file) : null) {
+-				if (font != null && (weight < 0 || slant < 0))
+-					own = atlReadStyle(font);
++				if (font != null) {
++					byte[] data = android.graphics.Typeface.atlRead(font);
++					if (weight < 0 || slant < 0)
++						own = atlReadStyle(new ByteArrayInputStream(data));
++					appFont = android.graphics.Typeface.atlAddFont(data);
++				}
+ 			} catch (IOException | RuntimeException e) {
+ 				// keeps the normal style
+ 			}
+-			return new Font(new FontStyle(weight >= 0 ? weight : own & 0xffff, slant >= 0 ? slant : own >> 16), ttcIndex, file, buffer);
++			return new Font(new FontStyle(weight >= 0 ? weight : own & 0xffff, slant >= 0 ? slant : own >> 16), ttcIndex, file, buffer, appFont);
+ 		}
+ 	}
+ }
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index bdee357..69190b9 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -87,7 +87,7 @@ public class Layout {
+ 	private static final int SPAN_UNDERLINE = 4;
+ 	private static final int SPAN_STRIKE = 5;
+ 	private static final int SPAN_WEIGHT = 6;
+-	private static final int SPAN_FAMILY = 7; /* 0 sans serif, 1 serif, 2 monospace */
++	private static final int SPAN_FAMILY = 7; /* 0 sans serif, 1 serif, 2 monospace, from 3: the app's own */
+ 
+ 	/*
+ 	 * The character spans Android applies to a run of text, as {start, end, kind, value} (UTF-16 offsets), in the
+@@ -162,7 +162,7 @@ public class Layout {
+ 		}
+ 		String family = now.atlFamily();
+ 		if (!java.util.Objects.equals(family, was.atlFamily())) {
+-			out[n++] = start; out[n++] = end; out[n++] = SPAN_FAMILY; out[n++] = family == null ? 0 : family.equals("serif") ? 1 : 2;
++			out[n++] = start; out[n++] = end; out[n++] = SPAN_FAMILY; out[n++] = now.atlAppFont() >= 0 ? 3 + now.atlAppFont() : family == null ? 0 : family.equals("serif") ? 1 : 2;
+ 		}
+ 		if (p.getColor() != paint.getColor() && p.getAlpha() != 0) {
+ 			out[n++] = start; out[n++] = end; out[n++] = SPAN_COLOR; out[n++] = p.getColor();
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 054ee20..dc760df 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -444,11 +444,21 @@ public class TextView extends View {
+ 	}
+ 
+ 	private int atlFontClasses; /* the Typeface style the widget has */
++	private String atlAppFont; /* the family of the app's own font it has, or null */
++	private int atlAppFontWeight;
++	private static native void native_setAppFont(long widget, String family, int weight);
+ 
+ 	public void setTypeface(Typeface tf) {
+ 		mTypeface = tf;
+ 		if (paint != null)
+ 			paint.setTypeface(tf);
++		String family = tf != null && tf.atlAppFont() >= 0 ? tf.atlFamily() : null;
++		int weight = family != null ? tf.getWeight() : 0;
++		if (weight != atlAppFontWeight || !java.util.Objects.equals(family, atlAppFont)) {
++			atlAppFont = family;
++			atlAppFontWeight = weight;
++			native_setAppFont(widget, family, weight);
++		}
+ 		int style = tf != null ? tf.getStyle() : 0;
+ 		if (style == atlFontClasses)
+ 			return;

@@ -1,0 +1,262 @@
+From 93a02fe5e1ac2c562156d3ae527d7a059a4b6682 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 18:57:41 -0600
+Subject: [PATCH] Progress bars and sliders in the app's colours, with the
+ values of the layout
+
+android:max, android:progress and android:secondaryProgress were not read: a bar from a layout was at 0 of 100. The tints of
+the bar, its background, the spinner and the thumb were dropped, and so was the app's own drawable: GTK still draws the bar,
+in the colours of that drawable's layers. The bar is in the middle of a view that is higher.
+---
+
+diff --git a/src/api-impl-jni/widgets/android_widget_Progressbar.c b/src/api-impl-jni/widgets/android_widget_Progressbar.c
+index d63ac3a..d20297c 100644
+--- a/src/api-impl-jni/widgets/android_widget_Progressbar.c
++++ b/src/api-impl-jni/widgets/android_widget_Progressbar.c
+@@ -18,6 +18,8 @@ JNIEXPORT jlong JNICALL Java_android_widget_ProgressBar_native_1constructor(JNIE
+ 	gtk_box_append(GTK_BOX(box), progress_bar);
+ 	gtk_box_append(GTK_BOX(box), spinner);
+ 	gtk_widget_set_name(box, "ProgressBar");
++	gtk_widget_set_vexpand(progress_bar, TRUE); /* in the middle of a higher view */
++	gtk_widget_set_valign(progress_bar, GTK_ALIGN_CENTER);
+ 	gtk_widget_set_visible(spinner, FALSE);
+ 	return _INTPTR(box);
+ }
+@@ -39,3 +41,22 @@ JNIEXPORT void JNICALL Java_android_widget_ProgressBar_native_1setIndeterminate(
+ 	gtk_widget_set_visible(GTK_WIDGET(progress_bar), !indeterminate);
+ 	gtk_widget_set_visible(GTK_WIDGET(spinner), indeterminate);
+ }
++
++static void set_colours(GtkWidget *widget, const guint32 colours[4])
++{
++	const char *name = gtk_widget_get_css_name(widget);
++	int part = !strcmp(name, "progress") || !strcmp(name, "highlight") ? 0 : !strcmp(name, "trough") ? 1 : !strcmp(name, "spinner") ? 2 : !strcmp(name, "slider") ? 3 : -1;
++	if (part != -1) {
++		guint32 c = colours[part];
++		char *css = c ? g_strdup_printf(part == 2 ? "* { color: #%06x%02x; }" : "* { background: #%06x%02x; border-color: transparent; }", c & 0xFFFFFF, c >> 24) : g_strdup("");
++		atl_widget_css(widget, "bar_style_provider", css);
++		g_free(css);
++	}
++	for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child))
++		set_colours(child, colours);
++}
++
++JNIEXPORT void JNICALL Java_android_widget_ProgressBar_native_1setColours(JNIEnv *env, jclass clazz, jlong widget_ptr, jint bar, jint track, jint spinner, jint thumb)
++{
++	set_colours(GTK_WIDGET(_PTR(widget_ptr)), (const guint32[4]){bar, track, spinner, thumb});
++}
+diff --git a/src/api-impl/android/graphics/drawable/ColorDrawable.java b/src/api-impl/android/graphics/drawable/ColorDrawable.java
+index d870315..3bc8f82 100644
+--- a/src/api-impl/android/graphics/drawable/ColorDrawable.java
++++ b/src/api-impl/android/graphics/drawable/ColorDrawable.java
+@@ -80,4 +80,7 @@ public class ColorDrawable extends Drawable {
+ 	public int getAlpha() {
+ 		return color >>> 24;
+ 	}
++
++	@Override
++	public int atlColour() { return getColor(); }
+ }
+diff --git a/src/api-impl/android/graphics/drawable/Drawable.java b/src/api-impl/android/graphics/drawable/Drawable.java
+index fdcf6fd..93eeacc 100644
+--- a/src/api-impl/android/graphics/drawable/Drawable.java
++++ b/src/api-impl/android/graphics/drawable/Drawable.java
+@@ -487,6 +487,9 @@ public class Drawable {
+ 		return this;
+ 	}
+ 
++	/** the colour a drawable is mostly painted in, 0 if it has none: GTK draws the bars, in the app's colours */
++	public int atlColour() { return 0; }
++
+ 	public void getOutline(android.graphics.Outline outline) {
+ 		outline.setRect(mBounds);
+ 		outline.setAlpha(0);
+diff --git a/src/api-impl/android/graphics/drawable/DrawableWrapper.java b/src/api-impl/android/graphics/drawable/DrawableWrapper.java
+index d594221..fa1caaa 100644
+--- a/src/api-impl/android/graphics/drawable/DrawableWrapper.java
++++ b/src/api-impl/android/graphics/drawable/DrawableWrapper.java
+@@ -122,6 +122,9 @@ public abstract class DrawableWrapper extends Drawable implements Drawable.Callb
+ 	 * @return the wrapped drawable
+ 	 */
+ 	@Nullable
++	@Override
++	public int atlColour() { return mDrawable != null ? mDrawable.atlColour() : 0; }
++
+ 	public Drawable getDrawable() {
+ 		return mDrawable;
+ 	}
+diff --git a/src/api-impl/android/graphics/drawable/GradientDrawable.java b/src/api-impl/android/graphics/drawable/GradientDrawable.java
+index 552a0fe..9f69474 100644
+--- a/src/api-impl/android/graphics/drawable/GradientDrawable.java
++++ b/src/api-impl/android/graphics/drawable/GradientDrawable.java
+@@ -710,6 +710,16 @@ public class GradientDrawable extends Drawable {
+ 	}
+ 
+ 	//@Override
++	public int atlColour() {
++		final GradientState st = mGradientState;
++		if (st.mTint != null)
++			return st.mTint.getColorForState(getState(), 0);
++		if (st.mHasSolidColor)
++			return st.mSolidColor;
++		return st.mColors != null && st.mColors.length > 0 ? st.mColors[st.mColors.length - 1] : 0;
++	}
++
++	@Override
+ 	public void getOutline(android.graphics.Outline outline) {
+ 		final GradientState st = mGradientState;
+ 		final android.graphics.Rect bounds = getBounds();
+diff --git a/src/api-impl/android/widget/AbsSeekBar.java b/src/api-impl/android/widget/AbsSeekBar.java
+index 2f03a43..c4f938b 100644
+--- a/src/api-impl/android/widget/AbsSeekBar.java
++++ b/src/api-impl/android/widget/AbsSeekBar.java
+@@ -26,7 +26,7 @@ public abstract class AbsSeekBar extends ProgressBar {
+ 	}
+ 
+ 	public Drawable getThumb() {
+-		return new Drawable();
++		return thumb != null ? thumb : new Drawable();
+ 	}
+ 
+ 	private int keyProgressIncrement; /* 0: a 20th of the range, as on Android */
+@@ -66,7 +66,25 @@ public abstract class AbsSeekBar extends ProgressBar {
+ 
+ 	public int getThumbOffset() { return 0; }
+ 
+-	public void setThumbTintList(ColorStateList tint) {}
++	private ColorStateList thumbTint;
++	private Drawable thumb;
+ 
+-	public void setThumb(Drawable thumb) {}
++	@Override
++	int atlThumbColour() {
++		if (thumbTint != null)
++			return thumbTint.getColorForState(getDrawableState(), thumbTint.getDefaultColor());
++		return thumb != null ? thumb.atlColour() : 0;
++	}
++
++	public void setThumbTintList(ColorStateList tint) {
++		thumbTint = tint;
++		atlColours();
++	}
++
++	public ColorStateList getThumbTintList() { return thumbTint; }
++
++	public void setThumb(Drawable thumb) {
++		this.thumb = thumb;
++		atlColours();
++	}
+ }
+diff --git a/src/api-impl/android/widget/ProgressBar.java b/src/api-impl/android/widget/ProgressBar.java
+index 8c50ef1..538aeb2 100644
+--- a/src/api-impl/android/widget/ProgressBar.java
++++ b/src/api-impl/android/widget/ProgressBar.java
+@@ -6,6 +6,7 @@ import android.content.res.TypedArray;
+ import android.graphics.Canvas;
+ import android.graphics.PorterDuff;
+ import android.graphics.drawable.Drawable;
++import android.graphics.drawable.LayerDrawable;
+ import android.util.AttributeSet;
+ import android.view.View;
+ 
+@@ -36,7 +37,16 @@ public class ProgressBar extends View {
+ 					/* GTK draws the spinner itself; an app that draws this drawable crashed */
+ 				}
+ 			};
++		progressTint = a.getColorStateList(com.android.internal.R.styleable.ProgressBar_progressTint);
++		backgroundTint = a.getColorStateList(com.android.internal.R.styleable.ProgressBar_progressBackgroundTint);
++		indeterminateTint = a.getColorStateList(com.android.internal.R.styleable.ProgressBar_indeterminateTint);
++		if (a.hasValue(com.android.internal.R.styleable.ProgressBar_max))
++			setMax(a.getInt(com.android.internal.R.styleable.ProgressBar_max, max));
++		if (a.hasValue(com.android.internal.R.styleable.ProgressBar_progress))
++			setProgress(a.getInt(com.android.internal.R.styleable.ProgressBar_progress, 0));
++		secondaryProgress = a.getInt(com.android.internal.R.styleable.ProgressBar_secondaryProgress, 0);
+ 		a.recycle();
++		atlColours();
+ 	}
+ 
+ 	public ProgressBar(Context context, AttributeSet attrs) {
+@@ -93,7 +103,9 @@ public class ProgressBar extends View {
+ 		setProgress(progress);
+ 	}
+ 
+-	public void setSecondaryProgress(int secondaryProgress) {}
++	/* ponytail: kept, not drawn: GtkProgressBar and GtkScale have one bar */
++	private int secondaryProgress;
++	public void setSecondaryProgress(int secondaryProgress) { this.secondaryProgress = Math.max(0, Math.min(max, secondaryProgress)); }
+ 
+ 	public int getProgress() {
+ 		return progress;
+@@ -105,6 +117,7 @@ public class ProgressBar extends View {
+ 
+ 	public void setProgressDrawable(Drawable progressDrawable) {
+ 		this.progressDrawable = progressDrawable;
++		atlColours();
+ 	}
+ 
+ 	public native void native_setIndeterminate(boolean indeterminate);
+@@ -114,12 +127,61 @@ public class ProgressBar extends View {
+ 	}
+ 
+ 	public int getSecondaryProgress() {
+-		return 0;
++		return secondaryProgress;
+ 	}
+ 
+-	public void setIndeterminateTintList(ColorStateList tint) {}
++	private ColorStateList progressTint, backgroundTint, indeterminateTint;
++	private boolean coloured;
++
++	/* the colour of a part: its tint, else that of the app's drawable */
++	private int colour(ColorStateList tint, int layer) {
++		if (tint != null)
++			return tint.getColorForState(getDrawableState(), tint.getDefaultColor());
++		Drawable d = progressDrawable instanceof LayerDrawable ? ((LayerDrawable)progressDrawable).findDrawableByLayerId(layer) : null;
++		return d != null ? d.atlColour() : 0;
++	}
++
++	/* the thumb of a SeekBar */
++	int atlThumbColour() { return 0; }
++
++	void atlColours() {
++		int bar = colour(progressTint, com.android.internal.R.id.progress), track = colour(backgroundTint, com.android.internal.R.id.background);
++		int spinner = colour(indeterminateTint, 0), thumb = atlThumbColour();
++		if (!coloured && bar == 0 && track == 0 && spinner == 0 && thumb == 0)
++			return;
++		coloured = true;
++		native_setColours(widget, bar, track, spinner, thumb);
++		atlLookChanged();
++	}
++	private static native void native_setColours(long widget, int bar, int track, int spinner, int thumb);
++
++	@Override
++	protected void drawableStateChanged() {
++		super.drawableStateChanged();
++		if (coloured)
++			atlColours();
++	}
++
++	public void setIndeterminateTintList(ColorStateList tint) {
++		indeterminateTint = tint;
++		atlColours();
++	}
++
++	public ColorStateList getIndeterminateTintList() { return indeterminateTint; }
+ 
+ 	public void setIndeterminateTintMode(PorterDuff.Mode tintMode) {}
+ 
+-	public void setProgressTintList(ColorStateList tint) {}
++	public void setProgressTintList(ColorStateList tint) {
++		progressTint = tint;
++		atlColours();
++	}
++
++	public ColorStateList getProgressTintList() { return progressTint; }
++
++	public void setProgressBackgroundTintList(ColorStateList tint) {
++		backgroundTint = tint;
++		atlColours();
++	}
++
++	public ColorStateList getProgressBackgroundTintList() { return backgroundTint; }
+ }

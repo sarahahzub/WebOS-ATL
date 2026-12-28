@@ -1,0 +1,181 @@
+From 03fd6d500df8ab74e23d4fe33c85ddbca8f5b448 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 19:34:23 -0600
+Subject: [PATCH] Every weight of an app's own font, and variable fonts
+
+Weights were rounded to normal and bold. That is right for the runtime's fonts, which have no others, and wrong for the
+fonts of an app: medium, light and black were not used. Typeface.Builder.setFontVariationSettings() sets the weight and the
+slant; FontVariationAxis reads and writes such settings.
+---
+
+diff --git a/src/api-impl-jni/graphics/AndroidPaint.h b/src/api-impl-jni/graphics/AndroidPaint.h
+index 87d9b4d..565cd92 100644
+--- a/src/api-impl-jni/graphics/AndroidPaint.h
++++ b/src/api-impl-jni/graphics/AndroidPaint.h
+@@ -31,13 +31,6 @@ struct AndroidPaint {
+ 	bool underline, strike;
+ };
+ 
+-/* the weight of a font for Android's 1..1000. The runtime's fonts are normal and bold: for a weight in between fontconfig
+- * took any other font that has it, so headings and labels of one screen were set in different fonts. */
+-static inline PangoWeight atl_pango_weight(int weight)
+-{
+-	return weight >= 600 ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL;
+-}
+-
+ /* android_text_Layout.c: a text in the paint's font, kept for the next call; read only, unref after use */
+ PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring text);
+ void atl_join_lines(PangoLayout *layout);
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index 742dd8f..f8629e8 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -217,7 +217,7 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1font(JNIEnv *env
+ 	} else {
+ 		pango_font_description_unset_fields(paint->font, PANGO_FONT_MASK_FAMILY);
+ 	}
+-	pango_font_description_set_weight(paint->font, atl_pango_weight(weight));
++	pango_font_description_set_weight(paint->font, weight);
+ 	pango_font_description_set_style(paint->font, italic ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
+ }
+ 
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index 2e6e6b1..b8882f7 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -145,7 +145,7 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1spans(JNIEnv *env,
+ 				a[0] = pango_attr_letter_spacing_new(s[i + 3]);
+ 				break;
+ 			case 6:
+-				a[0] = pango_attr_weight_new(atl_pango_weight(s[i + 3]));
++				a[0] = pango_attr_weight_new(s[i + 3]);
+ 				break;
+ 			case 7: {
+ 				const char *own = s[i + 3] >= 3 ? atl_app_font_family(s[i + 3] - 3) : NULL;
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index 0cd8bb9..2274160 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -227,7 +227,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setAppFont(JNIEnv *e
+ 		const char *name = (*env)->GetStringUTFChars(env, family, NULL);
+ 		atl_app_fonts_sync();
+ 		pango_attr_list_insert(attrs, pango_attr_family_new(name));
+-		pango_attr_list_insert(attrs, pango_attr_weight_new(atl_pango_weight(weight)));
++		pango_attr_list_insert(attrs, pango_attr_weight_new(weight));
+ 		(*env)->ReleaseStringUTFChars(env, family, name);
+ 	}
+ 	gtk_label_set_attributes(label, attrs);
+diff --git a/src/api-impl/android/graphics/Paint.java b/src/api-impl/android/graphics/Paint.java
+index 7387a5e..3c12bb9 100644
+--- a/src/api-impl/android/graphics/Paint.java
++++ b/src/api-impl/android/graphics/Paint.java
+@@ -144,7 +144,7 @@ public class Paint {
+ 	/* fake bold and skewed text come from the bold and italic fonts, which the text is measured with too */
+ 	private void atlSetFont() {
+ 		int weight = typeface != null ? typeface.getWeight() : 400;
+-		native_set_font(paint, typeface != null ? typeface.atlFamily() : null, fakeBold && weight < 600 ? 700 : weight,
++		native_set_font(paint, typeface != null ? typeface.atlFamily() : null, (typeface != null ? typeface : Typeface.DEFAULT).atlDrawnWeight(fakeBold && weight < 600 ? 700 : weight),
+ 				skewX != 0 || (typeface != null && typeface.isItalic()));
+ 	}
+ 	public void getTextBounds(String text, int start, int end, Rect bounds) {
+diff --git a/src/api-impl/android/graphics/Typeface.java b/src/api-impl/android/graphics/Typeface.java
+index 07eb575..ae1d52f 100644
+--- a/src/api-impl/android/graphics/Typeface.java
++++ b/src/api-impl/android/graphics/Typeface.java
+@@ -1,5 +1,6 @@
+ package android.graphics;
+ 
++import android.graphics.fonts.FontVariationAxis;
+ import android.content.res.AssetManager;
+ import android.util.ArrayMap;
+ import java.io.File;
+@@ -195,6 +196,10 @@ public class Typeface {
+ 		return out.toByteArray();
+ 	}
+ 
++	/** The weight to ask Pango for. The runtime's fonts are normal and bold: for a weight in between fontconfig took any other
++	 *  font that has it, so headings and labels of one screen were set in different fonts. An app's own font has what it has. */
++	public int atlDrawnWeight(int weight) { return appFont >= 0 ? weight : weight >= 600 ? 700 : 400; }
++
+ 	private static native int native_add_font(String path);
+ 	private static native String native_font_family(int place);
+ 
+@@ -313,6 +318,19 @@ public class Typeface {
+ 		}
+ 
+ 		public Builder setFontVariationSettings(String settings) {
++			return setFontVariationSettings(FontVariationAxis.fromFontVariationSettings(settings));
++		}
++
++		/* ponytail: the weight and the slant only; other axes need the font's own instance in Pango and Skia */
++		public Builder setFontVariationSettings(FontVariationAxis[] axes) {
++			if (axes == null)
++				return this;
++			for (FontVariationAxis axis : axes) {
++				if ("wght".equals(axis.getTag()))
++					setWeight(Math.max(1, Math.min(1000, Math.round(axis.getStyleValue()))));
++				else if ("ital".equals(axis.getTag()) || "slnt".equals(axis.getTag()))
++					setItalic(axis.getStyleValue() != 0);
++			}
+ 			return this;
+ 		}
+ 
+diff --git a/src/api-impl/android/graphics/fonts/FontVariationAxis.java b/src/api-impl/android/graphics/fonts/FontVariationAxis.java
+index 9cb4a93..26bf983 100644
+--- a/src/api-impl/android/graphics/fonts/FontVariationAxis.java
++++ b/src/api-impl/android/graphics/fonts/FontVariationAxis.java
+@@ -9,8 +9,17 @@ public class FontVariationAxis {
+ 	}
+ 
+ 	public static FontVariationAxis[] fromFontVariationSettings(String settings) {
+-		FontVariationAxis arr[] = {};
+-		return arr;
++		if (settings == null || settings.trim().isEmpty())
++			return null;
++		String[] parts = settings.split(",");
++		FontVariationAxis[] axes = new FontVariationAxis[parts.length];
++		for (int i = 0; i < parts.length; i++) {
++			String part = parts[i].trim(); /* 'wght' 700 */
++			if (part.length() < 7 || (part.charAt(0) != '\'' && part.charAt(0) != '"') || part.charAt(5) != part.charAt(0))
++				throw new IllegalArgumentException("not a font variation: " + part);
++			axes[i] = new FontVariationAxis(part.substring(1, 5), Float.parseFloat(part.substring(6).trim()));
++		}
++		return axes;
+ 	}
+ 
+ 	public float getStyleValue() {
+@@ -21,7 +30,17 @@ public class FontVariationAxis {
+ 		return tag_string;
+ 	}
+ 
+-	public String toFontVariationSettings(FontVariationAxis[] axes) {
+-		return "";
++	public static String toFontVariationSettings(FontVariationAxis[] axes) {
++		StringBuilder settings = new StringBuilder();
++		if (axes != null) {
++			for (FontVariationAxis axis : axes)
++				settings.append(settings.length() > 0 ? "," : "").append(axis);
++		}
++		return settings.toString();
++	}
++
++	@Override
++	public String toString() {
++		return "'" + tag_string + "' " + style_value;
+ 	}
+ }
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index 7991703..c1bb9cc 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -154,8 +154,8 @@ public class Layout {
+ 			return n;
+ 		}
+ 		Typeface was = paint.getTypeface(), now = p.getTypeface();
+-		int weight = p.isFakeBoldText() && now.getWeight() < 600 ? 700 : now.getWeight();
+-		if (weight != was.getWeight()) {
++		int weight = now.atlDrawnWeight(p.isFakeBoldText() && now.getWeight() < 600 ? 700 : now.getWeight());
++		if (weight != was.atlDrawnWeight(was.getWeight())) {
+ 			out[n++] = start; out[n++] = end; out[n++] = SPAN_WEIGHT; out[n++] = weight;
+ 		}
+ 		if ((now.isItalic() || p.getTextSkewX() != 0) && !was.isItalic()) {

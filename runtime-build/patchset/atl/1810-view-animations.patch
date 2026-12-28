@@ -1,0 +1,3221 @@
+From 886961cee02816d8f9723b4ef51315cc83be483c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 19:34:23 -0600
+Subject: [PATCH] The animations of android.view.animation run
+
+Fades, moves, turns and stretches jumped to their end: Animation was a shell that told its listener of the start and the end at
+once, loadAnimation() gave an empty one, and clearAnimation() did nothing. The classes are those of Android 10 now. A view
+draws its animation on top of its own position, turn, scale and alpha; one that is hidden while it fades out is seen until
+that is over; an endless one of a hidden view takes no frames.
+---
+
+diff --git a/src/api-impl-jni/handle_cache.c b/src/api-impl-jni/handle_cache.c
+index 754ece1..4ca593c 100644
+--- a/src/api-impl-jni/handle_cache.c
++++ b/src/api-impl-jni/handle_cache.c
+@@ -63,14 +63,14 @@ void set_up_handle_cache(JNIEnv *env)
+ 	handle_cache.view_field.top = _FIELD_ID(handle_cache.view.class, "top", "I");
+ 	handle_cache.view_field.right = _FIELD_ID(handle_cache.view.class, "right", "I");
+ 	handle_cache.view_field.bottom = _FIELD_ID(handle_cache.view.class, "bottom", "I");
+-	handle_cache.view_field.translationX = _FIELD_ID(handle_cache.view.class, "translationX", "F");
+-	handle_cache.view_field.translationY = _FIELD_ID(handle_cache.view.class, "translationY", "F");
++	handle_cache.view_field.translationX = _FIELD_ID(handle_cache.view.class, "atlShownX", "F");
++	handle_cache.view_field.translationY = _FIELD_ID(handle_cache.view.class, "atlShownY", "F");
+ 	handle_cache.view_field.atlTransformed = _FIELD_ID(handle_cache.view.class, "atlTransformed", "Z");
+ 	handle_cache.view_field.pivotX = _FIELD_ID(handle_cache.view.class, "pivotX", "F");
+ 	handle_cache.view_field.pivotY = _FIELD_ID(handle_cache.view.class, "pivotY", "F");
+-	handle_cache.view_field.atlDrawnScaleX = _FIELD_ID(handle_cache.view.class, "atlDrawnScaleX", "F");
+-	handle_cache.view_field.atlDrawnScaleY = _FIELD_ID(handle_cache.view.class, "atlDrawnScaleY", "F");
+-	handle_cache.view_field.rotation = _FIELD_ID(handle_cache.view.class, "rotation", "F");
++	handle_cache.view_field.atlDrawnScaleX = _FIELD_ID(handle_cache.view.class, "atlShownScaleX", "F");
++	handle_cache.view_field.atlDrawnScaleY = _FIELD_ID(handle_cache.view.class, "atlShownScaleY", "F");
++	handle_cache.view_field.rotation = _FIELD_ID(handle_cache.view.class, "atlShownTurn", "F");
+ 	handle_cache.view.setLayoutParams = _METHOD(handle_cache.view.class, "setLayoutParams", "(Landroid/view/ViewGroup$LayoutParams;)V");
+ 	if ((*env)->ExceptionCheck(env))
+ 		atl_describe_exception(env, __func__);
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 91a5731..c8c8e75 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1139,7 +1139,7 @@ public class View implements Drawable.Callback {
+ 		if (a.hasValue(com.android.internal.R.styleable.View_visibility))
+ 			visibility = VISIBILITY_FLAGS[a.getInt(com.android.internal.R.styleable.View_visibility, 0)];
+ 		if (a.hasValue(com.android.internal.R.styleable.View_visibility) || alpha != 1f)
+-			native_setVisibility(widget, visibility, alpha * transitionAlpha, atl_enabled);
++			atlShowVisibility();
+ 
+ 		if (a.hasValue(com.android.internal.R.styleable.View_translationX))
+ 			setTranslationX(a.getDimension(com.android.internal.R.styleable.View_translationX, 0));
+@@ -1737,7 +1737,7 @@ public class View implements Drawable.Callback {
+ 			((ViewGroup)parent).requestLayout();
+ 		}
+ 		this.visibility = visibility;
+-		native_setVisibility(widget, visibility, alpha * transitionAlpha, atl_enabled);
++		atlShowVisibility();
+ 		if (visibility == VISIBLE)
+ 			invalidate(); /* what it asked for while it was hidden */
+ 		else
+@@ -1924,7 +1924,7 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setEnabled(boolean enabled) {
+ 		atl_enabled = enabled;
+-		native_setVisibility(widget, visibility, alpha * transitionAlpha, atl_enabled);
++		atlShowVisibility();
+ 		atlLookChanged();
+ 	}
+ 
+@@ -2523,7 +2523,94 @@ public class View implements Drawable.Callback {
+ 		return nativeIsFocused(widget);
+ 	}
+ 
+-	public void clearAnimation() {}
++	/* an Animation (android.view.animation) changes how the view is drawn, on top of its own values */
++	private Animation currentAnimation;
++	private android.view.animation.Transformation animationState;
++	private Matrix animationMatrix; // null: does not move the view
++	private float animationAlpha = 1;
++	private boolean animationRuns, animationStepPosted;
++	private Runnable animationStep;
++
++	private void atlShowVisibility() {
++		/* a view that is hidden while its fade-out runs is seen until that is over */
++		native_setVisibility(widget, animationRuns ? VISIBLE : visibility, alpha * transitionAlpha * animationAlpha, atl_enabled);
++	}
++
++	private void atlAnimated(boolean runs, Matrix matrix, float opacity) {
++		if (runs != animationRuns || opacity != animationAlpha) {
++			animationRuns = runs;
++			animationAlpha = opacity;
++			atlShowVisibility();
++			atlLookChanged();
++		}
++		if (matrix == null && animationMatrix == null)
++			return;
++		animationMatrix = matrix;
++		atlTransformChanged();
++	}
++
++	void atlAnimationStep() {
++		if (currentAnimation == null || animationStepPosted)
++			return;
++		if (animationStep == null) {
++			animationStep = new Runnable() {
++				@Override public void run() {
++					animationStepPosted = false;
++					atlAnimate();
++				}
++			};
++		}
++		boolean endless = currentAnimation.getRepeatCount() == Animation.INFINITE;
++		if (!isAttachedToWindow()) { /* one that has begun goes to its end, for its listener */
++			if (!animationRuns || endless)
++				return; /* goes on when the view is attached */
++		}
++		animationStepPosted = true;
++		if (endless && !isShown())
++			new Handler(Looper.getMainLooper()).postDelayed(animationStep, 250);
++		else
++			Choreographer.getInstance().postCallback(Choreographer.CALLBACK_ANIMATION, animationStep, null);
++	}
++
++	private void atlAnimate() {
++		Animation a = currentAnimation;
++		if (a == null)
++			return;
++		if (!a.isInitialized()) {
++			if (isLayoutRequested() && visibility != GONE) { /* it needs the view's size */
++				atlAnimationStep();
++				return;
++			}
++			View p = parent instanceof View ? (View)parent : this;
++			a.initialize(getWidth(), getHeight(), p.getWidth(), p.getHeight());
++			a.setListenerHandler(new Handler(Looper.getMainLooper()));
++			onAnimationStart();
++		}
++		if (animationState == null)
++			animationState = new android.view.animation.Transformation();
++		animationState.clear();
++		boolean more = a.getTransformation(android.view.animation.AnimationUtils.currentAnimationTimeMillis(), animationState, 1);
++		if (a != currentAnimation)
++			return; /* another one was started meanwhile */
++		if (more || a.getFillAfter()) {
++			Matrix m = animationState.getMatrix();
++			atlAnimated(more, m.isIdentity() ? null : new Matrix(m), animationState.getAlpha());
++		}
++		if (more) {
++			atlAnimationStep();
++		} else {
++			if (!a.getFillAfter())
++				clearAnimation();
++			onAnimationEnd();
++		}
++	}
++
++	public void clearAnimation() {
++		if (currentAnimation != null)
++			currentAnimation.detach();
++		currentAnimation = null;
++		atlAnimated(false, null, 1);
++	}
+ 
+ 	private ViewPropertyAnimator viewPropertyAnimator;
+ 	public ViewPropertyAnimator animate() {
+@@ -2542,16 +2629,12 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setTranslationX(float translationX) {
+ 		this.translationX = translationX;
+-		if (parent instanceof View)
+-			((View)parent).native_queueAllocate(((View)parent).widget);
+-		atlLookChanged();
++		atlTransformChanged();
+ 	}
+ 
+ 	public void setTranslationY(float translationY) {
+ 		this.translationY = translationY;
+-		if (parent instanceof View)
+-			((View)parent).native_queueAllocate(((View)parent).widget);
+-		atlLookChanged();
++		atlTransformChanged();
+ 	}
+ 
+ 	public void setX(float x) {
+@@ -2563,8 +2646,8 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public void setAlpha(float alpha) {
+-		native_setVisibility(widget, visibility, alpha * transitionAlpha, atl_enabled);
+ 		this.alpha = alpha;
++		atlShowVisibility();
+ 		atlLookChanged();
+ 	}
+ 
+@@ -2578,7 +2661,7 @@ public class View implements Drawable.Callback {
+ 
+ 	protected native boolean native_getMatrix(long widget, long matrix);
+ 	public Matrix getMatrix() {
+-		if (!atlTransformed && translationX == 0 && translationY == 0)
++		if (atlDrawnScaleX == 1 && atlDrawnScaleY == 1 && rotation == 0 && translationX == 0 && translationY == 0)
+ 			return Matrix.IDENTITY_MATRIX;
+ 		Matrix m = new Matrix();
+ 		m.setTranslate(-getPivotX(), -getPivotY());
+@@ -2694,9 +2777,8 @@ public class View implements Drawable.Callback {
+ 	public void startAnimation(Animation animation) {
+ 		if (animation == null)
+ 			return;
+-		onAnimationStart();
+-		animation.start();
+-		onAnimationEnd();
++		animation.setStartTime(Animation.START_ON_FIRST_FRAME);
++		setAnimation(animation);
+ 	}
+ 
+ 	public void getDrawingRect(Rect rect) {
+@@ -2830,7 +2912,7 @@ public class View implements Drawable.Callback {
+ 		if (alpha == transitionAlpha)
+ 			return;
+ 		transitionAlpha = alpha;
+-		native_setVisibility(widget, visibility, this.alpha * transitionAlpha, atl_enabled);
++		atlShowVisibility();
+ 		atlLookChanged();
+ 	}
+ 
+@@ -3021,6 +3103,7 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	protected void onAttachedToWindow() {
++		atlAnimationStep();
+ 		mAttachInfo = AttachInfo.INSTANCE;
+ 		if (onAttachStateChangeListeners != null) {
+ 			for (OnAttachStateChangeListener listener : onAttachStateChangeListeners)
+@@ -3237,12 +3320,33 @@ public class View implements Drawable.Callback {
+ 	/* read by native_layout, which places the view with them */
+ 	private boolean atlTransformed;
+ 	private float atlDrawnScaleX = 1, atlDrawnScaleY = 1;
++	/* with the view's animation: read by the native side */
++	private float atlShownX, atlShownY, atlShownTurn, atlShownScaleX = 1, atlShownScaleY = 1;
+ 
+ 	private void atlTransformChanged() {
+ 		/* ponytail: a turn around X or Y only makes the view narrower; add the perspective if an app's card flips need it */
+ 		atlDrawnScaleX = scaleX * (float)Math.cos(Math.toRadians(rotationY));
+ 		atlDrawnScaleY = scaleY * (float)Math.cos(Math.toRadians(rotationX));
+-		atlTransformed = atlDrawnScaleX != 1 || atlDrawnScaleY != 1 || rotation != 0;
++		atlShownX = translationX;
++		atlShownY = translationY;
++		atlShownTurn = rotation;
++		atlShownScaleX = atlDrawnScaleX;
++		atlShownScaleY = atlDrawnScaleY;
++		if (animationMatrix != null) {
++			/* ponytail: taken apart into a move, a turn and a scale: a view that is stretched and then turned by its animation is not slanted */
++			Matrix m = new Matrix(getMatrix());
++			m.postConcat(animationMatrix);
++			float[] v = new float[9];
++			m.getValues(v);
++			float px = getPivotX(), py = getPivotY();
++			atlShownScaleX = (float)Math.hypot(v[Matrix.MSCALE_X], v[Matrix.MSKEW_Y]);
++			atlShownScaleY = atlShownScaleX == 0 ? (float)Math.hypot(v[Matrix.MSKEW_X], v[Matrix.MSCALE_Y])
++			                                     : (v[Matrix.MSCALE_X] * v[Matrix.MSCALE_Y] - v[Matrix.MSKEW_X] * v[Matrix.MSKEW_Y]) / atlShownScaleX;
++			atlShownTurn = (float)Math.toDegrees(Math.atan2(v[Matrix.MSKEW_Y], v[Matrix.MSCALE_X]));
++			atlShownX = v[Matrix.MTRANS_X] - px + v[Matrix.MSCALE_X] * px + v[Matrix.MSKEW_X] * py;
++			atlShownY = v[Matrix.MTRANS_Y] - py + v[Matrix.MSKEW_Y] * px + v[Matrix.MSCALE_Y] * py;
++		}
++		atlTransformed = atlShownScaleX != 1 || atlShownScaleY != 1 || atlShownTurn != 0;
+ 		if (parent instanceof View)
+ 			((View)parent).native_queueAllocate(((View)parent).widget);
+ 		atlLookChanged();
+@@ -3374,7 +3478,7 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setTransitionName(String transitionName) { this.transitionName = transitionName; }
+ 
+-	public Animation getAnimation() { return null; }
++	public Animation getAnimation() { return currentAnimation; }
+ 
+ 	public ViewOverlay getOverlay() {
+ 		return new ViewOverlay();
+@@ -3616,7 +3720,15 @@ public class View implements Drawable.Callback {
+ 	}
+ 	public void onWindowFocusChanged(boolean hasFocus) {}
+ 
+-	public void setAnimation(Animation animation) {}
++	public void setAnimation(Animation animation) {
++		if (animation == null) {
++			clearAnimation();
++			return;
++		}
++		currentAnimation = animation;
++		animation.reset();
++		atlAnimationStep();
++	}
+ 
+ 	public boolean performAccessibilityAction(int action, Bundle arguments) { return false; }
+ 
+diff --git a/src/api-impl/android/view/animation/AlphaAnimation.java b/src/api-impl/android/view/animation/AlphaAnimation.java
+index 5312c3a..c4d9afc 100644
+--- a/src/api-impl/android/view/animation/AlphaAnimation.java
++++ b/src/api-impl/android/view/animation/AlphaAnimation.java
+@@ -1,11 +1,89 @@
++/*
++ * Copyright (C) 2006 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
+ package android.view.animation;
+ 
++import android.content.Context;
++import android.content.res.TypedArray;
++import android.util.AttributeSet;
++
++/**
++ * An animation that controls the alpha level of an object.
++ * Useful for fading things in and out. This animation ends up
++ * changing the alpha property of a {@link Transformation}
++ *
++ */
+ public class AlphaAnimation extends Animation {
++    private float mFromAlpha;
++    private float mToAlpha;
++
++    /**
++     * Constructor used when an AlphaAnimation is loaded from a resource. 
++     * 
++     * @param context Application context to use
++     * @param attrs Attribute set from which to read values
++     */
++    public AlphaAnimation(Context context, AttributeSet attrs) {
++        super(context, attrs);
++        
++        TypedArray a =
++            context.obtainStyledAttributes(attrs, com.android.internal.R.styleable.AlphaAnimation);
++        
++        mFromAlpha = a.getFloat(com.android.internal.R.styleable.AlphaAnimation_fromAlpha, 1.0f);
++        mToAlpha = a.getFloat(com.android.internal.R.styleable.AlphaAnimation_toAlpha, 1.0f);
++        
++        a.recycle();
++    }
++    
++    /**
++     * Constructor to use when building an AlphaAnimation from code
++     * 
++     * @param fromAlpha Starting alpha value for the animation, where 1.0 means
++     *        fully opaque and 0.0 means fully transparent.
++     * @param toAlpha Ending alpha value for the animation.
++     */
++    public AlphaAnimation(float fromAlpha, float toAlpha) {
++        mFromAlpha = fromAlpha;
++        mToAlpha = toAlpha;
++    }
++    
++    /**
++     * Changes the alpha property of the supplied {@link Transformation}
++     */
++    @Override
++    protected void applyTransformation(float interpolatedTime, Transformation t) {
++        final float alpha = mFromAlpha;
++        t.setAlpha(alpha + ((mToAlpha - alpha) * interpolatedTime));
++    }
++
++    @Override
++    public boolean willChangeTransformationMatrix() {
++        return false;
++    }
+ 
+-	public AlphaAnimation(float fromAlpha, float toAlpha) {
+-	}
++    @Override
++    public boolean willChangeBounds() {
++        return false;
++    }
+ 
+-	/* 99938 1073 Word Search - XML-inflated ctor was an ATL stub. */
+-	public AlphaAnimation(android.content.Context context, android.util.AttributeSet attrs) {
+-	}
++    /**
++     * @hide
++     */
++    @Override
++    public boolean hasAlpha() {
++        return true;
++    }
+ }
+diff --git a/src/api-impl/android/view/animation/Animation.java b/src/api-impl/android/view/animation/Animation.java
+index e6e4393..df1d27c 100644
+--- a/src/api-impl/android/view/animation/Animation.java
++++ b/src/api-impl/android/view/animation/Animation.java
+@@ -1,60 +1,1214 @@
++/*
++ * Copyright (C) 2006 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
+ package android.view.animation;
+ 
++import android.content.Context;
++import android.content.res.TypedArray;
++import android.graphics.RectF;
++import android.os.Build;
+ import android.os.Handler;
++import android.util.AttributeSet;
++import android.util.TypedValue;
++
++
++/**
++ * Abstraction for an Animation that can be applied to Views, Surfaces, or
++ * other objects. See the {@link android.view.animation animation package
++ * description file}.
++ */
++public abstract class Animation implements Cloneable {
++    /**
++     * Repeat the animation indefinitely.
++     */
++    public static final int INFINITE = -1;
++
++    /**
++     * When the animation reaches the end and the repeat count is INFINTE_REPEAT
++     * or a positive value, the animation restarts from the beginning.
++     */
++    public static final int RESTART = 1;
++
++    /**
++     * When the animation reaches the end and the repeat count is INFINTE_REPEAT
++     * or a positive value, the animation plays backward (and then forward again).
++     */
++    public static final int REVERSE = 2;
++
++    /**
++     * Can be used as the start time to indicate the start time should be the current
++     * time when {@link #getTransformation(long, Transformation)} is invoked for the
++     * first animation frame. This can is useful for short animations.
++     */
++    public static final int START_ON_FIRST_FRAME = -1;
++
++    /**
++     * The specified dimension is an absolute number of pixels.
++     */
++    public static final int ABSOLUTE = 0;
++
++    /**
++     * The specified dimension holds a float and should be multiplied by the
++     * height or width of the object being animated.
++     */
++    public static final int RELATIVE_TO_SELF = 1;
++
++    /**
++     * The specified dimension holds a float and should be multiplied by the
++     * height or width of the parent of the object being animated.
++     */
++    public static final int RELATIVE_TO_PARENT = 2;
++
++    /**
++     * Requests that the content being animated be kept in its current Z
++     * order.
++     */
++    public static final int ZORDER_NORMAL = 0;
++
++    /**
++     * Requests that the content being animated be forced on top of all other
++     * content for the duration of the animation.
++     */
++    public static final int ZORDER_TOP = 1;
++
++    /**
++     * Requests that the content being animated be forced under all other
++     * content for the duration of the animation.
++     */
++    public static final int ZORDER_BOTTOM = -1;
++
++    // Use a preload holder to isolate static initialization into inner class, which allows
++    // Animation and its subclasses to be compile-time initialized.
++
++    /**
++     * Set by {@link #getTransformation(long, Transformation)} when the animation ends.
++     */
++    boolean mEnded = false;
++
++    /**
++     * Set by {@link #getTransformation(long, Transformation)} when the animation starts.
++     */
++    boolean mStarted = false;
++
++    /**
++     * Set by {@link #getTransformation(long, Transformation)} when the animation repeats
++     * in REVERSE mode.
++     */
++    boolean mCycleFlip = false;
++
++    /**
++     * This value must be set to true by {@link #initialize(int, int, int, int)}. It
++     * indicates the animation was successfully initialized and can be played.
++     */
++    boolean mInitialized = false;
++
++    /**
++     * Indicates whether the animation transformation should be applied before the
++     * animation starts. The value of this variable is only relevant if mFillEnabled is true;
++     * otherwise it is assumed to be true.
++     */
++    boolean mFillBefore = true;
++
++    /**
++     * Indicates whether the animation transformation should be applied after the
++     * animation ends.
++     */
++    boolean mFillAfter = false;
++
++    /**
++     * Indicates whether fillBefore should be taken into account.
++     */
++    boolean mFillEnabled = false;
++
++    /**
++     * The time in milliseconds at which the animation must start;
++     */
++    long mStartTime = -1;
++
++    /**
++     * The delay in milliseconds after which the animation must start. When the
++     * start offset is > 0, the start time of the animation is startTime + startOffset.
++     */
++    long mStartOffset;
++
++    /**
++     * The duration of one animation cycle in milliseconds.
++     */
++    long mDuration;
++
++    /**
++     * The number of times the animation must repeat. By default, an animation repeats
++     * indefinitely.
++     */
++    int mRepeatCount = 0;
++
++    /**
++     * Indicates how many times the animation was repeated.
++     */
++    int mRepeated = 0;
++
++    /**
++     * The behavior of the animation when it repeats. The repeat mode is either
++     * {@link #RESTART} or {@link #REVERSE}.
++     *
++     */
++    int mRepeatMode = RESTART;
++
++    /**
++     * The interpolator used by the animation to smooth the movement.
++     */
++    Interpolator mInterpolator;
++
++    /**
++     * An animation listener to be notified when the animation starts, ends or repeats.
++     */
++    // If you need to chain the AnimationListener, wrap the existing Animation into an AnimationSet
++    // and add your new listener to that set
++    private AnimationListener mListener;
++
++    /**
++     * Desired Z order mode during animation.
++     */
++    private int mZAdjustment;
++
++    /**
++     * Desired background color behind animation.
++     */
++    private int mBackgroundColor;
++
++    /**
++     * scalefactor to apply to pivot points, etc. during animation. Subclasses retrieve the
++     * value via getScaleFactor().
++     */
++    private float mScaleFactor = 1f;
++
++    private boolean mShowWallpaper;
++    private boolean mHasRoundedCorners;
++
++    private boolean mMore = true;
++    private boolean mOneMoreTime = true;
++
++    RectF mPreviousRegion = new RectF();
++    RectF mRegion = new RectF();
++    Transformation mTransformation = new Transformation();
++    Transformation mPreviousTransformation = new Transformation();
++
++
++    private Handler mListenerHandler;
++    private Runnable mOnStart;
++    private Runnable mOnRepeat;
++    private Runnable mOnEnd;
++
++    /**
++     * Creates a new animation with a duration of 0ms, the default interpolator, with
++     * fillBefore set to true and fillAfter set to false
++     */
++    public Animation() {
++        ensureInterpolator();
++    }
++
++    /**
++     * Creates a new animation whose parameters come from the specified context and
++     * attributes set.
++     *
++     * @param context the application environment
++     * @param attrs the set of attributes holding the animation parameters
++     */
++    public Animation(Context context, AttributeSet attrs) {
++        TypedArray a = context.obtainStyledAttributes(attrs, com.android.internal.R.styleable.Animation);
++
++        setDuration((long) a.getInt(com.android.internal.R.styleable.Animation_duration, 0));
++        setStartOffset((long) a.getInt(com.android.internal.R.styleable.Animation_startOffset, 0));
++
++        setFillEnabled(a.getBoolean(com.android.internal.R.styleable.Animation_fillEnabled, mFillEnabled));
++        setFillBefore(a.getBoolean(com.android.internal.R.styleable.Animation_fillBefore, mFillBefore));
++        setFillAfter(a.getBoolean(com.android.internal.R.styleable.Animation_fillAfter, mFillAfter));
++
++        setRepeatCount(a.getInt(com.android.internal.R.styleable.Animation_repeatCount, mRepeatCount));
++        setRepeatMode(a.getInt(com.android.internal.R.styleable.Animation_repeatMode, RESTART));
++
++        setZAdjustment(a.getInt(com.android.internal.R.styleable.Animation_zAdjustment, ZORDER_NORMAL));
++
++        setBackgroundColor(a.getInt(com.android.internal.R.styleable.Animation_background, 0));
++
++        setDetachWallpaper(
++                a.getBoolean(com.android.internal.R.styleable.Animation_detachWallpaper, false));
++        setShowWallpaper(
++                a.getBoolean(com.android.internal.R.styleable.Animation_showWallpaper, false));
++        setHasRoundedCorners(
++                a.getBoolean(com.android.internal.R.styleable.Animation_hasRoundedCorners, false));
++
++        final int resID = a.getResourceId(com.android.internal.R.styleable.Animation_interpolator, 0);
++
++        a.recycle();
++
++        if (resID > 0) {
++            setInterpolator(context, resID);
++        }
++
++        ensureInterpolator();
++    }
++
++    @Override
++    protected Animation clone() throws CloneNotSupportedException {
++        final Animation animation = (Animation) super.clone();
++        animation.mPreviousRegion = new RectF();
++        animation.mRegion = new RectF();
++        animation.mTransformation = new Transformation();
++        animation.mPreviousTransformation = new Transformation();
++        return animation;
++    }
++
++    /**
++     * Reset the initialization state of this animation.
++     *
++     * @see #initialize(int, int, int, int)
++     */
++    public void reset() {
++        mPreviousRegion.setEmpty();
++        mPreviousTransformation.clear();
++        mInitialized = false;
++        mCycleFlip = false;
++        mRepeated = 0;
++        mMore = true;
++        mOneMoreTime = true;
++        mListenerHandler = null;
++    }
++
++    /**
++     * Cancel the animation. Cancelling an animation invokes the animation
++     * listener, if set, to notify the end of the animation.
++     *
++     * If you cancel an animation manually, you must call {@link #reset()}
++     * before starting the animation again.
++     *
++     * @see #reset()
++     * @see #start()
++     * @see #startNow()
++     */
++    public void cancel() {
++        if (mStarted && !mEnded) {
++            fireAnimationEnd();
++            mEnded = true;
++        }
++        // Make sure we move the animation to the end
++        mStartTime = Long.MIN_VALUE;
++        mMore = mOneMoreTime = false;
++    }
++
++    /**
++     * @hide
++     */
++    public void detach() {
++        if (mStarted && !mEnded) {
++            mEnded = true;
++            fireAnimationEnd();
++        }
++    }
++
++    /**
++     * Whether or not the animation has been initialized.
++     *
++     * @return Has this animation been initialized.
++     * @see #initialize(int, int, int, int)
++     */
++    public boolean isInitialized() {
++        return mInitialized;
++    }
++
++    /**
++     * Initialize this animation with the dimensions of the object being
++     * animated as well as the objects parents. (This is to support animation
++     * sizes being specified relative to these dimensions.)
++     *
++     * <p>Objects that interpret Animations should call this method when
++     * the sizes of the object being animated and its parent are known, and
++     * before calling {@link #getTransformation}.
++     *
++     *
++     * @param width Width of the object being animated
++     * @param height Height of the object being animated
++     * @param parentWidth Width of the animated object's parent
++     * @param parentHeight Height of the animated object's parent
++     */
++    public void initialize(int width, int height, int parentWidth, int parentHeight) {
++        reset();
++        mInitialized = true;
++    }
++
++    /**
++     * Sets the handler used to invoke listeners.
++     *
++     * @hide
++     */
++    public void setListenerHandler(Handler handler) {
++        if (mListenerHandler == null) {
++            mOnStart = new Runnable() {
++                public void run() {
++                    dispatchAnimationStart();
++                }
++            };
++            mOnRepeat = new Runnable() {
++                public void run() {
++                    dispatchAnimationRepeat();
++                }
++            };
++            mOnEnd = new Runnable() {
++                public void run() {
++                    dispatchAnimationEnd();
++                }
++            };
++        }
++        mListenerHandler = handler;
++    }
++
++    /**
++     * Sets the acceleration curve for this animation. The interpolator is loaded as
++     * a resource from the specified context.
++     *
++     * @param context The application environment
++     * @param resID The resource identifier of the interpolator to load
++     * @attr ref android.R.styleable#Animation_interpolator
++     */
++    public void setInterpolator(Context context, int resID) {
++        setInterpolator(AnimationUtils.loadInterpolator(context, resID));
++    }
++
++    /**
++     * Sets the acceleration curve for this animation. Defaults to a linear
++     * interpolation.
++     *
++     * @param i The interpolator which defines the acceleration curve
++     * @attr ref android.R.styleable#Animation_interpolator
++     */
++    public void setInterpolator(Interpolator i) {
++        mInterpolator = i;
++    }
++
++    /**
++     * When this animation should start relative to the start time. This is most
++     * useful when composing complex animations using an {@link AnimationSet }
++     * where some of the animations components start at different times.
++     *
++     * @param startOffset When this Animation should start, in milliseconds from
++     *                    the start time of the root AnimationSet.
++     * @attr ref android.R.styleable#Animation_startOffset
++     */
++    public void setStartOffset(long startOffset) {
++        mStartOffset = startOffset;
++    }
++
++    /**
++     * How long this animation should last. The duration cannot be negative.
++     *
++     * @param durationMillis Duration in milliseconds
++     *
++     * @throws java.lang.IllegalArgumentException if the duration is < 0
++     *
++     * @attr ref android.R.styleable#Animation_duration
++     */
++    public void setDuration(long durationMillis) {
++        if (durationMillis < 0) {
++            throw new IllegalArgumentException("Animation duration cannot be negative");
++        }
++        mDuration = durationMillis;
++    }
++
++    /**
++     * Ensure that the duration that this animation will run is not longer
++     * than <var>durationMillis</var>.  In addition to adjusting the duration
++     * itself, this ensures that the repeat count also will not make it run
++     * longer than the given time.
++     *
++     * @param durationMillis The maximum duration the animation is allowed
++     * to run.
++     */
++    public void restrictDuration(long durationMillis) {
++        // If we start after the duration, then we just won't run.
++        if (mStartOffset > durationMillis) {
++            mStartOffset = durationMillis;
++            mDuration = 0;
++            mRepeatCount = 0;
++            return;
++        }
++
++        long dur = mDuration + mStartOffset;
++        if (dur > durationMillis) {
++            mDuration = durationMillis-mStartOffset;
++            dur = durationMillis;
++        }
++        // If the duration is 0 or less, then we won't run.
++        if (mDuration <= 0) {
++            mDuration = 0;
++            mRepeatCount = 0;
++            return;
++        }
++        // Reduce the number of repeats to keep below the maximum duration.
++        // The comparison between mRepeatCount and duration is to catch
++        // overflows after multiplying them.
++        if (mRepeatCount < 0 || mRepeatCount > durationMillis
++                || (dur*mRepeatCount) > durationMillis) {
++            // Figure out how many times to do the animation.  Subtract 1 since
++            // repeat count is the number of times to repeat so 0 runs once.
++            mRepeatCount = (int)(durationMillis/dur) - 1;
++            if (mRepeatCount < 0) {
++                mRepeatCount = 0;
++            }
++        }
++    }
++
++    /**
++     * How much to scale the duration by.
++     *
++     * @param scale The amount to scale the duration.
++     */
++    public void scaleCurrentDuration(float scale) {
++        mDuration = (long) (mDuration * scale);
++        mStartOffset = (long) (mStartOffset * scale);
++    }
++
++    /**
++     * When this animation should start. When the start time is set to
++     * {@link #START_ON_FIRST_FRAME}, the animation will start the first time
++     * {@link #getTransformation(long, Transformation)} is invoked. The time passed
++     * to this method should be obtained by calling
++     * {@link AnimationUtils#currentAnimationTimeMillis()} instead of
++     * {@link System#currentTimeMillis()}.
++     *
++     * @param startTimeMillis the start time in milliseconds
++     */
++    public void setStartTime(long startTimeMillis) {
++        mStartTime = startTimeMillis;
++        mStarted = mEnded = false;
++        mCycleFlip = false;
++        mRepeated = 0;
++        mMore = true;
++    }
++
++    /**
++     * Convenience method to start the animation the first time
++     * {@link #getTransformation(long, Transformation)} is invoked.
++     */
++    public void start() {
++        setStartTime(-1);
++    }
++
++    /**
++     * Convenience method to start the animation at the current time in
++     * milliseconds.
++     */
++    public void startNow() {
++        setStartTime(AnimationUtils.currentAnimationTimeMillis());
++    }
++
++    /**
++     * Defines what this animation should do when it reaches the end. This
++     * setting is applied only when the repeat count is either greater than
++     * 0 or {@link #INFINITE}. Defaults to {@link #RESTART}.
++     *
++     * @param repeatMode {@link #RESTART} or {@link #REVERSE}
++     * @attr ref android.R.styleable#Animation_repeatMode
++     */
++    public void setRepeatMode(int repeatMode) {
++        mRepeatMode = repeatMode;
++    }
++
++    /**
++     * Sets how many times the animation should be repeated. If the repeat
++     * count is 0, the animation is never repeated. If the repeat count is
++     * greater than 0 or {@link #INFINITE}, the repeat mode will be taken
++     * into account. The repeat count is 0 by default.
++     *
++     * @param repeatCount the number of times the animation should be repeated
++     * @attr ref android.R.styleable#Animation_repeatCount
++     */
++    public void setRepeatCount(int repeatCount) {
++        if (repeatCount < 0) {
++            repeatCount = INFINITE;
++        }
++        mRepeatCount = repeatCount;
++    }
++
++    /**
++     * If fillEnabled is true, this animation will apply the value of fillBefore.
++     *
++     * @return true if the animation will take fillBefore into account
++     * @attr ref android.R.styleable#Animation_fillEnabled
++     */
++    public boolean isFillEnabled() {
++        return mFillEnabled;
++    }
++
++    /**
++     * If fillEnabled is true, the animation will apply the value of fillBefore.
++     * Otherwise, fillBefore is ignored and the animation
++     * transformation is always applied until the animation ends.
++     *
++     * @param fillEnabled true if the animation should take the value of fillBefore into account
++     * @attr ref android.R.styleable#Animation_fillEnabled
++     *
++     * @see #setFillBefore(boolean)
++     * @see #setFillAfter(boolean)
++     */
++    public void setFillEnabled(boolean fillEnabled) {
++        mFillEnabled = fillEnabled;
++    }
++
++    /**
++     * If fillBefore is true, this animation will apply its transformation
++     * before the start time of the animation. Defaults to true if
++     * {@link #setFillEnabled(boolean)} is not set to true.
++     * Note that this applies when using an {@link
++     * android.view.animation.AnimationSet AnimationSet} to chain
++     * animations. The transformation is not applied before the AnimationSet
++     * itself starts.
++     *
++     * @param fillBefore true if the animation should apply its transformation before it starts
++     * @attr ref android.R.styleable#Animation_fillBefore
++     *
++     * @see #setFillEnabled(boolean)
++     */
++    public void setFillBefore(boolean fillBefore) {
++        mFillBefore = fillBefore;
++    }
++
++    /**
++     * If fillAfter is true, the transformation that this animation performed
++     * will persist when it is finished. Defaults to false if not set.
++     * Note that this applies to individual animations and when using an {@link
++     * android.view.animation.AnimationSet AnimationSet} to chain
++     * animations.
++     *
++     * @param fillAfter true if the animation should apply its transformation after it ends
++     * @attr ref android.R.styleable#Animation_fillAfter
++     *
++     * @see #setFillEnabled(boolean)
++     */
++    public void setFillAfter(boolean fillAfter) {
++        mFillAfter = fillAfter;
++    }
++
++    /**
++     * Set the Z ordering mode to use while running the animation.
++     *
++     * @param zAdjustment The desired mode, one of {@link #ZORDER_NORMAL},
++     * {@link #ZORDER_TOP}, or {@link #ZORDER_BOTTOM}.
++     * @attr ref android.R.styleable#Animation_zAdjustment
++     */
++    public void setZAdjustment(int zAdjustment) {
++        mZAdjustment = zAdjustment;
++    }
++
++    /**
++     * Set background behind animation.
++     *
++     * @param bg The background color.  If 0, no background.  Currently must
++     * be black, with any desired alpha level.
++     */
++    public void setBackgroundColor(int bg) {
++        mBackgroundColor = bg;
++    }
++
++    /**
++     * The scale factor is set by the call to <code>getTransformation</code>. Overrides of
++     * {@link #getTransformation(long, Transformation, float)} will get this value
++     * directly. Overrides of {@link #applyTransformation(float, Transformation)} can
++     * call this method to get the value.
++     *
++     * @return float The scale factor that should be applied to pre-scaled values in
++     * an Animation such as the pivot points in {@link ScaleAnimation} and {@link RotateAnimation}.
++     */
++    protected float getScaleFactor() {
++        return mScaleFactor;
++    }
++
++    /**
++     * If detachWallpaper is true, and this is a window animation of a window
++     * that has a wallpaper background, then the window will be detached from
++     * the wallpaper while it runs.  That is, the animation will only be applied
++     * to the window, and the wallpaper behind it will remain static.
++     *
++     * @param detachWallpaper true if the wallpaper should be detached from the animation
++     * @attr ref android.R.styleable#Animation_detachWallpaper
++     *
++     * @deprecated All window animations are running with detached wallpaper.
++     */
++    public void setDetachWallpaper(boolean detachWallpaper) {
++    }
++
++    /**
++     * If this animation is run as a window animation, this will make the wallpaper visible behind
++     * the animation.
++     *
++     * @param showWallpaper Whether the wallpaper should be shown during the animation.
++     * @attr ref android.R.styleable#Animation_detachWallpaper
++     * @hide
++     */
++    public void setShowWallpaper(boolean showWallpaper) {
++        mShowWallpaper = showWallpaper;
++    }
++
++    /**
++     * If this is a window animation, the window will have rounded corners matching the display
++     * corner radius.
++     *
++     * @param hasRoundedCorners Whether the window should have rounded corners or not.
++     * @attr ref android.R.styleable#Animation_hasRoundedCorners
++     * @see com.android.internal.policy.ScreenDecorationsUtils#getWindowCornerRadius(Resources)
++     * @hide
++     */
++    public void setHasRoundedCorners(boolean hasRoundedCorners) {
++        mHasRoundedCorners = hasRoundedCorners;
++    }
++
++    /**
++     * Gets the acceleration curve type for this animation.
++     *
++     * @return the {@link Interpolator} associated to this animation
++     * @attr ref android.R.styleable#Animation_interpolator
++     */
++    public Interpolator getInterpolator() {
++        return mInterpolator;
++    }
++
++    /**
++     * When this animation should start. If the animation has not startet yet,
++     * this method might return {@link #START_ON_FIRST_FRAME}.
++     *
++     * @return the time in milliseconds when the animation should start or
++     *         {@link #START_ON_FIRST_FRAME}
++     */
++    public long getStartTime() {
++        return mStartTime;
++    }
++
++    /**
++     * How long this animation should last
++     *
++     * @return the duration in milliseconds of the animation
++     * @attr ref android.R.styleable#Animation_duration
++     */
++    public long getDuration() {
++        return mDuration;
++    }
++
++    /**
++     * When this animation should start, relative to StartTime
++     *
++     * @return the start offset in milliseconds
++     * @attr ref android.R.styleable#Animation_startOffset
++     */
++    public long getStartOffset() {
++        return mStartOffset;
++    }
++
++    /**
++     * Defines what this animation should do when it reaches the end.
++     *
++     * @return either one of {@link #REVERSE} or {@link #RESTART}
++     * @attr ref android.R.styleable#Animation_repeatMode
++     */
++    public int getRepeatMode() {
++        return mRepeatMode;
++    }
++
++    /**
++     * Defines how many times the animation should repeat. The default value
++     * is 0.
++     *
++     * @return the number of times the animation should repeat, or {@link #INFINITE}
++     * @attr ref android.R.styleable#Animation_repeatCount
++     */
++    public int getRepeatCount() {
++        return mRepeatCount;
++    }
++
++    /**
++     * If fillBefore is true, this animation will apply its transformation
++     * before the start time of the animation. If fillBefore is false and
++     * {@link #isFillEnabled() fillEnabled} is true, the transformation will not be applied until
++     * the start time of the animation.
++     *
++     * @return true if the animation applies its transformation before it starts
++     * @attr ref android.R.styleable#Animation_fillBefore
++     */
++    public boolean getFillBefore() {
++        return mFillBefore;
++    }
++
++    /**
++     * If fillAfter is true, this animation will apply its transformation
++     * after the end time of the animation.
++     *
++     * @return true if the animation applies its transformation after it ends
++     * @attr ref android.R.styleable#Animation_fillAfter
++     */
++    public boolean getFillAfter() {
++        return mFillAfter;
++    }
++
++    /**
++     * Returns the Z ordering mode to use while running the animation as
++     * previously set by {@link #setZAdjustment}.
++     *
++     * @return Returns one of {@link #ZORDER_NORMAL},
++     * {@link #ZORDER_TOP}, or {@link #ZORDER_BOTTOM}.
++     * @attr ref android.R.styleable#Animation_zAdjustment
++     */
++    public int getZAdjustment() {
++        return mZAdjustment;
++    }
++
++    /**
++     * Returns the background color behind the animation.
++     */
++    public int getBackgroundColor() {
++        return mBackgroundColor;
++    }
++
++    /**
++     * Return value of {@link #setDetachWallpaper(boolean)}.
++     * @attr ref android.R.styleable#Animation_detachWallpaper
++     *
++     * @deprecated All window animations are running with detached wallpaper.
++     */
++    public boolean getDetachWallpaper() {
++        return true;
++    }
++
++    /**
++     * @return If run as a window animation, returns whether the wallpaper will be shown behind
++     *         during the animation.
++     * @attr ref android.R.styleable#Animation_showWallpaper
++     * @hide
++     */
++    public boolean getShowWallpaper() {
++        return mShowWallpaper;
++    }
++
++    /**
++     * @return if a window animation should have rounded corners or not.
++     *
++     * @attr ref android.R.styleable#Animation_hasRoundedCorners
++     * @hide
++     */
++    public boolean hasRoundedCorners() {
++        return mHasRoundedCorners;
++    }
++
++    /**
++     * <p>Indicates whether or not this animation will affect the transformation
++     * matrix. For instance, a fade animation will not affect the matrix whereas
++     * a scale animation will.</p>
++     *
++     * @return true if this animation will change the transformation matrix
++     */
++    public boolean willChangeTransformationMatrix() {
++        // assume we will change the matrix
++        return true;
++    }
++
++    /**
++     * <p>Indicates whether or not this animation will affect the bounds of the
++     * animated view. For instance, a fade animation will not affect the bounds
++     * whereas a 200% scale animation will.</p>
++     *
++     * @return true if this animation will change the view's bounds
++     */
++    public boolean willChangeBounds() {
++        // assume we will change the bounds
++        return true;
++    }
++
++    private boolean hasAnimationListener() {
++        return mListener != null;
++    }
++
++    /**
++     * <p>Binds an animation listener to this animation. The animation listener
++     * is notified of animation events such as the end of the animation or the
++     * repetition of the animation.</p>
++     *
++     * @param listener the animation listener to be notified
++     */
++    public void setAnimationListener(AnimationListener listener) {
++        mListener = listener;
++    }
++
++    /**
++     * Gurantees that this animation has an interpolator. Will use
++     * a AccelerateDecelerateInterpolator is nothing else was specified.
++     */
++    protected void ensureInterpolator() {
++        if (mInterpolator == null) {
++            mInterpolator = new AccelerateDecelerateInterpolator();
++        }
++    }
++
++    /**
++     * Compute a hint at how long the entire animation may last, in milliseconds.
++     * Animations can be written to cause themselves to run for a different
++     * duration than what is computed here, but generally this should be
++     * accurate.
++     */
++    public long computeDurationHint() {
++        return (getStartOffset() + getDuration()) * (getRepeatCount() + 1);
++    }
++
++    /**
++     * Gets the transformation to apply at a specified point in time. Implementations of this
++     * method should always replace the specified Transformation or document they are doing
++     * otherwise.
++     *
++     * @param currentTime Where we are in the animation. This is wall clock time.
++     * @param outTransformation A transformation object that is provided by the
++     *        caller and will be filled in by the animation.
++     * @return True if the animation is still running
++     */
++    public boolean getTransformation(long currentTime, Transformation outTransformation) {
++        if (mStartTime == -1) {
++            mStartTime = currentTime;
++        }
++
++        final long startOffset = getStartOffset();
++        final long duration = mDuration;
++        float normalizedTime;
++        if (duration != 0) {
++            normalizedTime = ((float) (currentTime - (mStartTime + startOffset))) /
++                    (float) duration;
++        } else {
++            // time is a step-change with a zero duration
++            normalizedTime = currentTime < mStartTime ? 0.0f : 1.0f;
++        }
++
++        final boolean expired = normalizedTime >= 1.0f || isCanceled();
++        mMore = !expired;
++
++        if (!mFillEnabled) normalizedTime = Math.max(Math.min(normalizedTime, 1.0f), 0.0f);
++
++        if ((normalizedTime >= 0.0f || mFillBefore) && (normalizedTime <= 1.0f || mFillAfter)) {
++            if (!mStarted) {
++                fireAnimationStart();
++                mStarted = true;
++                if (false) {
++                }
++            }
++
++            if (mFillEnabled) normalizedTime = Math.max(Math.min(normalizedTime, 1.0f), 0.0f);
++
++            if (mCycleFlip) {
++                normalizedTime = 1.0f - normalizedTime;
++            }
++
++            final float interpolatedTime = mInterpolator.getInterpolation(normalizedTime);
++            applyTransformation(interpolatedTime, outTransformation);
++        }
++
++        if (expired) {
++            if (mRepeatCount == mRepeated || isCanceled()) {
++                if (!mEnded) {
++                    mEnded = true;
++                    fireAnimationEnd();
++                }
++            } else {
++                if (mRepeatCount > 0) {
++                    mRepeated++;
++                }
++
++                if (mRepeatMode == REVERSE) {
++                    mCycleFlip = !mCycleFlip;
++                }
++
++                mStartTime = -1;
++                mMore = true;
++
++                fireAnimationRepeat();
++            }
++        }
++
++        if (!mMore && mOneMoreTime) {
++            mOneMoreTime = false;
++            return true;
++        }
++
++        return mMore;
++    }
++
++    private boolean isCanceled() {
++        return mStartTime == Long.MIN_VALUE;
++    }
++
++    private void fireAnimationStart() {
++        if (hasAnimationListener()) {
++            if (mListenerHandler == null) dispatchAnimationStart();
++            else mListenerHandler.postAtFrontOfQueue(mOnStart);
++        }
++    }
++
++    private void fireAnimationRepeat() {
++        if (hasAnimationListener()) {
++            if (mListenerHandler == null) dispatchAnimationRepeat();
++            else mListenerHandler.postAtFrontOfQueue(mOnRepeat);
++        }
++    }
++
++    private void fireAnimationEnd() {
++        if (hasAnimationListener()) {
++            if (mListenerHandler == null) dispatchAnimationEnd();
++            else mListenerHandler.postAtFrontOfQueue(mOnEnd);
++        }
++    }
++
++    void dispatchAnimationStart() {
++        if (mListener != null) {
++            mListener.onAnimationStart(this);
++        }
++    }
++
++    void dispatchAnimationRepeat() {
++        if (mListener != null) {
++            mListener.onAnimationRepeat(this);
++        }
++    }
++
++    void dispatchAnimationEnd() {
++        if (mListener != null) {
++            mListener.onAnimationEnd(this);
++        }
++    }
++
++    /**
++     * Gets the transformation to apply at a specified point in time. Implementations of this
++     * method should always replace the specified Transformation or document they are doing
++     * otherwise.
++     *
++     * @param currentTime Where we are in the animation. This is wall clock time.
++     * @param outTransformation A transformation object that is provided by the
++     *        caller and will be filled in by the animation.
++     * @param scale Scaling factor to apply to any inputs to the transform operation, such
++     *        pivot points being rotated or scaled around.
++     * @return True if the animation is still running
++     */
++    public boolean getTransformation(long currentTime, Transformation outTransformation,
++            float scale) {
++        mScaleFactor = scale;
++        return getTransformation(currentTime, outTransformation);
++    }
++
++    /**
++     * <p>Indicates whether this animation has started or not.</p>
++     *
++     * @return true if the animation has started, false otherwise
++     */
++    public boolean hasStarted() {
++        return mStarted;
++    }
++
++    /**
++     * <p>Indicates whether this animation has ended or not.</p>
++     *
++     * @return true if the animation has ended, false otherwise
++     */
++    public boolean hasEnded() {
++        return mEnded;
++    }
++
++    /**
++     * Helper for getTransformation. Subclasses should implement this to apply
++     * their transforms given an interpolation value.  Implementations of this
++     * method should always replace the specified Transformation or document
++     * they are doing otherwise.
++     *
++     * @param interpolatedTime The value of the normalized time (0.0 to 1.0)
++     *        after it has been run through the interpolation function.
++     * @param t The Transformation object to fill in with the current
++     *        transforms.
++     */
++    protected void applyTransformation(float interpolatedTime, Transformation t) {
++    }
+ 
+-public class Animation {
++    /**
++     * Convert the information in the description of a size to an actual
++     * dimension
++     *
++     * @param type One of Animation.ABSOLUTE, Animation.RELATIVE_TO_SELF, or
++     *             Animation.RELATIVE_TO_PARENT.
++     * @param value The dimension associated with the type parameter
++     * @param size The size of the object being animated
++     * @param parentSize The size of the parent of the object being animated
++     * @return The dimension to use for the animation
++     */
++    protected float resolveSize(int type, float value, int size, int parentSize) {
++        switch (type) {
++            case ABSOLUTE:
++                return value;
++            case RELATIVE_TO_SELF:
++                return size * value;
++            case RELATIVE_TO_PARENT:
++                return parentSize * value;
++            default:
++                return value;
++        }
++    }
+ 
+-	public interface AnimationListener {
+-		public void onAnimationEnd(Animation animation);
+-		public void onAnimationRepeat(Animation animation);
+-		public void onAnimationStart(Animation animation);
+-	}
++    /**
++     * @param left
++     * @param top
++     * @param right
++     * @param bottom
++     * @param invalidate
++     * @param transformation
++     *
++     * @hide
++     */
++    public void getInvalidateRegion(int left, int top, int right, int bottom,
++            RectF invalidate, Transformation transformation) {
+ 
+-	/* AOSP field name (was `listener`): FragmentManager reads it by reflection. */
+-	protected AnimationListener mListener;
++        final RectF tempRegion = mRegion;
++        final RectF previousRegion = mPreviousRegion;
+ 
+-	public void setDuration(long durationMillis) {}
++        invalidate.set(left, top, right, bottom);
++        transformation.getMatrix().mapRect(invalidate);
++        // Enlarge the invalidate region to account for rounding errors
++        invalidate.inset(-1.0f, -1.0f);
++        tempRegion.set(invalidate);
++        invalidate.union(previousRegion);
+ 
+-	public void setInterpolator(Interpolator i) {}
++        previousRegion.set(tempRegion);
+ 
+-	public void cancel() {}
++        final Transformation tempTransformation = mTransformation;
++        final Transformation previousTransformation = mPreviousTransformation;
+ 
+-	public void setFillBefore(boolean dummy) {}
+-	public void setFillAfter(boolean dummy) {}
++        tempTransformation.set(transformation);
++        transformation.set(previousTransformation);
++        previousTransformation.set(tempTransformation);
++    }
+ 
+-	public void setStartOffset(long offset) {}
++    /**
++     * @param left
++     * @param top
++     * @param right
++     * @param bottom
++     *
++     * @hide
++     */
++    public void initializeInvalidateRegion(int left, int top, int right, int bottom) {
++        final RectF region = mPreviousRegion;
++        region.set(left, top, right, bottom);
++        // Enlarge the invalidate region to account for rounding errors
++        region.inset(-1.0f, -1.0f);
++        if (mFillBefore) {
++            final Transformation previousTransformation = mPreviousTransformation;
++            applyTransformation(mInterpolator.getInterpolation(0.0f), previousTransformation);
++        }
++    }
+ 
+-	public void setAnimationListener(AnimationListener l) {
+-		this.mListener = l;
+-	}
++    /**
++     * Return true if this animation changes the view's alpha property.
++     *
++     * @hide
++     */
++    public boolean hasAlpha() {
++        return false;
++    }
+ 
+-	public void setRepeatCount(int count) {}
++    /**
++     * Utility class to parse a string description of a size.
++     */
++    protected static class Description {
++        /**
++         * One of Animation.ABSOLUTE, Animation.RELATIVE_TO_SELF, or
++         * Animation.RELATIVE_TO_PARENT.
++         */
++        public int type;
+ 
+-	public void setRepeatMode(int mode) {}
++        /**
++         * The absolute or relative dimension for this Description.
++         */
++        public float value;
+ 
+-	public void initialize(int width, int height, int parentWidth, int parentHeight) {}
++        /**
++         * Size descriptions can appear inthree forms:
++         * <ol>
++         * <li>An absolute size. This is represented by a number.</li>
++         * <li>A size relative to the size of the object being animated. This
++         * is represented by a number followed by "%".</li> *
++         * <li>A size relative to the size of the parent of object being
++         * animated. This is represented by a number followed by "%p".</li>
++         * </ol>
++         * @param value The typed value to parse
++         * @return The parsed version of the description
++         */
++        static Description parseValue(TypedValue value) {
++            Description d = new Description();
++            if (value == null) {
++                d.type = ABSOLUTE;
++                d.value = 0;
++            } else {
++                if (value.type == TypedValue.TYPE_FRACTION) {
++                    d.type = (value.data & TypedValue.COMPLEX_UNIT_MASK) ==
++                            TypedValue.COMPLEX_UNIT_FRACTION_PARENT ?
++                                    RELATIVE_TO_PARENT : RELATIVE_TO_SELF;
++                    d.value = TypedValue.complexToFloat(value.data);
++                    return d;
++                } else if (value.type == TypedValue.TYPE_FLOAT) {
++                    d.type = ABSOLUTE;
++                    d.value = value.getFloat();
++                    return d;
++                } else if (value.type >= TypedValue.TYPE_FIRST_INT &&
++                        value.type <= TypedValue.TYPE_LAST_INT) {
++                    d.type = ABSOLUTE;
++                    d.value = value.data;
++                    return d;
++                }
++            }
+ 
+-	public void applyTransformation(float interpolatedTime, Transformation t) {}
++            d.type = ABSOLUTE;
++            d.value = 0.0f;
+ 
+-	public void reset() {}
++            return d;
++        }
++    }
+ 
+-	public void start() {
+-		new Handler().post(new Runnable() {
+-			@Override
+-			public void run() {
+-				initialize(0, 0, 0, 0);
+-				if (mListener != null)
+-					mListener.onAnimationStart(Animation.this);
+-				applyTransformation(1, new Transformation());
+-				if (mListener != null)
+-					mListener.onAnimationEnd(Animation.this);
+-			}
+-		});
+-	}
++    /**
++     * <p>An animation listener receives notifications from an animation.
++     * Notifications indicate animation related events, such as the end or the
++     * repetition of the animation.</p>
++     */
++    public static interface AnimationListener {
++        /**
++         * <p>Notifies the start of the animation.</p>
++         *
++         * @param animation The started animation.
++         */
++        void onAnimationStart(Animation animation);
+ 
+-	public boolean hasStarted() {
+-		return false;
+-	}
++        /**
++         * <p>Notifies the end of the animation. This callback is not invoked
++         * for animations with repeat count set to INFINITE.</p>
++         *
++         * @param animation The animation which reached its end.
++         */
++        void onAnimationEnd(Animation animation);
+ 
+-	public void setStartTime(long startTime) {}
++        /**
++         * <p>Notifies the repetition of the animation.</p>
++         *
++         * @param animation The animation which was repeated.
++         */
++        void onAnimationRepeat(Animation animation);
++    }
+ }
+diff --git a/src/api-impl/android/view/animation/AnimationSet.java b/src/api-impl/android/view/animation/AnimationSet.java
+index 5245a41..03c6ca6 100644
+--- a/src/api-impl/android/view/animation/AnimationSet.java
++++ b/src/api-impl/android/view/animation/AnimationSet.java
+@@ -1,34 +1,520 @@
++/*
++ * Copyright (C) 2006 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
+ package android.view.animation;
+ 
+ import android.content.Context;
++import android.content.res.TypedArray;
++import android.graphics.RectF;
++import android.os.Build;
+ import android.util.AttributeSet;
++
+ import java.util.ArrayList;
+ import java.util.List;
+ 
++/**
++ * Represents a group of Animations that should be played together.
++ * The transformation of each individual animation are composed
++ * together into a single transform.
++ * If AnimationSet sets any properties that its children also set
++ * (for example, duration or fillBefore), the values of AnimationSet
++ * override the child values.
++ *
++ * <p>The way that AnimationSet inherits behavior from Animation is important to
++ * understand. Some of the Animation attributes applied to AnimationSet affect the
++ * AnimationSet itself, some are pushed down to the children, and some are ignored,
++ * as follows:
++ * <ul>
++ *     <li>duration, repeatMode, fillBefore, fillAfter: These properties, when set
++ *     on an AnimationSet object, will be pushed down to all child animations.</li>
++ *     <li>repeatCount, fillEnabled: These properties are ignored for AnimationSet.</li>
++ *     <li>startOffset, shareInterpolator: These properties apply to the AnimationSet itself.</li>
++ * </ul>
++ * Starting with {@link android.os.Build.VERSION_CODES#ICE_CREAM_SANDWICH},
++ * the behavior of these properties is the same in XML resources and at runtime (prior to that
++ * release, the values set in XML were ignored for AnimationSet). That is, calling
++ * <code>setDuration(500)</code> on an AnimationSet has the same effect as declaring
++ * <code>android:duration="500"</code> in an XML resource for an AnimationSet object.</p>
++ */
+ public class AnimationSet extends Animation {
++    private static final int PROPERTY_FILL_AFTER_MASK         = 0x1;
++    private static final int PROPERTY_FILL_BEFORE_MASK        = 0x2;
++    private static final int PROPERTY_REPEAT_MODE_MASK        = 0x4;
++    private static final int PROPERTY_START_OFFSET_MASK       = 0x8;
++    private static final int PROPERTY_SHARE_INTERPOLATOR_MASK = 0x10;
++    private static final int PROPERTY_DURATION_MASK           = 0x20;
++    private static final int PROPERTY_MORPH_MATRIX_MASK       = 0x40;
++    private static final int PROPERTY_CHANGE_BOUNDS_MASK      = 0x80;
++
++    private int mFlags = 0;
++    private boolean mDirty;
++    private boolean mHasAlpha;
++
++    private ArrayList<Animation> mAnimations = new ArrayList<Animation>();
++
++    private Transformation mTempTransformation = new Transformation();
++
++    private long mLastEnd;
++
++    private long[] mStoredOffsets;
++
++    /**
++     * Constructor used when an AnimationSet is loaded from a resource.
++     *
++     * @param context Application context to use
++     * @param attrs Attribute set from which to read values
++     */
++    public AnimationSet(Context context, AttributeSet attrs) {
++        super(context, attrs);
++
++        TypedArray a =
++            context.obtainStyledAttributes(attrs, com.android.internal.R.styleable.AnimationSet);
++
++        setFlag(PROPERTY_SHARE_INTERPOLATOR_MASK,
++                a.getBoolean(com.android.internal.R.styleable.AnimationSet_shareInterpolator, true));
++        init();
++
++        if (context.getApplicationInfo().targetSdkVersion >=
++                Build.VERSION_CODES.ICE_CREAM_SANDWICH) {
++            if (a.hasValue(com.android.internal.R.styleable.AnimationSet_duration)) {
++                mFlags |= PROPERTY_DURATION_MASK;
++            }
++            if (a.hasValue(com.android.internal.R.styleable.AnimationSet_fillBefore)) {
++                mFlags |= PROPERTY_FILL_BEFORE_MASK;
++            }
++            if (a.hasValue(com.android.internal.R.styleable.AnimationSet_fillAfter)) {
++                mFlags |= PROPERTY_FILL_AFTER_MASK;
++            }
++            if (a.hasValue(com.android.internal.R.styleable.AnimationSet_repeatMode)) {
++                mFlags |= PROPERTY_REPEAT_MODE_MASK;
++            }
++            if (a.hasValue(com.android.internal.R.styleable.AnimationSet_startOffset)) {
++                mFlags |= PROPERTY_START_OFFSET_MASK;
++            }
++        }
++
++        a.recycle();
++    }
++
++
++    /**
++     * Constructor to use when building an AnimationSet from code
++     *
++     * @param shareInterpolator Pass true if all of the animations in this set
++     *        should use the interpolator associated with this AnimationSet.
++     *        Pass false if each animation should use its own interpolator.
++     */
++    public AnimationSet(boolean shareInterpolator) {
++        setFlag(PROPERTY_SHARE_INTERPOLATOR_MASK, shareInterpolator);
++        init();
++    }
++
++    @Override
++    protected AnimationSet clone() throws CloneNotSupportedException {
++        final AnimationSet animation = (AnimationSet) super.clone();
++        animation.mTempTransformation = new Transformation();
++        animation.mAnimations = new ArrayList<Animation>();
++
++        final int count = mAnimations.size();
++        final ArrayList<Animation> animations = mAnimations;
++
++        for (int i = 0; i < count; i++) {
++            animation.mAnimations.add(animations.get(i).clone());
++        }
++
++        return animation;
++    }
++
++    private void setFlag(int mask, boolean value) {
++        if (value) {
++            mFlags |= mask;
++        } else {
++            mFlags &= ~mask;
++        }
++    }
++
++    private void init() {
++        mStartTime = 0;
++    }
++
++    @Override
++    public void setFillAfter(boolean fillAfter) {
++        mFlags |= PROPERTY_FILL_AFTER_MASK;
++        super.setFillAfter(fillAfter);
++    }
++
++    @Override
++    public void setFillBefore(boolean fillBefore) {
++        mFlags |= PROPERTY_FILL_BEFORE_MASK;
++        super.setFillBefore(fillBefore);
++    }
++
++    @Override
++    public void setRepeatMode(int repeatMode) {
++        mFlags |= PROPERTY_REPEAT_MODE_MASK;
++        super.setRepeatMode(repeatMode);
++    }
++
++    @Override
++    public void setStartOffset(long startOffset) {
++        mFlags |= PROPERTY_START_OFFSET_MASK;
++        super.setStartOffset(startOffset);
++    }
++
++    /**
++     * @hide
++     */
++    @Override
++    public boolean hasAlpha() {
++        if (mDirty) {
++            mDirty = mHasAlpha = false;
++
++            final int count = mAnimations.size();
++            final ArrayList<Animation> animations = mAnimations;
++
++            for (int i = 0; i < count; i++) {
++                if (animations.get(i).hasAlpha()) {
++                    mHasAlpha = true;
++                    break;
++                }
++            }
++        }
++
++        return mHasAlpha;
++    }
++
++    /**
++     * <p>Sets the duration of every child animation.</p>
++     *
++     * @param durationMillis the duration of the animation, in milliseconds, for
++     *        every child in this set
++     */
++    @Override
++    public void setDuration(long durationMillis) {
++        mFlags |= PROPERTY_DURATION_MASK;
++        super.setDuration(durationMillis);
++        mLastEnd = mStartOffset + mDuration;
++    }
++
++    /**
++     * Add a child animation to this animation set.
++     * The transforms of the child animations are applied in the order
++     * that they were added
++     * @param a Animation to add.
++     */
++    public void addAnimation(Animation a) {
++        mAnimations.add(a);
++
++        boolean noMatrix = (mFlags & PROPERTY_MORPH_MATRIX_MASK) == 0;
++        if (noMatrix && a.willChangeTransformationMatrix()) {
++            mFlags |= PROPERTY_MORPH_MATRIX_MASK;
++        }
++
++        boolean changeBounds = (mFlags & PROPERTY_CHANGE_BOUNDS_MASK) == 0;
++
++
++        if (changeBounds && a.willChangeBounds()) {
++            mFlags |= PROPERTY_CHANGE_BOUNDS_MASK;
++        }
++
++        if ((mFlags & PROPERTY_DURATION_MASK) == PROPERTY_DURATION_MASK) {
++            mLastEnd = mStartOffset + mDuration;
++        } else {
++            if (mAnimations.size() == 1) {
++                mDuration = a.getStartOffset() + a.getDuration();
++                mLastEnd = mStartOffset + mDuration;
++            } else {
++                mLastEnd = Math.max(mLastEnd, mStartOffset + a.getStartOffset() + a.getDuration());
++                mDuration = mLastEnd - mStartOffset;
++            }
++        }
++
++        mDirty = true;
++    }
++
++    /**
++     * Sets the start time of this animation and all child animations
++     *
++     * @see android.view.animation.Animation#setStartTime(long)
++     */
++    @Override
++    public void setStartTime(long startTimeMillis) {
++        super.setStartTime(startTimeMillis);
++
++        final int count = mAnimations.size();
++        final ArrayList<Animation> animations = mAnimations;
++
++        for (int i = 0; i < count; i++) {
++            Animation a = animations.get(i);
++            a.setStartTime(startTimeMillis);
++        }
++    }
++
++    @Override
++    public long getStartTime() {
++        long startTime = Long.MAX_VALUE;
++
++        final int count = mAnimations.size();
++        final ArrayList<Animation> animations = mAnimations;
++
++        for (int i = 0; i < count; i++) {
++            Animation a = animations.get(i);
++            startTime = Math.min(startTime, a.getStartTime());
++        }
++
++        return startTime;
++    }
++
++    @Override
++    public void restrictDuration(long durationMillis) {
++        super.restrictDuration(durationMillis);
++
++        final ArrayList<Animation> animations = mAnimations;
++        int count = animations.size();
++
++        for (int i = 0; i < count; i++) {
++            animations.get(i).restrictDuration(durationMillis);
++        }
++    }
++
++    /**
++     * The duration of an AnimationSet is defined to be the
++     * duration of the longest child animation.
++     *
++     * @see android.view.animation.Animation#getDuration()
++     */
++    @Override
++    public long getDuration() {
++        final ArrayList<Animation> animations = mAnimations;
++        final int count = animations.size();
++        long duration = 0;
++
++        boolean durationSet = (mFlags & PROPERTY_DURATION_MASK) == PROPERTY_DURATION_MASK;
++        if (durationSet) {
++            duration = mDuration;
++        } else {
++            for (int i = 0; i < count; i++) {
++                duration = Math.max(duration, animations.get(i).getDuration());
++            }
++        }
++
++        return duration;
++    }
++
++    /**
++     * The duration hint of an animation set is the maximum of the duration
++     * hints of all of its component animations.
++     *
++     * @see android.view.animation.Animation#computeDurationHint
++     */
++    public long computeDurationHint() {
++        long duration = 0;
++        final int count = mAnimations.size();
++        final ArrayList<Animation> animations = mAnimations;
++        for (int i = count - 1; i >= 0; --i) {
++            final long d = animations.get(i).computeDurationHint();
++            if (d > duration) duration = d;
++        }
++        return duration;
++    }
++
++    /**
++     * @hide
++     */
++    public void initializeInvalidateRegion(int left, int top, int right, int bottom) {
++        final RectF region = mPreviousRegion;
++        region.set(left, top, right, bottom);
++        region.inset(-1.0f, -1.0f);
++
++        if (mFillBefore) {
++            final int count = mAnimations.size();
++            final ArrayList<Animation> animations = mAnimations;
++            final Transformation temp = mTempTransformation;
++
++            final Transformation previousTransformation = mPreviousTransformation;
++
++            for (int i = count - 1; i >= 0; --i) {
++                final Animation a = animations.get(i);
++                if (!a.isFillEnabled() || a.getFillBefore() || a.getStartOffset() == 0) {
++                    temp.clear();
++                    final Interpolator interpolator = a.mInterpolator;
++                    a.applyTransformation(interpolator != null ? interpolator.getInterpolation(0.0f)
++                            : 0.0f, temp);
++                    previousTransformation.compose(temp);
++                }
++            }
++        }
++    }
++
++    /**
++     * The transformation of an animation set is the concatenation of all of its
++     * component animations.
++     *
++     * @see android.view.animation.Animation#getTransformation
++     */
++    @Override
++    public boolean getTransformation(long currentTime, Transformation t) {
++        final int count = mAnimations.size();
++        final ArrayList<Animation> animations = mAnimations;
++        final Transformation temp = mTempTransformation;
++
++        boolean more = false;
++        boolean started = false;
++        boolean ended = true;
++
++        t.clear();
++
++        for (int i = count - 1; i >= 0; --i) {
++            final Animation a = animations.get(i);
++
++            temp.clear();
++            more = a.getTransformation(currentTime, temp, getScaleFactor()) || more;
++            t.compose(temp);
++
++            started = started || a.hasStarted();
++            ended = a.hasEnded() && ended;
++        }
++
++        if (started && !mStarted) {
++            dispatchAnimationStart();
++            mStarted = true;
++        }
++
++        if (ended != mEnded) {
++            dispatchAnimationEnd();
++            mEnded = ended;
++        }
++
++        return more;
++    }
++
++    /**
++     * @see android.view.animation.Animation#scaleCurrentDuration(float)
++     */
++    @Override
++    public void scaleCurrentDuration(float scale) {
++        final ArrayList<Animation> animations = mAnimations;
++        int count = animations.size();
++        for (int i = 0; i < count; i++) {
++            animations.get(i).scaleCurrentDuration(scale);
++        }
++    }
++
++    /**
++     * @see android.view.animation.Animation#initialize(int, int, int, int)
++     */
++    @Override
++    public void initialize(int width, int height, int parentWidth, int parentHeight) {
++        super.initialize(width, height, parentWidth, parentHeight);
++
++        boolean durationSet = (mFlags & PROPERTY_DURATION_MASK) == PROPERTY_DURATION_MASK;
++        boolean fillAfterSet = (mFlags & PROPERTY_FILL_AFTER_MASK) == PROPERTY_FILL_AFTER_MASK;
++        boolean fillBeforeSet = (mFlags & PROPERTY_FILL_BEFORE_MASK) == PROPERTY_FILL_BEFORE_MASK;
++        boolean repeatModeSet = (mFlags & PROPERTY_REPEAT_MODE_MASK) == PROPERTY_REPEAT_MODE_MASK;
++        boolean shareInterpolator = (mFlags & PROPERTY_SHARE_INTERPOLATOR_MASK)
++                == PROPERTY_SHARE_INTERPOLATOR_MASK;
++        boolean startOffsetSet = (mFlags & PROPERTY_START_OFFSET_MASK)
++                == PROPERTY_START_OFFSET_MASK;
++
++        if (shareInterpolator) {
++            ensureInterpolator();
++        }
++
++        final ArrayList<Animation> children = mAnimations;
++        final int count = children.size();
++
++        final long duration = mDuration;
++        final boolean fillAfter = mFillAfter;
++        final boolean fillBefore = mFillBefore;
++        final int repeatMode = mRepeatMode;
++        final Interpolator interpolator = mInterpolator;
++        final long startOffset = mStartOffset;
++
++
++        long[] storedOffsets = mStoredOffsets;
++        if (startOffsetSet) {
++            if (storedOffsets == null || storedOffsets.length != count) {
++                storedOffsets = mStoredOffsets = new long[count];
++            }
++        } else if (storedOffsets != null) {
++            storedOffsets = mStoredOffsets = null;
++        }
++
++        for (int i = 0; i < count; i++) {
++            Animation a = children.get(i);
++            if (durationSet) {
++                a.setDuration(duration);
++            }
++            if (fillAfterSet) {
++                a.setFillAfter(fillAfter);
++            }
++            if (fillBeforeSet) {
++                a.setFillBefore(fillBefore);
++            }
++            if (repeatModeSet) {
++                a.setRepeatMode(repeatMode);
++            }
++            if (shareInterpolator) {
++                a.setInterpolator(interpolator);
++            }
++            if (startOffsetSet) {
++                long offset = a.getStartOffset();
++                a.setStartOffset(offset + startOffset);
++                storedOffsets[i] = offset;
++            }
++            a.initialize(width, height, parentWidth, parentHeight);
++        }
++    }
++
++    @Override
++    public void reset() {
++        super.reset();
++        restoreChildrenStartOffset();
++    }
++
++    /**
++     * @hide
++     */
++    void restoreChildrenStartOffset() {
++        final long[] offsets = mStoredOffsets;
++        if (offsets == null) return;
++
++        final ArrayList<Animation> children = mAnimations;
++        final int count = children.size();
++
++        for (int i = 0; i < count; i++) {
++            children.get(i).setStartOffset(offsets[i]);
++        }
++    }
++
++    /**
++     * @return All the child animations in this AnimationSet. Note that
++     * this may include other AnimationSets, which are not expanded.
++     */
++    public List<Animation> getAnimations() {
++        return mAnimations;
++    }
++
++    @Override
++    public boolean willChangeTransformationMatrix() {
++        return (mFlags & PROPERTY_MORPH_MATRIX_MASK) == PROPERTY_MORPH_MATRIX_MASK;
++    }
+ 
+-	private final ArrayList<Animation> animations = new ArrayList<>();
+-
+-	public AnimationSet(boolean shareInterpolator) {}
+-
+-	/* 99938 1073 Word Search - the (Context, AttributeSet) ctor was an ATL
+-	 * stub and addAnimation/getAnimations did not retain children, so the dialog's
+-	 * getAnimations().get(0) threw IndexOutOfBoundsException (empty list). The set now
+-	 * retains children; getAnimations() never returns an empty list (two no-op defaults
+-	 * if nothing was added) so get(0)/get(1) cannot IOOBE. ATL draws no animations. */
+-	public AnimationSet(Context context, AttributeSet attrs) {
+-	}
+-
+-	public void addAnimation(Animation animation) {
+-		if (animation != null)
+-			animations.add(animation);
+-	}
+-
+-	public List<Animation> getAnimations() {
+-		if (animations.isEmpty()) {
+-			animations.add(new Animation());
+-			animations.add(new Animation());
+-		}
+-		return animations;
+-	}
++    @Override
++    public boolean willChangeBounds() {
++        return (mFlags & PROPERTY_CHANGE_BOUNDS_MASK) == PROPERTY_CHANGE_BOUNDS_MASK;
++    }
+ }
+diff --git a/src/api-impl/android/view/animation/AnimationUtils.java b/src/api-impl/android/view/animation/AnimationUtils.java
+index b7a7396..ba3600c 100644
+--- a/src/api-impl/android/view/animation/AnimationUtils.java
++++ b/src/api-impl/android/view/animation/AnimationUtils.java
+@@ -1,6 +1,11 @@
+ package android.view.animation;
+ 
+ import android.content.Context;
++import android.content.res.Resources.NotFoundException;
++import android.util.Xml;
++import android.util.AttributeSet;
++import org.xmlpull.v1.XmlPullParserException;
++import java.io.IOException;
+ import android.content.res.Resources;
+ import android.content.res.XmlResourceParser;
+ import android.os.SystemClock;
+@@ -11,7 +16,75 @@ import org.xmlpull.v1.XmlPullParser;
+ public class AnimationUtils {
+ 	private static final String NS = "http://schemas.android.com/apk/res/android";
+ 
+-	public static Animation loadAnimation(Context context, int dummy) { return new Animation(); }
++	public static Animation loadAnimation(Context context, int id)
++			throws NotFoundException {
++
++		XmlResourceParser parser = null;
++		try {
++			parser = context.getResources().getAnimation(id);
++			return createAnimationFromXml(context, parser);
++		} catch (XmlPullParserException ex) {
++			NotFoundException rnf = new NotFoundException("Can't load animation resource ID #0x" +
++					Integer.toHexString(id));
++			rnf.initCause(ex);
++			throw rnf;
++		} catch (IOException ex) {
++			NotFoundException rnf = new NotFoundException("Can't load animation resource ID #0x" +
++					Integer.toHexString(id));
++			rnf.initCause(ex);
++			throw rnf;
++		} finally {
++			if (parser != null) parser.close();
++		}
++	}
++
++	private static Animation createAnimationFromXml(Context c, XmlPullParser parser)
++			throws XmlPullParserException, IOException {
++
++		return createAnimationFromXml(c, parser, null, Xml.asAttributeSet(parser));
++	}
++
++	private static Animation createAnimationFromXml(Context c, XmlPullParser parser,
++			AnimationSet parent, AttributeSet attrs) throws XmlPullParserException, IOException {
++
++		Animation anim = null;
++
++		// Make sure we are on a start tag.
++		int type;
++		int depth = parser.getDepth();
++
++		while (((type=parser.next()) != XmlPullParser.END_TAG || parser.getDepth() > depth)
++			   && type != XmlPullParser.END_DOCUMENT) {
++
++			if (type != XmlPullParser.START_TAG) {
++				continue;
++			}
++
++			String  name = parser.getName();
++
++			if (name.equals("set")) {
++				anim = new AnimationSet(c, attrs);
++				createAnimationFromXml(c, parser, (AnimationSet)anim, attrs);
++			} else if (name.equals("alpha")) {
++				anim = new AlphaAnimation(c, attrs);
++			} else if (name.equals("scale")) {
++				anim = new ScaleAnimation(c, attrs);
++			}  else if (name.equals("rotate")) {
++				anim = new RotateAnimation(c, attrs);
++			}  else if (name.equals("translate")) {
++				anim = new TranslateAnimation(c, attrs);
++			} else {
++				throw new RuntimeException("Unknown animation name: " + parser.getName());
++			}
++
++			if (parent != null) {
++				parent.addAnimation(anim);
++			}
++		}
++
++		return anim;
++
++	}
+ 
+ 	public static long currentAnimationTimeMillis() {
+ 		return SystemClock.uptimeMillis();
+diff --git a/src/api-impl/android/view/animation/RotateAnimation.java b/src/api-impl/android/view/animation/RotateAnimation.java
+index 5221158..3c325d9 100644
+--- a/src/api-impl/android/view/animation/RotateAnimation.java
++++ b/src/api-impl/android/view/animation/RotateAnimation.java
+@@ -1,14 +1,183 @@
++/*
++ * Copyright (C) 2006 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
+ package android.view.animation;
+ 
+-/* was missing (ATLSTUB RotateAnimation.<init>, 625 app 756 Twire); like ScaleAnimation, no rotation is drawn */
++import android.content.Context;
++import android.content.res.TypedArray;
++import android.util.AttributeSet;
++
++/**
++ * An animation that controls the rotation of an object. This rotation takes
++ * place in the X-Y plane. You can specify the point to use for the center of
++ * the rotation, where (0,0) is the top left point. If not specified, (0,0) is
++ * the default rotation point.
++ * 
++ */
+ public class RotateAnimation extends Animation {
+-	public RotateAnimation(float fromDegrees, float toDegrees) {}
++    private float mFromDegrees;
++    private float mToDegrees;
++
++    private int mPivotXType = ABSOLUTE;
++    private int mPivotYType = ABSOLUTE;
++    private float mPivotXValue = 0.0f;
++    private float mPivotYValue = 0.0f;
++
++    private float mPivotX;
++    private float mPivotY;
++
++    /**
++     * Constructor used when a RotateAnimation is loaded from a resource.
++     * 
++     * @param context Application context to use
++     * @param attrs Attribute set from which to read values
++     */
++    public RotateAnimation(Context context, AttributeSet attrs) {
++        super(context, attrs);
++
++        TypedArray a = context.obtainStyledAttributes(attrs,
++                com.android.internal.R.styleable.RotateAnimation);
++
++        mFromDegrees = a.getFloat(
++                com.android.internal.R.styleable.RotateAnimation_fromDegrees, 0.0f);
++        mToDegrees = a.getFloat(com.android.internal.R.styleable.RotateAnimation_toDegrees, 0.0f);
++
++        Description d = Description.parseValue(a.peekValue(
++            com.android.internal.R.styleable.RotateAnimation_pivotX));
++        mPivotXType = d.type;
++        mPivotXValue = d.value;
++
++        d = Description.parseValue(a.peekValue(
++            com.android.internal.R.styleable.RotateAnimation_pivotY));
++        mPivotYType = d.type;
++        mPivotYValue = d.value;
++
++        a.recycle();
++
++        initializePivotPoint();
++    }
++
++    /**
++     * Constructor to use when building a RotateAnimation from code.
++     * Default pivotX/pivotY point is (0,0).
++     * 
++     * @param fromDegrees Rotation offset to apply at the start of the
++     *        animation.
++     * 
++     * @param toDegrees Rotation offset to apply at the end of the animation.
++     */
++    public RotateAnimation(float fromDegrees, float toDegrees) {
++        mFromDegrees = fromDegrees;
++        mToDegrees = toDegrees;
++        mPivotX = 0.0f;
++        mPivotY = 0.0f;
++    }
++
++    /**
++     * Constructor to use when building a RotateAnimation from code
++     * 
++     * @param fromDegrees Rotation offset to apply at the start of the
++     *        animation.
++     * 
++     * @param toDegrees Rotation offset to apply at the end of the animation.
++     * 
++     * @param pivotX The X coordinate of the point about which the object is
++     *        being rotated, specified as an absolute number where 0 is the left
++     *        edge.
++     * @param pivotY The Y coordinate of the point about which the object is
++     *        being rotated, specified as an absolute number where 0 is the top
++     *        edge.
++     */
++    public RotateAnimation(float fromDegrees, float toDegrees, float pivotX, float pivotY) {
++        mFromDegrees = fromDegrees;
++        mToDegrees = toDegrees;
++
++        mPivotXType = ABSOLUTE;
++        mPivotYType = ABSOLUTE;
++        mPivotXValue = pivotX;
++        mPivotYValue = pivotY;
++        initializePivotPoint();
++    }
++
++    /**
++     * Constructor to use when building a RotateAnimation from code
++     * 
++     * @param fromDegrees Rotation offset to apply at the start of the
++     *        animation.
++     * 
++     * @param toDegrees Rotation offset to apply at the end of the animation.
++     * 
++     * @param pivotXType Specifies how pivotXValue should be interpreted. One of
++     *        Animation.ABSOLUTE, Animation.RELATIVE_TO_SELF, or
++     *        Animation.RELATIVE_TO_PARENT.
++     * @param pivotXValue The X coordinate of the point about which the object
++     *        is being rotated, specified as an absolute number where 0 is the
++     *        left edge. This value can either be an absolute number if
++     *        pivotXType is ABSOLUTE, or a percentage (where 1.0 is 100%)
++     *        otherwise.
++     * @param pivotYType Specifies how pivotYValue should be interpreted. One of
++     *        Animation.ABSOLUTE, Animation.RELATIVE_TO_SELF, or
++     *        Animation.RELATIVE_TO_PARENT.
++     * @param pivotYValue The Y coordinate of the point about which the object
++     *        is being rotated, specified as an absolute number where 0 is the
++     *        top edge. This value can either be an absolute number if
++     *        pivotYType is ABSOLUTE, or a percentage (where 1.0 is 100%)
++     *        otherwise.
++     */
++    public RotateAnimation(float fromDegrees, float toDegrees, int pivotXType, float pivotXValue,
++            int pivotYType, float pivotYValue) {
++        mFromDegrees = fromDegrees;
++        mToDegrees = toDegrees;
++
++        mPivotXValue = pivotXValue;
++        mPivotXType = pivotXType;
++        mPivotYValue = pivotYValue;
++        mPivotYType = pivotYType;
++        initializePivotPoint();
++    }
+ 
+-	public RotateAnimation(float fromDegrees, float toDegrees, float pivotX, float pivotY) {}
++    /**
++     * Called at the end of constructor methods to initialize, if possible, values for
++     * the pivot point. This is only possible for ABSOLUTE pivot values.
++     */
++    private void initializePivotPoint() {
++        if (mPivotXType == ABSOLUTE) {
++            mPivotX = mPivotXValue;
++        }
++        if (mPivotYType == ABSOLUTE) {
++            mPivotY = mPivotYValue;
++        }
++    }
+ 
+-	public RotateAnimation(float fromDegrees, float toDegrees, int pivotXType, float pivotXValue, int pivotYType, float pivotYValue) {}
++    @Override
++    protected void applyTransformation(float interpolatedTime, Transformation t) {
++        float degrees = mFromDegrees + ((mToDegrees - mFromDegrees) * interpolatedTime);
++        float scale = getScaleFactor();
++        
++        if (mPivotX == 0.0f && mPivotY == 0.0f) {
++            t.getMatrix().setRotate(degrees);
++        } else {
++            t.getMatrix().setRotate(degrees, mPivotX * scale, mPivotY * scale);
++        }
++    }
+ 
+-	/* 99938 1073 Word Search - XML-inflated ctor was an ATL stub. */
+-	public RotateAnimation(android.content.Context context, android.util.AttributeSet attrs) {
+-	}
++    @Override
++    public void initialize(int width, int height, int parentWidth, int parentHeight) {
++        super.initialize(width, height, parentWidth, parentHeight);
++        mPivotX = resolveSize(mPivotXType, mPivotXValue, width, parentWidth);
++        mPivotY = resolveSize(mPivotYType, mPivotYValue, height, parentHeight);
++    }
+ }
+diff --git a/src/api-impl/android/view/animation/ScaleAnimation.java b/src/api-impl/android/view/animation/ScaleAnimation.java
+index 30751b6..e9a8436 100644
+--- a/src/api-impl/android/view/animation/ScaleAnimation.java
++++ b/src/api-impl/android/view/animation/ScaleAnimation.java
+@@ -1,10 +1,289 @@
++/*
++ * Copyright (C) 2006 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
+ package android.view.animation;
+ 
++import android.content.Context;
++import android.content.res.Resources;
++import android.content.res.TypedArray;
++import android.util.AttributeSet;
++import android.util.TypedValue;
++
++/**
++ * An animation that controls the scale of an object. You can specify the point
++ * to use for the center of scaling.
++ * 
++ */
+ public class ScaleAnimation extends Animation {
++    private final Resources mResources;
++
++    private float mFromX;
++    private float mToX;
++    private float mFromY;
++    private float mToY;
++
++    private int mFromXType = TypedValue.TYPE_NULL;
++    private int mToXType = TypedValue.TYPE_NULL;
++    private int mFromYType = TypedValue.TYPE_NULL;
++    private int mToYType = TypedValue.TYPE_NULL;
++
++    private int mFromXData = 0;
++    private int mToXData = 0;
++    private int mFromYData = 0;
++    private int mToYData = 0;
++
++    private int mPivotXType = ABSOLUTE;
++    private int mPivotYType = ABSOLUTE;
++    private float mPivotXValue = 0.0f;
++    private float mPivotYValue = 0.0f;
++
++    private float mPivotX;
++    private float mPivotY;
++
++    /**
++     * Constructor used when a ScaleAnimation is loaded from a resource.
++     * 
++     * @param context Application context to use
++     * @param attrs Attribute set from which to read values
++     */
++    public ScaleAnimation(Context context, AttributeSet attrs) {
++        super(context, attrs);
++
++        mResources = context.getResources();
++
++        TypedArray a = context.obtainStyledAttributes(attrs,
++                com.android.internal.R.styleable.ScaleAnimation);
++
++        TypedValue tv = a.peekValue(
++                com.android.internal.R.styleable.ScaleAnimation_fromXScale);
++        mFromX = 0.0f;
++        if (tv != null) {
++            if (tv.type == TypedValue.TYPE_FLOAT) {
++                // This is a scaling factor.
++                mFromX = tv.getFloat();
++            } else {
++                mFromXType = tv.type;
++                mFromXData = tv.data;
++            }
++        }
++        tv = a.peekValue(
++                com.android.internal.R.styleable.ScaleAnimation_toXScale);
++        mToX = 0.0f;
++        if (tv != null) {
++            if (tv.type == TypedValue.TYPE_FLOAT) {
++                // This is a scaling factor.
++                mToX = tv.getFloat();
++            } else {
++                mToXType = tv.type;
++                mToXData = tv.data;
++            }
++        }
++
++        tv = a.peekValue(
++                com.android.internal.R.styleable.ScaleAnimation_fromYScale);
++        mFromY = 0.0f;
++        if (tv != null) {
++            if (tv.type == TypedValue.TYPE_FLOAT) {
++                // This is a scaling factor.
++                mFromY = tv.getFloat();
++            } else {
++                mFromYType = tv.type;
++                mFromYData = tv.data;
++            }
++        }
++        tv = a.peekValue(
++                com.android.internal.R.styleable.ScaleAnimation_toYScale);
++        mToY = 0.0f;
++        if (tv != null) {
++            if (tv.type == TypedValue.TYPE_FLOAT) {
++                // This is a scaling factor.
++                mToY = tv.getFloat();
++            } else {
++                mToYType = tv.type;
++                mToYData = tv.data;
++            }
++        }
++
++        Description d = Description.parseValue(a.peekValue(
++                com.android.internal.R.styleable.ScaleAnimation_pivotX));
++        mPivotXType = d.type;
++        mPivotXValue = d.value;
++
++        d = Description.parseValue(a.peekValue(
++            com.android.internal.R.styleable.ScaleAnimation_pivotY));
++        mPivotYType = d.type;
++        mPivotYValue = d.value;
++
++        a.recycle();
++
++        initializePivotPoint();
++    }
++
++    /**
++     * Constructor to use when building a ScaleAnimation from code
++     * 
++     * @param fromX Horizontal scaling factor to apply at the start of the
++     *        animation
++     * @param toX Horizontal scaling factor to apply at the end of the animation
++     * @param fromY Vertical scaling factor to apply at the start of the
++     *        animation
++     * @param toY Vertical scaling factor to apply at the end of the animation
++     */
++    public ScaleAnimation(float fromX, float toX, float fromY, float toY) {
++        mResources = null;
++        mFromX = fromX;
++        mToX = toX;
++        mFromY = fromY;
++        mToY = toY;
++        mPivotX = 0;
++        mPivotY = 0;
++    }
++
++    /**
++     * Constructor to use when building a ScaleAnimation from code
++     * 
++     * @param fromX Horizontal scaling factor to apply at the start of the
++     *        animation
++     * @param toX Horizontal scaling factor to apply at the end of the animation
++     * @param fromY Vertical scaling factor to apply at the start of the
++     *        animation
++     * @param toY Vertical scaling factor to apply at the end of the animation
++     * @param pivotX The X coordinate of the point about which the object is
++     *        being scaled, specified as an absolute number where 0 is the left
++     *        edge. (This point remains fixed while the object changes size.)
++     * @param pivotY The Y coordinate of the point about which the object is
++     *        being scaled, specified as an absolute number where 0 is the top
++     *        edge. (This point remains fixed while the object changes size.)
++     */
++    public ScaleAnimation(float fromX, float toX, float fromY, float toY,
++            float pivotX, float pivotY) {
++        mResources = null;
++        mFromX = fromX;
++        mToX = toX;
++        mFromY = fromY;
++        mToY = toY;
++
++        mPivotXType = ABSOLUTE;
++        mPivotYType = ABSOLUTE;
++        mPivotXValue = pivotX;
++        mPivotYValue = pivotY;
++        initializePivotPoint();
++    }
++
++    /**
++     * Constructor to use when building a ScaleAnimation from code
++     * 
++     * @param fromX Horizontal scaling factor to apply at the start of the
++     *        animation
++     * @param toX Horizontal scaling factor to apply at the end of the animation
++     * @param fromY Vertical scaling factor to apply at the start of the
++     *        animation
++     * @param toY Vertical scaling factor to apply at the end of the animation
++     * @param pivotXType Specifies how pivotXValue should be interpreted. One of
++     *        Animation.ABSOLUTE, Animation.RELATIVE_TO_SELF, or
++     *        Animation.RELATIVE_TO_PARENT.
++     * @param pivotXValue The X coordinate of the point about which the object
++     *        is being scaled, specified as an absolute number where 0 is the
++     *        left edge. (This point remains fixed while the object changes
++     *        size.) This value can either be an absolute number if pivotXType
++     *        is ABSOLUTE, or a percentage (where 1.0 is 100%) otherwise.
++     * @param pivotYType Specifies how pivotYValue should be interpreted. One of
++     *        Animation.ABSOLUTE, Animation.RELATIVE_TO_SELF, or
++     *        Animation.RELATIVE_TO_PARENT.
++     * @param pivotYValue The Y coordinate of the point about which the object
++     *        is being scaled, specified as an absolute number where 0 is the
++     *        top edge. (This point remains fixed while the object changes
++     *        size.) This value can either be an absolute number if pivotYType
++     *        is ABSOLUTE, or a percentage (where 1.0 is 100%) otherwise.
++     */
++    public ScaleAnimation(float fromX, float toX, float fromY, float toY,
++            int pivotXType, float pivotXValue, int pivotYType, float pivotYValue) {
++        mResources = null;
++        mFromX = fromX;
++        mToX = toX;
++        mFromY = fromY;
++        mToY = toY;
++
++        mPivotXValue = pivotXValue;
++        mPivotXType = pivotXType;
++        mPivotYValue = pivotYValue;
++        mPivotYType = pivotYType;
++        initializePivotPoint();
++    }
++
++    /**
++     * Called at the end of constructor methods to initialize, if possible, values for
++     * the pivot point. This is only possible for ABSOLUTE pivot values.
++     */
++    private void initializePivotPoint() {
++        if (mPivotXType == ABSOLUTE) {
++            mPivotX = mPivotXValue;
++        }
++        if (mPivotYType == ABSOLUTE) {
++            mPivotY = mPivotYValue;
++        }
++    }
++
++    @Override
++    protected void applyTransformation(float interpolatedTime, Transformation t) {
++        float sx = 1.0f;
++        float sy = 1.0f;
++        float scale = getScaleFactor();
++
++        if (mFromX != 1.0f || mToX != 1.0f) {
++            sx = mFromX + ((mToX - mFromX) * interpolatedTime);
++        }
++        if (mFromY != 1.0f || mToY != 1.0f) {
++            sy = mFromY + ((mToY - mFromY) * interpolatedTime);
++        }
++
++        if (mPivotX == 0 && mPivotY == 0) {
++            t.getMatrix().setScale(sx, sy);
++        } else {
++            t.getMatrix().setScale(sx, sy, scale * mPivotX, scale * mPivotY);
++        }
++    }
++
++    float resolveScale(float scale, int type, int data, int size, int psize) {
++        float targetSize;
++        if (type == TypedValue.TYPE_FRACTION) {
++            targetSize = TypedValue.complexToFraction(data, size, psize);
++        } else if (type == TypedValue.TYPE_DIMENSION) {
++            targetSize = TypedValue.complexToDimension(data, mResources.getDisplayMetrics());
++        } else {
++            return scale;
++        }
++
++        if (size == 0) {
++            return 1;
++        }
++
++        return targetSize/(float)size;
++    }
++
++    @Override
++    public void initialize(int width, int height, int parentWidth, int parentHeight) {
++        super.initialize(width, height, parentWidth, parentHeight);
+ 
+-	public ScaleAnimation(float fromX, float toX, float fromY, float toY, int pivotXType, float pivotXValue, int pivotYType, float pivotYValue) {}
++        mFromX = resolveScale(mFromX, mFromXType, mFromXData, width, parentWidth);
++        mToX = resolveScale(mToX, mToXType, mToXData, width, parentWidth);
++        mFromY = resolveScale(mFromY, mFromYType, mFromYData, height, parentHeight);
++        mToY = resolveScale(mToY, mToYType, mToYData, height, parentHeight);
+ 
+-	/* 99938 1073 Word Search - XML-inflated ctor was an ATL stub. */
+-	public ScaleAnimation(android.content.Context context, android.util.AttributeSet attrs) {
+-	}
++        mPivotX = resolveSize(mPivotXType, mPivotXValue, width, parentWidth);
++        mPivotY = resolveSize(mPivotYType, mPivotYValue, height, parentHeight);
++    }
+ }
+diff --git a/src/api-impl/android/view/animation/Transformation.java b/src/api-impl/android/view/animation/Transformation.java
+index faf8d01..30c12ed 100644
+--- a/src/api-impl/android/view/animation/Transformation.java
++++ b/src/api-impl/android/view/animation/Transformation.java
+@@ -1,10 +1,246 @@
++/*
++ * Copyright (C) 2006 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
+ package android.view.animation;
+ 
+ import android.graphics.Matrix;
++import android.graphics.Rect;
++
++import java.io.PrintWriter;
+ 
++/**
++ * Defines the transformation to be applied at
++ * one point in time of an Animation.
++ *
++ */
+ public class Transformation {
++    /**
++     * Indicates a transformation that has no effect (alpha = 1 and identity matrix.)
++     */
++    public static final int TYPE_IDENTITY = 0x0;
++    /**
++     * Indicates a transformation that applies an alpha only (uses an identity matrix.)
++     */
++    public static final int TYPE_ALPHA = 0x1;
++    /**
++     * Indicates a transformation that applies a matrix only (alpha = 1.)
++     */
++    public static final int TYPE_MATRIX = 0x2;
++    /**
++     * Indicates a transformation that applies an alpha and a matrix.
++     */
++    public static final int TYPE_BOTH = TYPE_ALPHA | TYPE_MATRIX;
++
++    protected Matrix mMatrix;
++    protected float mAlpha;
++    protected int mTransformationType;
++
++    private boolean mHasClipRect;
++    private Rect mClipRect = new Rect();
++
++    /**
++     * Creates a new transformation with alpha = 1 and the identity matrix.
++     */
++    public Transformation() {
++        clear();
++    }
++
++    /**
++     * Reset the transformation to a state that leaves the object
++     * being animated in an unmodified state. The transformation type is
++     * {@link #TYPE_BOTH} by default.
++     */
++    public void clear() {
++        if (mMatrix == null) {
++            mMatrix = new Matrix();
++        } else {
++            mMatrix.reset();
++        }
++        mClipRect.setEmpty();
++        mHasClipRect = false;
++        mAlpha = 1.0f;
++        mTransformationType = TYPE_BOTH;
++    }
++
++    /**
++     * Indicates the nature of this transformation.
++     *
++     * @return {@link #TYPE_ALPHA}, {@link #TYPE_MATRIX},
++     *         {@link #TYPE_BOTH} or {@link #TYPE_IDENTITY}.
++     */
++    public int getTransformationType() {
++        return mTransformationType;
++    }
++
++    /**
++     * Sets the transformation type.
++     *
++     * @param transformationType One of {@link #TYPE_ALPHA},
++     *        {@link #TYPE_MATRIX}, {@link #TYPE_BOTH} or
++     *        {@link #TYPE_IDENTITY}.
++     */
++    public void setTransformationType(int transformationType) {
++        mTransformationType = transformationType;
++    }
++
++    /**
++     * Clones the specified transformation.
++     *
++     * @param t The transformation to clone.
++     */
++    public void set(Transformation t) {
++        mAlpha = t.getAlpha();
++        mMatrix.set(t.getMatrix());
++        if (t.mHasClipRect) {
++            setClipRect(t.getClipRect());
++        } else {
++            mHasClipRect = false;
++            mClipRect.setEmpty();
++        }
++        mTransformationType = t.getTransformationType();
++    }
++
++    /**
++     * Apply this Transformation to an existing Transformation, e.g. apply
++     * a scale effect to something that has already been rotated.
++     * @param t
++     */
++    public void compose(Transformation t) {
++        mAlpha *= t.getAlpha();
++        mMatrix.preConcat(t.getMatrix());
++        if (t.mHasClipRect) {
++            Rect bounds = t.getClipRect();
++            if (mHasClipRect) {
++                setClipRect(mClipRect.left + bounds.left, mClipRect.top + bounds.top,
++                        mClipRect.right + bounds.right, mClipRect.bottom + bounds.bottom);
++            } else {
++                setClipRect(bounds);
++            }
++        }
++    }
++    
++    /**
++     * Like {@link #compose(Transformation)} but does this.postConcat(t) of
++     * the transformation matrix.
++     * @hide
++     */
++    public void postCompose(Transformation t) {
++        mAlpha *= t.getAlpha();
++        mMatrix.postConcat(t.getMatrix());
++        if (t.mHasClipRect) {
++            Rect bounds = t.getClipRect();
++            if (mHasClipRect) {
++                setClipRect(mClipRect.left + bounds.left, mClipRect.top + bounds.top,
++                        mClipRect.right + bounds.right, mClipRect.bottom + bounds.bottom);
++            } else {
++                setClipRect(bounds);
++            }
++        }
++    }
++
++    /**
++     * @return The 3x3 Matrix representing the trnasformation to apply to the
++     * coordinates of the object being animated
++     */
++    public Matrix getMatrix() {
++        return mMatrix;
++    }
++    
++    /**
++     * Sets the degree of transparency
++     * @param alpha 1.0 means fully opaqe and 0.0 means fully transparent
++     */
++    public void setAlpha(float alpha) {
++        mAlpha = alpha;
++    }
++
++    /**
++     * Sets the current Transform's clip rect
++     * @hide
++     */
++    public void setClipRect(Rect r) {
++        setClipRect(r.left, r.top, r.right, r.bottom);
++    }
++
++    /**
++     * Sets the current Transform's clip rect
++     * @hide
++     */
++    public void setClipRect(int l, int t, int r, int b) {
++        mClipRect.set(l, t, r, b);
++        mHasClipRect = true;
++    }
++
++    /**
++     * Returns the current Transform's clip rect
++     * @hide
++     */
++    public Rect getClipRect() {
++        return mClipRect;
++    }
++
++    /**
++     * Returns whether the current Transform's clip rect is set
++     * @hide
++     */
++    public boolean hasClipRect() {
++        return mHasClipRect;
++    }
+ 
+-	public Matrix getMatrix() {
+-		return new Matrix();
+-	}
++    /**
++     * @return The degree of transparency
++     */
++    public float getAlpha() {
++        return mAlpha;
++    }
++    
++    @Override
++    public String toString() {
++        StringBuilder sb = new StringBuilder(64);
++        sb.append("Transformation");
++        toShortString(sb);
++        return sb.toString();
++    }
++    
++    /**
++     * Return a string representation of the transformation in a compact form.
++     */
++    public String toShortString() {
++        StringBuilder sb = new StringBuilder(64);
++        toShortString(sb);
++        return sb.toString();
++    }
++    
++    /**
++     * @hide
++     */
++    public void toShortString(StringBuilder sb) {
++        sb.append("{alpha="); sb.append(mAlpha);
++        sb.append(" matrix="); mMatrix.toShortString(sb);
++        sb.append('}');
++    }
++    
++    /**
++     * Print short string, to optimize dumping.
++     * @hide
++     */
++    public void printShortString(PrintWriter pw) {
++        pw.print("{alpha="); pw.print(mAlpha);
++        pw.print(" matrix=");
++        mMatrix.printShortString(pw);
++        pw.print('}');
++    }
+ }
+diff --git a/src/api-impl/android/view/animation/TranslateAnimation.java b/src/api-impl/android/view/animation/TranslateAnimation.java
+index 117a5e1..216022b 100644
+--- a/src/api-impl/android/view/animation/TranslateAnimation.java
++++ b/src/api-impl/android/view/animation/TranslateAnimation.java
+@@ -1,8 +1,178 @@
++/*
++ * Copyright (C) 2006 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
+ package android.view.animation;
+ 
++import android.content.Context;
++import android.content.res.TypedArray;
++import android.util.AttributeSet;
++
++/**
++ * An animation that controls the position of an object. See the
++ * {@link android.view.animation full package} description for details and
++ * sample code.
++ *
++ */
+ public class TranslateAnimation extends Animation {
++    private int mFromXType = ABSOLUTE;
++    private int mToXType = ABSOLUTE;
++
++    private int mFromYType = ABSOLUTE;
++    private int mToYType = ABSOLUTE;
++
++    /** @hide */
++    protected float mFromXValue = 0.0f;
++    /** @hide */
++    protected float mToXValue = 0.0f;
++
++    /** @hide */
++    protected float mFromYValue = 0.0f;
++    /** @hide */
++    protected float mToYValue = 0.0f;
++
++    /** @hide */
++    protected float mFromXDelta;
++    /** @hide */
++    protected float mToXDelta;
++    /** @hide */
++    protected float mFromYDelta;
++    /** @hide */
++    protected float mToYDelta;
++
++    /**
++     * Constructor used when a TranslateAnimation is loaded from a resource.
++     *
++     * @param context Application context to use
++     * @param attrs Attribute set from which to read values
++     */
++    public TranslateAnimation(Context context, AttributeSet attrs) {
++        super(context, attrs);
++
++        TypedArray a = context.obtainStyledAttributes(attrs,
++                com.android.internal.R.styleable.TranslateAnimation);
++
++        Description d = Description.parseValue(a.peekValue(
++            com.android.internal.R.styleable.TranslateAnimation_fromXDelta));
++        mFromXType = d.type;
++        mFromXValue = d.value;
++
++        d = Description.parseValue(a.peekValue(
++                com.android.internal.R.styleable.TranslateAnimation_toXDelta));
++        mToXType = d.type;
++        mToXValue = d.value;
++
++        d = Description.parseValue(a.peekValue(
++            com.android.internal.R.styleable.TranslateAnimation_fromYDelta));
++        mFromYType = d.type;
++        mFromYValue = d.value;
++
++        d = Description.parseValue(a.peekValue(
++            com.android.internal.R.styleable.TranslateAnimation_toYDelta));
++        mToYType = d.type;
++        mToYValue = d.value;
++
++        a.recycle();
++    }
++
++    /**
++     * Constructor to use when building a TranslateAnimation from code
++     *
++     * @param fromXDelta Change in X coordinate to apply at the start of the
++     *        animation
++     * @param toXDelta Change in X coordinate to apply at the end of the
++     *        animation
++     * @param fromYDelta Change in Y coordinate to apply at the start of the
++     *        animation
++     * @param toYDelta Change in Y coordinate to apply at the end of the
++     *        animation
++     */
++    public TranslateAnimation(float fromXDelta, float toXDelta, float fromYDelta, float toYDelta) {
++        mFromXValue = fromXDelta;
++        mToXValue = toXDelta;
++        mFromYValue = fromYDelta;
++        mToYValue = toYDelta;
++
++        mFromXType = ABSOLUTE;
++        mToXType = ABSOLUTE;
++        mFromYType = ABSOLUTE;
++        mToYType = ABSOLUTE;
++    }
++
++    /**
++     * Constructor to use when building a TranslateAnimation from code
++     * 
++     * @param fromXType Specifies how fromXValue should be interpreted. One of
++     *        Animation.ABSOLUTE, Animation.RELATIVE_TO_SELF, or
++     *        Animation.RELATIVE_TO_PARENT.
++     * @param fromXValue Change in X coordinate to apply at the start of the
++     *        animation. This value can either be an absolute number if fromXType
++     *        is ABSOLUTE, or a percentage (where 1.0 is 100%) otherwise.
++     * @param toXType Specifies how toXValue should be interpreted. One of
++     *        Animation.ABSOLUTE, Animation.RELATIVE_TO_SELF, or
++     *        Animation.RELATIVE_TO_PARENT.
++     * @param toXValue Change in X coordinate to apply at the end of the
++     *        animation. This value can either be an absolute number if toXType
++     *        is ABSOLUTE, or a percentage (where 1.0 is 100%) otherwise.
++     * @param fromYType Specifies how fromYValue should be interpreted. One of
++     *        Animation.ABSOLUTE, Animation.RELATIVE_TO_SELF, or
++     *        Animation.RELATIVE_TO_PARENT.
++     * @param fromYValue Change in Y coordinate to apply at the start of the
++     *        animation. This value can either be an absolute number if fromYType
++     *        is ABSOLUTE, or a percentage (where 1.0 is 100%) otherwise.
++     * @param toYType Specifies how toYValue should be interpreted. One of
++     *        Animation.ABSOLUTE, Animation.RELATIVE_TO_SELF, or
++     *        Animation.RELATIVE_TO_PARENT.
++     * @param toYValue Change in Y coordinate to apply at the end of the
++     *        animation. This value can either be an absolute number if toYType
++     *        is ABSOLUTE, or a percentage (where 1.0 is 100%) otherwise.
++     */
++    public TranslateAnimation(int fromXType, float fromXValue, int toXType, float toXValue,
++            int fromYType, float fromYValue, int toYType, float toYValue) {
++
++        mFromXValue = fromXValue;
++        mToXValue = toXValue;
++        mFromYValue = fromYValue;
++        mToYValue = toYValue;
++
++        mFromXType = fromXType;
++        mToXType = toXType;
++        mFromYType = fromYType;
++        mToYType = toYType;
++    }
++
+ 
+-	public TranslateAnimation(int fromXType, float fromXValue, int toXType, float toXValue, int fromYType, float fromYValue, int toYType, float toYValue) {}
++    @Override
++    protected void applyTransformation(float interpolatedTime, Transformation t) {
++        float dx = mFromXDelta;
++        float dy = mFromYDelta;
++        if (mFromXDelta != mToXDelta) {
++            dx = mFromXDelta + ((mToXDelta - mFromXDelta) * interpolatedTime);
++        }
++        if (mFromYDelta != mToYDelta) {
++            dy = mFromYDelta + ((mToYDelta - mFromYDelta) * interpolatedTime);
++        }
++        t.getMatrix().setTranslate(dx, dy);
++    }
+ 
+-	public TranslateAnimation(float fromXValue, float toXValue, float fromYValue, float toYValue) {}
++    @Override
++    public void initialize(int width, int height, int parentWidth, int parentHeight) {
++        super.initialize(width, height, parentWidth, parentHeight);
++        mFromXDelta = resolveSize(mFromXType, mFromXValue, width, parentWidth);
++        mToXDelta = resolveSize(mToXType, mToXValue, width, parentWidth);
++        mFromYDelta = resolveSize(mFromYType, mFromYValue, height, parentHeight);
++        mToYDelta = resolveSize(mToYType, mToYValue, height, parentHeight);
++    }
+ }

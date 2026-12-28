@@ -1,0 +1,938 @@
+From 63d7a1567c17db6b35094361bc18e3c6e044f88d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 18:40:50 -0600
+Subject: [PATCH] ImageView: tints, colour filters, scale types and
+ adjustViewBounds; a copied Matrix is a copy
+
+- new Matrix(src) was the identity matrix whatever src was.
+- A bitmap ignored every tint and colour filter (Drawable.setTint and setColorFilter, ImageView's filter, tint and tint mode):
+  white icons stayed white. GTK applies the colours when it draws; there is no second bitmap. A selector gives its colours to
+  its children, and holds a reference to the one it shows.
+- Colour filters on GTK's canvas know SRC_ATOP, MULTIPLY, SCREEN, ADD, BlendModeColorFilter and colour matrices.
+- FIT_START, FIT_END and MATRIX were FIT_CENTER, CENTER_INSIDE made small pictures larger, and a view did not get back to
+  FIT_CENTER. An ImageButton has a scale type.
+- setAdjustViewBounds gives the free side the picture's proportions.
+- getDrawable() after setImageBitmap() gives a BitmapDrawable.
+---
+
+diff --git a/src/api-impl-jni/graphics/AndroidPaint.h b/src/api-impl-jni/graphics/AndroidPaint.h
+index 15642b2..87d9b4d 100644
+--- a/src/api-impl-jni/graphics/AndroidPaint.h
++++ b/src/api-impl-jni/graphics/AndroidPaint.h
+@@ -43,3 +43,5 @@ PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring te
+ void atl_join_lines(PangoLayout *layout);
+ /* a new layout gets the paint's font, letter spacing and lines */
+ void atl_layout_set_paint(PangoLayout *layout, const struct AndroidPaint *paint);
++
++void atl_snapshot_concat(GdkSnapshot *snapshot, const graphene_matrix_t *matrix); /* android_atl_GskCanvas.c */
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index 89ebd0d..7e5d8d1 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -336,10 +336,8 @@ static GskTransform *atl_transform_matrix_2d(double xx, double yx, double xy, do
+ #define gsk_transform_matrix_2d(next, xx, yx, xy, yy, dx, dy) atl_transform_matrix_2d(xx, yx, xy, yy, dx, dy)
+ #endif
+ 
+-JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1concat(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong matrix_ptr)
++void atl_snapshot_concat(GdkSnapshot *snapshot, const graphene_matrix_t *matrix)
+ {
+-	GdkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
+-	graphene_matrix_t *matrix = (graphene_matrix_t *)_PTR(matrix_ptr);
+ 	double xx, yx, xy, yy, dx, dy;
+ 	if (graphene_matrix_is_2d(matrix) && graphene_matrix_to_2d(matrix, &xx, &yx, &xy, &yy, &dx, &dy)) {
+ 		/* concat(identity) is a no-op. The helper below returns NULL for it (NULL is the identity GskTransform),
+@@ -361,6 +359,11 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1concat(JNIEnv *env, jc
+ 	}
+ }
+ 
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1concat(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong matrix_ptr)
++{
++	atl_snapshot_concat(GTK_SNAPSHOT(_PTR(snapshot_ptr)), (graphene_matrix_t *)_PTR(matrix_ptr));
++}
++
+ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1clipRect(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom)
+ {
+ 	GdkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
+diff --git a/src/api-impl-jni/graphics/android_graphics_Matrix.c b/src/api-impl-jni/graphics/android_graphics_Matrix.c
+index 80dc6f7..478ae09 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Matrix.c
++++ b/src/api-impl-jni/graphics/android_graphics_Matrix.c
+@@ -10,7 +10,10 @@
+ 
+ JNIEXPORT jlong JNICALL Java_android_graphics_Matrix_native_1create(JNIEnv *env, jclass class, jlong src)
+ {
+-	return _INTPTR(graphene_matrix_init_identity(graphene_matrix_alloc()));
++	graphene_matrix_t *matrix = graphene_matrix_alloc();
++	if (src)
++		return _INTPTR(graphene_matrix_init_from_matrix(matrix, (graphene_matrix_t *)_PTR(src)));
++	return _INTPTR(graphene_matrix_init_identity(matrix));
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_graphics_Matrix_native_1getValues(JNIEnv *env, jclass class, jlong src, jfloatArray values_ref)
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index c21c6c6..742dd8f 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -238,18 +238,53 @@ JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1get_1text_1size(JNI
+ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1color_1filter(JNIEnv *env, jclass clazz, jlong paint_ptr, jint mode, jint color)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+-	/* clang-format off */
+-	graphene_matrix_init_from_float(&paint->color_matrix, (float[]){
+-		0, 0, 0, 0,
+-		0, 0, 0, 0,
+-		0, 0, 0, 0,
+-		0, 0, 0, ((color >> 24) & 0xFF) / 255.f,
+-	});
+-	/* clang-format on */
+-	graphene_vec4_init(&paint->color_offset, ((color >> 16) & 0xFF) / 255.f, ((color >> 8) & 0xFF) / 255.f, ((color >> 0) & 0xFF) / 255.f, 0);
++	const float a = ((color >> 24) & 0xFF) / 255.f;
++	const float c[3] = {((color >> 16) & 0xFF) / 255.f, ((color >> 8) & 0xFF) / 255.f, (color & 0xFF) / 255.f};
++	float m[16] = {0}, offset[3];
++	/* PorterDuff.Mode's order; what is not here is drawn as SRC_IN */
++	m[15] = mode == 3 || mode == 9 || mode == 15 || mode == 16 ? 1 : a;
++	for (int i = 0; i < 3; i++) {
++		switch (mode) {
++			case 3: /* SRC_OVER */
++			case 9: /* SRC_ATOP */
++				m[i * 5] = 1 - a;
++				offset[i] = c[i] * a;
++				break;
++			case 14: /* MULTIPLY */
++				m[i * 5] = c[i];
++				offset[i] = 0;
++				break;
++			case 15: /* SCREEN */
++				m[i * 5] = 1 - c[i] * a;
++				offset[i] = c[i] * a;
++				break;
++			case 16: /* ADD */
++				m[i * 5] = 1;
++				offset[i] = c[i] * a;
++				break;
++			default:
++				offset[i] = c[i];
++		}
++	}
++	graphene_matrix_init_from_float(&paint->color_matrix, m);
++	graphene_vec4_init(&paint->color_offset, offset[0], offset[1], offset[2], 0);
+ 	paint->use_color_filter = mode != -1;
+ }
+ 
++/* a ColorMatrix: rows of red, green, blue, alpha and a constant (0 to 255) */
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1color_1matrix(JNIEnv *env, jclass clazz, jlong paint_ptr, jfloatArray array)
++{
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	float in[20], m[16];
++	(*env)->GetFloatArrayRegion(env, array, 0, 20, in);
++	for (int from = 0; from < 4; from++)
++		for (int to = 0; to < 4; to++)
++			m[from * 4 + to] = in[to * 5 + from];
++	graphene_matrix_init_from_float(&paint->color_matrix, m);
++	graphene_vec4_init(&paint->color_offset, in[4] / 255, in[9] / 255, in[14] / 255, in[19] / 255);
++	paint->use_color_filter = TRUE;
++}
++
+ extern GtkWidget *window;
+ 
+ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1get_1text_1bounds(JNIEnv *env, jclass clazz, jlong paint_ptr, jstring text_ptr, jobject bounds)
+diff --git a/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c b/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
+index 22918e8..0e96d42 100644
+--- a/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
++++ b/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
+@@ -3,6 +3,7 @@
+ 
+ #include "../defines.h"
+ #include "../util.h"
++#include "AndroidPaint.h"
+ #include "../generated_headers/android_graphics_drawable_Drawable.h"
+ 
+ JNIEXPORT jlong JNICALL Java_android_graphics_drawable_Drawable_native_1paintable_1from_1path(JNIEnv *env, jclass class, jstring pathStr)
+@@ -119,6 +120,21 @@ JNIEXPORT void JNICALL Java_android_graphics_drawable_Drawable_native_1draw(JNIE
+ 		gdk_paintable_snapshot(paintable, snapshot, width, height);
+ }
+ 
++/* a picture drawn through the colour filter of a Paint */
++JNIEXPORT jlong JNICALL Java_android_graphics_drawable_Drawable_native_1filtered(JNIEnv *env, jclass clazz, jlong paintable_ptr, jlong paint_ptr)
++{
++	GdkPaintable *paintable = GDK_PAINTABLE(_PTR(paintable_ptr));
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	graphene_size_t size = {gdk_paintable_get_intrinsic_width(paintable), gdk_paintable_get_intrinsic_height(paintable)};
++	GtkSnapshot *snapshot = gtk_snapshot_new();
++	if (paint->use_color_filter)
++		gtk_snapshot_push_color_matrix(snapshot, &paint->color_matrix, &paint->color_offset);
++	gdk_paintable_snapshot(paintable, snapshot, size.width, size.height);
++	if (paint->use_color_filter)
++		gtk_snapshot_pop(snapshot);
++	return _INTPTR(gtk_snapshot_free_to_paintable(snapshot, &size));
++}
++
+ JNIEXPORT void JNICALL Java_android_graphics_drawable_Drawable_native_1ref(JNIEnv *env, jobject this, jlong paintable_ptr)
+ {
+ 	g_object_ref(G_OBJECT(_PTR(paintable_ptr)));
+diff --git a/src/api-impl-jni/graphics/android_graphics_drawable_DrawableContainer.c b/src/api-impl-jni/graphics/android_graphics_drawable_DrawableContainer.c
+index ce9d1d1..1cf8cf0 100644
+--- a/src/api-impl-jni/graphics/android_graphics_drawable_DrawableContainer.c
++++ b/src/api-impl-jni/graphics/android_graphics_drawable_DrawableContainer.c
+@@ -57,13 +57,22 @@ static void container_paintable_paintable_init(GdkPaintableInterface *iface)
+ 	iface->get_intrinsic_height = container_paintable_get_intrinsic_height;
+ }
+ 
++static void container_paintable_dispose(GObject *object);
++
+ static void container_paintable_class_init(ContainerPaintableClass *class)
+ {
++	G_OBJECT_CLASS(class)->dispose = container_paintable_dispose;
+ }
+ 
+ G_DEFINE_TYPE_WITH_CODE(ContainerPaintable, container_paintable, G_TYPE_OBJECT,
+                         G_IMPLEMENT_INTERFACE(GDK_TYPE_PAINTABLE, container_paintable_paintable_init))
+ 
++static void container_paintable_dispose(GObject *object)
++{
++	g_clear_object(&CONTAINER_PAINTABLE(object)->child);
++	G_OBJECT_CLASS(container_paintable_parent_class)->dispose(object);
++}
++
+ JNIEXPORT jlong JNICALL Java_android_graphics_drawable_DrawableContainer_native_1constructor(JNIEnv *env, jobject this)
+ {
+ 	return _INTPTR(g_object_new(container_paintable_get_type(), NULL));
+@@ -72,7 +81,7 @@ JNIEXPORT jlong JNICALL Java_android_graphics_drawable_DrawableContainer_native_
+ JNIEXPORT void JNICALL Java_android_graphics_drawable_DrawableContainer_native_1selectChild(JNIEnv *env, jobject this, jlong ptr, jlong child_ptr)
+ {
+ 	ContainerPaintable *container = CONTAINER_PAINTABLE(_PTR(ptr));
+-	container->child = GDK_PAINTABLE(_PTR(child_ptr));
++	g_set_object(&container->child, (GdkPaintable *)_PTR(child_ptr)); /* the drawable may drop it: a tinted bitmap has another one */
+ 	gdk_paintable_invalidate_contents(GDK_PAINTABLE(container));
+ 	gdk_paintable_invalidate_size(GDK_PAINTABLE(container));
+ }
+diff --git a/src/api-impl-jni/widgets/android_widget_ImageButton.c b/src/api-impl-jni/widgets/android_widget_ImageButton.c
+index ff6640c..160f425 100644
+--- a/src/api-impl-jni/widgets/android_widget_ImageButton.c
++++ b/src/api-impl-jni/widgets/android_widget_ImageButton.c
+@@ -43,13 +43,3 @@ JNIEXPORT void JNICALL Java_android_widget_ImageButton_nativeSetOnClickListener(
+ 
+ 	g_signal_connect(button, "clicked", G_CALLBACK(clicked_cb), NULL);
+ }
+-
+-JNIEXPORT void JNICALL Java_android_widget_ImageButton_native_1setDrawable(JNIEnv *env, jobject this, jlong widget_ptr, jlong paintable_ptr)
+-{
+-	GtkButton *button = _PTR(widget_ptr);
+-	GtkPicture *picture = GTK_PICTURE(gtk_button_get_child(GTK_BUTTON(button)));
+-	GdkPaintable *paintable = _PTR(paintable_ptr);
+-	if (paintable)
+-		g_object_set_data(G_OBJECT(paintable), "atl-image", GINT_TO_POINTER(1));
+-	gtk_picture_set_paintable(picture, paintable);
+-}
+diff --git a/src/api-impl-jni/widgets/android_widget_ImageView.c b/src/api-impl-jni/widgets/android_widget_ImageView.c
+index ee8b9f0..5d7f674 100644
+--- a/src/api-impl-jni/widgets/android_widget_ImageView.c
++++ b/src/api-impl-jni/widgets/android_widget_ImageView.c
+@@ -3,6 +3,7 @@
+ #include "../defines.h"
+ #include "../util.h"
+ 
++#include "../graphics/AndroidPaint.h"
+ #include "WrapperWidget.h"
+ 
+ #include "../generated_headers/android_widget_ImageView.h"
+@@ -25,13 +26,109 @@ JNIEXPORT jlong JNICALL Java_android_widget_ImageView_native_1constructor(JNIEnv
+ 	return _INTPTR(image);
+ }
+ 
++/* what GtkPicture has no word for: a picture at the start or the end of the view, or placed by a matrix */
++struct _AtlFit {
++	GObject parent_instance;
++	GdkPaintable *source;
++	int type;
++	graphene_matrix_t matrix;
++};
++G_DECLARE_FINAL_TYPE(AtlFit, atl_fit, ATL, FIT, GObject)
++
++static void atl_fit_snapshot(GdkPaintable *paintable, GdkSnapshot *snapshot, double width, double height)
++{
++	AtlFit *fit = ATL_FIT(paintable);
++	double w = gdk_paintable_get_intrinsic_width(fit->source), h = gdk_paintable_get_intrinsic_height(fit->source);
++	if (w <= 0 || h <= 0) {
++		gdk_paintable_snapshot(fit->source, snapshot, width, height);
++		return;
++	}
++	gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(0, 0, width, height));
++	gtk_snapshot_save(snapshot);
++	if (fit->type == SCALE_TYPE_MATRIX) {
++		atl_snapshot_concat(snapshot, &fit->matrix);
++	} else {
++		double scale = MIN(width / w, height / h);
++		w *= scale;
++		h *= scale;
++		if (fit->type == SCALE_TYPE_FIT_END)
++			gtk_snapshot_translate(snapshot, &GRAPHENE_POINT_INIT(width - w, height - h));
++	}
++	gdk_paintable_snapshot(fit->source, snapshot, w, h);
++	gtk_snapshot_restore(snapshot);
++	gtk_snapshot_pop(snapshot);
++}
++
++static int atl_fit_width(GdkPaintable *paintable)
++{
++	return gdk_paintable_get_intrinsic_width(ATL_FIT(paintable)->source);
++}
++
++static int atl_fit_height(GdkPaintable *paintable)
++{
++	return gdk_paintable_get_intrinsic_height(ATL_FIT(paintable)->source);
++}
++
++static void atl_fit_paintable_init(GdkPaintableInterface *iface)
++{
++	iface->snapshot = atl_fit_snapshot;
++	iface->get_intrinsic_width = atl_fit_width;
++	iface->get_intrinsic_height = atl_fit_height;
++}
++
++static void atl_fit_init(AtlFit *fit)
++{
++}
++
++static void atl_fit_finalize(GObject *object);
++
++static void atl_fit_class_init(AtlFitClass *class)
++{
++	G_OBJECT_CLASS(class)->finalize = atl_fit_finalize;
++}
++
++G_DEFINE_TYPE_WITH_CODE(AtlFit, atl_fit, G_TYPE_OBJECT, G_IMPLEMENT_INTERFACE(GDK_TYPE_PAINTABLE, atl_fit_paintable_init))
++
++static void atl_fit_finalize(GObject *object)
++{
++	g_object_unref(ATL_FIT(object)->source);
++	G_OBJECT_CLASS(atl_fit_parent_class)->finalize(object);
++}
++
++/* the GtkPicture of an ImageView, or the one in the button of an ImageButton */
++static GtkPicture *get_picture(jlong widget_ptr)
++{
++	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
++	return GTK_PICTURE(GTK_IS_BUTTON(widget) ? gtk_button_get_child(GTK_BUTTON(widget)) : widget);
++}
++
++static void show_paintable(GtkPicture *picture, GdkPaintable *source, int type, const graphene_matrix_t *matrix)
++{
++	if (!source || !(type == SCALE_TYPE_MATRIX || type == SCALE_TYPE_FIT_START || type == SCALE_TYPE_FIT_END)) {
++		gtk_picture_set_paintable(picture, source);
++		return;
++	}
++	AtlFit *fit = g_object_new(atl_fit_get_type(), NULL);
++	fit->source = g_object_ref(source);
++	fit->type = type;
++	fit->matrix = *matrix;
++	g_signal_connect_object(source, "invalidate-contents", G_CALLBACK(gdk_paintable_invalidate_contents), fit, G_CONNECT_SWAPPED);
++	g_signal_connect_object(source, "invalidate-size", G_CALLBACK(gdk_paintable_invalidate_size), fit, G_CONNECT_SWAPPED);
++	gtk_picture_set_paintable(picture, GDK_PAINTABLE(fit));
++	g_object_unref(fit);
++}
++
+ JNIEXPORT void JNICALL Java_android_widget_ImageView_native_1setDrawable(JNIEnv *env, jobject this, jlong widget_ptr, jlong paintable_ptr)
+ {
+-	GtkPicture *picture = _PTR(widget_ptr);
+-	GdkPaintable *paintable = _PTR(paintable_ptr);
++	GtkPicture *picture = get_picture(widget_ptr);
++	GdkPaintable *paintable = _PTR(paintable_ptr), *shown = gtk_picture_get_paintable(picture);
+ 	if (paintable)
+ 		g_object_set_data(G_OBJECT(paintable), "atl-image", GINT_TO_POINTER(1)); /* java_paintable_snapshot */
+-	gtk_picture_set_paintable(picture, paintable);
++	AtlFit *fit = shown && ATL_IS_FIT(shown) ? ATL_FIT(shown) : NULL;
++	if (fit && fit->source == paintable)
++		return;
++	const graphene_matrix_t *matrix = g_object_get_data(G_OBJECT(picture), "atl-matrix");
++	show_paintable(picture, paintable, matrix ? GPOINTER_TO_INT(g_object_get_data(G_OBJECT(picture), "atl-scale-type")) : SCALE_TYPE_FIT_CENTER, matrix);
+ }
+ 
+ /* the image's opacity (ImageView.setImageAlpha): the picture inside the wrapper, so the view's background and alpha
+@@ -41,23 +138,34 @@ JNIEXPORT void JNICALL Java_android_widget_ImageView_native_1setImageAlpha(JNIEn
+ 	gtk_widget_set_opacity(GTK_WIDGET(_PTR(widget_ptr)), alpha / 255.0);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_widget_ImageView_native_1setScaleType(JNIEnv *env, jobject this, jlong widget_ptr, jint scale_type)
++JNIEXPORT void JNICALL Java_android_widget_ImageView_native_1setScaleType(JNIEnv *env, jobject this, jlong widget_ptr, jint scale_type, jfloatArray array)
+ {
+-	GtkPicture *picture = _PTR(widget_ptr);
+-	/* TODO: somehow handle all the types */
++	GtkPicture *picture = get_picture(widget_ptr);
++	GtkContentFit content_fit = GTK_CONTENT_FIT_CONTAIN;
+ 	switch (scale_type) {
++		case SCALE_TYPE_MATRIX:
++		case SCALE_TYPE_FIT_START:
++		case SCALE_TYPE_FIT_END:
+ 		case SCALE_TYPE_FIT_XY:
+-			gtk_picture_set_content_fit(picture, GTK_CONTENT_FIT_FILL);
++			content_fit = GTK_CONTENT_FIT_FILL;
+ 			break;
+-		case SCALE_TYPE_CENTER:
+-			/* should probably let it overflow instead */
+-			gtk_picture_set_content_fit(picture, GTK_CONTENT_FIT_SCALE_DOWN);
++		case SCALE_TYPE_CENTER: /* ponytail: a picture larger than the view is made smaller, not cut off: bitmaps are not scaled to the screen's density */
++		case SCALE_TYPE_CENTER_INSIDE:
++			content_fit = GTK_CONTENT_FIT_SCALE_DOWN;
+ 			break;
+ 		case SCALE_TYPE_CENTER_CROP:
+-			gtk_picture_set_content_fit(picture, GTK_CONTENT_FIT_COVER);
+-			break;
+-		case SCALE_TYPE_CENTER_INSIDE:
+-			gtk_picture_set_content_fit(picture, GTK_CONTENT_FIT_CONTAIN);
++			content_fit = GTK_CONTENT_FIT_COVER;
+ 			break;
+ 	}
++	gtk_picture_set_content_fit(picture, content_fit);
++
++	float m[9];
++	(*env)->GetFloatArrayRegion(env, array, 0, 9, m);
++	graphene_matrix_t *matrix = graphene_matrix_init_from_2d(graphene_matrix_alloc(), m[0], m[3], m[1], m[4], m[2], m[5]);
++	g_object_set_data_full(G_OBJECT(picture), "atl-matrix", matrix, (GDestroyNotify)graphene_matrix_free);
++	g_object_set_data(G_OBJECT(picture), "atl-scale-type", GINT_TO_POINTER(scale_type));
++	GdkPaintable *shown = gtk_picture_get_paintable(picture);
++	GdkPaintable *source = shown ? g_object_ref(ATL_IS_FIT(shown) ? ATL_FIT(shown)->source : shown) : NULL;
++	show_paintable(picture, source, scale_type, matrix);
++	g_clear_object(&source);
+ }
+diff --git a/src/api-impl/android/graphics/Paint.java b/src/api-impl/android/graphics/Paint.java
+index 7a34527..7387a5e 100644
+--- a/src/api-impl/android/graphics/Paint.java
++++ b/src/api-impl/android/graphics/Paint.java
+@@ -247,6 +247,12 @@ public class Paint {
+ 		if (colorFilter instanceof PorterDuffColorFilter) {
+ 			PorterDuffColorFilter porterDuff = (PorterDuffColorFilter)colorFilter;
+ 			native_set_color_filter(paint, porterDuff.getMode().ordinal(), porterDuff.getColor());
++		} else if (colorFilter instanceof BlendModeColorFilter) {
++			BlendModeColorFilter blend = (BlendModeColorFilter)colorFilter;
++			int mode = blend.getMode().ordinal(); /* the same up to XOR; then PLUS, MODULATE and SCREEN */
++			native_set_color_filter(paint, mode == 12 ? 16 : mode == 13 || mode == 14 ? mode + 1 : mode == 24 ? 14 : mode, blend.getColor());
++		} else if (colorFilter instanceof ColorMatrixColorFilter && ((ColorMatrixColorFilter)colorFilter).atlGetArray() != null) {
++			native_set_color_matrix(paint, ((ColorMatrixColorFilter)colorFilter).atlGetArray());
+ 		} else {
+ 			native_set_color_filter(paint, -1, 0);
+ 		}
+@@ -663,6 +669,7 @@ public class Paint {
+ 	private static native void native_set_text_size(long paint, float size);
+ 	private static native float native_get_text_size(long paint);
+ 	private static native void native_set_color_filter(long paint, int mode, int color);
++	private static native void native_set_color_matrix(long paint, float[] matrix);
+ 	private static native void native_set_shader_linear(long paint, float x0, float y0, float x1, float y1, int[] colors, float[] positions);
+ 	private static native void native_set_shader_radial(long paint, float cx, float cy, float radius, int[] colors, float[] positions);
+ 	private static native void native_clear_shader(long paint);
+diff --git a/src/api-impl/android/graphics/drawable/BitmapDrawable.java b/src/api-impl/android/graphics/drawable/BitmapDrawable.java
+index 0e47053..28e4f32 100644
+--- a/src/api-impl/android/graphics/drawable/BitmapDrawable.java
++++ b/src/api-impl/android/graphics/drawable/BitmapDrawable.java
+@@ -1,12 +1,16 @@
+ package android.graphics.drawable;
+ 
++import android.content.res.ColorStateList;
+ import android.content.res.Resources;
+ import android.content.res.Resources.Theme;
+ import android.content.res.TypedArray;
+ import android.graphics.Bitmap;
+ import android.graphics.BitmapFactory;
+ import android.graphics.Canvas;
++import android.graphics.ColorFilter;
+ import android.graphics.Paint;
++import android.graphics.PorterDuff;
++import android.graphics.PorterDuffColorFilter;
+ import android.graphics.Rect;
+ import android.graphics.RectF;
+ import android.graphics.Shader;
+@@ -98,10 +102,14 @@ public class BitmapDrawable extends Drawable {
+ 				}
+ 			}
+ 		}
++		tint = a.getColorStateList(R.styleable.BitmapDrawable_tint);
++		int mode = a.getInt(R.styleable.BitmapDrawable_tintMode, -1);
++		if (mode != -1)
++			tintMode = PorterDuff.Mode.values()[mode];
+ 		a.recycle();
+ 		if (bitmap == null)
+ 			throw new XmlPullParserException("<bitmap> needs a valid `src' attribute");
+-		setPaintable(bitmap.getTexture());
++		atlUpdateFilter();
+ 	}
+ 
+ 	@Override
+@@ -120,6 +128,71 @@ public class BitmapDrawable extends Drawable {
+ 
+ 	public void setTileModeX(Shader.TileMode mode) {}
+ 
++	private ColorStateList tint;
++	private PorterDuff.Mode tintMode = PorterDuff.Mode.SRC_IN;
++	private ColorFilter colorFilter;
++
++	/* the bitmap in its filter or tint: GTK applies the colours when it draws, there is no second bitmap */
++	private void atlUpdateFilter() {
++		ColorFilter filter = colorFilter;
++		if (filter == null && tint != null && tintMode != null)
++			filter = new PorterDuffColorFilter(tint.getColorForState(getState(), 0), tintMode);
++		if (bitmap == null)
++			return;
++		if (filter != null) {
++			Paint paint = new Paint();
++			paint.setColorFilter(filter);
++			long filtered = native_filtered(bitmap.getTexture(), paint.paint);
++			setPaintable(filtered);
++			native_unref(filtered);
++		} else {
++			setPaintable(bitmap.getTexture());
++		}
++		invalidateSelf();
++	}
++
++	@Override
++	public void setColorFilter(ColorFilter filter) {
++		if (filter == colorFilter)
++			return;
++		colorFilter = filter;
++		atlUpdateFilter();
++	}
++
++	@Override
++	public ColorFilter getColorFilter() {
++		return colorFilter;
++	}
++
++	@Override
++	public void setTintList(ColorStateList tint) {
++		if (tint == this.tint)
++			return;
++		this.tint = tint;
++		atlUpdateFilter();
++	}
++
++	@Override
++	public void setTintMode(PorterDuff.Mode mode) {
++		if (mode == tintMode)
++			return;
++		tintMode = mode;
++		atlUpdateFilter();
++	}
++
++	@Override
++	public boolean isStateful() {
++		return tint != null && tint.isStateful();
++	}
++
++	@Override
++	protected boolean onStateChange(int[] state) {
++		if (!isStateful() || colorFilter != null)
++			return false;
++		atlUpdateFilter();
++		return true;
++	}
++
+ 	public Paint getPaint() {
+ 		return new Paint();
+ 	}
+diff --git a/src/api-impl/android/graphics/drawable/Drawable.java b/src/api-impl/android/graphics/drawable/Drawable.java
+index fff50b8..fdcf6fd 100644
+--- a/src/api-impl/android/graphics/drawable/Drawable.java
++++ b/src/api-impl/android/graphics/drawable/Drawable.java
+@@ -191,7 +191,7 @@ public class Drawable {
+ 			return r.obtainAttributes(set, attrs);
+ 	}
+ 
+-	public void clearColorFilter() {}
++	public void clearColorFilter() { setColorFilter(null); }
+ 
+ 	public final int getLevel() { return 0; }
+ 	public final boolean setLevel(int level) { return false; }
+@@ -268,7 +268,6 @@ public class Drawable {
+ 
+ 	/* Copyright (C) 2006 The Android Open Source Project */
+ 	PorterDuffColorFilter updateTintFilter(PorterDuffColorFilter tintFilter, ColorStateList tint, PorterDuff.Mode tintMode) {
+-		System.out.println("updateTintFilter(" + tintFilter + ", " + tint + ", " + tintMode + ")");
+ 		if (tint == null || tintMode == null) {
+ 			return null;
+ 		}
+@@ -510,6 +509,7 @@ public class Drawable {
+ 
+ 	protected static native long native_paintable_from_path(String path);
+ 	protected native long native_constructor();
++	protected static native long native_filtered(long paintable, long paint);
+ 	protected native void native_invalidate(long paintable);
+ 	protected native void native_draw(long paintable, long snapshot, int width, int height);
+ 	protected native void native_ref(long paintable);
+diff --git a/src/api-impl/android/graphics/drawable/DrawableContainer.java b/src/api-impl/android/graphics/drawable/DrawableContainer.java
+index bfce91b..0c9ddc8 100644
+--- a/src/api-impl/android/graphics/drawable/DrawableContainer.java
++++ b/src/api-impl/android/graphics/drawable/DrawableContainer.java
+@@ -23,6 +23,7 @@ public class DrawableContainer extends Drawable {
+ 			curIndex = idx;
+ 			if (atlAlphaSet)
+ 				state.drawables[idx].setAlpha(atlAlpha);
++			atlColour(state.drawables[idx]);
+ 			state.drawables[idx].setBounds(getBounds()); /* AOSP: the selected child takes the container's bounds */
+ 			native_selectChild(paintable, state.drawables[idx].paintable);
+ 			invalidateSelf();
+@@ -161,6 +162,56 @@ public class DrawableContainer extends Drawable {
+ 		return atlAlpha;
+ 	}
+ 
++	private boolean atlTinted, atlFiltered;
++	private android.content.res.ColorStateList atlTint;
++	private android.graphics.PorterDuff.Mode atlTintMode;
++	private android.graphics.ColorFilter atlFilter;
++
++	/* a child gets the colours of the container when it is shown (AOSP) */
++	private void atlColour(Drawable child) {
++		if (atlTinted) {
++			if (atlTintMode != null)
++				child.setTintMode(atlTintMode);
++			child.setTintList(atlTint);
++		}
++		if (atlFiltered)
++			child.setColorFilter(atlFilter);
++	}
++
++	private void atlColourCurrent() {
++		if (curIndex == -1)
++			return;
++		atlColour(state.drawables[curIndex]);
++		native_selectChild(paintable, state.drawables[curIndex].paintable); /* a tinted bitmap has another paintable */
++		invalidateSelf();
++	}
++
++	@Override
++	public void setTintList(android.content.res.ColorStateList tint) {
++		atlTinted = true;
++		atlTint = tint;
++		atlColourCurrent();
++	}
++
++	@Override
++	public void setTintMode(android.graphics.PorterDuff.Mode mode) {
++		atlTinted = true;
++		atlTintMode = mode;
++		atlColourCurrent();
++	}
++
++	@Override
++	public void setColorFilter(android.graphics.ColorFilter filter) {
++		atlFiltered = true;
++		atlFilter = filter;
++		atlColourCurrent();
++	}
++
++	@Override
++	public android.graphics.ColorFilter getColorFilter() {
++		return atlFilter;
++	}
++
+ 	public void setEnterFadeDuration(int duration) {}
+ 
+ 	public void setExitFadeDuration(int duration) {}
+diff --git a/src/api-impl/android/widget/ImageButton.java b/src/api-impl/android/widget/ImageButton.java
+index 1c3215f..ee7f8db 100644
+--- a/src/api-impl/android/widget/ImageButton.java
++++ b/src/api-impl/android/widget/ImageButton.java
+@@ -24,9 +24,5 @@ public class ImageButton extends ImageView {
+ 	@Override
+ 	protected native long native_constructor(Context context, AttributeSet attrs);
+ 	@Override
+-	protected native void native_setDrawable(long widget, long paintable);
+-	@Override
+ 	protected native void nativeSetOnClickListener(long widget);
+-	@Override
+-	protected void native_setScaleType(long widget, int scale_type) {}
+ }
+diff --git a/src/api-impl/android/widget/ImageView.java b/src/api-impl/android/widget/ImageView.java
+index 35fc309..5534633 100644
+--- a/src/api-impl/android/widget/ImageView.java
++++ b/src/api-impl/android/widget/ImageView.java
+@@ -9,6 +9,7 @@ import android.graphics.ColorFilter;
+ import android.graphics.Matrix;
+ import android.graphics.PorterDuff;
+ import android.graphics.PorterDuffColorFilter;
++import android.graphics.drawable.BitmapDrawable;
+ import android.graphics.drawable.Drawable;
+ import android.os.Looper;
+ import android.util.AttributeSet;
+@@ -20,6 +21,11 @@ public class ImageView extends View {
+ 	private ScaleType scaleType = ScaleType.FIT_CENTER;
+ 	private Drawable drawable = null;
+ 	private ColorFilter colorFilter = null;
++	private ColorStateList tint;
++	private PorterDuff.Mode tintMode = PorterDuff.Mode.SRC_IN;
++	private boolean filtered; /* the picture has our filter */
++	private boolean adjustViewBounds;
++	private Matrix matrix = new Matrix();
+ 
+ 	public ImageView(Context context) {
+ 		this(context, null);
+@@ -39,19 +45,17 @@ public class ImageView extends View {
+ 		haveCustomMeasure = false;
+ 		TypedArray a = context.obtainStyledAttributes(attrs, com.android.internal.R.styleable.ImageView, defStyleAttr, defStyleRes);
+ 		if (a.hasValue(com.android.internal.R.styleable.ImageView_tint))
+-			colorFilter = new PorterDuffColorFilter(a.getColor(com.android.internal.R.styleable.ImageView_tint, 0),
+-			                                        PorterDuff.Mode.values()[a.getInt(com.android.internal.R.styleable.ImageView_tintMode, PorterDuff.Mode.SRC_IN.nativeInt)]);
++			tint = a.getColorStateList(com.android.internal.R.styleable.ImageView_tint);
++		tintMode = PorterDuff.Mode.values()[a.getInt(com.android.internal.R.styleable.ImageView_tintMode, PorterDuff.Mode.SRC_IN.nativeInt)];
+ 		drawable = a.getDrawable(com.android.internal.R.styleable.ImageView_src);
+-		if (drawable != null) {
+-			drawable.setCallback(this);
+-			if (colorFilter != null)
+-				drawable.setColorFilter(colorFilter);
+-			native_setDrawable(widget, drawable.paintable);
+-		}
++		if (drawable != null)
++			setImageDrawable(drawable);
+ 		maxWidth = a.getDimensionPixelSize(com.android.internal.R.styleable.ImageView_maxWidth, Integer.MAX_VALUE);
+ 		maxHeight = a.getDimensionPixelSize(com.android.internal.R.styleable.ImageView_maxHeight, Integer.MAX_VALUE);
+ 		if (a.hasValue(com.android.internal.R.styleable.ImageView_scaleType))
+ 			setScaleType(scaletype_from_int[a.getInt(com.android.internal.R.styleable.ImageView_scaleType, 3 /*CENTER*/)]);
++		if (a.getBoolean(com.android.internal.R.styleable.ImageView_adjustViewBounds, false))
++			setAdjustViewBounds(true);
+ 		a.recycle();
+ 	}
+ 
+@@ -84,6 +88,7 @@ public class ImageView extends View {
+ 		} catch (RuntimeException e) {
+ 			bitmap = null;
+ 		}
++		dropDrawable();
+ 		showBitmap();
+ 	}
+ 
+@@ -98,7 +103,14 @@ public class ImageView extends View {
+ 		synchronized (bitmap) {
+ 			long texture = bitmap.getTexture();
+ 			if (texture != shownTexture) {
+-				native_setDrawable(widget, texture);
++				ColorFilter filter = atlFilter();
++				if (filter != null) {
++					Drawable d = new BitmapDrawable(bitmap);
++					d.setColorFilter(filter);
++					native_setDrawable(widget, d.paintable);
++				} else {
++					native_setDrawable(widget, texture);
++				}
+ 				atlLookChanged();
+ 			}
+ 			shownTexture = texture; /* the widget holds a reference: no other texture gets this address */
+@@ -118,11 +130,95 @@ public class ImageView extends View {
+ 		super.invalidate();
+ 	}
+ 
+-	public void setAdjustViewBounds(boolean adjustViewBounds) {}
++	private ColorFilter atlFilter() {
++		if (colorFilter != null || tint == null || tintMode == null)
++			return colorFilter;
++		return new PorterDuffColorFilter(tint.getColorForState(getDrawableState(), tint.getDefaultColor()), tintMode);
++	}
++
++	private void atlApplyFilter() {
++		if (bitmap != null) {
++			shownTexture = 0;
++			showBitmap();
++		} else if (drawable != null) {
++			setImageDrawable(drawable);
++		}
++	}
++
++	private void dropDrawable() {
++		if (drawable != null)
++			drawable.setCallback(null);
++		if (shownDrawable != null)
++			shownDrawable.setCallback(null);
++		drawable = shownDrawable = null;
++	}
++
++	/* the paintable of a bitmap is another one when its tint changes */
++	@Override
++	public void invalidateDrawable(Drawable d) {
++		if (d != null && d == shownDrawable)
++			native_setDrawable(widget, d.paintable);
++		super.invalidateDrawable(d);
++	}
++
++	public void setAdjustViewBounds(boolean adjustViewBounds) {
++		this.adjustViewBounds = adjustViewBounds;
++		if (adjustViewBounds)
++			setScaleType(ScaleType.FIT_CENTER);
++		requestLayout();
++	}
++
++	public boolean getAdjustViewBounds() {
++		return adjustViewBounds;
++	}
++
++	private static int adjustedSize(int size, int max, int spec) {
++		int mode = MeasureSpec.getMode(spec);
++		if (mode == MeasureSpec.EXACTLY)
++			return MeasureSpec.getSize(spec);
++		return Math.min(mode == MeasureSpec.AT_MOST ? Math.min(size, MeasureSpec.getSize(spec)) : size, max);
++	}
++
++	/* adjustViewBounds: the free side follows the picture's proportions (AOSP) */
++	@Override
++	protected void onMeasure(int widthSpec, int heightSpec) {
++		int iw = bitmap != null ? bitmap.getWidth() : drawable != null ? drawable.getIntrinsicWidth() : 0;
++		int ih = bitmap != null ? bitmap.getHeight() : drawable != null ? drawable.getIntrinsicHeight() : 0;
++		boolean freeWidth = MeasureSpec.getMode(widthSpec) != MeasureSpec.EXACTLY;
++		boolean freeHeight = MeasureSpec.getMode(heightSpec) != MeasureSpec.EXACTLY;
++		if (!adjustViewBounds || iw <= 0 || ih <= 0 || !(freeWidth || freeHeight)) {
++			super.onMeasure(widthSpec, heightSpec);
++			return;
++		}
++		int pw = getPaddingLeft() + getPaddingRight(), ph = getPaddingTop() + getPaddingBottom();
++		int w = adjustedSize(iw + pw, maxWidth, widthSpec), h = adjustedSize(ih + ph, maxHeight, heightSpec);
++		float aspect = (float)iw / ih;
++		boolean done = Math.abs((float)(w - pw) / (h - ph) - aspect) < 0.0000001;
++		if (!done && freeWidth) {
++			int wanted = (int)(aspect * (h - ph)) + pw;
++			if (!freeHeight)
++				w = adjustedSize(wanted, maxWidth, widthSpec);
++			if (wanted <= w) {
++				w = wanted;
++				done = true;
++			}
++		}
++		if (!done && freeHeight) {
++			int wanted = (int)((w - pw) / aspect) + ph;
++			if (!freeWidth)
++				h = adjustedSize(wanted, maxHeight, heightSpec);
++			h = Math.min(h, wanted);
++		}
++		setMeasuredDimension(w, h);
++	}
+ 
+ 	public void setScaleType(ScaleType scaleType) {
++		if (scaleType == null)
++			throw new NullPointerException();
+ 		this.scaleType = scaleType;
+-		native_setScaleType(widget, scaleType.nativeInt);
++		float[] m = new float[9];
++		matrix.getValues(m);
++		native_setScaleType(widget, scaleType.nativeInt, m);
+ 		atlLookChanged();
+ 	}
+ 
+@@ -131,6 +227,10 @@ public class ImageView extends View {
+ 	}
+ 
+ 	public Drawable getDrawable() {
++		if (bitmap != null && (bitmapDrawable == null || bitmapDrawable.getBitmap() != bitmap))
++			bitmapDrawable = new BitmapDrawable(getResources(), bitmap); /* apps take the bitmap out of it */
++		if (bitmap != null)
++			return bitmapDrawable;
+ 		return drawable;
+ 	}
+ 
+@@ -149,10 +249,12 @@ public class ImageView extends View {
+ 				transition = true;
+ 			}
+ 		}
+-		if (shown != null && colorFilter != null) {
++		ColorFilter filter = atlFilter();
++		if (shown != null && (filter != null || (filtered && shown == shownDrawable))) {
+ 			shown = shown.mutate();
+-			shown.setColorFilter(colorFilter);
++			shown.setColorFilter(filter);
+ 		}
++		filtered = filter != null;
+ 		if (!transition)
+ 			drawable = shown;
+ 		if (this.drawable != null) {
+@@ -178,18 +280,26 @@ public class ImageView extends View {
+ 	}
+ 
+ 	private Drawable shownDrawable;
++	private BitmapDrawable bitmapDrawable;
+ 
+ 	@Override
+ 	protected void drawableStateChanged() {
+ 		super.drawableStateChanged();
++		if (tint != null && tint.isStateful() && colorFilter == null)
++			atlApplyFilter();
+ 		if (drawable != null && drawable.isStateful() && drawable.setState(getDrawableState()))
+ 			invalidate();
+ 	}
+ 
+-	public void setImageMatrix(Matrix matrix) {}
++	public void setImageMatrix(Matrix matrix) {
++		this.matrix = new Matrix(matrix);
++		if (scaleType == ScaleType.MATRIX)
++			setScaleType(scaleType);
++	}
+ 
+ 	public void setImageBitmap(Bitmap bitmap) {
+ 		this.bitmap = bitmap;
++		dropDrawable();
+ 		showBitmap();
+ 	}
+ 
+@@ -273,14 +383,11 @@ public class ImageView extends View {
+ 		ScaleType.CENTER_INSIDE,
+ 	};
+ 
+-	public final void setColorFilter(int color, PorterDuff.Mode mode) {}
++	public final void setColorFilter(int color, PorterDuff.Mode mode) { setColorFilter(new PorterDuffColorFilter(color, mode)); }
+ 
+ 	public void setImageTintList(ColorStateList tint) {
+-		if (tint == null)
+-			colorFilter = null;
+-		else
+-			colorFilter = new PorterDuffColorFilter(tint.getDefaultColor(), PorterDuff.Mode.SRC_IN);
+-		setImageDrawable(drawable);
++		this.tint = tint;
++		atlApplyFilter();
+ 	}
+ 
+ 	/* tv32: the image's own opacity, apart from the view's alpha and its background (AOSP applies it to the drawable).
+@@ -323,32 +430,40 @@ public class ImageView extends View {
+ 	public void setImageState(int[] state, boolean merge) {}
+ 
+ 	public ColorStateList getImageTintList() {
+-		return null;
++		return tint;
+ 	}
+ 
+ 	public PorterDuff.Mode getImageTintMode() {
+-		return null;
++		return tintMode;
+ 	}
+ 
+-	public void setImageTintMode(PorterDuff.Mode tintMode) {}
++	public void setImageTintMode(PorterDuff.Mode tintMode) {
++		this.tintMode = tintMode;
++		atlApplyFilter();
++	}
+ 
+ 	public void setCropToPadding(boolean crop) {}
+ 
+-	public void setColorFilter(int color) {}
++	public final void setColorFilter(int color) { setColorFilter(color, PorterDuff.Mode.SRC_ATOP); }
+ 
+-	public void setColorFilter(ColorFilter cf) {}
++	public void setColorFilter(ColorFilter cf) {
++		if (cf == colorFilter)
++			return;
++		colorFilter = cf;
++		atlApplyFilter();
++	}
++
++	public ColorFilter getColorFilter() { return colorFilter; }
+ 
+ 	public Matrix getImageMatrix() {
+-		return Matrix.IDENTITY_MATRIX;
++		return matrix;
+ 	}
+ 
+-	public void clearColorFilter() {
+-		colorFilter = null;
+-	}
++	public final void clearColorFilter() { setColorFilter(null); }
+ 
+ 	@Override
+ 	protected native long native_constructor(Context context, AttributeSet attrs);
+ 	protected native void native_setDrawable(long widget, long paintable);
+-	protected native void native_setScaleType(long widget, int scale_type);
++	protected native void native_setScaleType(long widget, int scale_type, float[] matrix);
+ 	protected native void native_setImageAlpha(long widget, int alpha);
+ }

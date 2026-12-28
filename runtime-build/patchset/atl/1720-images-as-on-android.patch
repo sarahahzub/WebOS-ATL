@@ -1,0 +1,101 @@
+From 64f59bcbf8fdcff2cf0d08703dabac35d0ef7856 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 15:37:21 -0600
+Subject: [PATCH] ImageView: images in their own size and state
+
+An ImageView draws its image in the image's own size and scales the canvas; here the image got the view's size, and an icon
+drawn as text was cut off. A new image kept its "disabled" look until the view's state changed. An ImageButton without a
+background showed GTK's button.
+---
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c b/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
+index 666d6a6..22918e8 100644
+--- a/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
++++ b/src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c
+@@ -1,4 +1,5 @@
+-#include <gdk/gdk.h>
++#include <gtk/gtk.h>
++#include <math.h>
+ 
+ #include "../defines.h"
+ #include "../util.h"
+@@ -22,6 +23,16 @@ static void java_paintable_snapshot(GdkPaintable *gdk_paintable, GdkSnapshot *sn
+ {
+ 	JNIEnv *env = get_jni_env();
+ 	JavaPaintable *paintable = JAVA_PAINTABLE(gdk_paintable);
++	/* An ImageView draws its image in the image's own size and scales the canvas: an icon that is a letter of a font keeps
++	 * its text size whatever its bounds are, and was cut off. Only FIT_XY gives it the view's size (the aspect changes). */
++	if (g_object_get_data(G_OBJECT(gdk_paintable), "atl-image")) {
++		int w = gdk_paintable_get_intrinsic_width(gdk_paintable), h = gdk_paintable_get_intrinsic_height(gdk_paintable);
++		if (w > 0 && h > 0 && fabs(width / w - height / h) * MAX(w, h) < 1.5) {
++			gtk_snapshot_scale(snapshot, width / w, height / h);
++			width = w;
++			height = h;
++		}
++	}
+ 	jclass canvas_class = (*env)->FindClass(env, "android/atl/GskCanvas");
+ 	jmethodID canvas_constructor = _METHOD(canvas_class, "<init>", "(J)V");
+ 	jobject canvas = (*env)->NewObject(env, canvas_class, canvas_constructor, _INTPTR(snapshot));
+diff --git a/src/api-impl-jni/graphics/android_graphics_drawable_DrawableContainer.c b/src/api-impl-jni/graphics/android_graphics_drawable_DrawableContainer.c
+index 1adc322..ce9d1d1 100644
+--- a/src/api-impl-jni/graphics/android_graphics_drawable_DrawableContainer.c
++++ b/src/api-impl-jni/graphics/android_graphics_drawable_DrawableContainer.c
+@@ -12,6 +12,8 @@ G_DECLARE_FINAL_TYPE(ContainerPaintable, container_paintable, CONTAINER, PAINTAB
+ static void container_paintable_snapshot(GdkPaintable *paintable, GdkSnapshot *snapshot, double width, double height)
+ {
+ 	ContainerPaintable *container = CONTAINER_PAINTABLE(paintable);
++	if (container->child && g_object_get_data(G_OBJECT(container), "atl-image"))
++		g_object_set_data(G_OBJECT(container->child), "atl-image", GINT_TO_POINTER(1));
+ 	if (container->child)
+ 		gdk_paintable_snapshot(container->child, snapshot, width, height);
+ }
+diff --git a/src/api-impl-jni/widgets/android_widget_ImageButton.c b/src/api-impl-jni/widgets/android_widget_ImageButton.c
+index 752deb3..ff6640c 100644
+--- a/src/api-impl-jni/widgets/android_widget_ImageButton.c
++++ b/src/api-impl-jni/widgets/android_widget_ImageButton.c
+@@ -13,6 +13,9 @@ JNIEXPORT jlong JNICALL Java_android_widget_ImageButton_native_1constructor(JNIE
+ 	GtkWidget *button = gtk_button_new();
+ 	GtkWidget *image = gtk_picture_new_for_resource("/org/gtk/libgtk/icons/16x16/status/image-missing.png"); // show "broken image" icon
+ 	gtk_button_set_child(GTK_BUTTON(button), image);
++	/* Android's button look is a background drawable (View sets it); without one there is nothing behind the image */
++	gtk_widget_add_css_class(button, "ATL-no-border");
++	gtk_widget_add_css_class(button, "ATL-no-background");
+ 	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), button);
+ 	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
+ 
+@@ -46,7 +49,7 @@ JNIEXPORT void JNICALL Java_android_widget_ImageButton_native_1setDrawable(JNIEn
+ 	GtkButton *button = _PTR(widget_ptr);
+ 	GtkPicture *picture = GTK_PICTURE(gtk_button_get_child(GTK_BUTTON(button)));
+ 	GdkPaintable *paintable = _PTR(paintable_ptr);
++	if (paintable)
++		g_object_set_data(G_OBJECT(paintable), "atl-image", GINT_TO_POINTER(1));
+ 	gtk_picture_set_paintable(picture, paintable);
+-
+-	gtk_widget_add_css_class(GTK_WIDGET(button), "ATL-no-border");
+ }
+diff --git a/src/api-impl-jni/widgets/android_widget_ImageView.c b/src/api-impl-jni/widgets/android_widget_ImageView.c
+index 0eaa8d7..ee8b9f0 100644
+--- a/src/api-impl-jni/widgets/android_widget_ImageView.c
++++ b/src/api-impl-jni/widgets/android_widget_ImageView.c
+@@ -29,6 +29,8 @@ JNIEXPORT void JNICALL Java_android_widget_ImageView_native_1setDrawable(JNIEnv
+ {
+ 	GtkPicture *picture = _PTR(widget_ptr);
+ 	GdkPaintable *paintable = _PTR(paintable_ptr);
++	if (paintable)
++		g_object_set_data(G_OBJECT(paintable), "atl-image", GINT_TO_POINTER(1)); /* java_paintable_snapshot */
+ 	gtk_picture_set_paintable(picture, paintable);
+ }
+ 
+diff --git a/src/api-impl/android/widget/ImageView.java b/src/api-impl/android/widget/ImageView.java
+index 5c3f97f..35fc309 100644
+--- a/src/api-impl/android/widget/ImageView.java
++++ b/src/api-impl/android/widget/ImageView.java
+@@ -171,6 +171,8 @@ public class ImageView extends View {
+ 		}
+ 		bitmap = null;
+ 		shownTexture = 0;
++		if (drawable != null && drawable.isStateful()) /* AOSP: a new picture shows the view's state; it kept its "disabled" look */
++			drawable.setState(getDrawableState());
+ 		native_setDrawable(widget, shown != null ? shown.paintable : 0);
+ 		atlLookChanged();
+ 	}

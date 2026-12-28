@@ -1,0 +1,114 @@
+From 62ff9af9e24eb89b88f2963d05c177357c5bf797 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 19:34:23 -0600
+Subject: [PATCH] What a burst leaves in the Java heap is given back when the
+ app is still
+
+ART collects when an app allocates. A page that loads large texts left 100 MB behind, for as long as the app then did nothing.
+ATL_HEAP_DUMP=<MB>:<file>, with the frame statistics on, writes the heap to a file once it is that big; Debug.dumpHprofData().
+---
+
+diff --git a/src/api-impl/android/atl/ATLMemory.java b/src/api-impl/android/atl/ATLMemory.java
+index 6c993a2..9d85048 100644
+--- a/src/api-impl/android/atl/ATLMemory.java
++++ b/src/api-impl/android/atl/ATLMemory.java
+@@ -184,6 +184,7 @@ public final class ATLMemory {
+ 					return;
+ 				}
+ 				long after = r.totalMemory() - r.freeMemory();
++				heapFloor = after;
+ 				System.err.println("ATLMemory: " + why + ": Java heap " + (before >> 20) + " -> " + (after >> 20) + " MB in use, " + (r.totalMemory() >> 20) + " MB held, trimmed in " + (System.currentTimeMillis() - t0) + " ms");
+ 			}
+ 		}, "ATLMemoryTrim");
+@@ -191,6 +192,25 @@ public final class ATLMemory {
+ 		t.start();
+ 	}
+ 
++	/* ART collects when the app allocates: what a burst left behind (a page of large JSON texts: 100 MB) stayed for as long as
++	 * the app then did nothing. Once the heap is 24 MB above its last low and 3 s went by without 1 MB allocated, it is collected.
++	 * ponytail: what is let go of later without any new allocation stays; collecting again and again in a still app would find it. */
++	private static final long LEFT_BEHIND = 24L << 20;
++	private static volatile long heapFloor;
++	private static long heapSeen, heapSeenAt;
++
++	private static void trimWhenStill() {
++		Runtime r = Runtime.getRuntime();
++		long used = r.totalMemory() - r.freeMemory(), now = System.currentTimeMillis();
++		heapFloor = Math.min(heapFloor, used);
++		if (Math.abs(used - heapSeen) > 1 << 20) {
++			heapSeen = used;
++			heapSeenAt = now;
++		} else if (now - heapSeenAt >= 2900 && used - heapFloor >= LEFT_BEHIND) {
++			trimJava("the app is still");
++		}
++	}
++
+ 	/* ART's own view of the app: in front (GC tuned for no jank) or not (GC may take its time, the heap is trimmed) */
+ 	static void processState(boolean front) {
+ 		if (hidden == !front)
+@@ -207,6 +227,7 @@ public final class ATLMemory {
+ 		if (running || app == null || "1".equals(System.getenv("ATL_NO_TRIM_MEMORY")))
+ 			return;
+ 		running = true;
++		heapFloor = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory();
+ 		app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+ 			public void onActivityCreated(Activity a, Bundle b) { synchronized (activities) { activities.add(a); } }
+ 			public void onActivityStarted(Activity a) { if (started++ == 0) processState(true); }
+@@ -244,6 +265,7 @@ public final class ATLMemory {
+ 					}
+ 					if (m == null)
+ 						return;
++					trimWhenStill();
+ 					long th = threshold(m[0]);
+ 					int level = m[1] < th ? TRIM_MEMORY_RUNNING_CRITICAL
+ 					          : m[1] < th * 3 / 2 ? TRIM_MEMORY_RUNNING_LOW
+diff --git a/src/api-impl/android/os/Debug.java b/src/api-impl/android/os/Debug.java
+index d1a2972..518523d 100644
+--- a/src/api-impl/android/os/Debug.java
++++ b/src/api-impl/android/os/Debug.java
+@@ -250,7 +250,7 @@ public final class Debug {
+ 		threadGcInvocationCount = 0;
+ 	}
+ 
+-	public static void dumpHprofData(String fileName) throws IOException {}
++	public static void dumpHprofData(String fileName) throws IOException { VMDebug.dumpHprofData(fileName); }
+ 
+ 	public static void printLoadedClasses(int flags) {}
+ 
+diff --git a/src/api-impl/android/view/Choreographer.java b/src/api-impl/android/view/Choreographer.java
+index 9908a5c..e48dec9 100644
+--- a/src/api-impl/android/view/Choreographer.java
++++ b/src/api-impl/android/view/Choreographer.java
+@@ -440,6 +440,23 @@ public final class Choreographer {
+ 	private int statsFrames, statsPaints, statsLate;
+ 	private String statsGc = "0", statsGcMs = "0", statsBytes = "0";
+ 
++	/* ATL_HEAP_DUMP=<MB>:<file>: with the statistics on, writes the Java heap to the file (hprof), once, when it is that big */
++	private static String heapDump = System.getenv("ATL_HEAP_DUMP");
++
++	private static void dumpHeap(long used) {
++		int colon = heapDump.indexOf(':');
++		if (colon < 1 || used >> 20 < Integer.parseInt(heapDump.substring(0, colon)))
++			return;
++		String file = heapDump.substring(colon + 1);
++		heapDump = null;
++		try {
++			android.os.Debug.dumpHprofData(file);
++			System.out.println("AtlFrames: heap of " + (used >> 20) + " MB written to " + file);
++		} catch (java.io.IOException e) {
++			System.out.println("AtlFrames: heap not written: " + e);
++		}
++	}
++
+ 	private static long since(String now, String before) { return Long.parseLong(now) - Long.parseLong(before); }
+ 
+ 	private void stats(long start, long end) {
+@@ -471,6 +488,8 @@ public final class Choreographer {
+ 		                   + " ms; app work " + statsWork / statsFrames / 1000 + " us a frame, longest " + statsLongest / 1000 + " us; Java "
+ 		                   + since(bytes, statsBytes) / 1024 + " KB allocated, " + since(gc, statsGc) + " GCs " + since(ms, statsGcMs)
+ 		                   + " ms, heap " + ((r.totalMemory() - r.freeMemory()) >> 20) + "/" + (r.totalMemory() >> 20) + " MB");
++		if (heapDump != null)
++			dumpHeap(r.totalMemory() - r.freeMemory());
+ 		statsStart = 0;
+ 	}
+ 

@@ -1,0 +1,122 @@
+From 38ddd3646eff7f918001a965e8d9de1249527388 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 20:38:51 -0600
+Subject: [PATCH] Animators: colours in between, and values past the end
+
+ArgbEvaluator.getInstance() was null, so an animation from one colour to another counted through the packed numbers and
+showed random colours on the way. An interpolator that swings over (OvershootInterpolator, AnticipateInterpolator) was cut
+off at the first and last value.
+---
+
+diff --git a/src/api-impl/android/animation/ArgbEvaluator.java b/src/api-impl/android/animation/ArgbEvaluator.java
+index 5960a65..5acef88 100644
+--- a/src/api-impl/android/animation/ArgbEvaluator.java
++++ b/src/api-impl/android/animation/ArgbEvaluator.java
+@@ -1,19 +1,20 @@
+ package android.animation;
+ 
+-import android.graphics.Color;
+-
++/* As AOSP: between two colours in linear light, each channel for itself */
+ public class ArgbEvaluator implements TypeEvaluator<Integer> {
++	private static final ArgbEvaluator instance = new ArgbEvaluator();
++
++	public static ArgbEvaluator getInstance() { return instance; }
+ 
+-	public static ArgbEvaluator getInstance() {
+-		return null;
++	private static int channel(float fraction, int from, int to, int shift, double gamma) {
++		double a = Math.pow((from >> shift & 0xff) / 255.0, gamma), b = Math.pow((to >> shift & 0xff) / 255.0, gamma);
++		double c = Math.max(0, Math.min(1, a + fraction * (b - a)));
++		return (int)Math.round(Math.pow(c, 1 / gamma) * 255) << shift;
+ 	}
+ 
+ 	@Override
+-	public Integer evaluate(float fraction, Integer startValue, Integer endValue) {
+-		return Color.argb(
+-		    (int)(fraction * Color.alpha(endValue) + (1 - fraction) * Color.alpha(startValue) + .5f),
+-		    (int)(fraction * Color.red(endValue) + (1 - fraction) * Color.red(startValue) + .5f),
+-		    (int)(fraction * Color.green(endValue) + (1 - fraction) * Color.green(startValue) + .5f),
+-		    (int)(fraction * Color.blue(endValue) + (1 - fraction) * Color.blue(startValue) + .5f));
++	public Integer evaluate(float fraction, Integer from, Integer to) {
++		return channel(fraction, from, to, 24, 1) | channel(fraction, from, to, 16, 2.2) | channel(fraction, from, to, 8, 2.2)
++		    | channel(fraction, from, to, 0, 2.2);
+ 	}
+ }
+diff --git a/src/api-impl/android/animation/PropertyValuesHolder.java b/src/api-impl/android/animation/PropertyValuesHolder.java
+index 20b2f9d..d1ed03d 100644
+--- a/src/api-impl/android/animation/PropertyValuesHolder.java
++++ b/src/api-impl/android/animation/PropertyValuesHolder.java
+@@ -127,29 +127,27 @@ public class PropertyValuesHolder {
+ 		this.evaluator = evaluator;
+ 	}
+ 
++	/* A fraction before 0 or after 1 (an interpolator that swings over) goes on past the first or last value, as on Android */
++	@SuppressWarnings("unchecked")
+ 	public void calculateValue(float fraction) {
+-		if (fraction < 0f)
+-			fraction = 0f;
+-		if (fraction > 1f)
+-			fraction = 1f;
+-		if (values_object != null && evaluator != null) {
+-			int i = (int)(fraction * (values_object.length - 1));
+-			float f = fraction * (values_object.length - 1) - i;
+-			value = evaluator.evaluate(f, values_object[i], values_object[i >= values_object.length - 1 ? i : i + 1]);
+-		} else if (values_object != null) {
+-			value = values_object[(int)(fraction * (values_object.length - 1) + 0.5f)];
++		int n = values_object != null ? values_object.length : values_float != null ? values_float.length : values_int != null ? values_int.length : 0;
++		if (n == 0) {
++			if (values_keyframe != null && values_keyframe.length > 0)
++				value = keyframeValue(fraction);
++			else
++				Log.e("PropertyValuesHolder", "No values set");
++			return;
++		}
++		int i = Math.max(0, Math.min((int)(fraction * (n - 1)), n - 2)), next = Math.min(i + 1, n - 1);
++		float f = fraction * (n - 1) - i;
++		if (values_object != null) {
++			value = evaluator != null ? evaluator.evaluate(f, values_object[i], values_object[next]) : values_object[f < 0.5f ? i : next];
+ 		} else if (values_float != null) {
+-			int i = (int)(fraction * (values_float.length - 1));
+-			float f = fraction * (values_float.length - 1) - i;
+-			value = values_float[i] * (1 - f) + ((f != 0.f) ? values_float[i + 1] * f : 0.f);
+-		} else if (values_int != null) {
+-			int i = (int)(fraction * (values_int.length - 1));
+-			float f = fraction * (values_int.length - 1) - i;
+-			value = (int)(values_int[i] * (1 - f) + ((f != 0.f) ? values_int[i + 1] * f : 0.f) + 0.5f);
+-		} else if (values_keyframe != null && values_keyframe.length > 0) {
+-			value = keyframeValue(fraction);
++			value = evaluator != null ? evaluator.evaluate(f, values_float[i], values_float[next])
++			                          : (Object)(values_float[i] + f * (values_float[next] - values_float[i]));
+ 		} else {
+-			Log.e("PropertyValuesHolder", "No values set");
++			value = evaluator != null ? evaluator.evaluate(f, values_int[i], values_int[next])
++			                          : (Object)(values_int[i] + (int)(f * (values_int[next] - values_int[i])));
+ 		}
+ 	}
+ 
+@@ -161,16 +159,12 @@ public class PropertyValuesHolder {
+ 		int n = kfs.length;
+ 		if (n == 1)
+ 			return kfs[0].getValue();
+-		if (fraction <= kfs[0].getFraction())
+-			return kfs[0].getValue();
+ 		for (int i = 1; i < n; i++) {
+ 			Keyframe next = kfs[i];
+ 			if (fraction < next.getFraction() || i == n - 1) {
+ 				Keyframe prev = kfs[i - 1];
+ 				float span = next.getFraction() - prev.getFraction();
+ 				float f = span > 0f ? (fraction - prev.getFraction()) / span : 1f;
+-				if (f > 1f)
+-					f = 1f;
+ 				TimeInterpolator interp = next.getInterpolator();
+ 				if (interp != null)
+ 					f = interp.getInterpolation(f);
+@@ -193,6 +187,7 @@ public class PropertyValuesHolder {
+ 		propertyValuesHolder.property_name = property_name;
+ 		propertyValuesHolder.setter = setter;
+ 		propertyValuesHolder.value = value;
++		propertyValuesHolder.evaluator = evaluator;
+ 		propertyValuesHolder.values_float = values_float;
+ 		propertyValuesHolder.values_int = values_int;
+ 		propertyValuesHolder.values_object = values_object;

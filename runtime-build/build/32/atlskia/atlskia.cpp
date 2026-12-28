@@ -45,6 +45,7 @@
 #include "include/core/SkData.h"
 #include "include/core/SkDrawable.h"
 #include "include/core/SkFont.h"
+#include "include/core/SkFontArguments.h"
 #include "include/core/SkFontMgr.h"
 #include "include/core/SkGraphics.h"
 #include "include/core/SkImage.h"
@@ -1035,10 +1036,15 @@ void gpu_current()
 	g_gpu.done.clear();
 }
 
+std::vector<void *> g_borrowed; /* textures of the app that the frame being drawn samples (image_to_draw) */
+
 /* Skia is done with GTK's context for now: GL state back to what GTK's renderer expects (it sets its program, buffers,
  * textures, samplers, viewport, scissor, blend function and framebuffer itself, the rest it takes as GL's defaults) */
 void gpu_done()
 {
+	for (void *t : g_borrowed) /* the frame is submitted: the app may draw into them again */
+		gtk.object_unref(t);
+	g_borrowed.clear();
 	if (!g_gpu.shared_gtk || g_gpu.state != 1)
 		return;
 	g_gpu.BindFramebuffer(0x8D40 /* GL_FRAMEBUFFER */, 0);
@@ -1302,6 +1308,8 @@ void mark(Ctx *c, SkRect b, bool stroked = false)
 		grow += std::max(c->paint.getStrokeWidth(), 1.0f) * 0.5f * mult;
 	}
 	b.outset(grow, grow);
+	if (const SkImageFilter *shadow = c->paint.getImageFilter(); shadow && shadow->canComputeFastBounds())
+		b = shadow->computeFastBounds(b);
 	SkRect dev = c->canvas->getTotalMatrix().mapRect(b);
 	SkIRect r = dev.roundOut();
 	r.intersect(c->canvas->getDeviceClipBounds());
@@ -1342,9 +1350,10 @@ SkTileMode tile_from(float t)
 
 /* parameter block written by android.atl.SkiaPaint (the layout is shared with it) */
 enum { FP_STYLE = 0, FP_STROKE_W, FP_MITER, FP_CAP, FP_JOIN, FP_TEXT_SIZE, FP_AA, FP_TEXT_ALIGN, FP_SH0, FP_SH1, FP_SH2,
-       FP_SH3, FP_TILE_X, FP_TILE_Y, FP_HAS_LOCAL, FP_LOCAL /*9*/, FP_CMATRIX = 24 /*20*/, FP_POS = 44 /*32*/, FP_LEN = 76 };
+       FP_SH3, FP_TILE_X, FP_TILE_Y, FP_HAS_LOCAL, FP_LOCAL /*9*/, FP_CMATRIX = 24 /*20*/, FP_POS = 44 /*32*/,
+       FP_SHADOW = 76 /*3*/, FP_LEN = 79 };
 enum { IP_COLOR = 0, IP_BLEND, IP_CF_TYPE, IP_CF_COLOR, IP_CF_BLEND, IP_SHADER, IP_NSTOPS, IP_HAS_POS, IP_COLORS = 8 /*32*/,
-       IP_LEN = 40 };
+       IP_SHADOW = 40, IP_LEN };
 enum { SHADER_NONE = 0, SHADER_LINEAR, SHADER_RADIAL, SHADER_SWEEP, SHADER_BITMAP };
 
 SkMatrix matrix_from9(const float *v)
@@ -1429,6 +1438,10 @@ void apply_paint(Ctx *c, const float *fp, const int *ip, void *texture)
 	case 2:
 		p.setColorFilter(SkColorFilters::Blend((SkColor)ip[IP_CF_COLOR], blend_from(ip[IP_CF_BLEND])));
 		break;
+	}
+	if (fp[FP_SHADOW] > 0) {
+		float sigma = fp[FP_SHADOW] * 0.57735f + 0.5f; /* Android's radius */
+		p.setImageFilter(SkImageFilters::DropShadow(fp[FP_SHADOW + 1], fp[FP_SHADOW + 2], sigma, sigma, (SkColor)ip[IP_SHADOW], nullptr));
 	}
 	c->text_size = fp[FP_TEXT_SIZE];
 	c->text_align = (int)fp[FP_TEXT_ALIGN];
@@ -2131,6 +2144,32 @@ EXPORT void atlskia_set_video_frame_fn(void *(*fn)(void *, int *))
 	g_video_frame_fn = fn;
 }
 
+/* ---- the image of a texture that is drawn onto `k` now ---- */
+sk_sp<SkImage> image_to_draw(SkCanvas *k, void *texture)
+{
+#ifdef ATL_SKIA_GPU
+	/* a frame an app drew with OpenGL (TextureView, GLSurfaceView): already a texture of GTK's contexts, sampled as it is.
+	 * Before, each was read back from the GPU and uploaded again, every frame. libandroid's egl.c sets its GL name. */
+	GrRecordingContext *gr = k->recordingContext(); /* none: the CPU draws, or this is a recording */
+	if (gr && gr == g_gpu.gr.get() && texture && gtk.object_get_data) {
+		GrGLTextureInfo ti;
+		ti.fTarget = 0x0DE1 /* GL_TEXTURE_2D */;
+		ti.fID = (unsigned)(uintptr_t)gtk.object_get_data(texture, "atl-gl-texture");
+		ti.fFormat = 0x8058 /* GL_RGBA8 */;
+		if (ti.fID) {
+			GrBackendTexture bt = GrBackendTextures::MakeGL(gtk.texture_get_width(texture), gtk.texture_get_height(texture),
+			                                                skgpu::Mipmapped::kNo, ti);
+			if (sk_sp<SkImage> img = SkImages::BorrowTextureFrom(gr, bt, kTopLeft_GrSurfaceOrigin, kRGBA_8888_SkColorType,
+			                                                     kPremul_SkAlphaType, nullptr)) {
+				g_borrowed.push_back(gtk.object_ref(texture));
+				return img;
+			}
+		}
+	}
+#endif
+	return image_for_texture(texture);
+}
+
 class VideoMark final : public SkDrawable {
 public:
 	VideoMark(void *widget, float w, float h) : widget(widget), w(w), h(h) {}
@@ -2157,7 +2196,7 @@ private:
 	{
 		int flip = 0;
 		void *texture = g_video_frame_fn ? g_video_frame_fn(widget, &flip) : nullptr;
-		sk_sp<SkImage> img = image_for_texture(texture);
+		sk_sp<SkImage> img = image_to_draw(k, texture);
 		if (!img)
 			return;
 		SkAutoCanvasRestore restore(k, true);

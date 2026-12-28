@@ -119,6 +119,8 @@ struct Gsk {
 	P (*hb_face_ref)(P);
 	P (*hb_face_blob)(P);
 	unsigned (*hb_face_index)(P);
+	unsigned (*hb_axes)(P, unsigned, unsigned *, void *); /* these two may be missing: no variable fonts then */
+	const float *(*hb_coords)(P, unsigned *);
 	const char *(*hb_blob_data)(P, unsigned *);
 	void (*hb_blob_destroy)(P);
 	/* GObject data, textures */
@@ -281,6 +283,8 @@ bool gsk_ready()
 #undef O
 	if (missing)
 		return false;
+	*(void **)&gsk.hb_axes = dlsym(RTLD_DEFAULT, "hb_ot_var_get_axis_infos");
+	*(void **)&gsk.hb_coords = dlsym(RTLD_DEFAULT, "hb_font_get_var_coords_design");
 	const char *states[4] = {"gdk_color_state_get_srgb", "gdk_color_state_get_srgb_linear", "gdk_color_state_get_rec2100_pq",
 	                         "gdk_color_state_get_rec2100_linear"};
 	for (int i = 0; i < 4; i++) {
@@ -383,7 +387,7 @@ EXPORT void atlskia_append_layer(void *snapshot, void *node, int w, int h, const
 
 /* ---- typefaces of Pango fonts: the font file Pango uses (its HarfBuzz face), at the size Pango uses ---- */
 
-struct FontInfo { sk_sp<SkTypeface> tf; float size; };
+struct FontInfo { sk_sp<SkTypeface> tf; float size; bool bold; float skew; }; /* bold, skew: made from a font without such a face */
 std::unordered_map<void *, sk_sp<SkTypeface>> g_hb_faces; /* hb_face_t (one reference held) -> typeface */
 
 void font_info_free(P p) { delete (FontInfo *)p; }
@@ -393,7 +397,7 @@ FontInfo *font_info(P font)
 	FontInfo *fi = (FontInfo *)gsk.get_qdata(font, gsk.q_font);
 	if (fi)
 		return fi;
-	fi = new FontInfo{nullptr, 0};
+	fi = new FontInfo{nullptr, 0, false, 0};
 	P desc = gsk.font_describe_abs(font);
 	if (desc) {
 		fi->size = gsk.desc_get_size(desc) / 1024.0f; /* absolute size: device pixels in Pango units */
@@ -425,6 +429,35 @@ FontInfo *font_info(P font)
 			g_hb_faces[face] = fi->tf;
 		}
 	}
+	/* a variable font has all its weights and widths in one file: the ones this Pango font stands for */
+	unsigned nc = 0;
+	const float *coords = fi->tf && gsk.hb_axes && gsk.hb_coords ? gsk.hb_coords(hbf, &nc) : nullptr;
+	if (coords && nc) {
+		struct Axis { unsigned index, tag, name, flags; float min, def, max; unsigned reserved; }; /* hb_ot_var_axis_info_t */
+		static_assert(sizeof(Axis) == 32, "hb_ot_var_axis_info_t");
+		Axis axes[16];
+		unsigned n = 16;
+		gsk.hb_axes(face, 0, &n, axes);
+		SkFontArguments::VariationPosition::Coordinate at[16];
+		if (n > nc)
+			n = nc;
+		for (unsigned i = 0; i < n; i++)
+			at[i] = {axes[i].tag, coords[i]};
+		sk_sp<SkTypeface> v = fi->tf->makeClone(SkFontArguments().setVariationDesignPosition({at, (int)n}));
+		if (v)
+			fi->tf = v;
+	}
+	/* what fontconfig's rules add to a font that has no bold or no slanted face */
+	static P (*get_pattern)(P) = (P (*)(P))dlsym(RTLD_DEFAULT, "pango_fc_font_get_pattern");
+	static int (*get_bool)(P, const char *, int, int *) = (int (*)(P, const char *, int, int *))dlsym(RTLD_DEFAULT, "FcPatternGetBool");
+	static int (*get_matrix)(P, const char *, int, double **) = (int (*)(P, const char *, int, double **))dlsym(RTLD_DEFAULT, "FcPatternGetMatrix");
+	P pattern = get_pattern && get_bool && get_matrix ? get_pattern(font) : nullptr;
+	int bold = 0;
+	double *m = nullptr; /* FcMatrix: xx, xy, yx, yy */
+	if (pattern && !get_bool(pattern, "embolden", 0, &bold))
+		fi->bold = bold != 0;
+	if (pattern && !get_matrix(pattern, "matrix", 0, &m) && m && m[0] != 0)
+		fi->skew = (float)(-m[1] / m[0]);
 	if (!fi->tf)
 		fi->tf = g_typeface;
 	gsk.set_qdata_full(font, gsk.q_font, fi, font_info_free);
@@ -569,8 +602,7 @@ void draw_texture(Frame &f, P texture, const SkRect &dst, const SkSamplingOption
 		f.k->restore();
 		return;
 	}
-	sk_sp<SkImage> img = image_for_texture(texture);
-	if (img)
+	if (sk_sp<SkImage> img = image_to_draw(f.k, texture))
 		f.k->drawImageRect(img, dst, so);
 }
 
@@ -701,6 +733,8 @@ sk_sp<SkTextBlob> glyph_blob(P pfont, const PGlyph *g, unsigned n)
 	if (ids.empty())
 		return nullptr;
 	SkFont font(fi->tf, fi->size);
+	font.setEmbolden(fi->bold);
+	font.setSkewX(fi->skew);
 	font.setSubpixel(true);
 	font.setEdging(SkFont::Edging::kAntiAlias);
 	font.setHinting(SkFontHinting::kSlight);

@@ -47,12 +47,34 @@ use the assembled tree. Patch numbers specify application order.
 | 1650 | Transforming a path no longer leaks memory; `transform(matrix, out)` writes `out` |
 | 1660 | A view is drawn again when only the transparency, place or scale of one of its layers changed: Compose menus that fade in |
 | 1670 | Paints and text layouts give their native memory back when nobody uses them any more |
+| 1690 | What an app draws with OpenGL into a view reaches the window without a copy; a `TextureView` out of sight ends its surface |
+| 1700 | The app's own fonts, icon fonts among them; `Paint.getTextBounds()` is the drawn shape |
+| 1710 | Layout events for `ImageView`, `TextView` and `ProgressBar`; several attach listeners; overlay parents; `Space`; `android:translationX/Y` |
+| 1720 | An `ImageView` draws its image in the image's own size and the view's state; no GTK button behind an `ImageButton` |
+| 1730 | `View` scale, rotation, pivot and matrix; a view's size and place are read from `View`, not from an app's fields of the same names |
+| 1740 | `TextView` line limits and ellipsis; letter spacing, underline and strike-through in `Paint`, layouts, spans and `TextView` |
+| 1750 | Views cut off at their outline (round corners) and clip bounds; drawables' outlines; shadows of `Paint` and `TextView` |
+| 1760 | ImageView: tints, colour filters, scale types, `adjustViewBounds`; `new Matrix(src)` copies |
+| 1770 | Methods that had no native (`tests/natives.py`): OpenGL ES 1 projection and buffers, skewed matrices, system keys, signals |
+| 1780 | TextView: text appearance, current colour, line count, line spacing, `setMaxLines` over paragraphs; text of check boxes; `fillViewport` |
 | 1790 | A video goes on in software when the TV's player fails after the start |
+| 1790 | Progress bars and sliders: tints, colours of the app's drawable, `max` and `progress` from a layout |
+| 1800 | Every weight of an app's own font (they were rounded to normal and bold); weight and slant of variable fonts |
+| 1810 | `android.view.animation`: fades, moves, turns and stretches run (AOSP's classes), `loadAnimation`, `clearAnimation`, listeners |
+| 1820 | The Java heap is collected when the app goes still after a burst; `ATL_HEAP_DUMP=<MB>:<file>` |
+| 1830 | `Shader.setLocalMatrix` for gradients |
+| 1840 | Bold and slanted text in an app's font that has no such face (fontconfig's synthetic rules; the Skia side is in atlroot.inc) |
+| 1850 | The focus frame is drawn above a dialog |
 | 1860 | More calls find an app's data directory |
+| 1860 | Dialogs darken what is behind them as their theme and the app say (always 50 % before) |
+| 1880 | Colours between two colours, and values past the end of an animation (overshoot) |
+| 1890 | `AnimatedVectorDrawable`, `<animation-list>`, drawable levels (`LevelListDrawable`, `ClipDrawable`, `RotateDrawable`), path morphing |
 | 1895 | `Window.takeSurface` and `addContentView` |
 | 1900 | The release of a held arrow, native key queues, key listeners of plain views |
+| 1900 | Hue, saturation and value of colours; `Canvas.skew`, `drawRGB`, `drawDoubleRoundRect`, `Paint.getFontSpacing`, `Bitmap.sameAs` |
 | 1905 | A native activity keeps its picture when the app shows a view |
 | 1910 | `PopupWindow.update`, popups outside the window, no background without a theme |
+| 1910 | `postInvalidateDelayed`, `onVisibilityAggregated`, `onWindowVisibilityChanged`, `addContentView`, `setImageURI`, volume steps and muting |
 | 1915 | `AudioTrack`: the old stereo constant, channel and format getters |
 | 1920 | Shared storage under its fixed names (`/sdcard`, `/storage/emulated/0`, ...) |
 | 1920 | `CookieManager` reads and clears the cookies of the TV's web engine, so sign-in pages give the app its session |
