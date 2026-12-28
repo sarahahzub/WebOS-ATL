@@ -1,0 +1,90 @@
+Subject: [PATCH] WebView: complete pending evaluations when helper disconnects
+
+A lost helper connection must not keep JavaScript callbacks alive forever. Drain pending evaluations once with null, including write/flush failure, and prevent registration after the connection closes.
+
+diff --git a/src/api-impl/android/webkit/CbeEngine.java b/src/api-impl/android/webkit/CbeEngine.java
+--- a/src/api-impl/android/webkit/CbeEngine.java
++++ b/src/api-impl/android/webkit/CbeEngine.java
+@@ -192,15 +192,7 @@
+ 						event(line);
+ 				} catch (Exception e) {
+ 				}
+-				System.err.println(TAG + "helper connection closed");
+-				closed = true;
+-				post(new Runnable() {
+-					public void run() {
+-						WebView v = owner.get();
+-						if (v != null)
+-							v.internalRendererGone(true);
+-					}
+-				}, 0);
++				connectionClosed();
+ 			}
+ 		};
+ 		t.setDaemon(true);
+@@ -222,13 +214,44 @@
+ 		}
+ 	}
+ 
++	/* A disconnected helper cannot answer outstanding JS requests. Close and detach the pending
++	 * callbacks atomically with registration, then deliver failure outside their lock. EOF and
++	 * a concurrent write error can both reach this method; only the first one completes them. */
++	private void connectionClosed() {
++		final ArrayList<ValueCallback<String>> pending;
++		synchronized (evals) {
++			if (closed)
++				return;
++			closed = true;
++			pending = new ArrayList<ValueCallback<String>>(evals.values());
++			evals.clear();
++		}
++		System.err.println(TAG + "helper connection closed");
++		try {
++			out.close();
++		} catch (IOException ignored) {
++		}
++		for (final ValueCallback<String> cb : pending)
++			post(new Runnable() {
++				public void run() { cb.onReceiveValue("null"); }
++			}, 0);
++		final WebView v = owner.get();
++		if (v != null)
++			post(new Runnable() {
++				public void run() { v.internalRendererGone(true); }
++			}, 0);
++	}
++
+ 	private synchronized void send(String cmd, String arg) {
++		if (closed)
++			return;
+ 		try {
+ 			String line = arg == null ? cmd : cmd + " " + arg.replace('\n', ' ').replace('\r', ' ');
+ 			out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+ 			out.flush();
+ 		} catch (Exception e) {
+ 			System.err.println(TAG + "send " + cmd + ": " + e);
++			connectionClosed();
+ 		}
+ 	}
+ 
+@@ -650,9 +673,18 @@
+ 			return;
+ 		}
+ 		int id;
++		boolean disconnected;
+ 		synchronized (evals) {
+-			id = nextEval++;
+-			evals.put(id, cb);
++			disconnected = closed;
++			id = disconnected ? 0 : nextEval++;
++			if (!disconnected)
++				evals.put(id, cb);
++		}
++		if (disconnected) {
++			post(new Runnable() {
++				public void run() { cb.onReceiveValue("null"); }
++			}, 0);
++			return;
+ 		}
+ 		send("js", "(function(){var r;try{r=" + oneLine(script) + ";}catch(e){r=null}" +
+ 		           "if(r===undefined)r=null;window.atlBridge&&atlBridge.call('__jsr',{i:" + id + ",v:r});})()");
