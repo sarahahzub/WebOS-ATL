@@ -2,6 +2,14 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.264
+
+An experimental version for TVs with webOS 3. It takes the place of 0.2.263, which should not be used any more. On newer TVs there is no reason to install it.
+
+- **webOS 3: web pages inside apps.** Sign-in and help pages stayed empty, because webOS 3 had no web engine that ATL WebOS could use. The TV's own browser now shows them, through a small web app that ATL WebOS installs by itself. The first test on a TV with webOS 3.9 went well: the page, BACK and Home work.
+- **webOS 3: the next page.** After a page was closed, the app could not open another one until it was started again. The next page should now open. This is tested only without a TV so far, so please report how it goes.
+- **webOS 3: safer pages.** In 0.2.263 a page inside an app could read other sites with what you were signed in to there, and some of the app's own files. That is closed. This part comes with the small web app, so open ATL WebOS once after the update.
+
 ## 0.2.263
 
 An experimental version for TVs with webOS 3. On newer TVs there is no reason to install it.
