@@ -1,8 +1,19 @@
 # linkredir.py [SECONDS]: linktest case 2 on the TV: http://127.0.0.1:18765/redir answers 302 with an atltest:// link,
-# as a sign-in page's server does (loopback only, stops by itself after SECONDS, default 120)
+# as a sign-in page's server does; case 4: /cookies sets cookies as one does (loopback only, stops by itself after
+# SECONDS, default 120)
 import http.server, sys, time
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == '/cookies':
+            self.send_response(200)
+            for c in ('sid=new-1; HttpOnly; Max-Age=9999; Path=/', 'old=old-2; HttpOnly; Max-Age=9999; Path=/',
+                      'deep=no; Max-Age=9999; Path=/other', 'late=no; Max-Age=0; Path=/'):
+                self.send_header('Set-Cookie', c)
+            self.send_header('Content-Type', 'text/html')
+            self.send_header('Content-Length', '7')
+            self.end_headers()
+            self.wfile.write(b'cookies')
+            return
         self.send_response(302)
         self.send_header('Location', 'atltest://redirect?code=2&state=s2')
         self.send_header('Content-Length', '0')

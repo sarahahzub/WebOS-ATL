@@ -44,9 +44,11 @@ all of them.
   "webview", on top) and is shown once the ATL window is on screen (`ATLCBE_SHOWN`). BACK goes to the app's
   `onBackPressed`, as on Android.
 - Control from ATL (`android.webkit.CbeEngine`) over TCP loopback, port in `<data>/control.port`. Commands: `load`,
-  `js`, `addscript`, `show`, `hide`, `focus`, `unfocus`, `back`, `reload`, `ua`, `bg`, `ret`, `quit`. Events:
+  `js`, `addscript`, `show`, `hide`, `focus`, `unfocus`, `back`, `reload`, `ua`, `bg`, `ret`, `cookies`, `quit`. Events:
   `ready`, `started`, `finished`, `failed`, `title`, `progress`, `history`, `call` (JavaScript bridge), `close`,
   `gone`, `backtop`. A local HTTP port carries `addJavascriptInterface` calls from the page (synchronous XHR).
+- Cookies (`CookieManager`): `cookies flush` and `cookies clear` only make the engine store or remove them; ATL reads the
+  values from the profile's `Cookies` file, never over the port (test: case 4 of `runtime-build/tests/linktest`).
 - Limits: one engine view per app; the engine window is shown only for a WebView of at least 60% of the screen in
   both directions (LG shows the layer full-screen); no `shouldInterceptRequest` or request headers.
 - **Bench without a TV:** `python3 atlcbe/bridgetest.py` runs the JavaScript bridge without the engine.
