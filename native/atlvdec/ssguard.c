@@ -49,13 +49,18 @@ static int (*ss_hunreg)(SSHCtx *);
 static bool (*ss_cancel)(LSHandle *, unsigned long, void *);
 static SSHCtx *ss_sub_ctx;
 static unsigned long ss_sub_tok;
-static int ss_registered, ss_via_helper, ss_logged;
+static volatile int ss_registered; /* callbacks can come on libhelpers' thread */
+static volatile int ss_idle = 3;   /* seconds since something played, up to 3 */
+static volatile int ss_wait;       /* seconds until a refused registration is tried again */
+static int ss_via_helper, ss_logged, ss_last_reg = -1, ss_last_ack = -1;
 static LSHandle *ss_bus;
-static char ss_state[600], ss_client[200];
+static char ss_state[600], ss_awake[600], ss_client[200];
 
-#define SSL(...)                                                         \
+/* the first 120 lines, then only changes of the guard's state (change != 0) */
+#define SSL(...) SSLC(0, __VA_ARGS__)
+#define SSLC(change, ...)                                                \
 	do {                                                             \
-		if (ss_logged++ < 120) {                                 \
+		if (ss_logged++ < 120 || (change)) {                     \
 			fprintf(stderr, "atlvdec: screensaver: " __VA_ARGS__); \
 			fputc('\n', stderr);                             \
 		}                                                        \
@@ -112,22 +117,26 @@ static int ss_send(const char *uri, const char *payload, SSFilter cb, int multip
 	return ok;
 }
 
-static int ss_playing(void)
+static int ss_flag(const char *path)
 {
-	int playing = 0;
-	FILE *f = fopen(ss_state, "r");
+	int on = 0;
+	FILE *f = fopen(path, "r");
 	if (f) {
-		if (fscanf(f, "%d", &playing) != 1)
-			playing = 0;
+		if (fscanf(f, "%d", &on) != 1)
+			on = 0;
 		fclose(f);
 	}
-	return playing;
+	return on;
 }
 
-static void ss_unregister(void)
+/* a hardware video plays, or the app keeps the screen on (ATL writes <socket>.awake: FLAG_KEEP_SCREEN_ON, wake locks) */
+static int ss_playing(void)
 {
-	if (!ss_registered)
-		return;
+	return ss_flag(ss_state) || ss_flag(ss_awake);
+}
+
+static void ss_drop_subscription(void)
+{
 	if (ss_via_helper) {
 		if (ss_sub_ctx && ss_hunreg)
 			ss_hunreg(ss_sub_ctx);
@@ -141,8 +150,16 @@ static void ss_unregister(void)
 		ss_err_reset(&e);
 		ss_sub_tok = 0;
 	}
+}
+
+static void ss_unregister(void)
+{
+	if (!ss_registered)
+		return;
+	ss_drop_subscription();
 	ss_registered = 0;
-	SSL("unregistered (nothing playing)");
+	ss_last_reg = ss_last_ack = -1;
+	SSLC(1, "unregistered (nothing playing)");
 }
 
 static bool ss_on_request(LSHandle *h, LSMessage *m, void *u)
@@ -173,11 +190,13 @@ static bool ss_on_request(LSHandle *h, LSMessage *m, void *u)
 	ts[n] = 0;
 	if (!n)
 		return true;
-	int playing = ss_playing();
+	/* a short stop (the next item, a seek, late audio) is not the end: the screen saver would stay over what comes next */
+	int playing = ss_playing() || ss_idle < 3;
 	char resp[400];
 	snprintf(resp, sizeof resp, "{\"clientName\":\"%s\",\"ack\":%s,\"timestamp\":%s}", ss_client,
 	         playing > 0 ? "false" : "true", ts);
-	SSL("answer %s (playing %d)", resp, playing);
+	SSLC(playing != ss_last_ack, "answer %s (playing %d)", resp, playing);
+	ss_last_ack = playing;
 	ss_send("luna://com.webos.service.tvpower/power/responseScreenSaverRequest", resp, ss_drop, 0);
 	return true;
 }
@@ -187,7 +206,16 @@ static bool ss_on_register(LSHandle *h, LSMessage *m, void *u)
 	const char *p = ss_text(m);
 	if (strstr(p, "\"timestamp\""))
 		return ss_on_request(h, m, u);
-	SSL("register reply %.200s", p);
+	/* refused, or the TV's service went away: try again in 5 s */
+	const char *r = strstr(p, "\"returnValue\"");
+	r = r ? strchr(r, ':') : NULL;
+	int ok = !r || strncmp(r + 1 + strspn(r + 1, " "), "false", 5);
+	SSLC(ok != ss_last_reg, "register reply %.200s", p);
+	ss_last_reg = ok;
+	if (!ok) {
+		ss_wait = 5;
+		ss_registered = 0;
+	}
 	return true;
 }
 
@@ -263,21 +291,25 @@ static void ss_child(pid_t parent)
 	}
 	char reg[300];
 	snprintf(reg, sizeof reg, "{\"subscribe\":true,\"clientName\":\"%s\"}", ss_client);
-	int idle_ticks = 0, tick = 0;
+	int tick = 0;
 	while (getppid() == parent) {
 		if (iter && ctx)
 			for (int n = 0; n < 16 && iter(ctx, 0); n++) {
 			}
 		if (++tick % 10 == 0) { /* once a second */
+			if (ss_wait > 0)
+				ss_wait--;
 			if (ss_playing() > 0) {
-				idle_ticks = 0;
-				if (!ss_registered &&
-				    ss_send("luna://com.webos.service.tvpower/power/registerScreenSaverRequest", reg,
-				            ss_on_register, 1)) {
-					ss_registered = 1;
-					SSL("registered (video playing)");
+				ss_idle = 0;
+				if (!ss_registered && !ss_wait) {
+					ss_drop_subscription(); /* a refused one */
+					ss_registered = 1; /* before the call: its reply can come first */
+					SSL("registering (video playing, or the app keeps the screen on)");
+					if (!ss_send("luna://com.webos.service.tvpower/power/registerScreenSaverRequest", reg,
+					             ss_on_register, 1))
+						ss_registered = 0;
 				}
-			} else if (ss_registered && ++idle_ticks >= 3) {
+			} else if (ss_idle < 3 && ++ss_idle >= 3) {
 				ss_unregister();
 			}
 		}
@@ -285,6 +317,7 @@ static void ss_child(pid_t parent)
 	}
 	ss_unregister();
 	unlink(ss_state);
+	unlink(ss_awake);
 	_exit(0);
 }
 
@@ -301,6 +334,8 @@ void ssguard_start(const char *socket_path, const char *appid)
 	if (getenv("ATLVDEC_SSG_PID")) /* re-exec'd (fresh process): the guard of the first exec still runs */
 		return;
 	snprintf(ss_state, sizeof ss_state, "%s", state_path);
+	snprintf(ss_awake, sizeof ss_awake, "%s.awake", socket_path);
+	unlink(ss_awake); /* the last run's */
 	snprintf(ss_client, sizeof ss_client, "%s", appid);
 	ssguard_state(0);
 	pid_t parent = getpid();

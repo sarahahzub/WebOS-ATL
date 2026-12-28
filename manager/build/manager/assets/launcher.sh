@@ -150,12 +150,17 @@ if [ "$HW" != 0 ] && [ -x "$D/bin/run" ] && [ -f "$D/bin/run.sh" ] && [ "$(head 
 		"$D/bin/run" "$V" 2>> "$R/vdec.log" &
 	VDEC=$!
 	o "hardware video helper pid $VDEC"
-	HWENV="ATL_HWDEC=1 ATL_HWDEC_SOCK=$V ATL_HWDEC_CAPS=$R/hwcaps.json"
+	HWENV="ATL_AWAKE=$V.awake ATL_HWDEC=1 ATL_HWDEC_SOCK=$V ATL_HWDEC_CAPS=$R/hwcaps.json"
 	SHENV="XDGSHIM_EXPORT=$V.winid XDGSHIM_NOOPAQUE=1"
 	if grep -q '^video-hole=clear' "$M/rt/atl/FEATURES" 2>/dev/null; then SHENV="$SHENV XDGSHIM_HOLE=clear"; fi
 else
 	HWENV=; SHENV=
 	o "hardware video off"
+	if [ "$(head -c 4 "$D/bin/run" 2>/dev/null)" = "$(printf '\177ELF')" ]; then  # still the screen saver guard
+		env APPID=$ID ATLVDEC_GUARD_ONLY=1 "$D/bin/run" "$V" 2>> "$R/vdec.log" &
+		VDEC=$!
+		HWENV="ATL_AWAKE=$V.awake"
+	fi
 fi
 # WebViews on the TV's own web engine (LG's libcbe.so, the Chromium webOS runs its web apps on): the app's bin/run
 # with libatlcbe.so next to it is the engine helper, started by ATL at the first WebView (android.webkit.CbeEngine);
@@ -281,7 +286,7 @@ fi
 ( while sleep 60; do trim; cbetrim; [ "$GPUENV" = ATL_GPU_WL=1 ] && rm -f "$R/gpu-failed"; done ) < /dev/null > /dev/null 2>&1 &
 TRIM=$!
 # the helper must not outlive the app: one stuck in NDL holds the TV's only video decoder
-vstop() { [ -n "$VDEC" ] || return; kill $VDEC 2>/dev/null; i=0; while kill -0 $VDEC 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $VDEC 2>/dev/null; rm -f "$V" "$V.winid" "$V.winid.region"; }
+vstop() { [ -n "$VDEC" ] || return; kill $VDEC 2>/dev/null; i=0; while kill -0 $VDEC 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $VDEC 2>/dev/null; rm -f "$V" "$V.a" "$V.awake" "$V.playing" "$V.winid" "$V.winid.region"; }
 stop() { o "$1"; rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"closed (stopped by webOS: $1)\"}"; kill $TRIM 2>/dev/null; kill $ATL 2>/dev/null; sleep 1; kill -9 $ATL 2>/dev/null; kill $SHIM 2>/dev/null; vstop; exit 0; }
 trap 'stop TERM' TERM
 trap 'stop INT' INT
