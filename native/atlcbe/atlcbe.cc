@@ -1473,7 +1473,10 @@ extern "C" __attribute__((visibility("default"))) int atlcbe_main(int argc, char
                       "--disable-oop-rasterization", "--num-raster-threads=1", "--force-gpu-mem-available-mb=250",
                       "--ignore-gpu-blacklist", "--enable-threaded-compositing", "--enable-neva-ime",
                       "--autoplay-policy=no-user-gesture-required", "--force-low-end-device-mode",
-                      "--enable-features=NetworkServiceInProcess2", "--user-agent-suffix=SmartTV"};
+                      "--enable-features=NetworkServiceInProcess2", "--user-agent-suffix=SmartTV",
+                      // no passkeys, as in Android's WebView: LG's engine offers them, but no request is ever answered
+                      // (not even after its timeout), and a sign-in page that asks for one waits forever
+                      "--disable-blink-features=WebAuth"};
   for (const char* s : sw)
     args[na++] = s;
   static char a_nl[640];
