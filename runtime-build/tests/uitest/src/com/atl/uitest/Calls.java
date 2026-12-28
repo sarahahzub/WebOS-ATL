@@ -92,6 +92,44 @@ final class Calls {
 					throw new AssertionError("another picture is the same");
 			}
 		});
+		check("volume", new Check() {
+			@Override public void run() {
+				android.media.AudioManager m = (android.media.AudioManager)a.getSystemService(android.content.Context.AUDIO_SERVICE);
+				int music = android.media.AudioManager.STREAM_MUSIC, full = m.getStreamMaxVolume(music);
+				m.setStreamVolume(music, full, 0);
+				m.adjustStreamVolume(music, android.media.AudioManager.ADJUST_LOWER, 0);
+				int lower = m.getStreamVolume(music);
+				m.adjustStreamVolume(music, android.media.AudioManager.ADJUST_MUTE, 0);
+				boolean muted = m.isStreamMute(music);
+				m.adjustStreamVolume(music, android.media.AudioManager.ADJUST_UNMUTE, 0);
+				int back = m.getStreamVolume(music);
+				m.setStreamVolume(music, full, 0);
+				if (lower >= full || lower <= 0 || !muted || back != lower)
+					throw new AssertionError(full + ", " + lower + ", " + muted + ", " + back);
+			}
+		});
+		check("audio-session", new Check() {
+			@Override public void run() {
+				android.media.AudioManager m = (android.media.AudioManager)a.getSystemService(android.content.Context.AUDIO_SERVICE);
+				int id = m.generateAudioSessionId();
+				if (id <= 0 || m.generateAudioSessionId() == id)
+					throw new AssertionError("session " + id);
+				android.media.AudioFormat f = new android.media.AudioFormat.Builder().setSampleRate(48000).setEncoding(2)
+				        .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_STEREO).build();
+				android.media.AudioAttributes u = new android.media.AudioAttributes.Builder().setUsage(1).build();
+				android.media.AudioTrack given = new android.media.AudioTrack.Builder().setAudioAttributes(u).setAudioFormat(f)
+				        .setBufferSizeInBytes(19200).setSessionId(id).build();
+				android.media.AudioTrack own = new android.media.AudioTrack.Builder().setAudioAttributes(u).setAudioFormat(f)
+				        .setBufferSizeInBytes(19200).build();
+				int g = given.getAudioSessionId(), o = own.getAudioSessionId();
+				given.play();
+				android.media.AudioDeviceInfo d = given.getRoutedDevice();
+				given.release();
+				own.release();
+				if (g != id || o <= 0 || o == id || d == null || !d.isSink())
+					throw new AssertionError("asked " + id + ", got " + g + ", own " + o + ", device " + d);
+			}
+		});
 		check("matrix", new Check() {
 			@Override public void run() {
 				Matrix m = new Matrix();

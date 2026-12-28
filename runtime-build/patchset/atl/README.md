@@ -67,6 +67,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1850 | The focus frame is drawn above a dialog |
 | 1860 | More calls find an app's data directory |
 | 1860 | Dialogs darken what is behind them as their theme and the app say (always 50 % before) |
+| 1870 | Audio session ids, `AudioRouting`, `AudioTrack.Builder.setSessionId` |
 | 1880 | Colours between two colours, and values past the end of an animation (overshoot) |
 | 1890 | `AnimatedVectorDrawable`, `<animation-list>`, drawable levels (`LevelListDrawable`, `ClipDrawable`, `RotateDrawable`), path morphing |
 | 1895 | `Window.takeSurface` and `addContentView` |

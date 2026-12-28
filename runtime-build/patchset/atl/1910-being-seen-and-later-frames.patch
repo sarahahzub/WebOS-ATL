@@ -6,7 +6,7 @@ Subject: [PATCH] What views hear about being seen, frames asked for later,
 
 View.postInvalidateDelayed did nothing, so a view that asks for each next frame itself stood still. onVisibilityAggregated and
 onWindowVisibilityChanged were never called, onVisibilityChanged not for a ViewGroup. Activity.addContentView dropped the
-view, ImageView.setImageURI showed nothing. TextView.setEms, and
+view, ImageView.setImageURI showed nothing. AudioManager.adjustStreamVolume and setStreamMute, TextView.setEms, and
 Window.getCurrentFocus, getLayoutInflater and addContentView.
 ---
 
@@ -26,10 +26,10 @@ index 4ca593c..8850f49 100644
  	handle_cache.view.propagateInvalidation = _METHOD(handle_cache.view.class, "propagateInvalidation", "()V");
  
 diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
-index be9a693..fd66bd1 100644
+index e3ac2c3..7345c1b 100644
 --- a/src/api-impl/android/app/Activity.java
 +++ b/src/api-impl/android/app/Activity.java
-@@ -688,6 +688,12 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+@@ -691,6 +691,12 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
  		setContentView(view);
  	}
  
@@ -42,11 +42,51 @@ index be9a693..fd66bd1 100644
  	public void setContentView(View view) {
  		window.setContentView(view);
  		onContentChanged();
+diff --git a/src/api-impl/android/media/AudioManager.java b/src/api-impl/android/media/AudioManager.java
+index ac5c46c..1a8aa41 100644
+--- a/src/api-impl/android/media/AudioManager.java
++++ b/src/api-impl/android/media/AudioManager.java
+@@ -97,8 +97,34 @@ public class AudioManager {
+ 		nativeSetStreamVolume(index);
+ 	}
+ 
++	public static final int ADJUST_RAISE = 1;
++	public static final int ADJUST_LOWER = -1;
++	public static final int ADJUST_SAME = 0;
++	public static final int ADJUST_MUTE = -100;
++	public static final int ADJUST_UNMUTE = 100;
++	public static final int ADJUST_TOGGLE_MUTE = 101;
++
++	private static int volumeBeforeMute = 100;
++
++	public void adjustStreamVolume(int streamType, int direction, int flags) {
++		int now = getStreamVolume(streamType), max = getStreamMaxVolume(streamType);
++		boolean mute = direction == ADJUST_MUTE || direction == ADJUST_TOGGLE_MUTE && now > 0;
++		if (mute && now > 0) {
++			volumeBeforeMute = now;
++			setStreamVolume(streamType, 0, flags);
++		} else if ((direction == ADJUST_UNMUTE || direction == ADJUST_TOGGLE_MUTE) && now == 0) {
++			setStreamVolume(streamType, volumeBeforeMute, flags);
++		} else if (direction == ADJUST_RAISE || direction == ADJUST_LOWER) {
++			setStreamVolume(streamType, now + direction * Math.max(1, max / 15), flags); /* Android's volume has 15 steps */
++		}
++	}
++
++	public void adjustVolume(int direction, int flags) { adjustStreamVolume(STREAM_MUSIC, direction, flags); }
++	public void adjustSuggestedStreamVolume(int direction, int stream, int flags) { adjustVolume(direction, flags); }
++	public void setStreamMute(int streamType, boolean mute) { adjustStreamVolume(streamType, mute ? ADJUST_MUTE : ADJUST_UNMUTE, 0); }
++
+ 	public boolean isStreamMute(int streamType) {
+-		return false;
++		return volume == 0;
+ 	}
+ 
+ 	public boolean isMusicActive() {
 diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
-index 037b7a1..fa5ed80 100644
+index 96b7445..df495bb 100644
 --- a/src/api-impl/android/view/View.java
 +++ b/src/api-impl/android/view/View.java
-@@ -1725,6 +1725,39 @@ public class View implements Drawable.Callback {
+@@ -1726,6 +1726,39 @@ public class View implements Drawable.Callback {
  		onVisibilityChanged(changedView, visibility);
  	}
  
@@ -86,7 +126,7 @@ index 037b7a1..fa5ed80 100644
  	public void setVisibility(int visibility) {
  		if (visibility == this.visibility)
  			return;
-@@ -1743,6 +1776,8 @@ public class View implements Drawable.Callback {
+@@ -1744,6 +1777,8 @@ public class View implements Drawable.Callback {
  		else
  			propagateInvalidation(); /* a recording of the parent still has it */
  		dispatchVisibilityChanged(this, visibility);
@@ -95,7 +135,7 @@ index 037b7a1..fa5ed80 100644
  	}
  
  	public void setPadding(int left, int top, int right, int bottom) {
-@@ -1844,6 +1879,20 @@ public class View implements Drawable.Callback {
+@@ -1845,6 +1880,20 @@ public class View implements Drawable.Callback {
  		});
  	}
  
@@ -116,6 +156,24 @@ index 037b7a1..fa5ed80 100644
  	public void postInvalidate(final int left, final int top, final int right, final int bottom) {
  		getHandler().post(new Runnable() {
  			@Override
+@@ -3116,8 +3165,6 @@ public class View implements Drawable.Callback {
+ 		}
+ 		if (keepScreenOn)
+ 			keepScreen(true);
+-		if (background != null)
+-			background.setVisible(getVisibility() == VISIBLE, false);
+ 		if (floating_observer != null) {
+ 			getViewTreeObserver().merge(floating_observer);
+ 			floating_observer = null;
+@@ -3130,8 +3177,6 @@ public class View implements Drawable.Callback {
+ 		}
+ 		if (keepScreenOn)
+ 			keepScreen(false);
+-		if (background != null)
+-			background.setVisible(false, false); /* what moves in it rests */
+ 		mAttachInfo = null;
+ 	}
+ 
 diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
 index c70830e..dd08801 100644
 --- a/src/api-impl/android/view/ViewGroup.java
@@ -148,10 +206,10 @@ index c70830e..dd08801 100644
  	protected native void native_removeView(long widget, long child);
  	@Override
 diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
-index a89051c..d8c7cba 100644
+index 1cd5ff6..fa05060 100644
 --- a/src/api-impl/android/view/Window.java
 +++ b/src/api-impl/android/view/Window.java
-@@ -180,6 +180,27 @@ public class Window {
+@@ -181,6 +181,27 @@ public class Window {
  		setContentView(LayoutInflater.from(context).inflate(layoutResID, null));
  	}
  
