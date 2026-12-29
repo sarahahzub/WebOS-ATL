@@ -195,13 +195,18 @@ def refused(exe, cli):
     h.end()
 
 
-def refused_twice(exe, cli):  # NDL refuses it too
+def refused_twice(exe, cli):  # NDL refuses it too: the helper hangs up, and ATL decodes in software
     h = Helper(exe, SFSTUB_NO_LOAD="1", NDLSTUB_NO_LOAD="1")
     s = h.open()
-    play(s, 0, 0, 96)
+    hung_up = False
+    try:
+        play(s, 0, 0, 96)
+    except OSError:
+        hung_up = True
     time.sleep(.5)
     n = h.log().count("NDL_DirectMediaLoad(")
     check("refused by both: not tried again for every AU", n == 1, "%d NDL Loads" % n)
+    check("refused by both: the app is told", hung_up)
     h.end()
 
 
