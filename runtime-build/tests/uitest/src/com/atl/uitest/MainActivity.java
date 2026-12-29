@@ -123,6 +123,11 @@ public class MainActivity extends Activity {
 		/* marker: the content's top-left corner, found in the screenshot by the harness */
 		View mk = new View(this); mk.setBackgroundColor(0xff123456); root.addView(mk, at(0, 0, 12, 12));
 
+		if ("spinners".equals(System.getenv("UITEST_CASE"))) {
+			Spinners.start(this);
+			h.postDelayed(new Step(this, 99), 1500);
+			return;
+		}
 		if ("focusframe".equals(System.getenv("UITEST_CASE"))) {
 			FocusFrame host = new FocusFrame(this);
 			root.addView(host, at(0, 40, 300, 300));

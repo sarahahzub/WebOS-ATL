@@ -55,6 +55,8 @@ use the assembled tree. Patch numbers specify application order.
 | 1910 | `PopupWindow.update`, popups outside the window, no background without a theme |
 | 1915 | `AudioTrack`: the old stereo constant, channel and format getters |
 | 1920 | Shared storage under its fixed names (`/sdcard`, `/storage/emulated/0`, ...) |
+| 1950 | A `Spinner` can have a background: apps with AppCompat's closed at the start |
+| 1960 | A job that waits for a change of content (a new photo) waits, instead of running again and again |
 
 ## Read or compare the source
 
