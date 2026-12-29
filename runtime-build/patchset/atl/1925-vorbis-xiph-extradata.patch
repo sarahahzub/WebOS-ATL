@@ -1,0 +1,95 @@
+From 00d569f2e72fb4ce03706b9b7881803b86c7f989 Mon Sep 17 00:00:00 2001
+From: Lauri Nomme <lauri.nomme@gmail.com>
+Date: Tue, 29 Dec 2026 22:28:35 +0200
+Subject: [PATCH] MediaCodec: synthesize Xiph Vorbis extradata from csd-0/csd-1
+
+Media3 returns Vorbis codec private data as csd-0, the 30-byte
+identification header, and csd-1, the setup header. MediaCodec.configure
+passed only csd-0 to native_configure_audio, which hands it to FFmpeg as
+extradata. FFmpeg's vorbis_decode_init expects Xiph-laced extradata with
+three headers (identification, comment, setup); it rejects the bare
+identification header with "Extradata corrupt" and the decoder later
+crashes with SIGSEGV.
+
+Add a helper that builds the Xiph-laced extradata [0x02, lacing length
+of csd-0, 0 for an empty comment header, csd-0, csd-1] for audio/vorbis,
+and passes through extradata that already starts with 0x02.
+---
+ src/api-impl/android/media/MediaCodec.java | 54 +++++++++++++++++++++-
+ 1 file changed, 52 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/media/MediaCodec.java b/src/api-impl/android/media/MediaCodec.java
+index 708e54e..9fede62 100644
+--- a/src/api-impl/android/media/MediaCodec.java
++++ b/src/api-impl/android/media/MediaCodec.java
+@@ -114,8 +114,11 @@ public class MediaCodec {
+ 		}
+ 
+ 		if (MediaCodecList.isAudioDecoder(codecName)) {
+-			native_configure_audio(native_codec, format.containsKey("csd-0") ? format.getByteBuffer("csd-0") : null,
+-			                       format.getInteger("sample-rate"), format.getInteger("channel-count"));
++			ByteBuffer csd0 = format.containsKey("csd-0") ? format.getByteBuffer("csd-0") : null;
++			ByteBuffer csd1 = format.containsKey("csd-1") ? format.getByteBuffer("csd-1") : null;
++			if ("audio/vorbis".equals(format.getString(MediaFormat.KEY_MIME)))
++				csd0 = vorbisExtradata(csd0, csd1);
++			native_configure_audio(native_codec, csd0, format.getInteger("sample-rate"), format.getInteger("channel-count"));
+ 		} else if (videoDecoder()) {
+ 			native_set_video_size(native_codec, format.containsKey("width") ? format.getInteger("width") : 0,
+ 			                      format.containsKey("height") ? format.getInteger("height") : 0);
+@@ -132,6 +135,53 @@ public class MediaCodec {
+ 		}
+ 	}
+ 
++	/* Android splits Vorbis codec private data into csd-0 (identification header) and csd-1 (setup header);
++	 * FFmpeg's Vorbis decoder expects Xiph-laced extradata with three headers: id, comment, setup.
++	 * Synthesize the laced form (with an empty comment header) so FFmpeg can initialize instead of
++	 * rejecting the 30-byte id header with "Extradata corrupt" and crashing. */
++	private static ByteBuffer vorbisExtradata(ByteBuffer csd0, ByteBuffer csd1) {
++		if (csd0 == null)
++			return null;
++		ByteBuffer a = csd0.duplicate();
++		byte[] id = new byte[a.remaining()];
++		a.get(id);
++		if (id.length > 0 && id[0] == 2)
++			return ByteBuffer.wrap(id); /* already Xiph-laced extradata */
++		if (csd1 == null)
++			return ByteBuffer.wrap(id);
++		ByteBuffer b = csd1.duplicate();
++		byte[] setup = new byte[b.remaining()];
++		b.get(setup);
++		int l0 = xiphLacingLength(id.length);
++		int n = 1 + l0 + 1 + id.length + setup.length;
++		byte[] out = new byte[n];
++		int p = 0;
++		out[p++] = 2; /* Xiph header count - 1 */
++		for (int left = id.length; ; ) {
++			if (left >= 255) {
++				out[p++] = (byte) 0xff;
++				left -= 255;
++			} else {
++				out[p++] = (byte) left;
++				break;
++			}
++		}
++		out[p++] = 0; /* empty comment header */
++		System.arraycopy(id, 0, out, p, id.length);
++		p += id.length;
++		System.arraycopy(setup, 0, out, p, setup.length);
++		return ByteBuffer.wrap(out);
++	}
++
++	private static int xiphLacingLength(int n) {
++		int len = 1;
++		while (n >= 255) {
++			n -= 255;
++			len++;
++		}
++		return len;
++	}
++
+ 	/* 5 or 8: the TV's player shows it; 0: only the HDR10 base layer plays. From KEY_PROFILE, else from Dolby's
+ 	 * configuration record that a MediaExtractor gives as csd-2 */
+ 	private static int dolbyVisionProfile(MediaFormat format) {
+-- 
+2.53.0
+
