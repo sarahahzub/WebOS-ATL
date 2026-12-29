@@ -77,6 +77,7 @@ struct Engine {
   void (*bg)(void*, int, int, int, int);
   void (*spatial)(void*, bool);
   void (*local_res)(void*, bool);
+  void (*multi_windows)(void*, bool);
   void* (*web_contents)(void*);
   bool (*can_go_back)(const void*);
   void (*go_back)(void*);
@@ -134,6 +135,7 @@ const Sym kSyms[] = {
     OPT(bg, "_ZN5webos11WebViewBase18SetBackgroundColorEiiii"),
     OPT(spatial, "_ZN5webos11WebViewBase27SetSpatialNavigationEnabledEb"),
     OPT(local_res, "_ZN5webos11WebViewBase25SetAllowLocalResourceLoadEb"),
+    OPT(multi_windows, "_ZN5webos11WebViewBase26SetSupportsMultipleWindowsEb"),
     F(web_contents, "_ZN5webos11WebViewBase14GetWebContentsEv"),
     OPT(can_go_back, "_ZNK5webos11WebViewBase9CanGoBackEv"),
     OPT(go_back, "_ZN5webos11WebViewBase6GoBackEv"),
@@ -1298,6 +1300,8 @@ int create_view(void*) {
   E.viewport(g_view, 1920, 1080);
   step("view: SetBackgroundColor, SetAllowLocalResourceLoad, SetSpatialNavigationEnabled");
   if (E.bg) E.bg(g_view, 255, 255, 255, 0xFF);
+  if (E.multi_windows)  // window.open and target=_blank load in this page, as in Android's WebView; a second view crashed
+    E.multi_windows(g_view, false);
   if (E.local_res) E.local_res(g_view, true);
   if (E.spatial) E.spatial(g_view, true);
   logf("view ready (%s), bridge port %d", g_layout->name, O.bridge_port);
