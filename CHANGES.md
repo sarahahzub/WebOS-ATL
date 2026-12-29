@@ -2,6 +2,20 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.266
+
+A version for testing. Its new parts have run only without a TV so far, so please report how it goes.
+
+- **Games keep their picture.** When a game opened a text field, for a chat for example, its picture was gone. It now stays, and what is typed arrives.
+- **Held arrow keys stop.** After a long press an app did not learn that the key was let go, so a game went on moving. It does now.
+- **Sound at the right speed.** Apps that ask for stereo in an old way got a single channel, and the sound was slow and too low.
+- **Saved games and settings.** Apps that use fixed folder names such as `/sdcard` or `/storage/emulated/0` find their own storage folder there and can save in it.
+- **Remote control.** More buttons and text fields react to the keys an app has its own use for. In apps made with Jetpack Compose, the arrows go on from the item that was selected when a list changes.
+- **Popups.** They open where the app wants them, and without a light box that the app did not ask for.
+- **Web pages inside apps.** A link that opens a new window no longer ends the page, and some sign-in pages no longer load for ever.
+- **Smoother apps.** Apps made with Jetpack Compose draw only what changed, and the first key press after a pause is quicker.
+- **webOS 3: web pages inside apps**, as in the experimental versions 0.2.263 to 0.2.265. On these TVs open ATL WebOS once after the update and leave it open for a minute.
+
 ## 0.2.265
 
 An experimental version for TVs with webOS 3. It takes the place of 0.2.264. On newer TVs there is no reason to install it.
