@@ -178,6 +178,7 @@ struct config {
 	const char *relay;       /* XDGSHIM_RELAY: FIFO for webOS cursor moves (atld forwards them) */
 	const char *group_name;  /* XDGSHIM_GROUP: own a webOS surface group of this name (group.c) */
 	const char *shown_path;  /* XDGSHIM_SHOWN: file written when the toplevel is first on screen (group.c) */
+	const char *hold_path;   /* XDGSHIM_HOLD: file there while a web page of the app is in front (proxy.c) */
 	const char *export_path; /* XDGSHIM_EXPORT: export the toplevel as a video element, window id -> this file */
 	uint32_t export_type;    /* XDGSHIM_EXPORT_TYPE */
 	int no_unmute;           /* XDGSHIM_NOUNMUTE=1: never set the exported element's "mute" to "off" */
@@ -210,6 +211,7 @@ struct proxy_state {
 	uint8_t dbg_att[MAXID];      /* XDGSHIM_DEBUG: first buffer on a non-main surface logged */
 	uint8_t allowed_surf[MAXID]; /* surfaces that may show content: toplevels and their subsurfaces */
 	uint8_t hidden_surf[MAXID];  /* wl_surface ids of popups: never attach a buffer, so LSM never maps them */
+	uint8_t surf_new[MAXID];     /* what came for the surface since its last commit: a buffer, damage */
 	uint32_t shell_name, webos_name, webos_ver;          /* registry names / version of the compositor's globals */
 	uint32_t comp_id, reg_id, webos_id, subc_id, shm_id; /* object ids of wl_compositor, wl_registry... */
 	uint32_t ddm_ver;                                    /* version of the compositor's wl_data_device_manager */
@@ -229,6 +231,14 @@ struct proxy_state {
 	struct shm_buf sbuf[MAXID];
 };
 extern struct proxy_state wl;
+
+/* close on Home (home_check) */
+struct home_state {
+	double since, closed_at;
+	uint32_t obj;
+	int raised; /* asked for its place in front again (XDGSHIM_HOLD) since it was hidden */
+};
+extern struct home_state home;
 
 /* the soft cursor: per toplevel two shim-owned buffers the frames are copied into */
 struct backbuf {
@@ -374,6 +384,7 @@ void ti_request(int t, uint32_t obj, uint32_t op, const uint32_t *a);
 /* proxy.c */
 int pump(struct side *from, struct side *to, int is_client);
 void connect_srv(const char *target);
+void home_check(void);
 void serve(int cfd, const char *target);
 
 #endif

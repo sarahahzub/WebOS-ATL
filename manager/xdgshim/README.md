@@ -8,7 +8,7 @@ on-screen keyboard, owns the surface group the web engine's window joins, and ta
 
 - `build.sh [OUT]`: static armel (soft-float EABI5) binary for every TV ATL WebOS supports; prints its sha256.
   `../build/build.sh` builds it in the `atl32-build` container and requires sha256
-  `f3537d9b211de8575ae4b5bba8dc6a0a259082e73cf2ce0525596c05c63d4e66`: a source or toolchain change must update that
+  `ead6248d08fb98db39837dd67f1ccf548667968c2c0a7430ac645b3053ea9173`: a source or toolchain change must update that
   pin after testing.
 - `lint.sh`: clang-format, gcc `-Wall -Wextra -Wshadow`, gcc `-fanalyzer`, cppcheck (zero findings) and a lizard
   complexity report.
@@ -48,6 +48,7 @@ its id tables are 3.4 MB and must stay in `.bss` (an initialized struct goes int
 | `XDGSHIM_IMPORT`, `XDGSHIM_IMPORT_SURFACE`, `XDGSHIM_PUNCH_CTX` | import another element's video (punch-through) |
 | `XDGSHIM_GROUP=<name>` | own a surface group `<name>` with layer `webview` (the web engine's window) |
 | `XDGSHIM_SHOWN=<file>` | written when the window is first on screen (the engine shows its window after it) |
+| `XDGSHIM_HOLD=<file>` | while it is there a web page of the app is in front (webOS 3): not Home; `raise` in it brings the window back |
 | `XDGSHIM_HOME_CLOSE=<s>` | close an app whose window stays minimized (Home) for `<s>` seconds (3; 0 = never) |
 | `XDGSHIM_DIALOG_TYPE` | window type for toplevels after the first |
 | `XDGSHIM_NODDM=1`, `XDGSHIM_SUBSURF=0` | never fake `wl_data_device_manager`; no buffers for subsurfaces |

@@ -4,10 +4,7 @@
 #include "xdgshim.h"
 
 struct side cli, srv;
-static struct {
-	double since, closed_at;
-	uint32_t obj;
-} home; /* close on Home (home_check) */
+struct home_state home;
 /* the app's first toplevel (its card) and the dialogs open over it (GTK's file and folder pickers for Android's
  * OPEN_DOCUMENT and OPEN_DOCUMENT_TREE). webOS minimizes the card when a dialog goes full screen over it, and that
  * was taken for Home: the app was closed 3 s after a picker opened (mpvEx). While a dialog is open the card's
@@ -104,6 +101,55 @@ static void gap_fill(uint32_t id)
 {
 	dummy_region(id);
 	D("gap-fill: wl_region for swallowed id %u\n", id);
+}
+
+/* webOS 3's compositor (Qt 5.1) ignores a commit without a new buffer, and a new buffer without damage does not count
+   as a change: neither is answered with wl_callback.done. GTK sends both when a window property or nothing visible
+   changed, and draws and lays out nothing more until the answer is there. by_shim: the shim draws the cursor into this
+   frame and marks all of it itself (cursor.c). */
+enum { NEW_BUFFER = 1, NEW_DAMAGE = 2 };
+static struct {
+	uint32_t surf, cb;
+} waiting[16];
+static int n_waiting;
+
+static void track_commit(uint32_t surf, uint32_t op, const uint32_t *a, uint32_t size, int by_shim)
+{
+	struct mb m;
+	int state = wl.surf_new[surf], keep = 0;
+
+	if (op == WL_SURFACE_ATTACH && size == 20) wl.surf_new[surf] = a[0] ? state | NEW_BUFFER : state & ~NEW_BUFFER;
+	if ((op == WL_SURFACE_DAMAGE || op == WL_SURFACE_DAMAGE_BUFFER) && size == 24 && (int32_t)a[2] > 0 &&
+	    (int32_t)a[3] > 0)
+		wl.surf_new[surf] = state | NEW_DAMAGE;
+	if (op == WL_SURFACE_FRAME && n_waiting < 16) {
+		waiting[n_waiting].surf = surf;
+		waiting[n_waiting++].cb = a[0];
+	}
+	if (op != WL_SURFACE_COMMIT && op != WL_SURFACE_DESTROY) return;
+	for (int i = 0; i < n_waiting; i++) {
+		if (waiting[i].surf != surf) {
+			waiting[keep++] = waiting[i];
+			continue;
+		}
+		if (op == WL_SURFACE_DESTROY || by_shim || !wl.allowed_surf[surf] || wl.hidden_surf[surf]) continue;
+		if (state == NEW_BUFFER) {
+			mb_start(&m, surf, WL_SURFACE_DAMAGE);
+			mb_u(&m, 0);
+			mb_u(&m, 0);
+			mb_u(&m, 0x7fffffff);
+			mb_u(&m, 0x7fffffff);
+			mb_send(&m, &srv);
+			state |= NEW_DAMAGE;
+		} else if (!(state & NEW_BUFFER)) {
+			mb_start(&m, waiting[i].cb, WL_CALLBACK_DONE);
+			mb_u(&m, (uint32_t)(uint64_t)(now_s() * 1000));
+			mb_send(&m, &cli);
+			D("%.2f commit without a new buffer on wl_surface %u: answered here\n", now_s(), surf);
+		}
+	}
+	n_waiting = keep;
+	wl.surf_new[surf] = 0;
 }
 
 /* client -> server. return 1 if forwarded verbatim. */
@@ -220,6 +266,7 @@ static int on_request(const uint32_t *m, uint32_t size, const int *fds, int nfds
 	}
 	/* toplevel surfaces: composite the soft cursor into shm frames (cursor.c) */
 	struct scs *ss = (cfg.soft_cursor && t == T_SURF) ? sc_find(obj) : NULL;
+	if (t == T_SURF && obj < MAXID) track_commit(obj, op, a, size, ss && ss->mode == 1 && ss->pending);
 	if (ss) {
 		if (op == WL_SURFACE_ATTACH) { /* (buffer, x, y) */
 			uint32_t bid = a[0];
@@ -275,6 +322,7 @@ static int on_request(const uint32_t *m, uint32_t size, const int *fds, int nfds
 			wl.allowed_surf[a[0]] = 0;
 			wl.hidden_surf[a[0]] = 0;
 			wl.dbg_att[a[0]] = 0;
+			wl.surf_new[a[0]] = 0;
 			D("%.2f create_surface %u\n", now_s(), a[0]);
 		}
 		return 1;
@@ -688,6 +736,7 @@ static int on_event(const uint32_t *m, uint32_t size, const int *fds, int nfds)
 					        now_s(),
 					        cfg.home_close > 0 ? ": the app closes if it stays hidden" : "");
 				home.since = now_s();
+				home.raised = 0;
 				home.obj = obj;
 			} else {
 				if (home.since)
@@ -788,16 +837,41 @@ void connect_srv(const char *target)
 	if (connect(srv.fd, (void *)&sa, sizeof sa) < 0) die("connect compositor");
 }
 
+/* XDGSHIM_HOLD=<file> (webOS 3): the app's WebView is another webOS app there (manager/build/manager/atlweb.py), which
+ * hides this window while its page is in front. The file is there as long as that is so: not Home. "raise" in it: the
+ * page is done and this window comes back, once each time it was hidden. */
+static int web_page_in_front(void)
+{
+	char s[8] = "";
+	int fd = cfg.hold_path ? open(cfg.hold_path, O_RDONLY | O_CLOEXEC) : -1;
+	if (fd < 0) return 0;
+	if (read(fd, s, sizeof s - 1) < 0) s[0] = 0;
+	close(fd);
+	if (!strncmp(s, "raise", 5) && !home.raised) {
+		struct mb b;
+		home.raised = 1;
+		fprintf(stderr, "xdgshim: %.2f the web page is done: this window comes back\n", now_s());
+		mb_start(&b, home.obj, WL_WEBOS_SHELL_SURFACE_SET_STATE);
+		mb_u(&b, WL_WEBOS_SHELL_SURFACE_STATE_FULLSCREEN);
+		mb_send(&b, &srv);
+	}
+	return 1;
+}
+
 /* Close on Home: when webOS minimizes the window (Home, another app), the Android app is never told (no
  * onPause/onStop): it kept playing sound in the background, and starting it again did nothing, because webOS only
  * asks a running app to come back and nothing raises the ATL window. A window that stays minimized for
  * cfg.home_close seconds gets xdg_toplevel.close, as the close event of webOS does (GTK closes, ATL exits); if the
  * app is still connected 10 s later, xdgshim exits, which drops its Wayland connection. The next start is a fresh one.
  */
-static void home_check(void)
+void home_check(void)
 {
 	if (!home.since || cfg.home_close <= 0) return;
 	double t = now_s();
+	if (!home.closed_at && web_page_in_front()) {
+		home.since = t;
+		return;
+	}
 	if (!home.closed_at && t - home.since >= cfg.home_close) {
 		struct mb b;
 		fprintf(stderr, "xdgshim: %.2f window hidden for %.0f s: closing the app\n", t, t - home.since);
