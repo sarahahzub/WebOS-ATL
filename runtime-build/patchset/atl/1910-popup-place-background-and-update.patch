@@ -1,0 +1,320 @@
+From 6ea911eac6df3f2b57d9b1ceb65a04e57f2e4d49 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 22:53:28 +0530
+Subject: [PATCH] PopupWindow: update(), places outside the window, no
+ background without a theme
+
+update() and update(x, y, width, height) did nothing. With setClippingEnabled(false) a popup can be outside the window,
+where apps keep the text field for their own input; it was moved to the edge. A popup made from a view has no background
+until the app sets one; it was a light box with a shadow.
+---
+ .../widgets/android_widget_PopupWindow.c      | 91 +++++++++++++++----
+ src/api-impl/android/widget/PopupWindow.java  | 76 ++++++++++++++--
+ 2 files changed, 138 insertions(+), 29 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_widget_PopupWindow.c b/src/api-impl-jni/widgets/android_widget_PopupWindow.c
+index 67fe3a8..9e24246 100644
+--- a/src/api-impl-jni/widgets/android_widget_PopupWindow.c
++++ b/src/api-impl-jni/widgets/android_widget_PopupWindow.c
+@@ -27,7 +27,7 @@ gboolean atl_popup_inline_enabled(void)
+ 		on = e ? strcmp(e, "0") != 0 : getenv("ATL_IS_TELEVISION") != NULL;
+ 		if (on) {
+ 			GtkCssProvider *css = gtk_css_provider_new();
+-			gtk_css_provider_load_from_string(css, ".atl-popup { background-color: #fafafa; box-shadow: 0 2px 8px rgba(0,0,0,0.5); } .atl-popup.atl-popup-ownbg { background-color: transparent; }");
++			gtk_css_provider_load_from_string(css, ".atl-popup { background-color: #fafafa; box-shadow: 0 2px 8px rgba(0,0,0,0.5); } .atl-popup.atl-popup-ownbg { background-color: transparent; } .atl-popup.atl-popup-plain { background-color: transparent; box-shadow: none; }");
+ 			gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+ 		}
+ 	}
+@@ -49,8 +49,59 @@ gboolean atl_popup_inline_is_shown(GtkPopover *popover)
+ 	return g_object_get_data(G_OBJECT(popover), "atl-inline-holder") != NULL;
+ }
+ 
++/* A popup shown at a location with setClippingEnabled(false) may be partly or fully outside the window: apps put the
++ * text field for their own keyboard input there. Margins cannot be negative, so the overlay asks here. */
++struct popup_place {
++	int x, y, gravity, width, height;
++};
++
++static gboolean popup_position(GtkOverlay *overlay, GtkWidget *child, GdkRectangle *r, gpointer data)
++{
++	struct popup_place *p = g_object_get_data(G_OBJECT(child), "atl-popup-place");
++	if (!p)
++		return FALSE;
++	int ow = gtk_widget_get_width(GTK_WIDGET(overlay)), oh = gtk_widget_get_height(GTK_WIDGET(overlay));
++	GtkRequisition min, natural;
++	gtk_widget_get_preferred_size(child, &min, &natural);
++	r->width = MAX(min.width, p->width == -1 /* MATCH_PARENT */ ? ow : MIN(natural.width, ow));
++	r->height = MAX(min.height, p->height == -1 ? oh : MIN(natural.height, oh));
++	int hg = p->gravity & 0x07, vg = p->gravity & 0x70;
++	r->x = hg == 0x01 ? (ow - r->width) / 2 + p->x : hg == 0x05 ? ow - r->width - p->x : p->x;
++	r->y = vg == 0x10 ? (oh - r->height) / 2 + p->y : vg == 0x50 ? oh - r->height - p->y : p->y;
++	return TRUE;
++}
++
++static void popup_set_place(GtkPopover *popover, const struct popup_place *place)
++{
++	GtkWidget *holder = g_object_get_data(G_OBJECT(popover), "atl-inline-holder");
++	GtkWidget *overlay = g_object_get_data(G_OBJECT(window), "atl-overlay");
++	if (!holder || !overlay || (!place && !g_object_get_data(G_OBJECT(holder), "atl-popup-place")))
++		return;
++	if (!g_object_get_data(G_OBJECT(overlay), "atl-popup-position")) {
++		g_object_set_data(G_OBJECT(overlay), "atl-popup-position", overlay);
++		g_signal_connect(overlay, "get-child-position", G_CALLBACK(popup_position), NULL);
++	}
++	g_object_set_data_full(G_OBJECT(holder), "atl-popup-place", place ? g_memdup2(place, sizeof(*place)) : NULL, g_free);
++	gtk_widget_queue_allocate(overlay);
++}
++
++/* the popup gets the keys (target: its PopupWindow) or leaves them to the window; TRUE: it just got them */
++static gboolean popup_set_keys(GtkPopover *popover, jobject target)
++{
++	JNIEnv *env = get_jni_env();
++	jobject old = g_object_get_data(G_OBJECT(popover), "atl-popup-jobj");
++	if (!old == !target)
++		return FALSE;
++	g_object_set_data(G_OBJECT(popover), "atl-popup-jobj", target ? _REF(target) : NULL);
++	if (old)
++		_UNREF(old);
++	return target != NULL;
++}
++
+ /* gravity: android.view.Gravity bits; at_location: showAtLocation (x/y in the window), else below the anchor */
+-void atl_popup_inline_show(GtkPopover *popover, GtkWidget *anchor, int x, int y, int gravity, gboolean at_location, jobject key_target)
++gboolean atl_popup_inline_hide(GtkPopover *popover);
++
++void atl_popup_inline_show(GtkPopover *popover, GtkWidget *anchor, int x, int y, int gravity, gboolean at_location)
+ {
+ 	GtkWidget *overlay = g_object_get_data(G_OBJECT(window), "atl-overlay");
+ 	if (!overlay)
+@@ -69,10 +120,6 @@ void atl_popup_inline_show(GtkPopover *popover, GtkWidget *anchor, int x, int y,
+ 		gtk_overlay_add_overlay(GTK_OVERLAY(overlay), holder);
+ 		g_object_set_data(G_OBJECT(popover), "atl-inline-holder", holder);
+ 		inline_popups = g_list_prepend(inline_popups, popover);
+-		if (key_target) {
+-			JNIEnv *env = get_jni_env();
+-			g_object_set_data(G_OBJECT(popover), "atl-popup-jobj", _REF(key_target));
+-		}
+ 	}
+ 	int w = -1, h = -1;
+ 	gtk_widget_get_size_request(GTK_WIDGET(popover), &w, &h);
+@@ -121,11 +168,6 @@ void atl_popup_inline_show(GtkPopover *popover, GtkWidget *anchor, int x, int y,
+ 		gtk_widget_set_margin_top(holder, CLAMP(top, 0, oh > 0 ? oh : top));
+ 	}
+ 	gtk_widget_set_visible(holder, TRUE);
+-	if (key_target) { /* GTK focus off the widgets behind the popup (their own key controllers ran first) */
+-		gtk_widget_set_focusable(holder, TRUE);
+-		if (!gtk_widget_grab_focus(holder))
+-			gtk_root_set_focus(GTK_ROOT(window), NULL);
+-	}
+ }
+ 
+ gboolean atl_popup_inline_hide(GtkPopover *popover)
+@@ -143,12 +185,7 @@ gboolean atl_popup_inline_hide(GtkPopover *popover)
+ 	gtk_overlay_remove_overlay(GTK_OVERLAY(g_object_get_data(G_OBJECT(window), "atl-overlay")), holder);
+ 	g_object_set_data(G_OBJECT(popover), "atl-inline-holder", NULL);
+ 	inline_popups = g_list_remove(inline_popups, popover);
+-	jobject jobj = g_object_get_data(G_OBJECT(popover), "atl-popup-jobj");
+-	if (jobj) {
+-		JNIEnv *env = get_jni_env();
+-		g_object_set_data(G_OBJECT(popover), "atl-popup-jobj", NULL);
+-		_UNREF(jobj);
+-	}
++	popup_set_keys(popover, NULL);
+ 	g_signal_emit_by_name(popover, "closed"); /* the OnDismissListener, as after gtk_popover_popdown */
+ 	return TRUE;
+ }
+@@ -207,8 +244,16 @@ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1showAsDropDown(JN
+ 	WrapperWidget *anchor = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(anchor_ptr))));
+ 
+ 	if (atl_popup_inline_enabled()) {
+-		atl_popup_inline_show(popover, GTK_WIDGET(anchor), x, y, gravity, _GET_BOOL_FIELD(this, "atlAtLocation"), popup_key_target(env, this) ? this : NULL);
++		atl_popup_inline_show(popover, GTK_WIDGET(anchor), x, y, gravity, _GET_BOOL_FIELD(this, "atlAtLocation"));
+ 		GtkWidget *holder = g_object_get_data(G_OBJECT(popover), "atl-inline-holder");
++		if (holder && popup_set_keys(popover, popup_key_target(env, this) ? this : NULL)) {
++			/* GTK focus off the widgets behind the popup (their own key controllers ran first) */
++			gtk_widget_set_focusable(holder, TRUE);
++			if (!gtk_widget_grab_focus(holder))
++				gtk_root_set_focus(GTK_ROOT(window), NULL);
++		}
++		struct popup_place place = {x, y, gravity, _GET_INT_FIELD(this, "atlWidth"), _GET_INT_FIELD(this, "atlHeight")};
++		popup_set_place(popover, _GET_BOOL_FIELD(this, "atlAtLocation") && !_GET_BOOL_FIELD(this, "atlClipping") ? &place : NULL);
+ 		if (holder && _GET_INT_FIELD(this, "atlWidth") == -1) /* MATCH_PARENT */
+ 			gtk_widget_set_halign(holder, GTK_ALIGN_FILL);
+ 		if (holder && _GET_INT_FIELD(this, "atlHeight") == -1)
+@@ -222,6 +267,10 @@ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1showAsDropDown(JN
+ 			} else {
+ 				gtk_widget_remove_css_class(holder, "atl-popup-ownbg");
+ 			}
++			if (_GET_BOOL_FIELD(this, "atlPlain"))
++				gtk_widget_add_css_class(holder, "atl-popup-plain");
++			else
++				gtk_widget_remove_css_class(holder, "atl-popup-plain");
+ 		}
+ 		return;
+ 	}
+@@ -318,8 +367,10 @@ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1update(JNIEnv *en
+ 	WrapperWidget *anchor = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(anchor_ptr))));
+ 	gtk_widget_set_size_request(GTK_WIDGET(popover), width, height);
+ 	if (atl_popup_inline_enabled()) {
+-		if (atl_popup_inline_is_shown(popover)) /* update() only moves/resizes a shown popup */
+-			atl_popup_inline_show(popover, GTK_WIDGET(anchor), x, y, 0, FALSE, NULL);
++		if (atl_popup_inline_is_shown(popover)) { /* update() only moves/resizes a shown popup */
++			atl_popup_inline_show(popover, GTK_WIDGET(anchor), x, y, 0, FALSE);
++			popup_set_place(popover, NULL);
++		}
+ 		return;
+ 	}
+ 	set_offset(popover, GTK_WIDGET(anchor), x, y);
+diff --git a/src/api-impl/android/widget/PopupWindow.java b/src/api-impl/android/widget/PopupWindow.java
+index 4be0d2a..695f730 100644
+--- a/src/api-impl/android/widget/PopupWindow.java
++++ b/src/api-impl/android/widget/PopupWindow.java
+@@ -9,12 +9,18 @@ import android.view.Gravity;
+ import android.view.KeyEvent;
+ import android.view.View;
+ import android.view.ViewGroup;
++import java.lang.ref.WeakReference;
+ 
+ public class PopupWindow {
+ 
+ 	int input_method_mode = 0;
+ 	boolean atlFocusable; /* read by native showAsDropDown (inline popups get the keys when focusable) */
+ 	boolean atlAtLocation; /* showAtLocation, read by native showAsDropDown */
++	boolean atlClipping = true; /* read by native: false lets showAtLocation put the popup outside the window */
++	boolean atlPlain; /* read by native: no background and no shadow */
++	private boolean atlThemed = true; /* made with a Context: gets the theme's popup background; made from a view: none */
++	private WeakReference<View> atlAnchor; /* where it was shown last, for update() */
++	private int atlX, atlY, atlGravity;
+ 	int atlWidth = ViewGroup.LayoutParams.WRAP_CONTENT; /* popup size as set (MATCH_PARENT/WRAP_CONTENT kept), read by native */
+ 	int atlHeight = ViewGroup.LayoutParams.WRAP_CONTENT;
+ 
+@@ -28,10 +34,12 @@ public class PopupWindow {
+ 
+ 	public PopupWindow() {
+ 		popover = native_constructor();
++		atlThemed = false;
++		atlPlain = true;
+ 	}
+ 
+ 	public PopupWindow(View contentView, int width, int height, boolean focusable) {
+-		popover = native_constructor();
++		this();
+ 		setContentView(contentView);
+ 		setWidth(width);
+ 		setHeight(height);
+@@ -55,6 +63,7 @@ public class PopupWindow {
+ 	public void setBackgroundDrawable(Drawable background) {
+ 		this.background = background;
+ 		atlOwnBackground = background != null;
++		atlPlain = background == null && !atlThemed;
+ 		/* FIXME: use a decorview? */
+ 		if (contentView != null) {
+ 			contentView.setBackgroundDrawable(background);
+@@ -161,8 +170,7 @@ public class PopupWindow {
+ 
+ 	public void showAsDropDown(View anchor, int xoff, int yoff, int gravity) {
+ 		atlAtLocation = false;
+-		atlApplySize();
+-		native_showAsDropDown(popover, anchor.widget, xoff, yoff, gravity);
++		atlShow(anchor, gravity, xoff, yoff);
+ 	}
+ 
+ 	public View getContentView() {
+@@ -179,14 +187,55 @@ public class PopupWindow {
+ 			return;
+ 		}
+ 		atlAtLocation = false;
+-		atlApplySize();
+-		native_showAsDropDown(popover, anchor.widget, xoff, yoff, Gravity.NO_GRAVITY);
++		atlShow(anchor, Gravity.NO_GRAVITY, xoff, yoff);
+ 	}
+ 
+ 	public void showAtLocation(View parent, int gravity, int x, int y) {
+ 		atlAtLocation = true;
++		atlShow(parent, gravity, x, y);
++	}
++
++	private void atlShow(View anchor, int gravity, int x, int y) {
++		atlAnchor = new WeakReference<>(anchor);
++		atlGravity = gravity;
++		atlX = x;
++		atlY = y;
+ 		atlApplySize();
+-		native_showAsDropDown(popover, parent.widget, x, y, gravity);
++		native_showAsDropDown(popover, anchor.widget, x, y, gravity);
++	}
++
++	/* a shown popup takes over what was set since (focusable, size, clipping, background) */
++	public void update() {
++		View anchor = atlAnchor != null ? atlAnchor.get() : null;
++		if (anchor != null && isShowing())
++			atlShow(anchor, atlGravity, atlX, atlY);
++	}
++
++	/* x and y are the place in the window; a negative width or height leaves it as it is */
++	public void update(int x, int y, int width, int height) {
++		if (width >= 0)
++			setWidth(width);
++		if (height >= 0)
++			setHeight(height);
++		if (!atlAtLocation) {
++			atlAtLocation = true;
++			atlGravity = Gravity.TOP | Gravity.LEFT;
++		}
++		atlX = x;
++		atlY = y;
++		update();
++	}
++
++	public void update(int width, int height) {
++		if (width >= 0)
++			setWidth(width);
++		if (height >= 0)
++			setHeight(height);
++		update();
++	}
++
++	public void update(View anchor, int width, int height) {
++		update(anchor, atlAtLocation ? 0 : atlX, atlAtLocation ? 0 : atlY, width, height);
+ 	}
+ 
+ 	public void dismiss() {
+@@ -212,6 +261,11 @@ public class PopupWindow {
+ 			atlHeight = height;
+ 		if (width != -1 || height != -1)
+ 			atlApplySize();
++		atlAtLocation = false;
++		atlAnchor = new WeakReference<>(anchor);
++		atlGravity = Gravity.NO_GRAVITY;
++		atlX = xoff;
++		atlY = yoff;
+ 		native_update(popover, anchor.widget, xoff, yoff, width, height);
+ 	}
+ 
+@@ -221,7 +275,13 @@ public class PopupWindow {
+ 
+ 	public void setEpicenterBounds(Rect bounds) {}
+ 
+-	public void setClippingEnabled(boolean enabled) {}
++	public void setClippingEnabled(boolean enabled) {
++		atlClipping = enabled;
++	}
++
++	public boolean isClippingEnabled() {
++		return atlClipping;
++	}
+ 
+ 	/* TODO: handle LayoutParams.WRAP_CONTENT and LayoutParams.MATCH_PARENT */
+ 	public void setWidth(int width) {
+@@ -250,8 +310,6 @@ public class PopupWindow {
+ 		return native_getHeight(popover);
+ 	}
+ 
+-	public void update(int x, int y, int width, int height) {}
+-
+ 	public void setWindowLayoutMode(int widthSpec, int heightSpec) {}
+ 
+ 	public boolean isTouchable() {
+-- 
+2.43.0
+

@@ -52,6 +52,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1895 | `Window.takeSurface` and `addContentView` |
 | 1900 | The release of a held arrow, native key queues, key listeners of plain views |
 | 1905 | A native activity keeps its picture when the app shows a view |
+| 1910 | `PopupWindow.update`, popups outside the window, no background without a theme |
 
 ## Read or compare the source
 
