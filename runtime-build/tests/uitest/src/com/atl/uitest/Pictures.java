@@ -137,6 +137,11 @@ final class Pictures extends FrameLayout {
 		v.setImageBitmap(p);
 		v.setScaleType(ImageView.ScaleType.FIT_CENTER);
 		expect("center-again", 950, 180, Color.WHITE);
+		/* a layout with both: the scale type counts, adjustViewBounds alone would make it FIT_CENTER */
+		v = (ImageView)a.getLayoutInflater().inflate(R.layout.crop, this, false);
+		v.setImageBitmap(p);
+		addView(v, a.at(1120, 160, 200, 200));
+		expect("adjusted-and-cropped", 1170, 180, Color.RED);
 
 		v = new ImageView(a);
 		v.setAdjustViewBounds(true);
