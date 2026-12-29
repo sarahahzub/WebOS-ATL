@@ -93,7 +93,7 @@ public class MainActivity extends Activity {
 			@Override
 			public void onReceiveValue(Boolean gone) {
 				String after = CookieManager.getInstance().getCookie(u);
-				boolean ok = same && c.contains("sid=new-1") && c.contains("old=old-2") && !c.contains("=no") && gone && after == null;
+				boolean ok = same && c.contains("sid=new-1") && c.contains("old=old-2") && c.contains("lg=old-2") && !c.contains("=no") && gone && after == null;
 				log("RESULT case=4 " + (ok ? "PASS" : "FAIL") + " cookies=" + c + " in " + ms + " ms, again in " + again + " ms, removed=" + gone + " after=" + after);
 			}
 		});

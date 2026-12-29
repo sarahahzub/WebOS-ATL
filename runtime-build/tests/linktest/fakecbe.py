@@ -18,10 +18,12 @@ def link(url):
     if mode in ('failed', 'both'): emit('failed -302 ' + url)
     if mode in ('aborted', 'both'): emit('aborted ' + url)
 # the cookies linkredir.py's /cookies sets: host, name, value, encrypted, path, https only, seconds to live, partition.
-# sid is in the form Chrome has written since 130 (the domain's SHA-256 first), old in the one before
+# sid is in the form Chrome has written since 130 (the domain's SHA-256 first), old in the one before, lg as LG's engine of
+# webOS 10 writes it: without the "v10". FAKE_SECURE=secure names the column as webOS 4 does
 SID = bytes.fromhex('7631302bb01eebe40ccff8b9d3b700273158b01eee6bedeecab4de6dba0816a56b0038926600ef872108391f027332dc83d62b')
 OLD = bytes.fromhex('7631301a2e2aad7c0d6d5d1652387d1b70faa4')
 COOKIES = [('127.0.0.1', 'sid', '', SID, '/', 0, 9999, ''), ('127.0.0.1', 'old', '', OLD, '/', 0, 9999, ''),
+           ('127.0.0.1', 'lg', '', OLD[3:], '/', 0, 9999, ''),
            ('127.0.0.1', 'deep', 'no', b'', '/other', 0, 9999, ''), ('127.0.0.1', 'late', 'no', b'', '/', 0, -9, ''),
            ('127.0.0.1', 'tls', 'no', b'', '/', 1, 9999, ''), ('127.0.0.1', 'framed', 'no', b'', '/', 0, 9999, 'https://a.b'),
            ('.0.0.1', 'parent', 'yes', b'', '/', 0, 9999, ''), ('.example.com', 'foreign', 'no', b'', '/', 0, 9999, ''),
@@ -35,7 +37,7 @@ def store():
         shutil.copyfile(os.environ['FAKE_COOKIES'], p); return
     db = sqlite3.connect(p)
     db.execute('CREATE TABLE IF NOT EXISTS cookies(creation_utc INTEGER, host_key TEXT, top_frame_site_key TEXT, name TEXT,'
-               ' value TEXT, encrypted_value BLOB, path TEXT, expires_utc INTEGER, is_secure INTEGER)')
+               ' value TEXT, encrypted_value BLOB, path TEXT, expires_utc INTEGER, ' + os.environ.get('FAKE_SECURE', 'is_secure') + ' INTEGER)')
     db.execute('DELETE FROM cookies')
     now = int((time.time() + 11644473600) * 1e6)
     for n, (h, k, v, e, pa, s, ttl, site) in enumerate(state['cookies']):
