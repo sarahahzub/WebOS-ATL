@@ -1,0 +1,451 @@
+From c334401ddbd87d23339ae2a28a8f120d136f9558 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 22:53:28 +0530
+Subject: [PATCH] Keys: the release of a held arrow, native queues, listeners
+ of plain views
+
+The repeats of a held arrow that come too fast were stopped by a key controller, and GTK then stops the release of that key
+too: the app never saw the arrow go up and kept moving. They are stopped before any key controller now.
+
+A native input queue gets every key before the views, with its repeat count and times; keys of a dialog or popup stay
+there. An app that does not read its queue no longer blocks the main thread.
+
+A plain view (a Button or text field with an OnKeyListener) got no keys once GTK had given it the focus, and neither did
+the parents that handle keys. The window's dispatch gives it to them, in Android's order. A view knows whether its window
+is drawn by the app itself, for the focus frame.
+---
+ src/api-impl-jni/android_view_Window.c      | 22 ++++++
+ src/api-impl-jni/app/android_app_Activity.c | 16 +++-
+ src/api-impl-jni/widgets/WrapperWidget.c    | 14 ++--
+ src/api-impl/android/atl/DpadFocus.java     | 21 +++--
+ src/api-impl/android/view/View.java         | 27 ++++++-
+ src/libandroid/input.c                      | 85 +++++++++++++++------
+ 6 files changed, 144 insertions(+), 41 deletions(-)
+
+diff --git a/src/api-impl-jni/android_view_Window.c b/src/api-impl-jni/android_view_Window.c
+index 427cede..4764b2e 100644
+--- a/src/api-impl-jni/android_view_Window.c
++++ b/src/api-impl-jni/android_view_Window.c
+@@ -16,8 +16,23 @@ JNIEXPORT void JNICALL Java_android_view_Window_set_1title(JNIEnv *env, jobject
+ struct input_queue {
+ 	int fd;
+ 	GtkEventController *controller;
++	GtkEventController *keys;
+ };
+ 
++extern jobject atl_inline_popup_top(void);
++extern jobject atl_inline_window_top(void);
++extern jobject atl_inline_dialog_top(void);
++
++/* The keys of a dialog, menu or popup do not go to the window behind it. The release of a key that window saw go
++ * down still does. */
++static gboolean window_key(GtkEventControllerLegacy *controller, GdkEvent *event, gpointer data)
++{
++	if (gdk_event_get_event_type(event) == GDK_KEY_PRESS &&
++	    (atl_inline_popup_top() || atl_inline_window_top() || atl_inline_dialog_top()))
++		g_signal_stop_emission_by_name(controller, "event");
++	return FALSE;
++}
++
+ JNIEXPORT void JNICALL Java_android_view_Window_take_1input_1queue(JNIEnv *env, jobject this, jlong native_window, jobject callback, jobject queue)
+ {
+ 	GtkWidget *window = _PTR(native_window);
+@@ -26,9 +41,16 @@ JNIEXPORT void JNICALL Java_android_view_Window_take_1input_1queue(JNIEnv *env,
+ 	GtkEventController *controller = GTK_EVENT_CONTROLLER(gtk_event_controller_legacy_new());
+ 	gtk_widget_add_controller(window, controller);
+ 
++	/* the app's own queue gets every key first, whatever the views do with it afterwards */
++	GtkEventController *keys = GTK_EVENT_CONTROLLER(gtk_event_controller_legacy_new());
++	gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
++	g_signal_connect(keys, "event", G_CALLBACK(window_key), NULL);
++	gtk_widget_add_controller(window, keys);
++
+ 	struct input_queue *input_queue = malloc(sizeof(struct input_queue));
+ 	input_queue->fd = -1;
+ 	input_queue->controller = controller;
++	input_queue->keys = keys;
+ 
+ 	_SET_LONG_FIELD(queue, "native_ptr", _INTPTR(input_queue));
+ 
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 43ef7db..17179f0 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -857,7 +857,7 @@ static void atl_input_free(gpointer data)
+ 	g_free(in);
+ }
+ 
+-static struct atl_input *atl_input_for(GtkEventControllerKey *c)
++static struct atl_input *atl_input_for(gpointer c /* a GtkEventController */)
+ {
+ 	GtkWidget *widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
+ 	GtkRoot *root = gtk_widget_get_root(widget);
+@@ -881,7 +881,7 @@ static struct atl_input *atl_input_for(GtkEventControllerKey *c)
+ 	return in;
+ }
+ 
+-jobject atl_route_key(JNIEnv *env, GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, int action)
++jobject atl_route_key(JNIEnv *env, gpointer c, guint keyval, guint keycode, GdkModifierType state, int action)
+ {
+ 	struct atl_input *in = atl_input_for(c);
+ 	if (in->blocked || in->consumed || in->offered) return NULL;
+@@ -1304,14 +1304,24 @@ static gboolean window_scroll(GtkEventControllerScroll *c, double dx, double dy,
+  * never put a keyboard-driven UI into touch mode. */
+ static gboolean input_mode(GtkEventControllerLegacy *ctrl, GdkEvent *event, gpointer data)
+ {
++	int code = 0;
+ 	GdkEventType type = gdk_event_get_event_type(event);
+ 	gboolean touch = type == GDK_TOUCH_BEGIN || (type == GDK_BUTTON_PRESS && gdk_button_event_get_button(event) == 1);
+ 	if (!touch) {
+ 		if (type != GDK_KEY_PRESS) return FALSE;
+-		int code = atl_map_key_code(gdk_key_event_get_keyval(event), gdk_key_event_get_keycode(event));
++		code = atl_map_key_code(gdk_key_event_get_keyval(event), gdk_key_event_get_keycode(event));
+ 		if ((code < 19 || code > 23) && code != 66 && code != 61) return FALSE;
+ 	}
+ 	if (!activity_current || atl_filechooser_dialog) return FALSE;
++	if (code >= 19 && code <= 22) {
++		/* The repeats of a held arrow that come too fast end here. A key controller that stops a press also stops the
++		 * release of that key, so the app never saw the arrow go up. */
++		JNIEnv *env = get_jni_env();
++		jobject key = atl_route_key(env, ctrl, gdk_key_event_get_keyval(event), gdk_key_event_get_keycode(event),
++		                            gdk_event_get_modifier_state(event), 0 /* ACTION_DOWN */);
++		if (!key) return TRUE;
++		(*env)->DeleteLocalRef(env, key);
++	}
+ 	jobject target = atl_inline_popup_top();
+ 	if (!target) target = atl_inline_window_top();
+ 	if (!target) target = atl_inline_dialog_top();
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 0d36510..72fc375 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -874,7 +874,7 @@ void atl_key_event_set_hw(JNIEnv *env, jobject key_event, guint keycode)
+ /* android.atl.DpadFocus.gtkKeySkip: the view holds the GTK focus, but the D-pad focus is on a view inside it. The
+  * window's dispatch passes the key down from the root to that view, through this one in Android's order; taken here
+  * too, the key reached this view and its parents twice, and before the focused view. */
+-static gboolean dpad_focus_inside(JNIEnv *env, jobject view)
++static gboolean dpad_focus_inside(JNIEnv *env, jobject view, int code)
+ {
+ 	static jclass cls;
+ 	static jmethodID skip;
+@@ -884,7 +884,7 @@ static gboolean dpad_focus_inside(JNIEnv *env, jobject view)
+ 		jclass c = (*env)->FindClass(env, "android/atl/DpadFocus");
+ 		if (c && !(*env)->ExceptionCheck(env)) {
+ 			cls = _REF(c);
+-			skip = (*env)->GetStaticMethodID(env, cls, "gtkKeySkip", "(Landroid/view/View;)Z");
++			skip = (*env)->GetStaticMethodID(env, cls, "gtkKeySkip", "(Landroid/view/View;I)Z");
+ 		}
+ 		if ((*env)->ExceptionCheck(env)) {
+ 			(*env)->ExceptionClear(env);
+@@ -893,7 +893,7 @@ static gboolean dpad_focus_inside(JNIEnv *env, jobject view)
+ 	}
+ 	if (!skip)
+ 		return FALSE;
+-	jboolean r = (*env)->CallStaticBooleanMethod(env, cls, skip, view);
++	jboolean r = (*env)->CallStaticBooleanMethod(env, cls, skip, view, (jint)code);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		(*env)->ExceptionClear(env);
+ 		return FALSE;
+@@ -906,12 +906,12 @@ gboolean atl_wrapper_dpad_focus_inside(GtkWidget *widget)
+ {
+ 	if (!widget || !WRAPPER_IS_WIDGET(widget) || !WRAPPER_WIDGET(widget)->jobj)
+ 		return FALSE;
+-	return dpad_focus_inside(get_jni_env(), WRAPPER_WIDGET(widget)->jobj);
++	return dpad_focus_inside(get_jni_env(), WRAPPER_WIDGET(widget)->jobj, 19 /* KEYCODE_DPAD_UP: asked for the arrows */);
+ }
+ 
+ gboolean atl_ime_keyboard_enter(guint keycode, gboolean down);
+ 
+-jobject atl_route_key(JNIEnv *, GtkEventControllerKey *, guint, guint, GdkModifierType, int);
++jobject atl_route_key(JNIEnv *, gpointer, guint, guint, GdkModifierType, int);
+ void atl_route_taken(GtkEventControllerKey *);
+ 
+ /* android.atl.DpadFocus.lostKey: a Compose view that lost its inner focus gets it back before an arrow or OK is handled */
+@@ -942,7 +942,7 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval,
+ 		return TRUE;
+ 	if (atl_inline_dialog_blocks(GTK_WIDGET(wrapper))) /* behind a shown dialog; the window passes the key to the dialog */
+ 		return FALSE;
+-	if (dpad_focus_inside(env, wrapper->jobj)) /* the window's dispatch brings it here in order */
++	if (dpad_focus_inside(env, wrapper->jobj, atl_map_key_code(keyval, keycode))) /* the window's dispatch brings it here in order */
+ 		return FALSE;
+ 	if (lost_focus_key(env, wrapper->jobj, keyval, TRUE))
+ 		return TRUE;
+@@ -979,7 +979,7 @@ static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval,
+ 		return TRUE;
+ 	if (atl_inline_dialog_blocks(GTK_WIDGET(wrapper))) /* behind a shown dialog; the window passes the key to the dialog */
+ 		return FALSE;
+-	if (dpad_focus_inside(env, wrapper->jobj))
++	if (dpad_focus_inside(env, wrapper->jobj, atl_map_key_code(keyval, keycode)))
+ 		return FALSE;
+ 	if (lost_focus_key(env, wrapper->jobj, keyval, FALSE))
+ 		return TRUE;
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index 7dacbeb..0a98df2 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -54,16 +54,28 @@ public final class DpadFocus {
+ 	 * its parents in Android's order, so v's controller leaves it alone. NewPipe's RecyclerView took the GTK focus with
+ 	 * a requestFocus() while its focused item was recycled; its controller then handed RIGHT to the ViewPager before
+ 	 * the item saw it, and the ViewPager paged. */
+-	public static boolean gtkKeySkip(View v) {
++	public static boolean gtkKeySkip(View v, int code) {
+ 		if (!CHAIN || v == null || current == null || current == v)
+ 			return false;
+ 		try {
+-			return hasFocus(v) && keyable(current) && !current.atlGtkFocused();
++			return hasFocus(v) && keyable(current) && !keyThroughGtk(current, code);
+ 		} catch (RuntimeException e) {
+ 			return false;
+ 		}
+ 	}
+ 
++	/* v holds the GTK focus and has the key from there: through the key controller of a view with its own key handling,
++	 * or an OK that clicks a GTK widget. Any other key of a plain view (a Button or text field with only an
++	 * OnKeyListener) comes from the window's dispatch: it got none once GTK had given it the focus, and the parents
++	 * that handle keys got none either. */
++	private static boolean keyThroughGtk(View v, int code) {
++		if (!v.atlGtkFocused())
++			return false;
++		if (isConfirm(code))
++			return !(gtkButtonClicked(v) && (v.atlHasOnClickListener() || v.isLongClickable() || v.atlHasOnKeyListener()));
++		return v.atlKeyController();
++	}
++
+ 	/* while dispatchToFocused passes a key down the focus chain (ViewGroup.dispatchKeyEvent) */
+ 	private static int keyChainDepth;
+ 	private static boolean chainRan;
+@@ -477,9 +489,8 @@ public final class DpadFocus {
+ 		if (DEBUG && e.getAction() == KeyEvent.ACTION_DOWN)
+ 			Log.i(TAG, "activity key " + e.getKeyCode() + " current " + current);
+ 		View v = current;
+-		if (v == null || !keyable(v) || (v.atlGtkFocused() &&
+-				!(isConfirm(e.getKeyCode()) && gtkButtonClicked(v) && (v.atlHasOnClickListener() || v.isLongClickable()))))
+-			return false; /* a GTK-focused view had the key already through its own controller */
++		if (v == null || !keyable(v) || keyThroughGtk(v, e.getKeyCode()))
++			return false;
+ 		try {
+ 			boolean h;
+ 			if (CHAIN) {
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 0784066..b708e77 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -3320,6 +3320,27 @@ public class View implements Drawable.Callback {
+ 		}
+ 		return b;
+ 	}
++	private static java.util.HashMap<Class, Boolean> atl_key_controller = new java.util.HashMap<>();
++	/* whether the native side gave the view a key controller (WrapperWidget.c, class->keys): any class but View and
++	 * ViewGroup with a dispatchKeyEvent or onKeyDown */
++	public boolean atlKeyController() {
++		Class c = getClass();
++		Boolean b = atl_key_controller.get(c);
++		if (b == null) {
++			b = false;
++			for (Class k = c; k != null && k != View.class && !b; k = k.getSuperclass()) {
++				if (k == ViewGroup.class)
++					continue;
++				try { k.getDeclaredMethod("dispatchKeyEvent", KeyEvent.class); b = true; } catch (NoSuchMethodException e) {}
++				try { k.getDeclaredMethod("onKeyDown", int.class, KeyEvent.class); b = true; } catch (NoSuchMethodException e) {}
++			}
++			atl_key_controller.put(c, b);
++		}
++		return b;
++	}
++	public boolean atlHasOnKeyListener() {
++		return on_key_listener != null;
++	}
+ 	private static java.util.HashMap<Class, Boolean> atl_inner_focus = new java.util.HashMap<>();
+ 	public boolean atlInnerFocus() { /* an app or library class (Compose's AndroidComposeView) reports an inner focus through getFocusedRect */
+ 		Class c = getClass();
+@@ -3333,8 +3354,12 @@ public class View implements Drawable.Callback {
+ 		}
+ 		return b;
+ 	}
++	boolean atl_not_drawn; /* the root view of a window whose app draws all of it itself (Window.takeSurface) */
++
+ 	/* the D-pad frame around a part of this view (r in view coordinates; null: no frame) */
+ 	public void atlSetDpadOutlineRect(Rect r) {
++		if (r != null && getRootView().atl_not_drawn)
++			return;
+ 		if (r == null)
+ 			nativeSetDpadOutlineRect(widget, 0, 0, 0, 0, 0, 0);
+ 		else
+@@ -3349,7 +3374,7 @@ public class View implements Drawable.Callback {
+ 			return;
+ 		atl_dpad_focused = focused;
+ 		refreshDrawableState();
+-		if (!focused || (android.atl.DpadFocus.OUTLINE && !atlCustomKeys())) {
++		if (!focused || (android.atl.DpadFocus.OUTLINE && !atlCustomKeys() && !getRootView().atl_not_drawn)) {
+ 			nativeSetDpadOutline(widget, focused);
+ 			android.graphics.Rect g = new android.graphics.Rect();
+ 			if (focused && getGlobalVisibleRect(g))
+diff --git a/src/libandroid/input.c b/src/libandroid/input.c
+index 08b4812..b0eef6e 100644
+--- a/src/libandroid/input.c
++++ b/src/libandroid/input.c
+@@ -80,6 +80,9 @@ struct AInputEvent {
+ 	int32_t key_code; /* Android keycode for key events, 0 for motion */
+ 	double x;
+ 	double y;
++	int32_t repeat;    /* key: 0 for the press, then 1, 2, .. while it is held */
++	int64_t down_time; /* CLOCK_MONOTONIC in ns */
++	int64_t time;
+ };
+ 
+ typedef void AInputQueue;
+@@ -298,9 +301,15 @@ static int32_t atl_input_map_key(guint keyval, guint keycode)
+ 	}
+ }
+ 
++static int64_t atl_input_now_ns(void)
++{
++	return g_get_monotonic_time() * 1000;
++}
++
+ static gboolean on_event(GtkEventControllerLegacy *self, GdkEvent *event, int input_queue_pipe_fd)
+ {
+-	struct AInputEvent ainput_event;
++	static int64_t down_time;
++	struct AInputEvent ainput_event = {.time = atl_input_now_ns()};
+ 
+ 	// TODO: this doesn't work for multitouch
+ 	switch (gdk_event_get_event_type(event)) {
+@@ -313,12 +322,30 @@ static gboolean on_event(GtkEventControllerLegacy *self, GdkEvent *event, int in
+ 		case GDK_TOUCH_END:
+ 		case GDK_TOUCH_UPDATE:
+ 			make_touch_event(event, self, &ainput_event);
++			if (ainput_event.action == AMOTION_EVENT_ACTION_DOWN || !down_time)
++				down_time = ainput_event.time;
++			ainput_event.down_time = down_time;
+ 			write(input_queue_pipe_fd, &ainput_event, sizeof(struct AInputEvent));
+ 			break;
+-		// D-pad / keyboard keys into the native input
+-		// queue. The queue previously carried only touch/mouse events, so
+-		// NativeActivity games never saw a key (RetroArch, 807 Racer).
+-		// Return FALSE: the key must still reach the Java D-pad path.
++		default:
++			return false;
++			break;
++	}
++
++	return true;
++}
++
++/* D-pad and keyboard keys. FALSE: the key goes on to the Java side. */
++static gboolean on_key(GtkEventControllerLegacy *self, GdkEvent *event, int input_queue_pipe_fd)
++{
++	static struct {
++		int64_t down_time;
++		int64_t last;
++		int32_t repeat;
++	} held[256];
++	struct AInputEvent ainput_event = {.time = atl_input_now_ns()};
++
++	switch (gdk_event_get_event_type(event)) {
+ 		case GDK_KEY_PRESS:
+ 		case GDK_KEY_RELEASE: {
+ 			guint keyval = gdk_key_event_get_keyval(event);
+@@ -329,24 +356,39 @@ static gboolean on_event(GtkEventControllerLegacy *self, GdkEvent *event, int in
+ 				ainput_event.type = AINPUT_EVENT_TYPE_KEY;
+ 				ainput_event.action = (gdk_event_get_event_type(event) == GDK_KEY_PRESS) ? 0 : 1;
+ 				ainput_event.key_code = code;
+-				ainput_event.x = 0;
+-				ainput_event.y = 0;
++				if (ainput_event.action == 0) {
++					/* a release can go to another window: a held key repeats much more often than once a second */
++					if (!held[code].down_time || ainput_event.time - held[code].last > 1000000000) {
++						held[code].down_time = ainput_event.time;
++						held[code].repeat = 0;
++					} else {
++						ainput_event.repeat = ++held[code].repeat;
++					}
++					held[code].last = ainput_event.time;
++				}
++				if (!held[code].down_time)
++					break; /* the press went to a dialog */
++				ainput_event.down_time = held[code].down_time;
++				if (ainput_event.action == 1) {
++					held[code].down_time = 0;
++					held[code].repeat = 0;
++				}
+ 				write(input_queue_pipe_fd, &ainput_event, sizeof(struct AInputEvent));
+ 			}
+-			return false;
++			break;
+ 		}
+ 		default:
+-			return false;
+ 			break;
+ 	}
+ 
+-	return true;
++	return false;
+ }
+ 
+ // FIXME put this in a header file
+ struct input_queue {
+ 	int fd;
+ 	GtkEventController *controller;
++	GtkEventController *keys;
+ };
+ 
+ void AInputQueue_attachLooper(struct input_queue *queue, struct ALooper *looper, int ident, Looper_callbackFunc callback, void *data)
+@@ -361,8 +403,10 @@ void AInputQueue_attachLooper(struct input_queue *queue, struct ALooper *looper,
+ 		return;
+ 	}
+ 	fcntl(input_queue_pipe[0], F_SETFL, O_NONBLOCK);
++	fcntl(input_queue_pipe[1], F_SETFL, O_NONBLOCK); /* an app that does not read its queue must not stop the main thread */
+ 	ALooper_addFd(looper, input_queue_pipe[0], ident, (1 << 0) /*? ALOOPER_EVENT_INPUT*/, callback, data);
+ 	g_signal_connect(queue->controller, "event", G_CALLBACK(on_event), GINT_TO_POINTER(input_queue_pipe[1]));
++	g_signal_connect(queue->keys, "event", G_CALLBACK(on_key), GINT_TO_POINTER(input_queue_pipe[1]));
+ 	queue->fd = input_queue_pipe[0];
+ }
+ 
+@@ -413,29 +457,20 @@ int32_t AKeyEvent_getKeyCode(struct AInputEvent *event)
+  * a position and an action (struct AInputEvent above), so the key getters describe a plain key-down without
+  * modifiers and the motion getters a single finger without history. Times are CLOCK_MONOTONIC in ns, like
+  * SystemClock.uptimeMillis() * 1000000 on Android. */
+-#include <time.h>
+-
+-static int64_t atl_input_now_ns(void)
+-{
+-	struct timespec ts;
+-	clock_gettime(CLOCK_MONOTONIC, &ts);
+-	return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+-}
+-
+ int32_t AKeyEvent_getAction(const struct AInputEvent *key_event) { return key_event ? key_event->action : -1; }
+ int32_t AKeyEvent_getFlags(const struct AInputEvent *key_event) { return 0; }
+ int32_t AKeyEvent_getScanCode(const struct AInputEvent *key_event) { return 0; }
+ int32_t AKeyEvent_getMetaState(const struct AInputEvent *key_event) { return 0; }
+-int32_t AKeyEvent_getRepeatCount(const struct AInputEvent *key_event) { return 0; }
+-int64_t AKeyEvent_getDownTime(const struct AInputEvent *key_event) { return atl_input_now_ns(); }
+-int64_t AKeyEvent_getEventTime(const struct AInputEvent *key_event) { return atl_input_now_ns(); }
++int32_t AKeyEvent_getRepeatCount(const struct AInputEvent *key_event) { return key_event ? key_event->repeat : 0; }
++int64_t AKeyEvent_getDownTime(const struct AInputEvent *key_event) { return key_event ? key_event->down_time : 0; }
++int64_t AKeyEvent_getEventTime(const struct AInputEvent *key_event) { return key_event ? key_event->time : 0; }
+ 
+ int32_t AMotionEvent_getFlags(const struct AInputEvent *motion_event) { return 0; }
+ int32_t AMotionEvent_getMetaState(const struct AInputEvent *motion_event) { return 0; }
+ int32_t AMotionEvent_getButtonState(const struct AInputEvent *motion_event) { return 0; }
+ int32_t AMotionEvent_getEdgeFlags(const struct AInputEvent *motion_event) { return 0; }
+-int64_t AMotionEvent_getDownTime(const struct AInputEvent *motion_event) { return atl_input_now_ns(); }
+-int64_t AMotionEvent_getEventTime(const struct AInputEvent *motion_event) { return atl_input_now_ns(); }
++int64_t AMotionEvent_getDownTime(const struct AInputEvent *motion_event) { return motion_event ? motion_event->down_time : 0; }
++int64_t AMotionEvent_getEventTime(const struct AInputEvent *motion_event) { return motion_event ? motion_event->time : 0; }
+ int32_t AMotionEvent_getToolType(const struct AInputEvent *motion_event, size_t pointer_index) { return 1; /* AMOTION_EVENT_TOOL_TYPE_FINGER */ }
+ float AMotionEvent_getRawX(const struct AInputEvent *motion_event, size_t pointer_index) { return AMotionEvent_getX(motion_event, pointer_index); }
+ float AMotionEvent_getRawY(const struct AInputEvent *motion_event, size_t pointer_index) { return AMotionEvent_getY(motion_event, pointer_index); }
+@@ -445,7 +480,7 @@ float AMotionEvent_getTouchMajor(const struct AInputEvent *motion_event, size_t
+ float AMotionEvent_getTouchMinor(const struct AInputEvent *motion_event, size_t pointer_index) { return 1.0f; }
+ float AMotionEvent_getOrientation(const struct AInputEvent *motion_event, size_t pointer_index) { return 0.0f; }
+ size_t AMotionEvent_getHistorySize(const struct AInputEvent *motion_event) { return 0; }
+-int64_t AMotionEvent_getHistoricalEventTime(const struct AInputEvent *motion_event, size_t history_index) { return atl_input_now_ns(); }
++int64_t AMotionEvent_getHistoricalEventTime(const struct AInputEvent *motion_event, size_t history_index) { return motion_event ? motion_event->time : 0; }
+ float AMotionEvent_getHistoricalX(const struct AInputEvent *motion_event, size_t pointer_index, size_t history_index) { return AMotionEvent_getX(motion_event, pointer_index); }
+ float AMotionEvent_getHistoricalY(const struct AInputEvent *motion_event, size_t pointer_index, size_t history_index) { return AMotionEvent_getY(motion_event, pointer_index); }
+ float AMotionEvent_getHistoricalTouchMajor(const struct AInputEvent *motion_event, size_t pointer_index, size_t history_index) { return 1.0f; }
+-- 
+2.43.0
+
