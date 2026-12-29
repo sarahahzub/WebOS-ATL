@@ -47,6 +47,59 @@ static void web_page(void)
 	home_check();
 	assert(read(c[1], m, sizeof m) == 8 && m[0] == 77 && (m[1] & 0xffff) == XDG_TOPLEVEL_CLOSE && home.closed_at > 0);
 }
+/* every commit that asks for an answer gets one, also from webOS 3 (see track_commit) */
+static void commit(int fd, uint32_t surf, uint32_t cb, int buffer, int damage)
+{
+	uint32_t m[32], n = 0;
+#define MSG(op, words) (m[n] = surf, m[n + 1] = (8u + 4u * (words)) << 16 | (op), n += 2)
+	if (buffer) MSG(WL_SURFACE_ATTACH, 3), m[n++] = 900, m[n++] = 0, m[n++] = 0;
+	if (damage) MSG(WL_SURFACE_DAMAGE, 4), m[n++] = 0, m[n++] = 0, m[n++] = 10, m[n++] = 10;
+	MSG(WL_SURFACE_FRAME, 1), m[n++] = cb;
+	MSG(WL_SURFACE_COMMIT, 0);
+#undef MSG
+	assert(write(fd, m, n * 4) == n * 4 && pump(&cli, &srv, 1) >= 0);
+}
+static uint32_t got[256];
+static int n_got;
+static void take(int fd)
+{
+	ssize_t r = read(fd, got, sizeof got);
+	n_got = r > 0 ? r / 4 : 0;
+}
+static int count(uint32_t obj, uint32_t op)
+{
+	int n = 0;
+	for (int i = 0; i < n_got; i += (got[i + 1] >> 16) / 4) n += got[i] == obj && (got[i + 1] & 0xffff) == op;
+	return n;
+}
+static void answers(void)
+{
+	int s[2], c[2];
+	/* surface, callback, new picture, damage, hidden: damage requests to the compositor, answers from here */
+	static const struct { uint32_t surf, cb; int buffer, damage, hide, damages, done; } t[] = {
+		{50, 60, 1, 1, 0, 1, 0}, /* a new picture: the compositor answers */
+		{50, 61, 1, 0, 0, 1, 0}, /* the same picture again: made a change */
+		{50, 62, 0, 0, 0, 0, 1}, /* no picture: answered here */
+		{51, 63, 0, 1, 0, 1, 1}, /* damage without a picture does not count */
+		{50, 64, 1, 1, 0, 1, 0},
+		{51, 65, 0, 0, 1, 0, 0}, /* a popup that is never shown stays as it was */
+	};
+	assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, s) == 0 && socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, c) == 0);
+	srv.fd = s[0];
+	cli.fd = c[0];
+	settype(50, T_SURF);
+	settype(51, T_SURF);
+	wl.allowed_surf[50] = wl.allowed_surf[51] = 1;
+	for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
+		wl.hidden_surf[t[i].surf] = t[i].hide;
+		commit(c[1], t[i].surf, t[i].cb, t[i].buffer, t[i].damage);
+		take(s[1]);
+		assert(count(t[i].surf, WL_SURFACE_COMMIT) == 1 && count(t[i].surf, WL_SURFACE_FRAME) == 1);
+		assert(count(t[i].surf, WL_SURFACE_DAMAGE) == t[i].damages);
+		take(c[1]);
+		assert(count(t[i].cb, WL_CALLBACK_DONE) == t[i].done && n_got == (t[i].done ? 3 : 0));
+	}
+}
 int main(void)
 {
 	ptr.mouse = 0;
@@ -86,5 +139,6 @@ int main(void)
 	ti_fifo_read();
 	assert(ime.tm_shown && ime.tm_id == 25);
 	web_page();
+	answers();
 	puts("remote routing, keyboard FIFO and web pages OK");
 }

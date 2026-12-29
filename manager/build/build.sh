@@ -184,7 +184,7 @@ docker exec "$C" sh -c 'cd /tmp/nrb-x && mkdir -p /tmp/nrb-out && arm-linux-gnue
 docker cp "$C":/tmp/nrb-out/xdgshim "$B/xdgshim"
 # Fail if xdgshim doesn't match the tested binary: a source or toolchain change must not ship unnoticed.
 XSHA=$(sha256sum "$B/xdgshim" | cut -d' ' -f1)
-[ "$XSHA" = "ead6248d08fb98db39837dd67f1ccf548667968c2c0a7430ac645b3053ea9173" ] || { echo "xdgshim sha mismatch: $XSHA (expected ead6248d…: web pages in front on webOS 3)"; exit 1; }
+[ "$XSHA" = "6f5112a82668481611d975de4fc9ecf05a3cfc7d85b4513373a09f686e2b5c11" ] || { echo "xdgshim sha mismatch: $XSHA (expected 6f5112a8…: frame answers on webOS 3)"; exit 1; }
 # Exercise the same event routing on armel, including keyboard requests before and after focus.
 docker cp "$Z/tests/remote.c" "$C":/tmp/nrb-out/remote.c
 docker exec "$C" sh -ec '

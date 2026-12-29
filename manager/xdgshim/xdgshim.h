@@ -211,6 +211,7 @@ struct proxy_state {
 	uint8_t dbg_att[MAXID];      /* XDGSHIM_DEBUG: first buffer on a non-main surface logged */
 	uint8_t allowed_surf[MAXID]; /* surfaces that may show content: toplevels and their subsurfaces */
 	uint8_t hidden_surf[MAXID];  /* wl_surface ids of popups: never attach a buffer, so LSM never maps them */
+	uint8_t surf_new[MAXID];     /* what came for the surface since its last commit: a buffer, damage */
 	uint32_t shell_name, webos_name, webos_ver;          /* registry names / version of the compositor's globals */
 	uint32_t comp_id, reg_id, webos_id, subc_id, shm_id; /* object ids of wl_compositor, wl_registry... */
 	uint32_t ddm_ver;                                    /* version of the compositor's wl_data_device_manager */

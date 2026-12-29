@@ -103,6 +103,55 @@ static void gap_fill(uint32_t id)
 	D("gap-fill: wl_region for swallowed id %u\n", id);
 }
 
+/* webOS 3's compositor (Qt 5.1) ignores a commit without a new buffer, and a new buffer without damage does not count
+   as a change: neither is answered with wl_callback.done. GTK sends both when a window property or nothing visible
+   changed, and draws and lays out nothing more until the answer is there. by_shim: the shim draws the cursor into this
+   frame and marks all of it itself (cursor.c). */
+enum { NEW_BUFFER = 1, NEW_DAMAGE = 2 };
+static struct {
+	uint32_t surf, cb;
+} waiting[16];
+static int n_waiting;
+
+static void track_commit(uint32_t surf, uint32_t op, const uint32_t *a, uint32_t size, int by_shim)
+{
+	struct mb m;
+	int state = wl.surf_new[surf], keep = 0;
+
+	if (op == WL_SURFACE_ATTACH && size == 20) wl.surf_new[surf] = a[0] ? state | NEW_BUFFER : state & ~NEW_BUFFER;
+	if ((op == WL_SURFACE_DAMAGE || op == WL_SURFACE_DAMAGE_BUFFER) && size == 24 && (int32_t)a[2] > 0 &&
+	    (int32_t)a[3] > 0)
+		wl.surf_new[surf] = state | NEW_DAMAGE;
+	if (op == WL_SURFACE_FRAME && n_waiting < 16) {
+		waiting[n_waiting].surf = surf;
+		waiting[n_waiting++].cb = a[0];
+	}
+	if (op != WL_SURFACE_COMMIT && op != WL_SURFACE_DESTROY) return;
+	for (int i = 0; i < n_waiting; i++) {
+		if (waiting[i].surf != surf) {
+			waiting[keep++] = waiting[i];
+			continue;
+		}
+		if (op == WL_SURFACE_DESTROY || by_shim || !wl.allowed_surf[surf] || wl.hidden_surf[surf]) continue;
+		if (state == NEW_BUFFER) {
+			mb_start(&m, surf, WL_SURFACE_DAMAGE);
+			mb_u(&m, 0);
+			mb_u(&m, 0);
+			mb_u(&m, 0x7fffffff);
+			mb_u(&m, 0x7fffffff);
+			mb_send(&m, &srv);
+			state |= NEW_DAMAGE;
+		} else if (!(state & NEW_BUFFER)) {
+			mb_start(&m, waiting[i].cb, WL_CALLBACK_DONE);
+			mb_u(&m, (uint32_t)(uint64_t)(now_s() * 1000));
+			mb_send(&m, &cli);
+			D("%.2f commit without a new buffer on wl_surface %u: answered here\n", now_s(), surf);
+		}
+	}
+	n_waiting = keep;
+	wl.surf_new[surf] = 0;
+}
+
 /* client -> server. return 1 if forwarded verbatim. */
 static int on_request(const uint32_t *m, uint32_t size, const int *fds, int nfds)
 {
@@ -217,6 +266,7 @@ static int on_request(const uint32_t *m, uint32_t size, const int *fds, int nfds
 	}
 	/* toplevel surfaces: composite the soft cursor into shm frames (cursor.c) */
 	struct scs *ss = (cfg.soft_cursor && t == T_SURF) ? sc_find(obj) : NULL;
+	if (t == T_SURF && obj < MAXID) track_commit(obj, op, a, size, ss && ss->mode == 1 && ss->pending);
 	if (ss) {
 		if (op == WL_SURFACE_ATTACH) { /* (buffer, x, y) */
 			uint32_t bid = a[0];
@@ -272,6 +322,7 @@ static int on_request(const uint32_t *m, uint32_t size, const int *fds, int nfds
 			wl.allowed_surf[a[0]] = 0;
 			wl.hidden_surf[a[0]] = 0;
 			wl.dbg_att[a[0]] = 0;
+			wl.surf_new[a[0]] = 0;
 			D("%.2f create_surface %u\n", now_s(), a[0]);
 		}
 		return 1;
