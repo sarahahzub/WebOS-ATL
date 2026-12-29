@@ -240,9 +240,10 @@ public class MainActivity extends Activity {
 	}
 
 	/** five rows with a focus of their own inside one view, as Jetpack Compose has them; OK rebuilds the row: the focus is dropped;
-	 *  RIGHT: another page, whose rows are elsewhere */
+	 *  RIGHT: another page, whose rows are elsewhere; LEFT: a player that has hidden its controls and has the focus itself, LEFT
+	 *  again: nothing in it has the focus, and once more: the list. It acts on the up of a key, and only the keys pressed may reach it */
 	static class Rows extends View {
-		int sel = -1, x = 100, w = 600;
+		int sel = -1, x = 100, w = 600, player;
 		Rows(android.content.Context c) { super(c); setTag("rows"); setFocusable(true); setFocusableInTouchMode(true); }
 		public boolean requestFocus(int d, android.graphics.Rect from) {
 			if (isFocused()) return true;
@@ -251,11 +252,20 @@ public class MainActivity extends Activity {
 		}
 		public void clearFocus() { sel = -1; super.clearFocus(); }
 		public void getFocusedRect(android.graphics.Rect r) {
-			if (sel < 0) super.getFocusedRect(r); else r.set(x, sel * 100, x + w, sel * 100 + 100);
+			if (player == 1) r.set(0, 0, getWidth(), getHeight());
+			else if (sel < 0) super.getFocusedRect(r); else r.set(x, sel * 100, x + w, sel * 100 + 100);
 		}
 		public boolean dispatchKeyEvent(KeyEvent e) {
 			int c = e.getKeyCode(), old = sel;
 			boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+			if (c == KeyEvent.KEYCODE_DPAD_LEFT) {
+				if (!down) { player = (player + 1) % 3; log("player " + player); sel = -1; clearFocus(); }
+				return true;
+			}
+			if (player > 0) {
+				if (!down) log("player key " + c);
+				return !down;
+			}
 			if (c == KeyEvent.KEYCODE_DPAD_DOWN && down) sel = Math.min(4, sel + 1);
 			else if (c == KeyEvent.KEYCODE_DPAD_UP && down) sel = Math.max(0, sel - 1);
 			else if ((c == KeyEvent.KEYCODE_DPAD_CENTER || c == KeyEvent.KEYCODE_ENTER) && sel >= 0) {
