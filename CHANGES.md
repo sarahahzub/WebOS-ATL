@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.265
+
+An experimental version for TVs with webOS 3. It takes the place of 0.2.264. On newer TVs there is no reason to install it.
+
+- **webOS 3: the next page is visible.** After a page was closed, the next one loaded but had no size, so nothing was to be seen. webOS 3 does not answer some of the messages an app's window sends, and the window waited for them for ever. ATL WebOS now takes care of these answers itself. This is tested only without a TV so far, so please report how it goes.
+
 ## 0.2.264
 
 An experimental version for TVs with webOS 3. It takes the place of 0.2.263, which should not be used any more. On newer TVs there is no reason to install it.
