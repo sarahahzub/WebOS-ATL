@@ -11,7 +11,7 @@ import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.widget.*;
 
-/** navtest: one screen per digit key (KEYCODE_0..9, then A..G). Prints "NT focus X" when the focus changes, "NT click X", so
+/** navtest: one screen per digit key (KEYCODE_0..9, then A..H). Prints "NT focus X" when the focus changes, "NT click X", so
  * navrun.sh can compare the path of the D-pad focus with Android's. */
 public class MainActivity extends Activity {
 	static void log(String s) { System.out.println("NT " + s); }
@@ -99,7 +99,7 @@ public class MainActivity extends Activity {
 
 	public boolean onKeyDown(int code, KeyEvent e) {
 		if (code >= KeyEvent.KEYCODE_0 && code <= KeyEvent.KEYCODE_9) { screen(code - KeyEvent.KEYCODE_0); return true; }
-		if (code >= KeyEvent.KEYCODE_A && code <= KeyEvent.KEYCODE_G) { screen(code - KeyEvent.KEYCODE_A + 10); return true; }
+		if (code >= KeyEvent.KEYCODE_A && code <= KeyEvent.KEYCODE_H) { screen(code - KeyEvent.KEYCODE_A + 10); return true; }
 		return super.onKeyDown(code, e);
 	}
 
@@ -109,6 +109,7 @@ public class MainActivity extends Activity {
 		root.removeAllViews();
 		log("screen " + n);
 		switch (n) {
+			case 17: root.addView(new Rows(this), new LinearLayout.LayoutParams(800, 500)); break;
 			case 0: add(row(b("A1"), b("A2"), b("A3"))); add(row(b("B1"), b("B2"), b("B3"))); add(row(b("C1"), b("C2"), b("C3"))); break;
 			case 1: case 2: case 3: { // OK on a button removes / disables / hides it
 				final int k = n;
@@ -235,6 +236,44 @@ public class MainActivity extends Activity {
 				big.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() { int depth; public void onProgressChanged(SeekBar x, int v, boolean u) { log("big " + v + " get=" + x.getProgress() + " user=" + u); if (++depth < 5) x.setProgress(v); depth--; } public void onStartTrackingTouch(SeekBar x) {} public void onStopTrackingTouch(SeekBar x) {} });
 				break;
 			}
+		}
+	}
+
+	/** five rows with a focus of their own inside one view, as Jetpack Compose has them; OK rebuilds the row: the focus is dropped;
+	 *  RIGHT: another page, whose rows are elsewhere; LEFT: a player that has hidden its controls and has the focus itself, LEFT
+	 *  again: nothing in it has the focus, and once more: the list. It acts on the up of a key, and only the keys pressed may reach it */
+	static class Rows extends View {
+		int sel = -1, x = 100, w = 600, player;
+		Rows(android.content.Context c) { super(c); setTag("rows"); setFocusable(true); setFocusableInTouchMode(true); }
+		public boolean requestFocus(int d, android.graphics.Rect from) {
+			if (isFocused()) return true;
+			if (sel < 0) sel = 0;
+			return super.requestFocus(d, from);
+		}
+		public void clearFocus() { sel = -1; super.clearFocus(); }
+		public void getFocusedRect(android.graphics.Rect r) {
+			if (player == 1) r.set(0, 0, getWidth(), getHeight());
+			else if (sel < 0) super.getFocusedRect(r); else r.set(x, sel * 100, x + w, sel * 100 + 100);
+		}
+		public boolean dispatchKeyEvent(KeyEvent e) {
+			int c = e.getKeyCode(), old = sel;
+			boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+			if (c == KeyEvent.KEYCODE_DPAD_LEFT) {
+				if (!down) { player = (player + 1) % 3; log("player " + player); sel = -1; clearFocus(); }
+				return true;
+			}
+			if (player > 0) {
+				if (!down) log("player key " + c);
+				return !down;
+			}
+			if (c == KeyEvent.KEYCODE_DPAD_DOWN && down) sel = Math.min(4, sel + 1);
+			else if (c == KeyEvent.KEYCODE_DPAD_UP && down) sel = Math.max(0, sel - 1);
+			else if ((c == KeyEvent.KEYCODE_DPAD_CENTER || c == KeyEvent.KEYCODE_ENTER) && sel >= 0) {
+				if (!down) { log("click row " + sel); sel = -1; clearFocus(); }
+				return true;
+			}
+			else if (c == KeyEvent.KEYCODE_DPAD_RIGHT && down) { sel = -1; x = 705; w = 90; clearFocus(); return true; }
+			return sel != old;
 		}
 	}
 }
