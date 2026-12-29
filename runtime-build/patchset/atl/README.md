@@ -53,6 +53,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1900 | The release of a held arrow, native key queues, key listeners of plain views |
 | 1905 | A native activity keeps its picture when the app shows a view |
 | 1910 | `PopupWindow.update`, popups outside the window, no background without a theme |
+| 1915 | `AudioTrack`: the old stereo constant, channel and format getters |
 
 ## Read or compare the source
 
