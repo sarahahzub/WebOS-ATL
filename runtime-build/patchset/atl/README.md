@@ -54,6 +54,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1905 | A native activity keeps its picture when the app shows a view |
 | 1910 | `PopupWindow.update`, popups outside the window, no background without a theme |
 | 1915 | `AudioTrack`: the old stereo constant, channel and format getters |
+| 1920 | Shared storage under its fixed names (`/sdcard`, `/storage/emulated/0`, ...) |
 
 ## Read or compare the source
 
