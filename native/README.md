@@ -29,6 +29,7 @@ all of them.
 - **Backends:** Starfish (`sf.c`, default where `libplayerAPIs` exists): buffer-feed mode with the real frame rate,
   HDR info and pts-based presentation synced to ExoPlayer's release times. NDL (`atlvdec.c`): low-delay fallback.
 - **Screensaver guard** (`ssguard.c`): keeps the TV's screensaver off while video plays.
+- **Root helper** (`rootd.c`, test `rootdtest.py`): on a rooted TV, opens devices for the app and raises its speed.
 - **Bench without a TV:** `python3 atlvdec/sftest.py` builds atlvdec against the stub pipeline (`ndl_stub.c`,
   `sf_stub.c`) and plays scripted scenarios; `feedtest.c` feeds a raw stream.
 

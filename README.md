@@ -158,6 +158,8 @@ Each app's card on the manager page has these settings. They apply the next time
 - **4K video:** **On** lets the app play video above 1080p on the TV's decoder (Hardware only). It needs more memory:
   on a TV with little of it the app can stutter or close. Off by default.
 - **Microphone:** **On** lets the app record from a microphone the TV has or that is plugged into it. Off by default.
+- **USB devices (rooted TV):** **On** lets the app talk directly to USB devices plugged into the TV, except drives,
+  hubs, keyboards and network or Bluetooth adapters. It needs a rooted TV with Homebrew Channel. Off by default.
 - **Storage** (experimental): **USB** moves the app's APK and compiled code to a USB stick. The app then needs the
   stick to start. **Internal** moves them back.
 - **Reinstall** builds the app again with the current manager (do it after a manager update). **Uninstall** removes
@@ -192,6 +194,8 @@ Each app's card on the manager page has these settings. They apply the next time
 **Developer Mode limits**
 - Keep the manager open while it installs: webOS stops developer apps that are not in front.
 - No boot start and no closing of LG's preloaded apps to free memory (both need root).
+- On a rooted TV with Homebrew Channel, a helper runs as root while an app is open (`native/atlvdec/rootd.c`): it opens
+  game controllers and, if allowed, USB devices, and raises the speed. It installs nothing and ends with the app.
 - An app that goes Home is closed after 3 seconds, because nothing tells it to pause.
 
 ## Roadmap
