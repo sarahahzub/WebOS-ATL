@@ -1,4 +1,4 @@
-From baff09e5b2e3695c7572a72f900586410f010efc Mon Sep 17 00:00:00 2001
+From f5827fac37a766bcac595260554714300c52c9c2 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 01:39:51 -0600
 Subject: [PATCH] CookieManager reads and clears the cookies of the TV's web
@@ -11,19 +11,19 @@ The engine has no call that hands cookies out, and JavaScript does not see HttpO
 engine's cookie file, which the helper has written at once ("cookies flush"; the engine itself takes up to 30 s).
 A cookie that can't be read makes the answer null instead of a part of a session. Setting cookies stays unsupported.
 ---
- src/api-impl/android/webkit/CbeCookies.java   | 170 ++++++++++++++++++
- src/api-impl/android/webkit/CbeEngine.java    |  69 ++++++-
- .../android/webkit/CookieManager.java         |  23 ++-
+ src/api-impl/android/webkit/CbeCookies.java   | 208 ++++++++++++++++++
+ src/api-impl/android/webkit/CbeEngine.java    |  69 +++++-
+ .../android/webkit/CookieManager.java         |  23 +-
  src/api-impl/meson.build                      |   1 +
- 4 files changed, 256 insertions(+), 7 deletions(-)
+ 4 files changed, 294 insertions(+), 7 deletions(-)
  create mode 100644 src/api-impl/android/webkit/CbeCookies.java
 
 diff --git a/src/api-impl/android/webkit/CbeCookies.java b/src/api-impl/android/webkit/CbeCookies.java
 new file mode 100644
-index 0000000..ef11fa6
+index 0000000..4d9a8f3
 --- /dev/null
 +++ b/src/api-impl/android/webkit/CbeCookies.java
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,208 @@
 +package android.webkit;
 +
 +import android.database.Cursor;
@@ -32,6 +32,9 @@ index 0000000..ef11fa6
 +import android.net.Uri;
 +
 +import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
 +import java.io.RandomAccessFile;
 +import java.nio.charset.StandardCharsets;
 +import java.security.MessageDigest;
@@ -77,11 +80,46 @@ index 0000000..ef11fa6
 +		}
 +	}
 +
-+	private static SQLiteDatabase open(File db) {
-+		return SQLiteDatabase.openDatabase(db.getPath(), null, SQLiteDatabase.OPEN_READONLY | SQLiteDatabase.NO_LOCALIZED_COLLATORS,
-+		                                   new DatabaseErrorHandler() {
-+			                                   public void onCorruption(SQLiteDatabase d) {}  // Android's deletes the file
-+		                                   });
++	/* A copy of the engine's file, never the file itself: SQLite's read lock can make the engine's commit fail, and the engine
++	 * then keeps its own lock until the app ends. The copy is whole if no write was going on (the engine's journal is empty)
++	 * and none has ended meanwhile (the change counter); it has no name any more once it is open. */
++	private static synchronized SQLiteDatabase open(File db) throws IOException {
++		File journal = new File(db.getPath() + "-journal"), copy = new File(db.getPath() + ".atl");
++		try {
++			for (int i = 0; i < 50; i++) {  // up to a second
++				if (i > 0)
++					android.os.SystemClock.sleep(20);
++				int before = changes(db);
++				if (before == -1 || journal.length() > 0)
++					continue;
++				copy(db, copy);
++				if (journal.length() > 0 || changes(db) != before)
++					continue;
++				return SQLiteDatabase.openDatabase(copy.getPath(), null, SQLiteDatabase.OPEN_READONLY | SQLiteDatabase.NO_LOCALIZED_COLLATORS,
++				                                   new DatabaseErrorHandler() {
++					                                   public void onCorruption(SQLiteDatabase d) {}
++				                                   });
++			}
++		} finally {
++			copy.delete();
++		}
++		throw new IOException("the engine is still writing them");
++	}
++
++	private static void copy(File from, File to) throws IOException {
++		FileInputStream in = new FileInputStream(from);
++		try {
++			FileOutputStream out = new FileOutputStream(to);
++			try {
++				byte[] b = new byte[65536];
++				for (int n; (n = in.read(b)) > 0;)
++					out.write(b, 0, n);
++			} finally {
++				out.close();
++			}
++		} finally {
++			in.close();
++		}
 +	}
 +
 +	/* the number of stored cookies, -1 if the file could not be read */

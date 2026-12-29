@@ -14,6 +14,15 @@ class H(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'cookies')
             return
+        if self.path == '/churn':
+            b = (b"<script>var n=0;setInterval(function(){n++;document.cookie='a='+n+';max-age=999';"
+                 b"document.cookie='b='+n+';max-age=999'},30)</script>churn")
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.send_header('Content-Length', str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return
         self.send_response(302)
         self.send_header('Location', 'atltest://redirect?code=2&state=s2')
         self.send_header('Content-Length', '0')
