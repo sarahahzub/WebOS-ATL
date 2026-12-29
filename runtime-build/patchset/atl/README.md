@@ -49,6 +49,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1670 | Paints and text layouts give their native memory back when nobody uses them any more |
 | 1790 | A video goes on in software when the TV's player fails after the start |
 | 1860 | More calls find an app's data directory |
+| 1895 | `Window.takeSurface` and `addContentView` |
 
 ## Read or compare the source
 
