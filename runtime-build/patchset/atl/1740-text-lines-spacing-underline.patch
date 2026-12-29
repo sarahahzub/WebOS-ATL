@@ -1,4 +1,4 @@
-From 728014a947be5a4f05775485989ba684c144b69d Mon Sep 17 00:00:00 2001
+From 0bf75b4dd951f0414d2a4ab97fb96878906cf18d Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sun, 27 Dec 2026 17:46:25 -0600
 Subject: [PATCH] Text: line limits, ellipsis, letter spacing, underline and
@@ -11,6 +11,16 @@ Paint's letter spacing, underline and strike-through did nothing. The text layou
 agree, and with them an app's own spans (Compose's links) and TextView's paint flags. Paint said a letter spacing of 1 and
 a horizontal scale of 0 instead of 0 and 1, and TextPaint.reset() reset nothing.
 ---
+ src/api-impl-jni/graphics/AndroidPaint.h      |  4 +
+ .../graphics/android_atl_GskCanvas.c          |  2 +-
+ .../graphics/android_graphics_Paint.c         | 16 ++++
+ src/api-impl-jni/text/android_text_Layout.c   | 64 ++++++++++++---
+ .../widgets/android_widget_TextView.c         | 53 +++++++++++++
+ src/api-impl/android/graphics/Paint.java      | 41 ++++++++--
+ src/api-impl/android/text/Layout.java         | 16 +++-
+ src/api-impl/android/text/TextPaint.java      |  5 --
+ src/api-impl/android/widget/TextView.java     | 79 ++++++++++++++++---
+ 9 files changed, 244 insertions(+), 36 deletions(-)
 
 diff --git a/src/api-impl-jni/graphics/AndroidPaint.h b/src/api-impl-jni/graphics/AndroidPaint.h
 index efabc28..15642b2 100644
@@ -45,7 +55,7 @@ index 8a6a020..89ebd0d 100644
  	atl_join_lines(layout);
  	PangoRectangle rect;
 diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
-index deaca0e..4985ab0 100644
+index deaca0e..bab8dda 100644
 --- a/src/api-impl-jni/graphics/android_graphics_Paint.c
 +++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
 @@ -237,6 +237,14 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1font(JNIEnv *env
@@ -63,8 +73,35 @@ index deaca0e..4985ab0 100644
  JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1get_1text_1size(JNIEnv *env, jclass clazz, jlong paint_ptr)
  {
  	struct AndroidPaint *paint = _PTR(paint_ptr);
+@@ -278,11 +286,13 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1get_1text_1bounds(JNI
+ 	g_object_unref(layout);
+ }
+ 
++int atl_layout_last_space(PangoLayout *layout); /* android_text_Layout.c */
+ JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1measure_1text(JNIEnv *env, jclass clazz, jlong paint_ptr, jstring text)
+ {
+ 	PangoLayout *layout = atl_text_layout(env, _PTR(paint_ptr), text);
+ 	int width;
+ 	pango_layout_get_size(layout, &width, NULL);
++	width += atl_layout_last_space(layout);
+ 	g_object_unref(layout);
+ 	return (jfloat)width / PANGO_SCALE;
+ }
+@@ -321,6 +331,12 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1get_1text_1widths(JNI
+ 		i++;
+ 		p = g_utf8_next_char(p);
+ 	}
++	/* Pango has half of the space on either side of a letter, and none at the ends of the line */
++	float space = (float)atl_layout_last_space(layout) / PANGO_SCALE;
++	if (n > 0) {
++		w[0] += space / 2;
++		w[letter] += space / 2;
++	}
+ 	g_free(at);
+ 	(*env)->ReleaseFloatArrayElements(env, widths, w, 0);
+ 	g_object_unref(layout);
 diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
-index 7ceb0a2..3f95098 100644
+index 7ceb0a2..1175bd0 100644
 --- a/src/api-impl-jni/text/android_text_Layout.c
 +++ b/src/api-impl-jni/text/android_text_Layout.c
 @@ -1,4 +1,5 @@
@@ -73,7 +110,7 @@ index 7ceb0a2..3f95098 100644
  #include <gtk/gtk.h>
  #include <pango/pango.h>
  
-@@ -45,11 +46,27 @@ static int atl_index_to_offset(PangoLayout *layout, int index)
+@@ -45,11 +46,46 @@ static int atl_index_to_offset(PangoLayout *layout, int index)
  	return atl_utf16_len_of(pango_layout_get_text(layout), index);
  }
  
@@ -93,6 +130,25 @@ index 7ceb0a2..3f95098 100644
 +	pango_attr_list_unref(attrs);
 +}
 +
++static gboolean widest_letter_space(PangoAttribute *attr, gpointer space)
++{
++	if (attr->klass->type == PANGO_ATTR_LETTER_SPACING)
++		*(int *)space = MAX(*(int *)space, ((PangoAttrInt *)attr)->value);
++	return FALSE;
++}
++
++/* The space after a line's last letter, in Pango's units. Android counts it as part of the width; Pango counts it only when
++ * it looks where to break the line, so that a text did not fit into its own width.
++ * ponytail: the widest of the text, which is more than the last letter's if only a part has letter spacing */
++int atl_layout_last_space(PangoLayout *layout)
++{
++	int space = 0;
++	PangoAttrList *attrs = pango_layout_get_attributes(layout);
++	if (attrs && *pango_layout_get_text(layout))
++		pango_attr_list_filter(attrs, widest_letter_space, &space);
++	return space;
++}
++
  JNIEXPORT jlong JNICALL Java_android_text_Layout_native_1constructor(JNIEnv *env, jobject object, jstring text, jlong paint, jint width)
  {
  	struct AndroidPaint *android_paint = _PTR(paint);
@@ -102,7 +158,7 @@ index 7ceb0a2..3f95098 100644
  	atl_pango_layout_set_jstring(env, layout, text);
  	pango_layout_set_width(layout, width == -1 ? -1 : width * PANGO_SCALE);
  	return _INTPTR(layout);
-@@ -84,7 +101,8 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1replacements(JNIEnv
+@@ -84,7 +120,8 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1replacements(JNIEnv
  
  /* Character spans from Layout.spanAttributes: {start, end, kind, value} per span, UTF-16 offsets. Kinds: 0 colour
   * (ARGB), 1 absolute size (Pango units), 2 bold, 3 italic, 4 underline, 5 strikethrough,
@@ -112,7 +168,7 @@ index 7ceb0a2..3f95098 100644
   * own alpha too, because GTK's renderer otherwise takes the alpha of the colour the layout is drawn with. */
  JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1spans(JNIEnv *env, jclass class, jlong layout, jintArray spans)
  {
-@@ -118,10 +136,13 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1spans(JNIEnv *env,
+@@ -118,10 +155,13 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1set_1spans(JNIEnv *env,
  				a[0] = pango_attr_style_new(PANGO_STYLE_ITALIC);
  				break;
  			case 4:
@@ -128,7 +184,16 @@ index 7ceb0a2..3f95098 100644
  				break;
  			case 6:
  				a[0] = pango_attr_weight_new(atl_pango_weight(s[i + 3]));
-@@ -335,6 +356,8 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw(JNIEnv *env, jobjec
+@@ -269,7 +309,7 @@ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1width(JNIEnv
+ 	pango_layout_line_get_extents(pango_line, NULL, &logical_rect);
+ 	/* rounded up, as a label sizes itself: React Native gives the text view this width, and one pixel less cut a
+ 	 * sliver off the last character */
+-	return (logical_rect.width + PANGO_SCALE - 1) / PANGO_SCALE;
++	return (logical_rect.width + (pango_line->length ? atl_layout_last_space(_PTR(layout)) : 0) + PANGO_SCALE - 1) / PANGO_SCALE;
+ }
+ 
+ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1line_1baseline(JNIEnv *env, jobject object, jlong layout, jint line)
+@@ -335,6 +375,8 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw(JNIEnv *env, jobjec
  struct text_key {
  	char *text;
  	PangoFontDescription *font;
@@ -137,7 +202,7 @@ index 7ceb0a2..3f95098 100644
  };
  
  static guint text_key_hash(gconstpointer p)
-@@ -346,7 +369,8 @@ static guint text_key_hash(gconstpointer p)
+@@ -346,7 +388,8 @@ static guint text_key_hash(gconstpointer p)
  static gboolean text_key_equal(gconstpointer a, gconstpointer b)
  {
  	const struct text_key *x = a, *y = b;
@@ -147,7 +212,7 @@ index 7ceb0a2..3f95098 100644
  }
  
  static void text_key_free(gpointer p)
-@@ -385,7 +409,7 @@ PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring te
+@@ -385,7 +428,7 @@ PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring te
  			older = g_hash_table_new_full(text_key_hash, text_key_equal, text_key_free, g_object_unref);
  		}
  		str = (*env)->GetStringUTFChars(env, text, NULL);
@@ -156,7 +221,7 @@ index 7ceb0a2..3f95098 100644
  		PangoLayout *found = g_hash_table_lookup(newer, &key);
  		if (!found) {
  			gpointer old_key, value;
-@@ -400,7 +424,7 @@ PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring te
+@@ -400,7 +443,7 @@ PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring te
  		}
  	}
  	PangoLayout *layout = pango_layout_new(atl_pango_context());
@@ -165,7 +230,7 @@ index 7ceb0a2..3f95098 100644
  	atl_pango_layout_set_jstring(env, layout, text);
  	atl_join_lines(layout);
  	if (cached) {
-@@ -413,6 +437,9 @@ PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring te
+@@ -413,6 +456,9 @@ PangoLayout *atl_text_layout(JNIEnv *env, struct AndroidPaint *paint, jstring te
  		struct text_key *key = g_new(struct text_key, 1);
  		key->text = g_strdup(str);
  		key->font = pango_font_description_copy(paint->font);
@@ -175,11 +240,50 @@ index 7ceb0a2..3f95098 100644
  		g_hash_table_insert(newer, key, g_object_ref(layout));
  		(*env)->ReleaseStringUTFChars(env, text, str);
  	}
+@@ -619,7 +665,7 @@ JNIEXPORT jfloat JNICALL Java_android_text_Layout_native_1get_1desired_1width(JN
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	int width;
+ 	pango_layout_get_size(pango_layout, &width, NULL);
+-	return (jfloat)width / PANGO_SCALE;
++	return (jfloat)(width + atl_layout_last_space(pango_layout)) / PANGO_SCALE;
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_text_Layout_native_1free(JNIEnv *env, jclass class, jlong layout)
 diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
-index 8b9b5df..6e36578 100644
+index 8b9b5df..3c69450 100644
 --- a/src/api-impl-jni/widgets/android_widget_TextView.c
 +++ b/src/api-impl-jni/widgets/android_widget_TextView.c
-@@ -117,6 +117,35 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextSizePx(JNIEnv
+@@ -20,6 +20,29 @@ static GtkLabel *box_get_label(JNIEnv *env, GtkWidget *box)
+ 	return GTK_LABEL(label);
+ }
+ 
++/* A label asks for the space after its last letter too: Pango leaves it out of the width, but counts it when it looks where
++ * to break or cut the line, so that a label as wide as it asked to be lost its last letters */
++static void (*label_measure)(GtkWidget *label, GtkOrientation orientation, int for_size, int *min, int *natural, int *min_baseline, int *natural_baseline);
++static void spaced_label_measure(GtkWidget *label, GtkOrientation orientation, int for_size, int *min, int *natural, int *min_baseline, int *natural_baseline)
++{
++	label_measure(label, orientation, for_size, min, natural, min_baseline, natural_baseline);
++	if (orientation == GTK_ORIENTATION_HORIZONTAL) {
++		int space = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(label), "letter_space"));
++		*min += space;
++		*natural += space;
++	}
++}
++
++static void label_set_letter_space(GtkLabel *label, int space)
++{
++	GtkWidgetClass *klass = GTK_WIDGET_GET_CLASS(label);
++	if (space && !label_measure) {
++		label_measure = klass->measure;
++		klass->measure = spaced_label_measure;
++	}
++	g_object_set_data(G_OBJECT(label), "letter_space", GINT_TO_POINTER(space));
++}
++
+ JNIEXPORT jlong JNICALL Java_android_widget_TextView_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+ 	const char *text = attribute_set_get_string(env, attrs, "text", NULL);
+@@ -117,6 +140,36 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextSizePx(JNIEnv
  	pango_attr_list_unref(attrs);
  }
  
@@ -202,6 +306,7 @@ index 8b9b5df..6e36578 100644
 +	PangoAttrList *gone = pango_attr_list_filter(attrs, attr_is_look, NULL);
 +	if (gone)
 +		pango_attr_list_unref(gone);
++	label_set_letter_space(label, letter_spacing > 0 ? ceilf(letter_spacing) : 0);
 +	if (letter_spacing != 0)
 +		pango_attr_list_insert(attrs, pango_attr_letter_spacing_new(roundf(letter_spacing * PANGO_SCALE)));
 +	if (underline)
@@ -571,3 +676,6 @@ index dc760df..1cf7e8c 100644
  
  	public void setMarqueeRepeatLimit(int marqueeLimit) {}
  
+-- 
+2.56.0
+

@@ -9,6 +9,7 @@ import android.text.TextPaint;
 import android.text.TextUtils;
 import android.text.style.CharacterStyle;
 import android.view.View;
+import android.widget.Button;
 import android.widget.TextView;
 
 /* Texts that are cut after some lines, with letter spacing and with lines under and through them. */
@@ -44,7 +45,62 @@ final class TextLook {
 		return t.getMeasuredWidth();
 	}
 
+	/* a text fits into the width that was measured for it, however that was asked */
+	void fits() {
+		int[] bad = new int[5];
+		TextPaint p = new TextPaint();
+		for (String s : new String[] {"Aceptar", "NEW VERSION", "OK", "i", "Sign in with a code", "\u00c4rger 42"})
+			for (float spacing : new float[] {0, .02f, .0892857f, .3f, 1})
+				for (int size : new int[] {13, 28, 41}) {
+					p.setTextSize(size);
+					p.setLetterSpacing(spacing);
+					float w = p.measureText(s), sum = 0;
+					float[] each = new float[s.length()];
+					p.getTextWidths(s, each);
+					for (float one : each)
+						sum += one;
+					if (lines(s, p, w) != 1) bad[0]++;
+					if (lines(s, p, Layout.getDesiredWidth(s, p)) != 1) bad[1]++;
+					if (lines(s, p, new StaticLayout(s, p, 5000, Layout.Alignment.ALIGN_NORMAL, 1, 0, false).getLineWidth(0)) != 1) bad[2]++;
+					if (Math.abs(sum - w) > .1f || p.breakText(s, true, w + .1f, null) != s.length()) bad[3]++;
+					TextView t = text(s);
+					t.setTextSize(0, size);
+					t.setLetterSpacing(spacing);
+					if (Math.abs(width(t) - w) > 2) bad[4]++;
+				}
+		android.util.Log.i(MainActivity.T, "texts that do not fit, of 90: " + java.util.Arrays.toString(bad));
+		String[] names = {"fits-measured", "fits-desired", "fits-line-width", "widths-add-up", "view-as-paint"};
+		for (int i = 0; i < bad.length; i++)
+			check(names[i], bad[i] == 0);
+	}
+
+	static int lines(String s, TextPaint p, float width) {
+		return new StaticLayout(s, p, (int)Math.ceil(width), Layout.Alignment.ALIGN_NORMAL, 1, 0, false).getLineCount();
+	}
+
+	/* the last letter is there, not an ellipsis */
+	void lastLetter(String name, TextView b, int y) {
+		b.setBackground(null);
+		b.setPadding(20, 0, 20, 0);
+		b.setMinWidth(0);
+		b.setMinimumWidth(0);
+		b.setSingleLine(true);
+		b.setEllipsize(TextUtils.TruncateAt.END);
+		b.setAllCaps(false);
+		b.setTextColor(Color.BLUE);
+		b.setTextSize(0, 60);
+		b.setLetterSpacing(.2f);
+		b.setText("\u2588\u2588\u2588\u2588");
+		TextPaint p = new TextPaint();
+		p.setTextSize(60);
+		int w = width(b), block = (int)p.measureText("\u2588");
+		a.root.addView(b, a.at(20, y, -2, 120));
+		a.tile(name, 20 + w - 20 - 12 - block / 2, y + (b instanceof Button ? 60 : 36), 0, 0, Color.BLUE);
+	}
+
 	void start() {
+		lastLetter("button-last-letter", new Button(a), 560);
+		lastLetter("view-last-letter", new TextView(a), 700);
 		TextView t = text(LONG);
 		int all = height(t, 400), one = height(text("The"), 400);
 		check("wraps", all >= 3 * one);
@@ -64,7 +120,7 @@ final class TextLook {
 		int w = width(t);
 		t.setLetterSpacing(.5f);
 		int gain = width(t) - w, expect = Math.round(7 * .5f * t.getTextSize());
-		check("letter-spacing-view", Math.abs(gain - expect) <= expect / 6 && t.getLetterSpacing() == .5f);
+		check("letter-spacing-view", Math.abs(gain - expect) <= 1 && t.getLetterSpacing() == .5f);
 
 		Paint p = new Paint();
 		check("defaults", p.getTextScaleX() == 1 && p.getLetterSpacing() == 0 && !p.isUnderlineText());
@@ -76,7 +132,8 @@ final class TextLook {
 		p.setTextSize(40);
 		float plain = p.measureText("spacing");
 		p.setLetterSpacing(.5f);
-		check("letter-spacing-paint", Math.abs(p.measureText("spacing") - plain - 140) <= 24);
+		check("letter-spacing-paint", Math.abs(p.measureText("spacing") - plain - 140) < 1);
+		fits();
 		p.setLetterSpacing(0);
 		check("letter-spacing-off", p.measureText("spacing") == plain);
 		p.setFlags(Paint.UNDERLINE_TEXT_FLAG | Paint.STRIKE_THRU_TEXT_FLAG);

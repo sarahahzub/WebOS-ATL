@@ -22,7 +22,8 @@ Use `UITEST_CASE=animations` to check animations that are reversed, moved on or 
 Use `UITEST_CASE=transforms` to check scaled and turned views, with pivots, animations and an app's own fields of the
 same names.
 
-Use `UITEST_CASE=textlook` to check texts cut after some lines, letter spacing, and lines under and through text.
+Use `UITEST_CASE=textlook` to check texts cut after some lines, letter spacing (a text must fit into its
+measured width), and lines under and through text.
 
 Use `UITEST_CASE=seen` to check what views hear about being seen, and views that ask for their next frame.
 
@@ -34,7 +35,7 @@ Use `UITEST_CASE=viewanimations` to check the animations of `android.view.animat
 
 Use `UITEST_CASE=memory` to check that what an app let go of is collected while it does nothing.
 
-Use `UITEST_CASE=bars` to check the colours of progress bars and sliders.
+Use `UITEST_CASE=bars` to check the colours of progress bars and sliders, and an app's own kind of bar.
 
 Use `UITEST_CASE=textstate` to check what texts, check boxes and scroll views answer: colours, lines, line spacing, padding.
 

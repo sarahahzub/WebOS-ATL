@@ -33,9 +33,9 @@ final class EarlyDialog {
 		add(a, a.root, 200, 600, S, Color.MAGENTA);
 		final FrameLayout f = show(a);
 		final View late = add(a, f, 600, 200, S, Color.RED);
-		/* the dialog dims what is behind it by half */
-		a.tile("activity-changed-behind-dialog", 200, 200, S, S, 0xff008000);
-		a.tile("activity-behind-dialog", 200, 600, S, S, 0xff800080);
+		/* the dialog dims what is behind it by 60 %, as its theme says */
+		a.tile("activity-changed-behind-dialog", 200, 200, S, S, 0xff006600);
+		a.tile("activity-behind-dialog", 200, 600, S, S, 0xff660066);
 		a.tile("dialog-changed", 600, 200, S, S, Color.YELLOW);
 		f.postDelayed(new Paint(late, Color.YELLOW), 3000);
 		f.postDelayed(new Paint(behind, Color.GREEN), 3500);
