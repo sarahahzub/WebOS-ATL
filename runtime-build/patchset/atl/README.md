@@ -51,6 +51,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1860 | More calls find an app's data directory |
 | 1895 | `Window.takeSurface` and `addContentView` |
 | 1900 | The release of a held arrow, native key queues, key listeners of plain views |
+| 1905 | A native activity keeps its picture when the app shows a view |
 
 ## Read or compare the source
 
