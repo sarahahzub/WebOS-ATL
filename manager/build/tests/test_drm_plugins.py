@@ -52,4 +52,17 @@ with tempfile.TemporaryDirectory() as td:
     assert "ENV_ATL_DRM_PROVIDER=%s:%s\n" % (good_hi / "good-hi.so", good_low / "good-low.so") in conf, conf
     assert "bad-" not in conf and "hang" not in conf
 
+# ABI must be a JSON integer, not a boolean or float that compares equal in Python.
+with tempfile.TemporaryDirectory() as td:
+    base = Path(td)
+    manager, run = base / "manager", base / "run"
+    valid = {"name": "good", "arch": "arm", "abi": 1, "entry": "good.so",
+             "probe": "good-probe", "priority": 1}
+    make_plugin(run, "good", manifest=valid)
+    for name, abi in (("bool", True), ("float", 1.0), ("string", "1"), ("other", 2)):
+        m = dict(valid, name=name, entry=name + ".so", probe=name + "-probe", abi=abi)
+        make_plugin(run, name, manifest=m)
+    names = drm_plugins.refresh(manager, run, probe_timeout=1)
+    assert names == ["good"], names
+
 print("DRM plugin parallel-probe tests passed")

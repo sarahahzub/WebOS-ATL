@@ -55,6 +55,7 @@ STATUS = os.path.join(RUN, "status.txt")
 LOG = os.path.join(RUN, "nrmgr.log")
 PORT = int(os.environ.get("NRMGR_PORT", "8792"))
 MAX_APK = 400 << 20
+MAX_PLUGIN = 64 << 20
 CODE_SITE = "https://go.aftvnews.com/"  # what the Downloader app opens for a code
 WEB_PAGE = ("That link opens a web page, not an app file. Open it on your phone or PC, then upload the app here or paste "
             "the link of its download button.")
@@ -70,7 +71,7 @@ _pin_lock = threading.Lock()
 lock = threading.Lock()
 _report_lock = threading.Lock()
 busy = {"what": ""}
-NAMES = {"set_startup": "preparing an app's startup code", "from_url": "installing from a link", "from_upload": "installing an uploaded APK", "remove_app": "removing an app", "rebuild_app": "updating an app", "storage_move": "moving storage", "claim_usb_drive": "claiming a USB drive", "remove_all_apps": "removing all apps", "remove_legacy": "removing a leftover"}
+NAMES = {"set_startup": "preparing an app's startup code", "from_url": "installing from a link", "from_upload": "installing an uploaded APK", "remove_app": "removing an app", "rebuild_app": "updating an app", "storage_move": "moving storage", "claim_usb_drive": "claiming a USB drive", "remove_all_apps": "removing all apps", "remove_legacy": "removing a leftover", "install_plugin": "installing a DRM plugin", "remove_plugin": "removing a DRM plugin"}
 
 
 def log(*a):
@@ -2742,6 +2743,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                               "status": "\n".join(reversed(lines)),
                                               "storage": storage_status(),
                                               "general": read_general(),
+                                              "plugins": drm_plugins.installed_plugins(D, RUN),
                                               "legacy": legacy_items()}), "application/json")
         self.send(200, PAGE % {"css": CSS})
 
@@ -2760,7 +2762,27 @@ class H(http.server.BaseHTTPRequestHandler):
         if not self.authed():
             return self.send(403, json.dumps({"ok": False, "msg": "PIN needed (reload the page)"}), "application/json")
         more = {}  # beside ok and msg in the reply
-        if path.path == "/api/upload":
+        if path.path == "/api/drm/upload":
+            if n <= 0 or n > MAX_PLUGIN:
+                return self.send(400, json.dumps({"ok": False, "msg": "plugin file too big or empty"}), "application/json")
+            if lock.locked():
+                left = n
+                while left > 0:
+                    block = self.rfile.read(min(left, 65536))
+                    if not block:
+                        break
+                    left -= len(block)
+                return self.send(200, json.dumps({"ok": False, "msg": "busy: %s" % busy["what"]}), "application/json")
+            os.makedirs(WORK, exist_ok=True)
+            name = urllib.parse.parse_qs(path.query).get("name", ["plugin.tar.gz"])[0][:60]
+            status("receiving DRM plugin %s (%.1f MB)" % (name, n / 1048576.0))
+            try:
+                with tempfile.NamedTemporaryFile(dir=WORK, prefix="drm-", suffix=".upload") as tmp:
+                    _receive(self.rfile, tmp, n)
+                    ok, msg = work(drm_plugins.install_plugin, tmp.name, D, RUN, name)
+            except (ValueError, OSError) as exc:
+                ok, msg = False, str(exc)
+        elif path.path == "/api/upload":
             if n <= 0 or n > MAX_APK:
                 return self.send(400, json.dumps({"ok": False, "msg": "file too big or empty"}), "application/json")
             if lock.locked():
@@ -2810,6 +2832,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 ok, msg = work(storage_move, str(body.get("id", "")), str(body.get("to", "")))
             elif path.path == "/api/general":
                 ok, msg = set_general(body.get("memguard") if body.get("memguard") in ("on", "off") else None)
+            elif path.path == "/api/drm/remove":
+                ok, msg = work(drm_plugins.remove_plugin, D, RUN, str(body.get("name", "")))
             elif path.path == "/api/settings" and "startup" in body:
                 ok, msg = work(set_startup, str(body.get("id", "")), body.get("startup"))
             elif path.path == "/api/settings":
