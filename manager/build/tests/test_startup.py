@@ -23,9 +23,23 @@ with tempfile.TemporaryDirectory() as td:
         assert n == 1
     assert old.count(m.WAIT_RUN) == 1
     old = old.replace(m.WAIT_RUN, b'')
+    # A launcher from before DRM support: previous general.conf line, no active.conf/DRMENV/libgmp.
+    assert m.GENERAL_RUN[1] in old
+    old = old.replace(m.GENERAL_RUN[1], m.GENERAL_RUN_PREV, 1)
+    old = old.replace(b") | tr '\\n' ' ' )\n", b") | tr '\\n' ' ')\n", 1)
+    assert m.DRM_STORAGE_RUN in old and m.DRM_GMP_RUN in old
+    old = old.replace(m.DRM_STORAGE_RUN, b'', 1).replace(m.DRM_GMP_RUN, b'', 1)
+    for before, now in m.DRM_ENV_RUN:
+        assert now in old
+        old = old.replace(now, before, 1)
+    assert old != m.RUN_SH.encode()
     launcher.write_bytes(old)
     assert m.upgrade_launcher_stamp(app) and launcher.read_bytes() == m.RUN_SH.encode()
     assert not m.upgrade_launcher_stamp(app)
+    # even older launcher: no general.conf line either; both upgrades together must produce RUN_SH.
+    pre_general = old.replace(m.GENERAL_RUN_PREV, m.GENERAL_RUN[0], 1)
+    launcher.write_bytes(pre_general)
+    assert m.upgrade_launcher_stamp(app) and launcher.read_bytes() == m.RUN_SH.encode()
     raw = b''
     apk = d / 'app.apk'
     with zipfile.ZipFile(apk, 'w') as z:

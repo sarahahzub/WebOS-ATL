@@ -1595,11 +1595,14 @@ int main(int argc, char **argv)
 				char dv[32] = "";
 				if (o.dolby_profile)
 					snprintf(dv, sizeof(dv), " Dolby Vision %u", o.dolby_profile);
-				LOG("OPEN codec=%s %ux%u%s%s fps %.3f transfer %u primaries %u matrix %u%s%s%s (protocol %d)",
+				char sdrm[80] = "";
+				if ((o.drm_flags & AVD_DRM_SECURE_PIPELINE) && o.drm_type[0])
+					snprintf(sdrm, sizeof(sdrm), " DRM=%s/%u", o.drm_type, o.svp_version);
+				LOG("OPEN codec=%s %ux%u%s%s fps %.3f transfer %u primaries %u matrix %u%s%s%s%s (protocol %d)",
 				    cn[o.codec <= AVD_CODEC_MAX ? o.codec : 0], o.width, o.height, o.flags & AVD_OPEN_AHEAD ? " ahead" : "",
 				    o.flags & AVD_OPEN_AUDIO ? " +audio" : "",
 				    o.fps_milli / 1000.0, o.transfer, o.primaries, o.matrix, o.full_range ? " full-range" : "",
-				    o.has_mastering ? " +mastering" : "", dv, h.len > AVD_OPEN_V1_LEN ? 2 : 1);
+				    o.has_mastering ? " +mastering" : "", dv, sdrm, h.len > AVD_OPEN_V1_LEN ? 2 : 1);
 				pq_drop();
 				sq_drop();
 				pace_log();

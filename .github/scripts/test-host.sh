@@ -5,6 +5,7 @@ cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 sh runtime-build/tests/avb-same.sh
+python3 -B runtime-build/tests/drm-cutout/run.py
 python3 -B native/atlvdec/capstest.py
 python3 -B native/atlcbe/bridgetest.py
 python3 -B native/atlvdec/sstest.py

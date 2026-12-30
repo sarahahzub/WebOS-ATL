@@ -1,0 +1,156 @@
+"""DRM provider plugin discovery for WebOS-ATL.
+
+A provider plugin is a directory under run/drm/<name>/ (or rt/drm/<name>/ in a packaged
+manager) with:
+  manifest.json: {"name": "example", "arch": "arm", "abi": 1, "entry": "provider.so",
+                  "probe": "provider-probe", "priority": 10}
+  <entry>       the shared library implementing native/drm/atl_drm_provider.h
+  <probe>       an executable run in an isolated child before the provider is enabled
+The probe receives the entry path as its first argument and exit status 0 means usable on
+this TV. Without a probe the plugin is skipped (fail closed). The chosen providers are
+written as ENV_ lines to run/drm/active.conf; every app launcher reads that file and exports
+ATL_DRM_PROVIDER. ATL itself still probes every provider in-process and falls back to
+ClearKey/L3 stub when anything fails.
+"""
+import json
+import os
+import signal
+import subprocess
+import threading
+import time
+
+ABI = 1
+ARCH = "arm"
+PROBE_TIMEOUT = 5
+_refresh_lock = threading.Lock()
+
+
+def _candidate(root, name):
+    try:
+        d = os.path.join(root, name)
+        if not os.path.isdir(d):
+            return None
+        try:
+            with open(os.path.join(d, "manifest.json"), "r", encoding="utf-8") as f:
+                m = json.load(f)
+        except (OSError, ValueError, TypeError):
+            return None
+        if not isinstance(m, dict):
+            return None
+        if m.get("abi") != ABI or m.get("arch") != ARCH:
+            return None
+        entry = m.get("entry")
+        probe = m.get("probe")
+        if not isinstance(entry, str) or not isinstance(probe, str):
+            return None
+        if not entry or not probe:
+            return None
+        if os.path.basename(entry) != entry or os.path.basename(probe) != probe:
+            return None
+        ep = os.path.join(d, entry)
+        pp = os.path.join(d, probe)
+        if not os.path.isfile(ep) or not os.access(pp, os.X_OK) or not os.access(ep, os.R_OK):
+            return None
+        try:
+            priority = int(m.get("priority", 0))
+        except (TypeError, ValueError, OverflowError):
+            priority = 0
+        raw_name = m.get("name")
+        label = raw_name if isinstance(raw_name, str) and raw_name else name
+        return {"priority": priority, "label": label, "entry": ep, "probe": pp}
+    except Exception:
+        return None
+
+
+def _candidates(root):
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        c = _candidate(root, name)
+        if c is not None:
+            out.append(c)
+    return out
+
+
+def _probe_all(candidates, timeout):
+    """Run every probe concurrently, sharing one deadline; return successful candidates."""
+    running = []
+    results = []
+    try:
+        for c in candidates:
+            try:
+                p = subprocess.Popen([c["probe"], c["entry"]], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     close_fds=True, start_new_session=True)
+                running.append((p, c))
+            except Exception:
+                continue
+        deadline = time.monotonic() + timeout
+        while running:
+            still = []
+            for p, c in running:
+                rc = p.poll()
+                if rc is None:
+                    still.append((p, c))
+                elif rc == 0:
+                    results.append(c)
+            running = still
+            if not running:
+                break
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(0.02, left))
+        for p, _c in running:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+            try:
+                p.wait(timeout=1)
+            except Exception:
+                pass
+    finally:
+        # An interrupted refresh must not leave probe processes behind.
+        for p, _c in running:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=1)
+            except Exception:
+                pass
+    return results
+
+
+def refresh(manager_dir, run_dir, probe_timeout=PROBE_TIMEOUT):
+    """Probe plugins concurrently and write run/drm/active.conf (atomic, 0644)."""
+    with _refresh_lock:
+        roots = [os.path.join(run_dir, "drm"), os.path.join(manager_dir, "rt", "drm")]
+        found = []
+        for root in roots:
+            found.extend(_candidates(root))
+        found = _probe_all(found, probe_timeout)
+        found.sort(key=lambda p: (-p["priority"], p["label"], p["entry"]))
+        lines = ["# generated by drm_plugins.refresh; do not edit"]
+        if found:
+            lines.append("ENV_ATL_DRM_PROVIDER=" + ":".join(p["entry"] for p in found))
+        outdir = os.path.join(run_dir, "drm")
+        out = os.path.join(outdir, "active.conf")
+        try:
+            os.makedirs(outdir, exist_ok=True)
+            tmp = out + ".tmp.%d" % os.getpid()
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, out)
+        except OSError:
+            pass
+        return [p["label"] for p in found]

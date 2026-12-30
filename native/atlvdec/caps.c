@@ -369,7 +369,35 @@ void caps_write(const char *backend)
 	/* NDL v2 (no Starfish): H.264 and HEVC at the sizes ATL has always declared */
 	if (first && caps.jail_ok && !strcmp(last_backend, "ndl"))
 		PUT("\"h264\":{\"w\":1920,\"h\":1080,\"fps\":60},\"hevc\":{\"w\":1920,\"h\":1080,\"fps\":60}");
-	PUT("},\"tv\":{\"known\":%s", caps.tv_known ? "true" : "false");
+	PUT("}");
+	/* DRM secure-pipeline support is only advertised for platform combinations that were actually
+	 * tested with a secure provider. An unknown or untested TV must not make a provider wrap video
+	 * in SVP metadata it cannot consume. svpVersion is the metadata format of that CDM. */
+	if (caps.jail_ok && !strcmp(last_backend, "starfish")) {
+		static const struct {
+			const char *fw, *machine, *type;
+			int svp;
+		} tested[] = {
+			{"4.10.2", "m16p3", "WIDEVINE_MODULAR", 30},
+		};
+		const char *types[4];
+		int ntypes = 0, svp = 0;
+		for (unsigned i = 0; i < sizeof(tested) / sizeof(tested[0]); i++) {
+			if (strcmp(caps.fw, tested[i].fw) || strcmp(caps.machine, tested[i].machine))
+				continue;
+			if (!svp)
+				svp = tested[i].svp;
+			if (svp == tested[i].svp && ntypes < (int)(sizeof(types) / sizeof(types[0])))
+				types[ntypes++] = tested[i].type;
+		}
+		if (ntypes) {
+			PUT(",\"drm\":{\"securePipeline\":true,\"types\":[");
+			for (int i = 0; i < ntypes; i++)
+				PUT("%s\"%s\"", i ? "," : "", types[i]);
+			PUT("],\"svpVersion\":%d}", svp);
+		}
+	}
+	PUT(",\"tv\":{\"known\":%s", caps.tv_known ? "true" : "false");
 	char t[64];
 	if (tri(t, sizeof(t), "hdr10", caps.hdr10))
 		PUT("%s", t);

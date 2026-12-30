@@ -289,7 +289,7 @@ const char *_ZN17StarfishMediaAPIs10getMediaIDEv(void *self)
 int _ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_PvES2_(void *self, const char *payload, cb_t c, void *ctx)
 {
 	(void)self;
-	S("Load %.1200s\n", payload);
+	S("Load %.4096s\n", payload);
 	const char *no = getenv("SFSTUB_NO_LOAD"); /* 1: refuse every Load, dv: one with Dolby Vision, pcm: one with sound */
 	if (no && (!strcmp(no, "dv") ? strstr(payload, "DolbyHdrInfo") : !strcmp(no, "pcm") ? strstr(payload, "pcmInfo") : payload))
 		return 0;

@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.join(D, "bin"))
 import apkinfo  # noqa: E402
 import bundleapk  # noqa: E402
 import report  # noqa: E402
+import drm_plugins  # noqa: E402
 import jail_config  # noqa: E402
 import storage_files  # noqa: E402
 import tv_lights  # noqa: E402
@@ -1731,9 +1732,26 @@ CAPS_RUN = [
 
 
 # launchers made before 0.2.222 do not read the manager's General settings (run/general.conf): the line that collects
-# the app's ENV_ settings reads that file first. Rewritten like the stamp.
+# the app's ENV_ settings reads that file first. The current launcher reads the DRM plugin activation before both.
 GENERAL_RUN = (b"""EXTRA=$( (sed -n 's/^ENV_//p' "$D/apk.conf"; """,
-               b"""EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; """)
+               b"""EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/drm/active.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; """)
+GENERAL_RUN_PREV = b"""EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; """
+DRM_STORAGE_RUN = b"""# per-app private storage for DRM provider persistent data (licences/certificates); no /tmp paths
+mkdir -p "$P/data/drm" 2>/dev/null
+chmod 700 "$P/data/drm" 2>/dev/null
+DRMENV="ATL_DRM_STORAGE_DIR=$P/data/drm"
+"""
+DRM_GMP_RUN = b"""# webOS 4's Widevine CDM (libwvcdm_shared) needs libgmp.so.3, which asks for an executable
+# stack. When the app starts without the GPU path (ATL_GL=sw, run/gpu-off), the loader has
+# not made the stack executable early and dlopen(libwvcdm) fails (EINVAL). Preload it with
+# the app whenever a DRM provider is configured.
+case " $EXTRA " in
+*" ATL_DRM_PROVIDER="*)
+	[ -f /usr/lib/libgmp.so.3 ] && PRELOAD="${PRELOAD:+$PRELOAD:}/usr/lib/libgmp.so.3" ;;
+esac
+"""
+DRM_ENV_RUN = ((b'GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA \\\n',
+                b'GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $DRMENV $EXTRA \\\n'),)
 
 
 INPUT_RUN = (
@@ -1802,8 +1820,24 @@ def upgrade_launcher_stamp(appid):
     if all(o in new for o, _n in CAPS_RUN) and all(n.decode() in RUN_SH for _o, n in CAPS_RUN):
         for o, n in CAPS_RUN:
             new = new.replace(o, n, 1)
-    if GENERAL_RUN[0] in new and GENERAL_RUN[1].decode() in RUN_SH:
+    if GENERAL_RUN[0] in new:
         new = new.replace(GENERAL_RUN[0], GENERAL_RUN[1], 1)
+    elif GENERAL_RUN_PREV in new:
+        new = new.replace(GENERAL_RUN_PREV, GENERAL_RUN[1], 1)
+    if GENERAL_RUN[1] in new:
+        new = new.replace(b") | tr '\\n' ' ')\n", b") | tr '\\n' ' ' )\n", 1)
+    if DRM_STORAGE_RUN not in new and GENERAL_RUN[1] in new:
+        at = new.find(GENERAL_RUN[1])
+        end = new.find(b'\n', at)
+        if end >= 0:
+            new = new[:end + 1] + DRM_STORAGE_RUN + new[end + 1:]
+    if DRM_GMP_RUN not in new:
+        at = new.find(b"# sound goes to the TV's PulseAudio;")
+        if at >= 0:
+            new = new[:at] + DRM_GMP_RUN + new[at:]
+    for old, changed in DRM_ENV_RUN:
+        if old in new and changed not in new:
+            new = new.replace(old, changed, 1)
     for old, changed in INPUT_RUN + SOCKET_RUN:
         if old in new and changed not in new and changed.decode() in RUN_SH:
             new = new.replace(old, changed, 1)
@@ -2804,6 +2838,13 @@ def main():
     write_general(read_general())  # the General settings' file for the apps' launchers: the defaults, or kept as set
     srv = Server(("0.0.0.0", PORT), H)
     url = "http://%s:%d" % (tv_ip(), PORT)
+    # Plugin probes can take their full timeout on a broken plugin; never delay the page for them.
+    def _refresh_drm_plugins():
+        try:
+            drm_plugins.refresh(D, RUN)
+        except Exception as e:
+            log("drm_plugins refresh:", repr(e))
+    threading.Thread(target=_refresh_drm_plugins, daemon=True).start()
     # the TV window shows the QR code next to the address (written before run/url: a new address makes the window
     # load the code again). Both are best effort: with the flash full the page must still start.
     png = report.qr_png(url + "/", scale=7)
