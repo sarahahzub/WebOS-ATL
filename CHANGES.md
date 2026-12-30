@@ -2,6 +2,41 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.266
+
+A version for testing. Its new parts have run only without a TV so far, so please report how it goes.
+
+- **Games keep their picture.** When a game opened a text field, for a chat for example, its picture was gone. It now stays, and what is typed arrives.
+- **Held arrow keys stop.** After a long press an app did not learn that the key was let go, so a game went on moving. It does now.
+- **Sound at the right speed.** Apps that ask for stereo in an old way got a single channel, and the sound was slow and too low.
+- **Saved games and settings.** Apps that use fixed folder names such as `/sdcard` or `/storage/emulated/0` find their own storage folder there and can save in it.
+- **Remote control.** More buttons and text fields react to the keys an app has its own use for. In apps made with Jetpack Compose, the arrows go on from the item that was selected when a list changes.
+- **Popups.** They open where the app wants them, and without a light box that the app did not ask for.
+- **Web pages inside apps.** A link that opens a new window no longer ends the page, and some sign-in pages no longer load for ever.
+- **Smoother apps.** Apps made with Jetpack Compose draw only what changed, and the first key press after a pause is quicker.
+- **webOS 3: web pages inside apps**, as in the experimental versions 0.2.263 to 0.2.265. On these TVs open ATL WebOS once after the update and leave it open for a minute.
+
+## 0.2.265
+
+An experimental version for TVs with webOS 3. It takes the place of 0.2.264. On newer TVs there is no reason to install it.
+
+- **webOS 3: the next page is visible.** After a page was closed, the next one loaded but had no size, so nothing was to be seen. webOS 3 does not answer some of the messages an app's window sends, and the window waited for them for ever. ATL WebOS now takes care of these answers itself. This is tested only without a TV so far, so please report how it goes.
+
+## 0.2.264
+
+An experimental version for TVs with webOS 3. It takes the place of 0.2.263, which should not be used any more. On newer TVs there is no reason to install it.
+
+- **webOS 3: web pages inside apps.** Sign-in and help pages stayed empty, because webOS 3 had no web engine that ATL WebOS could use. The TV's own browser now shows them, through a small web app that ATL WebOS installs by itself. The first test on a TV with webOS 3.9 went well: the page, BACK and Home work.
+- **webOS 3: the next page.** After a page was closed, the app could not open another one until it was started again. The next page should now open. This is tested only without a TV so far, so please report how it goes.
+- **webOS 3: safer pages.** In 0.2.263 a page inside an app could read other sites with what you were signed in to there, and some of the app's own files. That is closed. This part comes with the small web app, so open ATL WebOS once after the update.
+
+## 0.2.263
+
+An experimental version for TVs with webOS 3. On newer TVs there is no reason to install it.
+
+- **webOS 3: web pages inside apps.** Sign-in and help pages stayed empty, and apps that load something in a hidden page waited for it for ever, because webOS 3 had no web engine that ATL WebOS could use. The TV's own browser now shows these pages, through a small web app that ATL WebOS installs by itself. It is tested only without a TV so far, so please report how it goes.
+- **Media files.** Apps that read a part of a file, or read with a buffer that is too small, get the right data or an error, as on Android.
+
 ## 0.2.262
 
 - **webOS 3.4 with a PowerVR graphics chip.** The picture was garbled, because the graphics driver refused the programs that draw it. It should now be right, still drawn by the graphics chip. If a driver refuses them on another TV, the app starts again without the graphics chip.

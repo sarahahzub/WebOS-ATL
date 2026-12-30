@@ -51,6 +51,8 @@ all of them.
   values from the profile's `Cookies` file, never over the port (test: case 4 of `runtime-build/tests/linktest`).
 - Limits: one engine view per app; the engine window is shown only for a WebView of at least 60% of the screen in
   both directions (LG shows the layer full-screen); no `shouldInterceptRequest` or request headers.
+- webOS 3's engine is too old for it. `manager/build/manager/atlweb.py` speaks the same protocol there and shows the
+  pages in a hidden web app.
 - **Bench without a TV:** `python3 atlcbe/bridgetest.py` runs the JavaScript bridge without the engine.
 - Diagnostics in `<app>/run/cbe/atlcbe.log` (`webview-helper.log` in the app's report): each start-up step once,
   the engine's vtable sizes against the layout, which `WebOSMainDelegate` slots the engine calls, and a crash report

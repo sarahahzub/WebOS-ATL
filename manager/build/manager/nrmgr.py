@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.join(D, "bin"))
 import apkinfo  # noqa: E402
 import bundleapk  # noqa: E402
 import report  # noqa: E402
+import atlweb  # noqa: E402
 import jail_config  # noqa: E402
 import storage_files  # noqa: E402
 import tv_lights  # noqa: E402
@@ -277,7 +278,7 @@ def _run_afresh(appid):
 def installed():
     out = []
     for d in sorted(os.listdir(APPS)):
-        if not d.startswith(PREFIX) or not app_there(d):
+        if not d.startswith(PREFIX) or d == atlweb.WEB_ID or not app_there(d):
             continue
         conf = {}
         try:
@@ -1013,6 +1014,7 @@ def refresh_stale_caches():
     next start, verify-only, 10-15 s more on that start (SmartTube 20.5 s instead of 7.4 s on a 1.2 GB TV). The
     manager does that work instead, one app at a time while it is open and idle, the way an install does (start
     code from the baseline profile, the runtime's jars shared). Apps that are running are left for later."""
+    web_app_sync()
     try:
         up = [a["id"] for a in installed() if not helper_moved(a["id"]) and upgrade_launcher_stamp(a["id"])]
         if up:
@@ -1790,6 +1792,12 @@ def gpu_again(appid):
     return off
 
 
+# launchers made before the web pages of webOS 3 (atlweb.py): the TV's engine library was the only way
+WEB_LIB = b"if [ -f /usr/lib/libcbe.so ] && "
+WEB_RUN = RUN_SH.replace("@MANAGER@", MANAGER_ID).encode()
+WEB_RUN = WEB_RUN[WEB_RUN.index(b"# webOS 3: that library is too old."):WEB_RUN.index(b"el" + WEB_LIB)]
+
+
 def upgrade_launcher_stamp(appid):
     """replace the old size check (STAMP_RUN_OLD) and add the decoder capability file (CAPS_RUN) in the app's
     launcher; True if it was rewritten"""
@@ -1809,6 +1817,8 @@ def upgrade_launcher_stamp(appid):
             new = new.replace(old, changed, 1)
     if WAIT_DIR not in new and new.count(UP_RUN) == 1:
         new = new.replace(UP_RUN, WAIT_RUN + UP_RUN)
+    if web_pages_wanted() and WEB_RUN not in new and new.count(b"\n" + WEB_LIB) == 1:
+        new = new.replace(b"\n" + WEB_LIB, b"\n" + WEB_RUN + b"el" + WEB_LIB)
     new = _gpu_rule(new)
     # Upgrade both the legacy launcher and the first private launcher,
     # which refused to start after the developer-mode boot permission reset.
@@ -2255,6 +2265,38 @@ def install_apk(apk_path, src, resources=None, compact=False):
     m = re.search(r'"errorText"\s*:\s*"([^"]*)"', out)
     status("install of %s failed: %s" % (title, m.group(1) if m else "see log"))
     return False, "install failed: %s" % (m.group(1) if m else out[-300:])
+
+
+# ------------------------------------------------------------------ web pages on webOS 3
+def web_pages_wanted():
+    """the TV's web engine library is too old for the apps' WebViews: they use the web app of atlweb.py"""
+    return (jail_config.webos_release() or "").split(".")[0] == "3"
+
+
+def web_app_sync():
+    """install that web app where it is wanted, and again when a new manager has a newer one"""
+    if not web_pages_wanted() or (app_version(atlweb.WEB_ID) == atlweb.VERSION and
+                                  os.path.isfile(os.path.join(APPS, atlweb.WEB_ID, "helper.json"))):
+        return
+    with lock:
+        ipk = os.path.join(WORK, atlweb.WEB_ID + ".ipk")
+        try:
+            with open(os.path.join(D, "icon.png"), "rb") as f:
+                icon = f.read()
+            _publish(ipk, atlweb.web_ipk(icon), 0o644)
+            os.chmod(WORK, 0o755)
+            fin = lambda t: re.search(r'"state"\s*:\s*"(installed|[^"]*fail[^"]*)"', t) or '"errorText"' in t
+            out = lunapub_until("luna://com.webos.appInstallService/dev/install",
+                                {"id": atlweb.WEB_ID, "ipkUrl": ipk, "subscribe": True}, fin, timeout=180,
+                                poll=lambda: app_version(atlweb.WEB_ID) == atlweb.VERSION)
+            log("web pages app:", app_version(atlweb.WEB_ID), out.replace("\n", " ")[-300:])
+        except OSError as e:
+            log("web pages app:", repr(e))
+        finally:
+            try:
+                os.remove(ipk)
+            except OSError:
+                pass
 
 
 # ------------------------------------------------------------------ uninstall cleanup

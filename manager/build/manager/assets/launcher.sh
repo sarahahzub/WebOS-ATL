@@ -169,7 +169,14 @@ fi
 # its window joins the surface group xdgshim makes this window own. Every WebView of every app uses it.
 CBEENV=
 cbetrim
-if [ -f /usr/lib/libcbe.so ] && [ -f "$D/bin/libatlcbe.so" ] && \
+# webOS 3: that library is too old. The manager installs a small web app there, whose pages run in the TV's WebAppMgr;
+# bin/webhelper connects it to ATL (atlweb.py)
+if [ -f "$(dirname "$D")/@MANAGER@.app.web/helper.json" ] && [ -x "$M/bin/webhelper" ]; then
+	mkdir -p "$R/cbe" || exit 1
+	CBEENV="ATL_WEBVIEW_ENGINE=lg ATL_CBE_EXE=$M/bin/webhelper ATL_CBE_DATA=$R/cbe ATL_CBE_GROUP=$ID"
+	SHENV="$SHENV XDGSHIM_HOLD=$R/cbe/front"
+	o "WebView engine: the TV's web app manager (webOS 3)"
+elif [ -f /usr/lib/libcbe.so ] && [ -f "$D/bin/libatlcbe.so" ] && \
    [ "$(head -c 4 "$D/bin/run")" = "$(printf '\177ELF')" ]; then
 	mkdir -p "$R/cbe" || exit 1
 	if [ ! -d "$R/cbe/user-data" ]; then
