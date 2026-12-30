@@ -1820,6 +1820,7 @@ bool same_paint(const SkPaint &a, const SkPaint &b)
 		p->setColorFilter(nullptr);
 		p->setMaskFilter(nullptr);
 		p->setPathEffect(nullptr);
+		p->setImageFilter(nullptr);
 	}
 	return x == y && same_effect(sa, sb) && same_effect(a.getColorFilter(), b.getColorFilter()) &&
 	       same_effect(a.getMaskFilter(), b.getMaskFilter()) && same_effect(a.getPathEffect(), b.getPathEffect()) &&
