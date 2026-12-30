@@ -137,6 +137,10 @@ final class Pictures extends FrameLayout {
 		v.setImageBitmap(p);
 		v.setScaleType(ImageView.ScaleType.FIT_CENTER);
 		expect("center-again", 950, 180, Color.WHITE);
+		/* an image that asks its canvas how large it is drawn, as animations do to choose the size of their buffers */
+		v = image(new ImageView(a), 400, 400, 200, 200, ImageView.ScaleType.FIT_CENTER);
+		v.setImageDrawable(new Asks());
+		expect("canvas-knows-scale", 500, 500, Color.GREEN);
 		/* a layout with both: the scale type counts, adjustViewBounds alone would make it FIT_CENTER */
 		v = (ImageView)a.getLayoutInflater().inflate(R.layout.crop, this, false);
 		v.setImageBitmap(p);
@@ -154,6 +158,22 @@ final class Pictures extends FrameLayout {
 		gradient("gradient-moved", 40, new LinearGradient(0, 0, 100, 0, CUT, CUT_AT, Shader.TileMode.CLAMP), -80);
 		gradient("round-gradient-moved", 200, new RadialGradient(100, 50, 100, CUT, CUT_AT, Shader.TileMode.CLAMP), 100);
 		postDelayed(new MainActivity.Step(a, 99), 1500);
+	}
+
+	/* 1000x1000, shown in 200x200: green when the canvas says so */
+	static final class Asks extends Drawable {
+		@Override public int getIntrinsicWidth() { return 1000; }
+		@Override public int getIntrinsicHeight() { return 1000; }
+		@Override public void draw(Canvas c) {
+			float[] m = new float[9];
+			c.getMatrix().getValues(m);
+			Paint p = new Paint();
+			p.setColor(Math.abs(m[Matrix.MSCALE_X] - 0.2f) < 0.01f && Math.abs(m[Matrix.MSCALE_Y] - 0.2f) < 0.01f ? Color.GREEN : Color.RED);
+			c.drawRect(getBounds(), p);
+		}
+		@Override public void setAlpha(int alpha) {}
+		@Override public void setColorFilter(android.graphics.ColorFilter filter) {}
+		@Override public int getOpacity() { return android.graphics.PixelFormat.OPAQUE; }
 	}
 
 	static final int[] CUT = {Color.RED, Color.RED, Color.GREEN, Color.GREEN};
