@@ -84,6 +84,9 @@ struct Engine {
   void (*reload)(void*);
   void (*set_ua)(void*, const S&, bool);
   void (*set_ua_old)(void*, const S&);
+  void* (*profile)();              // WebViewProfile::GetDefaultProfile(), the one a WebViewBase uses
+  void (*profile_flush)(void*);    // its cookies to user-data/Cookies now, not within 30 s
+  void (*profile_remove)(void*, int);
   void (*ml_created)(void*, const S&, const S&, unsigned);
   void (*ml_will_destroy)(void*, const S&);
   void** wvb_vtable;
@@ -142,6 +145,9 @@ const Sym kSyms[] = {
     OPT(reload, "_ZN5webos11WebViewBase6ReloadEv"),
     OPT(set_ua, "_ZN5webos11WebViewBase12SetUserAgentERK" STR "b"),
     OPT(set_ua_old, "_ZN5webos11WebViewBase12SetUserAgentERK" STR),
+    OPT(profile, "_ZN5webos14WebViewProfile17GetDefaultProfileEv"),
+    OPT(profile_flush, "_ZN5webos14WebViewProfile16FlushCookieStoreEv"),
+    OPT(profile_remove, "_ZN5webos14WebViewProfile18RemoveBrowsingDataEi"),
     OPT(ml_created, "_ZN5webos11WebViewBase19OnCreatedMediaLayerERK" STR "S8_j"),
     OPT(ml_will_destroy, "_ZN5webos11WebViewBase21WillDestroyMediaLayerERK" STR),
     F(wvb_vtable, "_ZTVN5webos11WebViewBaseE"),
@@ -1092,6 +1098,16 @@ int run_cmd(void* p) {
       E.set_ua(g_view, S(arg), false);
     else if (E.set_ua_old)
       E.set_ua_old(g_view, S(arg));
+  } else if (!strcmp(line, "cookies")) {
+    // cookies flush|clear: for ATL's CookieManager, which reads them from the engine's file. No cookie goes through
+    // this port: any program on the TV can connect to it.
+    void* p = E.profile ? E.profile() : nullptr;
+    if (p && !strcmp(arg, "clear") && E.profile_remove)
+      E.profile_remove(p, 1 << 2);  // REMOVE_COOKIES, in every engine version
+    if (p && E.profile_flush)
+      E.profile_flush(p);
+    else
+      logf("cookies: this engine has no call to store them");
   } else if (!strcmp(line, "quit")) {
     logf("quit");
     _exit(0);
