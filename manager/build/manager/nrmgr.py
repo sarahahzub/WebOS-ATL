@@ -298,7 +298,7 @@ def installed():
             size = 0
         out.append({"id": d, "title": title, "pkg": conf.get("PKG", ""), "leanback": conf.get("LEANBACK") == "1",
                     "dpad": st.get("DPAD") or conf.get("DPAD") or "keys",
-                    "startup": st.get("STARTUP", "normal"),
+                    "startup": startup_mode(d),
                     "uhd": "on" if st.get("ENV_ATL_HWDEC_4K") == "1" else "off",
                     "mic": "on" if "ENV_ATL_UGLY_ENABLE_MICROPHONE" in st else "off",
                     "buffers": "small" if st.get("ENV_ATL_SKIA_MALLOC") == "0" else "auto",
@@ -737,6 +737,19 @@ def _baseline_profile(apk_path, speed=False):
     return p
 
 
+def startup_mode(appid):
+    """what the user chose; else "speed" on a TV with 2 GB of RAM or more: the profile's methods compiled ahead (13 MB for
+    a 42 MB APK). Without it they run in the interpreter first, a late frame here and there in the first half minute"""
+    mode = read_settings(appid).get("STARTUP")
+    if mode in ("normal", "speed"):
+        return mode
+    try:
+        with open("/proc/meminfo") as f:
+            return "speed" if int(f.readline().split()[1]) >= 1800000 else "normal"
+    except (OSError, ValueError, IndexError):
+        return "normal"
+
+
 def set_startup(appid, mode):
     """Prepare an alternate cache before replacing anything. Keep the old one on failure."""
     import tempfile
@@ -933,7 +946,7 @@ def prepare_app(appid):
             _mkdirs_world(cache)
             # the start's code compiled ahead (baseline profile): Flow's main thread ran its start 12 s in the
             # interpreter on a 1.2 GB TV. Without a profile, or if dex2oat rejects it, verify-only as before.
-            speed = read_settings(appid).get("STARTUP") == "speed"
+            speed = startup_mode(appid) == "speed"
             prof = _baseline_profile(apk, True) if speed and (free_mb() or 0) >= (_ndex >> 20) + 64 else None
             if not prof:
                 if speed:
