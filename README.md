@@ -152,7 +152,7 @@ Each app's card on the manager page has these settings. They apply the next time
   draws wrong.
 - **Startup:** **Optimize** compiles more of the app ahead of time, for a faster start where the app supports it. It
   takes more storage and can use more memory. Close the app first and wait while the manager prepares it. **Normal**
-  is the regular compilation.
+  is the regular compilation. The default is Optimize on a TV with 2 GB of memory or more, else Normal.
 - **CPU buffers:** **Low RAM** saves memory when the app draws on the CPU, but scrolling can be slower. **Auto** is
   the default.
 - **4K video:** **On** lets the app play video above 1080p on the TV's decoder (Hardware only). It needs more memory:
