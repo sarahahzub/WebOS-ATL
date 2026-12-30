@@ -56,6 +56,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1915 | `AudioTrack`: the old stereo constant, channel and format getters |
 | 1920 | Shared storage under its fixed names (`/sdcard`, `/storage/emulated/0`, ...) |
 | 1920 | `CookieManager` reads and clears the cookies of the TV's web engine, so sign-in pages give the app its session |
+| 1930 | OpenGL frames stay on the graphics chip on webOS 3.4 with PowerVR: textures without mipmaps are complete |
 
 ## Read or compare the source
 
