@@ -2,6 +2,13 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.268
+
+A version for testing, mainly for TVs with webOS 3.4. Its new part has run only without a TV so far, so please report how it goes.
+
+- **webOS 3.4 with a PowerVR graphics chip: Flutter, Unity and other OpenGL apps.** They showed only about two pictures a second and seemed to hang at the start, because the processor had to copy every picture. The graphics chip now does this work.
+- **Everything from 0.2.266 and 0.2.267**, except web pages inside apps on webOS 3. If you need those there, stay on 0.2.267.
+
 ## 0.2.262
 
 - **webOS 3.4 with a PowerVR graphics chip.** The picture was garbled, because the graphics driver refused the programs that draw it. It should now be right, still drawn by the graphics chip. If a driver refuses them on another TV, the app starts again without the graphics chip.

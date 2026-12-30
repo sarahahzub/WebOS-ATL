@@ -1,0 +1,1012 @@
+From 0c903d2020d786fc9e07affdf65231a66bf29c16 Mon Sep 17 00:00:00 2001
+From: Zub <280742739+sarahahzub@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:23:46 +0530
+Subject: [PATCH] tv32: an app's FILE has the layout of bionic's
+
+In the NDK's headers for API < 21 fileno(), feof(), ferror(), clearerr(), getc() and putc() are macros that read
+bionic's struct __sFILE. Libraries built with them found parts of glibc's pointers there: std::fstream of
+libgnustl_shared.so read and wrote descriptor 0 or one that does not exist, so what an app saved was empty without
+any error, and getc() crashed.
+
+Every function that opens a file now returns a struct with bionic's layout and glibc's FILE behind it. All functions
+that take a FILE translate it, also those that went to glibc directly before (fdopen, popen, tmpfile, fseeko, ftello,
+fmemopen, ...). Three of them had other arguments in bionic: the seek function of funopen() gets a 32-bit offset,
+__fread_chk() its own order, and closing a file twice is an error instead of a crash.
+---
+ libc/libc-chk.c            |  18 +-
+ libc/libc-musl.c           | 187 +++++++++++++--------
+ libc/libc-open-overrides.c |   8 +-
+ libc/libc-stdio.c          | 332 ++++++++++++++++++++++++++++++++++++-
+ libc/libc-stdio.h          |  83 ++++++++--
+ 5 files changed, 530 insertions(+), 98 deletions(-)
+
+diff --git a/libc/libc-chk.c b/libc/libc-chk.c
+index 524da2c..466629d 100644
+--- a/libc/libc-chk.c
++++ b/libc/libc-chk.c
+@@ -116,8 +116,18 @@ char *bionic___fgets_chk(char *dest, int supplied_size, FILE* stream, size_t des
+ 		fprintf(stderr, "fgets: prevented write past end of buffer");
+ 		abort();
+ 	}
+-	/* bionic's &__sF[n] (NDK code for API < 23) is not a glibc FILE */
+-	return fgets(dest, supplied_size, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fgets(dest, supplied_size, bionic_file_to_glibc_file(stream)));
++}
++
++size_t bionic___fread_chk(void *__restrict buf, size_t size, size_t count, FILE *__restrict stream, size_t buf_size)
++{
++	size_t total;
++	/* on overflow fread fails by itself */
++	if (!__builtin_mul_overflow(size, count, &total) && total > buf_size) {
++		fprintf(stderr, "fread: prevented write past end of buffer");
++		abort();
++	}
++	return WITH_FILE_STATE(stream, fread(buf, size, count, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ /* these don't exist in glibc either, which also means that by definition their ABI is not copied from glibc */
+@@ -142,7 +152,7 @@ size_t bionic___fwrite_chk(const void *__restrict buf, size_t size, size_t count
+ 	size_t total;
+ 	if (__builtin_expect(__builtin_mul_overflow(size, count, &total), 0)) {
+ 		// overflow: trigger the error path in fwrite
+-		return fwrite(buf, size, count, bionic_file_to_glibc_file(stream));
++		return WITH_FILE_STATE(stream, fwrite(buf, size, count, bionic_file_to_glibc_file(stream)));
+ 	}
+ 
+ 	if (__builtin_expect(total > buf_size, 0)) {
+@@ -150,7 +160,7 @@ size_t bionic___fwrite_chk(const void *__restrict buf, size_t size, size_t count
+ 		abort();
+ 	}
+ 
+-	return fwrite(buf, size, count, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fwrite(buf, size, count, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ size_t bionic___strlen_chk(const char *s, size_t s_len)
+diff --git a/libc/libc-musl.c b/libc/libc-musl.c
+index fd0cf01..04b9518 100644
+--- a/libc/libc-musl.c
++++ b/libc/libc-musl.c
+@@ -4,6 +4,7 @@
+ #include <ftw.h>
+ #include <glob.h>
+ #include <locale.h>
++#include <malloc.h>
+ #include <mntent.h>
+ #include <stdarg.h>
+ #include <stdint.h>
+@@ -321,16 +322,16 @@ int bionic_aio_suspend64(const struct aiocb *const list[], int nent, const struc
+ #endif /* !__GLIBC__ */
+ 
+ /* the rest of functions that use FILE (see libc-stdio) */
+-/* webosATL fix64 g3: built for glibc too. NDK code built for API < 23 passes bionic's &__sF[n] as stdin/stdout/stderr,
+- * and glibc aborts on that FILE ("Fatal error: glibc detected an invalid stdio handle": PPSSPP's libc++_shared.so).
+- * Before, only fflush/fwrite/putc (libc-stdio.c) translated it on glibc. For a real glibc FILE these are pass-through. */
++/* webosATL fix64 g3: built for glibc too. An app passes a FILE of bionic's (its own, or &__sF[n] as stdin/stdout/stderr
++ * from NDK code built for API < 23), and glibc aborts on that ("Fatal error: glibc detected an invalid stdio handle":
++ * PPSSPP's libc++_shared.so). For a real glibc FILE these are pass-through. */
+ 
+ int bionic_fscanf(FILE *restrict stream, const char *restrict format, ...)
+ {
+ 	int ret;
+ 	va_list ap;
+ 	va_start(ap, format);
+-	ret = vfscanf(bionic_file_to_glibc_file(stream), format, ap);
++	ret = WITH_FILE_STATE(stream, vfscanf(bionic_file_to_glibc_file(stream), format, ap));
+ 	va_end(ap);
+ 	return ret;
+ }
+@@ -338,52 +339,47 @@ int bionic_fscanf(FILE *restrict stream, const char *restrict format, ...)
+ 
+ ssize_t bionic_getline(char **lineptr, size_t *n, FILE *stream)
+ {
+-	return getline(lineptr, n, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, getline(lineptr, n, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ ssize_t bionic_getdelim(char **lineptr, size_t *n, int delimiter, FILE *stream)
+ {
+-	return getdelim(lineptr, n, delimiter, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, getdelim(lineptr, n, delimiter, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ char * bionic_fgets(char *s, int count, FILE *stream)
+ {
+-	return fgets(s, count, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fgets(s, count, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ wchar_t * bionic_fgetws(wchar_t *ws, int count, FILE *stream)
+ {
+-	return fgetws(ws, count, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fgetws(ws, count, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ char * bionic_fgets_unlocked(char *s, int count, FILE *stream)
+ {
+-	return fgets_unlocked(s, count, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fgets_unlocked(s, count, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ wchar_t * bionic_fgetws_unlocked(wchar_t *ws, int count, FILE *stream)
+ {
+-	return fgetws_unlocked(ws, count, bionic_file_to_glibc_file(stream));
+-}
+-
+-int bionic_endmntent(FILE *stream)
+-{
+-	return endmntent(bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fgetws_unlocked(ws, count, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ struct mntent * bionic_getmntent(FILE *stream)
+ {
+-	return getmntent(bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, getmntent(bionic_file_to_glibc_file(stream)));
+ }
+ 
+ struct mntent * bionic_getmntent_r(FILE *stream, struct mntent *result, char *buffer, int bufsize)
+ {
+-	return getmntent_r(bionic_file_to_glibc_file(stream), result, buffer, bufsize);
++	return WITH_FILE_STATE(stream, getmntent_r(bionic_file_to_glibc_file(stream), result, buffer, bufsize));
+ }
+ 
+ int bionic_addmntent(FILE *stream, const struct mntent *mnt)
+ {
+-	return addmntent(bionic_file_to_glibc_file(stream), mnt);
++	return WITH_FILE_STATE(stream, addmntent(bionic_file_to_glibc_file(stream), mnt));
+ }
+ 
+ int bionic_setvbuf(FILE *stream, char *buf, int mode, size_t size)
+@@ -421,74 +417,69 @@ size_t bionic___fpending(FILE *stream)
+ 	return __fpending(bionic_file_to_glibc_file(stream));
+ }
+ 
+-int bionic_fclose(FILE *stream)
+-{
+-	return fclose(bionic_file_to_glibc_file(stream));
+-}
+-
+ int bionic_fprintf(FILE *restrict f, const char *restrict fmt, ...)
+ {
+ 	int ret;
+ 	va_list ap;
+ 	va_start(ap, fmt);
+-	ret = vfprintf(bionic_file_to_glibc_file(f), fmt, ap);
++	ret = WITH_FILE_STATE(f, vfprintf(bionic_file_to_glibc_file(f), fmt, ap));
+ 	va_end(ap);
+ 	return ret;
+ }
+ 
+ int bionic_vfprintf(FILE *stream, const char *template, va_list ap)
+ {
+-	return vfprintf(bionic_file_to_glibc_file(stream), template, ap);
++	return WITH_FILE_STATE(stream, vfprintf(bionic_file_to_glibc_file(stream), template, ap));
+ }
+ 
+ int bionic_vfwprintf(FILE *stream, const wchar_t *template, va_list ap)
+ {
+-	return vfwprintf(bionic_file_to_glibc_file(stream), template, ap);
++	return WITH_FILE_STATE(stream, vfwprintf(bionic_file_to_glibc_file(stream), template, ap));
+ }
+ 
+ int bionic_fgetc(FILE *stream)
+ {
+-	return fgetc(bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fgetc(bionic_file_to_glibc_file(stream)));
+ }
+ 
+ wint_t bionic_fgetwc(FILE *stream)
+ {
+-	return fgetwc(bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fgetwc(bionic_file_to_glibc_file(stream)));
+ }
+ 
+ int bionic_fgetc_unlocked(FILE *stream)
+ {
+-	return fgetc_unlocked(bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fgetc_unlocked(bionic_file_to_glibc_file(stream)));
+ }
+ 
+ wint_t bionic_fgetwc_unlocked(FILE *stream)
+ {
+-	return fgetwc_unlocked(bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fgetwc_unlocked(bionic_file_to_glibc_file(stream)));
+ }
+ 
+ int bionic_getc(FILE *stream)
+ {
+-	return getc(bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, getc(bionic_file_to_glibc_file(stream)));
+ }
+ 
+ wint_t bionic_getwc(FILE *stream)
+ {
+-	return getwc(bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, getwc(bionic_file_to_glibc_file(stream)));
+ }
+ 
+ int bionic_getc_unlocked(FILE *stream)
+ {
+-	return getc_unlocked(bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, getc_unlocked(bionic_file_to_glibc_file(stream)));
+ }
+ 
+ wint_t bionic_getwc_unlocked(FILE *stream)
+ {
+-	return getwc_unlocked(bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, getwc_unlocked(bionic_file_to_glibc_file(stream)));
+ }
+ 
+ int bionic_getw(FILE *stream)
+ {
+-	return getw(bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, getw(bionic_file_to_glibc_file(stream)));
+ }
+ 
+ void bionic_flockfile(FILE *stream)
+@@ -514,21 +505,24 @@ int bionic___fsetlocking(FILE *stream, int type)
+ void bionic_clearerr(FILE *stream)
+ {
+ 	clearerr(bionic_file_to_glibc_file(stream));
++	bionic_file_show_state(stream);
+ }
+ 
+ void bionic_clearerr_unlocked(FILE *stream)
+ {
+ 	clearerr_unlocked(bionic_file_to_glibc_file(stream));
++	bionic_file_show_state(stream);
+ }
+ 
+ int bionic_fflush_unlocked(FILE *stream)
+ {
+-	return fflush_unlocked(bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fflush_unlocked(bionic_file_to_glibc_file(stream)));
+ }
+ 
+ void bionic___fpurge(FILE *stream)
+ {
+ 	__fpurge(bionic_file_to_glibc_file(stream));
++	bionic_file_show_state(stream);
+ }
+ 
+ int bionic_feof(FILE *stream)
+@@ -553,77 +547,72 @@ int bionic_ferror_unlocked(FILE *stream)
+ 
+ int bionic_fputc(int c, FILE *stream)
+ {
+-	return fputc(c, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fputc(c, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ wint_t bionic_fputwc(wchar_t wc, FILE *stream)
+ {
+-	return fputwc(wc, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fputwc(wc, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ int bionic_fputc_unlocked(int c, FILE *stream)
+ {
+-	return fputc_unlocked(c, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fputc_unlocked(c, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ wint_t bionic_fputwc_unlocked(wchar_t wc, FILE *stream)
+ {
+-	return fputwc_unlocked(wc, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fputwc_unlocked(wc, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ wint_t bionic_putwc(wchar_t wc, FILE *stream)
+ {
+-	return putwc(wc, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, putwc(wc, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ int bionic_putc_unlocked(int c, FILE *stream)
+ {
+-	return putc_unlocked(c, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, putc_unlocked(c, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ wint_t bionic_putwc_unlocked(wchar_t wc, FILE *stream)
+ {
+-	return putwc_unlocked(wc, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, putwc_unlocked(wc, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ int bionic_fputs(const char *s, FILE *stream)
+ {
+-	return fputs(s, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fputs(s, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ int bionic_fputws(const wchar_t *ws, FILE *stream)
+ {
+-	return fputws(ws, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fputws(ws, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ int bionic_fputs_unlocked(const char *s, FILE *stream)
+ {
+-	return fputs_unlocked(s, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fputs_unlocked(s, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ int bionic_fputws_unlocked(const wchar_t *ws, FILE *stream)
+ {
+-	return fputws_unlocked(ws, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fputws_unlocked(ws, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ int bionic_putw(int w, FILE *stream)
+ {
+-	return putw(w, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, putw(w, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ int bionic_ungetc(int c, FILE *stream)
+ {
+-	return ungetc(c, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, ungetc(c, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ wint_t bionic_ungetwc(wint_t wc, FILE *stream)
+ {
+-	return ungetwc(wc, bionic_file_to_glibc_file(stream));
+-}
+-
+-int bionic_pclose(FILE *stream)
+-{
+-	return pclose(bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, ungetwc(wc, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ long int bionic_ftell(FILE *stream)
+@@ -633,17 +622,13 @@ long int bionic_ftell(FILE *stream)
+ 
+ int bionic_fseek(FILE *stream, long int offset, int whence)
+ {
+-	return fseek(bionic_file_to_glibc_file(stream), offset, whence);
++	return WITH_FILE_STATE(stream, fseek(bionic_file_to_glibc_file(stream), offset, whence));
+ }
+ 
+ void bionic_rewind(FILE *stream)
+ {
+ 	rewind(bionic_file_to_glibc_file(stream));
+-}
+-
+-FILE * bionic_freopen(const char *filename, const char *opentype, FILE *stream)
+-{
+-	return freopen(filename, opentype, bionic_file_to_glibc_file(stream));
++	bionic_file_show_state(stream);
+ }
+ 
+ int bionic___freadable(FILE *stream)
+@@ -678,17 +663,17 @@ int bionic_fileno_unlocked(FILE *stream)
+ 
+ size_t bionic_fread(void *data, size_t size, size_t count, FILE *stream)
+ {
+-	return fread(data, size, count, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fread(data, size, count, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ size_t bionic_fread_unlocked(void *data, size_t size, size_t count, FILE *stream)
+ {
+-	return fread_unlocked(data, size, count, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fread_unlocked(data, size, count, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ size_t bionic_fwrite_unlocked(const void *data, size_t size, size_t count, FILE *stream)
+ {
+-	return fwrite_unlocked(data, size, count, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fwrite_unlocked(data, size, count, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ /* bionic's fpos_t is its off_t, a long (4 bytes on 32-bit ARM, 8 on arm64), and its fpos64_t an
+@@ -713,7 +698,7 @@ int bionic_fsetpos(FILE *stream, const fpos_t *position)
+ {
+ 	long bpos;
+ 	memcpy(&bpos, position, sizeof(bpos));
+-	return fseeko64(bionic_file_to_glibc_file(stream), bpos, SEEK_SET);
++	return WITH_FILE_STATE(stream, fseeko64(bionic_file_to_glibc_file(stream), bpos, SEEK_SET));
+ }
+ 
+ #ifdef __GLIBC__
+@@ -731,18 +716,64 @@ int bionic_fsetpos64(FILE *stream, const fpos_t *position)
+ {
+ 	off64_t pos;
+ 	memcpy(&pos, position, sizeof(pos));
+-	return fseeko64(bionic_file_to_glibc_file(stream), pos, SEEK_SET);
++	return WITH_FILE_STATE(stream, fseeko64(bionic_file_to_glibc_file(stream), pos, SEEK_SET));
+ }
+ #endif
+ 
++/* a long is bionic's off_t, see above */
++int bionic_fseeko(FILE *stream, long offset, int whence)
++{
++	return WITH_FILE_STATE(stream, fseeko64(bionic_file_to_glibc_file(stream), offset, whence));
++}
++
++int bionic_fseeko64(FILE *stream, off64_t offset, int whence)
++{
++	return WITH_FILE_STATE(stream, fseeko64(bionic_file_to_glibc_file(stream), offset, whence));
++}
++
++long bionic_ftello(FILE *stream)
++{
++	off64_t pos = ftello64(bionic_file_to_glibc_file(stream));
++	if (pos != (long)pos) {
++		errno = EOVERFLOW;
++		return -1;
++	}
++	return pos;
++}
++
++off64_t bionic_ftello64(FILE *stream)
++{
++	return ftello64(bionic_file_to_glibc_file(stream));
++}
++
+ int bionic_vfscanf(FILE *stream, const char *template, va_list ap)
+ {
+-	return vfscanf(bionic_file_to_glibc_file(stream), template, ap);
++	return WITH_FILE_STATE(stream, vfscanf(bionic_file_to_glibc_file(stream), template, ap));
+ }
+ 
+ int bionic_vfwscanf(FILE *stream, const wchar_t *template, va_list ap)
+ {
+-	return vfwscanf(bionic_file_to_glibc_file(stream), template, ap);
++	return WITH_FILE_STATE(stream, vfwscanf(bionic_file_to_glibc_file(stream), template, ap));
++}
++
++int bionic_fwscanf(FILE *stream, const wchar_t *template, ...)
++{
++	int ret;
++	va_list ap;
++	va_start(ap, template);
++	ret = WITH_FILE_STATE(stream, vfwscanf(bionic_file_to_glibc_file(stream), template, ap));
++	va_end(ap);
++	return ret;
++}
++
++int bionic_fwprintf(FILE *stream, const wchar_t *template, ...)
++{
++	int ret;
++	va_list ap;
++	va_start(ap, template);
++	ret = WITH_FILE_STATE(stream, vfwprintf(bionic_file_to_glibc_file(stream), template, ap));
++	va_end(ap);
++	return ret;
+ }
+ 
+ int bionic_fwide(FILE *stream, int mode)
+@@ -750,3 +781,23 @@ int bionic_fwide(FILE *stream, int mode)
+ 	return fwide(bionic_file_to_glibc_file(stream), mode);
+ }
+ 
++int bionic_fpurge(FILE *stream)
++{
++	__fpurge(bionic_file_to_glibc_file(stream));
++	return 0;
++}
++
++char *fgetln(FILE *stream, size_t *length); // from libbsd or musl
++
++char *bionic_fgetln(FILE *stream, size_t *length)
++{
++	return WITH_FILE_STATE(stream, fgetln(bionic_file_to_glibc_file(stream), length));
++}
++
++#ifdef __GLIBC__
++int bionic_malloc_info(int options, FILE *stream)
++{
++	return WITH_FILE_STATE(stream, malloc_info(options, bionic_file_to_glibc_file(stream)));
++}
++#endif
++
+diff --git a/libc/libc-open-overrides.c b/libc/libc-open-overrides.c
+index 4004050..e9a1c31 100644
+--- a/libc/libc-open-overrides.c
++++ b/libc/libc-open-overrides.c
+@@ -12,6 +12,8 @@
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ 
++#include "libc-stdio.h"
++
+ #define OPEN_NEEDS_MODE(flags) ((flags & O_CREAT) || (flags & O_TMPFILE))
+ 
+ /* nop */
+@@ -106,12 +108,14 @@ int bionic_open(char *path, int oflag, ...)
+ 	return fd;
+ }
+ 
++FILE *bionic_fopen64(char *path, const char *restrict mode) __attribute__((alias("bionic_fopen")));
++
+ FILE *bionic_fopen(char *path, const char *restrict mode)
+ {
+ 	FILE *file;
+-	bool free_path = (*apply_path_overrides_func)(&path);
++	bool free_path = path && (*apply_path_overrides_func)(&path);
+ 
+-	file = fopen(path, mode);
++	file = bionic_file_new(fopen(path, mode), mode);
+ 	if(free_path)
+ 		free(path);
+ 	return file;
+diff --git a/libc/libc-stdio.c b/libc/libc-stdio.c
+index 6ec7242..60f60c0 100644
+--- a/libc/libc-stdio.c
++++ b/libc/libc-stdio.c
+@@ -1,24 +1,338 @@
++#include <errno.h>
++#include <limits.h>
++#include <mntent.h>
++#include <pthread.h>
++#include <stdbool.h>
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <wchar.h>
+ 
+ #include "libc-stdio.h"
+ 
++#define BIONIC_FILE_MAGIC 0x46494c45
++
++/* bionic's _flags */
++#define __SNBF 0x0002
++#define __SRD  0x0004
++#define __SWR  0x0008
++#define __SRW  0x0010
++#define __SEOF 0x0020
++#define __SERR 0x0040
++
++/* gnulib compares _p with _bf._base and looks for characters put back in *_ext._base */
++static char no_ungetc_buffer[64];
++
++#define BIONIC_FILE(flags, fd, file, buffer) { \
++	._flags = flags, \
++	._file = fd, \
++	._bf = {(unsigned char *)(buffer), 1}, \
++	._ext = {(unsigned char *)no_ungetc_buffer}, \
++	.glibc_file = file, \
++	.magic = BIONIC_FILE_MAGIC, \
++}
++
+ // Bionic standard stream support pre-M Android
+ // Post-M it's saner and they point to stdin/stdout/stderr symbols instead
+-const struct bionic___sFILE bionic___sF[3] = {
+-    {{'s', 't', 'd', 'i', 'n'}},
+-    {{'s', 't', 'd', 'o', 'u', 't'}},
+-    {{'s', 't', 'd', 'e', 'r', 'r'}}};
++struct bionic___sFILE bionic___sF[3] = {
++	BIONIC_FILE(__SRD, STDIN_FILENO, &stdin, bionic___sF[0].__private),
++	BIONIC_FILE(__SWR, STDOUT_FILENO, &stdout, bionic___sF[1].__private),
++	BIONIC_FILE(__SWR | __SNBF, STDERR_FILENO, &stderr, bionic___sF[2].__private),
++};
++
++/* As in bionic a closed FILE is kept for the next one, and closing it twice is an error, not a crash. Until it is used
++ * again it stands for closed_file, where everything fails. */
++static pthread_mutex_t files_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct bionic___sFILE *free_files;
++static FILE *closed_file;
++
++static void lock_files(void)
++{
++	pthread_mutex_lock(&files_lock);
++}
++
++static void unlock_files(void)
++{
++	pthread_mutex_unlock(&files_lock);
++}
++
++__attribute__((constructor)) static void init_files(void)
++{
++	closed_file = fopencookie(NULL, "r+", (cookie_io_functions_t){0});
++	/* else a child could wait forever for a thread that only its parent has */
++	pthread_atfork(lock_files, unlock_files, unlock_files);
++}
++
++static struct bionic___sFILE *bionic_file(FILE *f)
++{
++	struct bionic___sFILE *file = (struct bionic___sFILE *)f;
++	return file && !file->_p && file->magic == BIONIC_FILE_MAGIC ? file : NULL;
++}
++
++FILE *bionic_file_to_glibc_file(FILE *f)
++{
++	struct bionic___sFILE *file = bionic_file(f);
++	if (!file)
++		return f;
++	/* the clearerr() macro */
++	if (file->shown_state & ~file->_flags) {
++		file->shown_state = 0;
++		clearerr_unlocked(*file->glibc_file);
++	}
++	return *file->glibc_file;
++}
++
++void bionic_file_show_state(FILE *f)
++{
++	struct bionic___sFILE *file = bionic_file(f);
++	if (!file)
++		return;
++	int state = (feof_unlocked(*file->glibc_file) ? __SEOF : 0) | (ferror_unlocked(*file->glibc_file) ? __SERR : 0);
++	file->_flags = (file->_flags & ~(__SEOF | __SERR)) | state;
++	file->shown_state = state;
++}
++
++/* errno stays as the glibc function that opened the file left it */
++static void set_mode_and_fd(struct bionic___sFILE *file, const char *mode)
++{
++	int old_errno = errno;
++	int fd = fileno(*file->glibc_file);
++	errno = old_errno;
++	file->_file = fd <= SHRT_MAX ? fd : -1;
++	file->_flags = strchr(mode, '+') ? __SRW : *mode == 'r' ? __SRD : __SWR;
++	file->shown_state = 0;
++}
++
++FILE *bionic_file_new(FILE *glibc_file, const char *mode)
++{
++	if (!glibc_file)
++		return NULL;
++
++	lock_files();
++	struct bionic___sFILE *file = free_files;
++	if (file)
++		free_files = file->next_free;
++	unlock_files();
++
++	if (!file && !(file = malloc(sizeof(*file)))) {
++		fclose(glibc_file);
++		errno = ENOMEM;
++		return NULL;
++	}
++	*file = (struct bionic___sFILE)BIONIC_FILE(0, -1, &file->own_glibc_file, file->__private);
++	file->own_glibc_file = glibc_file;
++	set_mode_and_fd(file, mode);
++	return (FILE *)file;
++}
++
++static int close_file(FILE *f, int (*glibc_close)(FILE *))
++{
++	struct bionic___sFILE *file = bionic_file(f);
++	if (!file)
++		return glibc_close(f);
++	if (file->glibc_file == &closed_file) {
++		errno = EBADF;
++		return -1;
++	}
++
++	int ret = glibc_close(*file->glibc_file);
++
++	file->_flags = 0;
++	file->_file = -1;
++	file->shown_state = 0;
++	if (file->glibc_file == &file->own_glibc_file) {
++		file->glibc_file = &closed_file;
++		lock_files();
++		file->next_free = free_files;
++		free_files = file;
++		unlock_files();
++	}
++	return ret;
++}
++
++int bionic_fclose(FILE *f)
++{
++	return close_file(f, fclose);
++}
++
++int bionic_pclose(FILE *f)
++{
++	return close_file(f, pclose);
++}
++
++int bionic_endmntent(FILE *f)
++{
++	if (f)
++		bionic_fclose(f);
++	return 1;
++}
++
++/* the functions that open a file, besides bionic_fopen */
++
++bool libc_bio_apply_path_overrides(char **path);
++
++FILE *bionic_freopen(char *path, const char *mode, FILE *f)
++{
++	struct bionic___sFILE *file = bionic_file(f);
++	bool free_path = path && libc_bio_apply_path_overrides(&path);
++	FILE *glibc_file = freopen(path, mode, bionic_file_to_glibc_file(f));
++	if (free_path)
++		free(path);
++	if (!file)
++		return glibc_file;
++	if (!glibc_file) {
++		file->_file = -1;
++		return NULL;
++	}
++	set_mode_and_fd(file, mode);
++	return f;
++}
++
++FILE *bionic_fdopen(int fd, const char *mode)
++{
++	return bionic_file_new(fdopen(fd, mode), mode);
++}
++
++FILE *bionic_popen(const char *command, const char *mode)
++{
++	return bionic_file_new(popen(command, mode), mode);
++}
++
++FILE *bionic_tmpfile(void)
++{
++	return bionic_file_new(tmpfile(), "w+");
++}
++
++FILE *bionic_fmemopen(void *buf, size_t size, const char *mode)
++{
++	return bionic_file_new(fmemopen(buf, size, mode), mode);
++}
++
++FILE *bionic_open_memstream(char **buf, size_t *size)
++{
++	return bionic_file_new(open_memstream(buf, size), "w");
++}
++
++FILE *bionic_open_wmemstream(wchar_t **buf, size_t *size)
++{
++	return bionic_file_new(open_wmemstream(buf, size), "w");
++}
++
++FILE *bionic_setmntent(const char *path, const char *mode)
++{
++	return bionic_file_new(setmntent(path, mode), mode);
++}
++
++FILE *bionic_freopen64(char *path, const char *mode, FILE *f) __attribute__((alias("bionic_freopen")));
++FILE *bionic_tmpfile64(void) __attribute__((alias("bionic_tmpfile")));
++
++/* Not libbsd's funopen(): it calls the app's seek function with its own off_t, 64 bits in the 32-bit runtime too, where
++ * bionic's fpos_t is a long */
++struct funopen_cookie {
++	void *cookie;
++	int (*read)(void *, char *, int);
++	int (*write)(void *, const char *, int);
++	long (*seek)(void *, long, int);
++	off64_t (*seek64)(void *, off64_t, int);
++	int (*close)(void *);
++};
++
++static ssize_t funopen_read(void *cookie, char *buf, size_t size)
++{
++	struct funopen_cookie *c = cookie;
++	return c->read(c->cookie, buf, size < INT_MAX ? size : INT_MAX);
++}
++
++static ssize_t funopen_write(void *cookie, const char *buf, size_t size)
++{
++	struct funopen_cookie *c = cookie;
++	int written = c->write(c->cookie, buf, size < INT_MAX ? size : INT_MAX);
++	return written < 0 ? 0 : written; // 0 is glibc's error
++}
++
++static int funopen_seek(void *cookie, off64_t *offset, int whence)
++{
++	struct funopen_cookie *c = cookie;
++	off64_t pos;
++	if (c->seek64) {
++		pos = c->seek64(c->cookie, *offset, whence);
++	} else if (c->seek) {
++		long p = c->seek(c->cookie, *offset, whence);
++		pos = p == -1 ? -1 : (off64_t)(unsigned long)p; // up to 4 GB, as in bionic
++	} else {
++		errno = ESPIPE;
++		pos = -1;
++	}
++	if (pos == -1)
++		return -1;
++	*offset = pos;
++	return 0;
++}
++
++static int funopen_close(void *cookie)
++{
++	struct funopen_cookie *c = cookie;
++	int ret = c->close ? c->close(c->cookie) : 0;
++	free(c);
++	return ret;
++}
++
++static FILE *funopen_with(struct funopen_cookie functions)
++{
++	const char *mode = functions.read ? functions.write ? "r+" : "r" : "w";
++	if (!functions.read && !functions.write) {
++		errno = EINVAL;
++		return NULL;
++	}
++
++	struct funopen_cookie *c = malloc(sizeof(*c));
++	if (!c)
++		return NULL;
++	*c = functions;
++	FILE *glibc_file = fopencookie(c, mode, (cookie_io_functions_t){
++		.read = functions.read ? funopen_read : NULL,
++		.write = functions.write ? funopen_write : NULL,
++		.seek = funopen_seek,
++		.close = funopen_close,
++	});
++	if (!glibc_file)
++		free(c);
++	return bionic_file_new(glibc_file, mode);
++}
++
++FILE *bionic_funopen(const void *cookie, int (*read)(void *, char *, int), int (*write)(void *, const char *, int),
++                     long (*seek)(void *, long, int), int (*close)(void *))
++{
++	return funopen_with((struct funopen_cookie){(void *)cookie, read, write, .seek = seek, .close = close});
++}
++
++FILE *bionic_funopen64(const void *cookie, int (*read)(void *, char *, int), int (*write)(void *, const char *, int),
++                       off64_t (*seek)(void *, off64_t, int), int (*close)(void *))
++{
++	return funopen_with((struct funopen_cookie){(void *)cookie, read, write, .seek64 = seek, .close = close});
++}
++
++// the NDK's macros ask this; bionic has it as 1 as well
++
++int __isthreaded = 1;
+ 
+ // these only exist in bionic AFAICT
+ 
+ int __srget(FILE *fp)
+ {
+-	return fgetc(bionic_file_to_glibc_file(fp));
++	struct bionic___sFILE *file = bionic_file(fp);
++	if (file)
++		file->_r = 0;
++	return WITH_FILE_STATE(fp, fgetc(bionic_file_to_glibc_file(fp)));
+ }
+ 
+ int __swbuf(int c, FILE *fp)
+ {
+-	return fputc(c, bionic_file_to_glibc_file(fp));
++	struct bionic___sFILE *file = bionic_file(fp);
++	if (file)
++		file->_w = 0;
++	return WITH_FILE_STATE(fp, fputc(c, bionic_file_to_glibc_file(fp)));
+ }
+ 
+ // libstdc++ uses these directly for standard streams, thus we need to wrap em
+@@ -26,18 +340,18 @@ int __swbuf(int c, FILE *fp)
+ 
+ int bionic_fflush(FILE *f)
+ {
+-	return fflush(bionic_file_to_glibc_file(f));
++	return WITH_FILE_STATE(f, fflush(bionic_file_to_glibc_file(f)));
+ }
+ 
+ size_t
+ bionic_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream)
+ {
+-	return fwrite(ptr, size, nmemb, bionic_file_to_glibc_file(stream));
++	return WITH_FILE_STATE(stream, fwrite(ptr, size, nmemb, bionic_file_to_glibc_file(stream)));
+ }
+ 
+ int bionic_putc(int ch, FILE *f)
+ {
+-	return putc(ch, bionic_file_to_glibc_file(f));
++	return WITH_FILE_STATE(f, putc(ch, bionic_file_to_glibc_file(f)));
+ }
+ 
+ #ifdef __GLIBC__
+diff --git a/libc/libc-stdio.h b/libc/libc-stdio.h
+index 215186f..2be570c 100644
+--- a/libc/libc-stdio.h
++++ b/libc/libc-stdio.h
+@@ -1,28 +1,81 @@
+ #ifndef LIBC_STDIO_H
+ #define LIBC_STDIO_H
+ 
++#include <stddef.h>
+ #include <stdio.h>
+ 
++struct bionic___sbuf {
++	unsigned char *_base;
++	size_t _size;
++};
++
++/* What an app gets as its FILE: bionic's struct __sFILE. In the NDK's headers for API < 21 fileno(), feof(), ferror(),
++ * clearerr(), getc() and putc() are macros on these members, so libraries built with them (libgnustl_shared.so, where
++ * std::fstream takes _file for every read, write and seek) can't work with glibc's FILE. gnulib also has the layout.
++ * _r and _w stay 0, which makes getc() and putc() call __srget() and __swbuf(). */
+ struct bionic___sFILE {
++	unsigned char *_p; // always NULL; a glibc FILE starts with _IO_MAGIC
++	int _r;
++	int _w;
++#if defined(__LP64__)
++	int _flags;
++	int _file;
++#else
++	short _flags;
++	short _file;
++#endif
++	struct bionic___sbuf _bf;
++	int _lbfsize;
++
++	union {
++		void *_functions[5]; // bionic's _cookie, _close, _read, _seek and _write
++		struct {
++			FILE *const *glibc_file;
++			FILE *own_glibc_file;
++			unsigned int magic;
++			int shown_state; // the end-of-file and error bits that we put into _flags
++			struct bionic___sFILE *next_free;
++		};
++	};
++
++	struct bionic___sbuf _ext;
+ #if defined(__LP64__)
+-	char __private[152];
++	char __private[48];
+ #else
+-	char __private[84];
++	char __private[28];
+ #endif
+ } __attribute__((aligned(sizeof(void *))));
+ 
+-extern const struct bionic___sFILE bionic___sF[3];
+-
+-static inline FILE *
+-bionic_file_to_glibc_file(FILE *f)
+-{
+-	if (f == (void *)&bionic___sF[0])
+-		return stdin;
+-	else if (f == (void *)&bionic___sF[1])
+-		return stdout;
+-	else if (f == (void *)&bionic___sF[2])
+-		return stderr;
+-	return f;
+-}
++#define BIONIC_FILE_OFFSETS(flags, file, lbfsize, ext, size) \
++	_Static_assert(offsetof(struct bionic___sFILE, _flags) == flags && offsetof(struct bionic___sFILE, _file) == file && \
++	               offsetof(struct bionic___sFILE, _lbfsize) == lbfsize && offsetof(struct bionic___sFILE, _ext) == ext && \
++	               sizeof(struct bionic___sFILE) == size, "bionic's struct __sFILE")
++#if defined(__LP64__)
++BIONIC_FILE_OFFSETS(16, 20, 40, 88, 152);
++#else
++BIONIC_FILE_OFFSETS(12, 14, 24, 48, 84);
++#endif
++
++extern struct bionic___sFILE bionic___sF[3];
++
++/* hidden: the linker would hand any exported bionic_<name> to an app that has a function <name> */
++#pragma GCC visibility push(hidden)
++
++/* These take the FILE of an app or a glibc FILE (the value of glibc's stdin, stdout and stderr, which NDK code for
++ * API >= 23 passes) */
++FILE *bionic_file_to_glibc_file(FILE *f);
++void bionic_file_show_state(FILE *f);
++
++/* the app's FILE for a glibc FILE that was opened with this mode, NULL for NULL */
++FILE *bionic_file_new(FILE *glibc_file, const char *mode);
++
++#pragma GCC visibility pop
++
++/* the value of call, which may have changed the end-of-file or error state of f */
++#define WITH_FILE_STATE(f, call) ({ \
++	__auto_type ret = (call); \
++	bionic_file_show_state(f); \
++	ret; \
++})
+ 
+ #endif
+-- 
+2.43.0
+
