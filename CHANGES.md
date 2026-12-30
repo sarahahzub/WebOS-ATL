@@ -2,6 +2,15 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.267
+
+A version for testing. Most of its new parts have run only without a TV so far, so please report how it goes. Everything from 0.2.263 to 0.2.266 is in it as well, such as web pages inside apps on webOS 3.
+
+- **Saved games and settings.** Some older games and apps thought that they had saved, but nothing was in the file. Settings were gone after a restart, and a new game could not be opened. They now save.
+- **Signing in on a web page.** An app that opens a sign-in page now gets the session from it, so signing in no longer fails at the last step. This does not work on webOS 3 yet.
+- **Vorbis sound.** An app closed when it played a WebM or OGG file with this kind of sound. The file now plays.
+- **A smoother start on TVs with 2 GB of memory or more.** More of an app is compiled ahead of time there. That takes a few seconds once for each app, and some storage. **Startup** on an app's page switches it back to **Normal**.
+
 ## 0.2.266
 
 A version for testing. Its new parts have run only without a TV so far, so please report how it goes.
