@@ -496,7 +496,8 @@ static void unload(void)
 /* Stream ended (CLOSE / disconnect / replaced). ExoPlayer re-creates the codec when the app swaps or detaches its
  * Surface (SDK < 23 path) and waits only 2 s ("Detaching surface timed out"), but an NDL load takes ~2 s: so the
  * decoder stays loaded for ATLVDEC_LINGER seconds (default 3, 0 = unload at once) and an OPEN with the same codec
- * and size in that time reuses it (replies at once; the new codec's first AU carries csd, the decoder continues). */
+ * and size in that time reuses it (replies at once; the new codec's first AU carries csd, the decoder continues).
+ * Starfish takes another size too, a quality switch (sf.c, resize). */
 static double linger_s(void)
 {
 	const char *l = getenv("ATLVDEC_LINGER");
@@ -582,8 +583,11 @@ static int write_full(int fd, const void *buf, size_t n)
 	return 0;
 }
 
+static int answered; /* a fresh process in mid-stream (sq_write): the client got its reply from the one before */
 static void reply(int fd, int status, const char *msg)
 {
+	if (answered && !status)
+		return;
 	struct {
 		struct avd_hdr h;
 		struct avd_result r;
@@ -649,6 +653,7 @@ static int want_starfish(const struct avd_open *o, char *why, size_t n)
 static int g_ls = -1, g_als = -1;
 static char **g_argv;
 static void sq_drop(void);
+static int sq_write(FILE *f);
 static const char *pending_path(void)
 {
 	static char p[96];
@@ -659,7 +664,7 @@ static void fresh_exec(int cl, const struct avd_open *o)
 {
 	const char *pp = pending_path();
 	FILE *f = fopen(pp, "wb");
-	if (!f || fwrite(o, sizeof(*o), 1, f) != 1) {
+	if (!f || fwrite(o, sizeof(*o), 1, f) != 1 || (sf_resize_failed() && sq_write(f))) {
 		LOG("fresh process: cannot write %s: %s", pp, strerror(errno));
 		if (f)
 			fclose(f);
@@ -703,7 +708,7 @@ static void do_open(int fd, const struct avd_open *o)
 		if (sf_same_stream(o)) {
 			linger_on = 0;
 			sf_mode = 1;
-			sf_reuse();
+			sf_reuse(o);
 			atlwin_region_again();
 			reply(fd, 0, sf_is_mode_b() ? "ok starfish ahead audio (reused)" : "ok starfish ahead (reused)");
 			return;
@@ -1054,6 +1059,53 @@ static void sq_drop(void)
 		free(sq[i].buf);
 	sq_n = 0;
 }
+static void sf_feed_msg(void *buf, uint32_t len, int64_t pts);
+
+/* fresh_exec in mid-stream: the video's area and the AUs the client sent already, those the pipeline had first */
+static int sq_write(FILE *f)
+{
+	int a[4] = {0};
+	if (!sf_area_now(a))
+		memset(a, 0, sizeof(a));
+	struct avd_hdr h = {AVD_AREA, sizeof(a), 0};
+	int bad = fwrite(&h, sizeof(h), 1, f) != 1 || fwrite(a, sizeof(a), 1, f) != 1;
+	const void *b;
+	h.type = AVD_FEED;
+	for (int i = 0; !bad && sf_kept(i, &b, &h.len, &h.pts_us); i++)
+		bad = fwrite(&h, sizeof(h), 1, f) != 1 || fwrite(b, 1, h.len, f) != h.len;
+	for (int i = 0; !bad && i < sq_n; i++) {
+		h.len = sq[i].len, h.pts_us = sq[i].due;
+		bad = fwrite(&h, sizeof(h), 1, f) != 1 || fwrite(sq[i].buf, 1, h.len, f) != h.len;
+	}
+	return bad;
+}
+
+/* the fresh process reads them once its pipeline is open */
+static void sq_read(FILE *f)
+{
+	struct avd_hdr h;
+	int n = 0;
+	sf_behind();
+	while (sf_mode && fread(&h, sizeof(h), 1, f) == 1 && h.len <= AVD_MAX_PAYLOAD) {
+		char *b = calloc(1, h.len + 64);
+		if (!b || fread(b, 1, h.len, f) != h.len) {
+			free(b);
+			break;
+		}
+		if (h.type == AVD_AREA && h.len == 4 * sizeof(int)) {
+			int a[4];
+			memcpy(a, b, sizeof(a));
+			sf_area(a[0], a[1], a[2], a[3]);
+		} else if (h.type == AVD_FEED) {
+			sf_feed_msg(b, h.len, h.pts_us);
+			n++;
+		}
+		free(b);
+	}
+	if (n)
+		LOG("%d AUs handed over", n);
+}
+
 static void sq_run(void)
 {
 	int i = 0;
@@ -1121,6 +1173,18 @@ static void sf_check(void)
 		gave_up = 1;
 	} else if (area.w > 0 && area.h > 0)
 		area_changed();
+}
+
+/* the pipeline this client took over shows nothing of its size: a fresh one, with what the client sent so far */
+static void resize_check(int cl)
+{
+	if (!sf_mode || !sf_resize_failed())
+		return;
+	if (cl >= 0)
+		fresh_exec(cl, &last_open);
+	sf_unload(); /* no client, or the re-exec failed */
+	sf_mode = 0;
+	gave_up = cl >= 0;
 }
 
 static void ahead_due(long long due, int64_t pts)
@@ -1299,6 +1363,7 @@ int main(int argc, char **argv)
 	int ls = -1, inherited_cl = -1;
 	struct avd_open pend;
 	int have_pend = 0;
+	FILE *more = NULL; /* and what came after it (sq_write) */
 	if (getenv("ATLVDEC_LISTEN_FD")) { /* re-exec'd by fresh_exec: same socket, same client, its OPEN */
 		ls = atoi(getenv("ATLVDEC_LISTEN_FD"));
 		inherited_cl = getenv("ATLVDEC_CLIENT_FD") ? atoi(getenv("ATLVDEC_CLIENT_FD")) : -1;
@@ -1307,7 +1372,7 @@ int main(int argc, char **argv)
 		if (f) {
 			memset(&pend, 0, sizeof(pend));
 			have_pend = fread(&pend, sizeof(pend), 1, f) == 1;
-			fclose(f);
+			more = f;
 		}
 		if (pp)
 			unlink(pp);
@@ -1407,8 +1472,18 @@ int main(int argc, char **argv)
 	char *buf = NULL;
 	if (cl >= 0 && have_pend) {
 		LOG("OPEN (handed over) codec=%u %ux%u (protocol 2)", pend.codec, pend.width, pend.height);
+		int c = more ? fgetc(more) : EOF;
+		if (c != EOF)
+			ungetc(c, more), answered = 1;
 		do_open(cl, &pend);
+		if (answered && !sf_mode)
+			gave_up = 1; /* it feeds ahead, as Starfish takes it: it goes on in software */
+		else if (answered)
+			sq_read(more);
+		answered = 0;
 	}
+	if (more)
+		fclose(more);
 	while (!quit) {
 		struct pollfd p[5] = {{ls, POLLIN, 0}, {cl, POLLIN, 0}, {g_als, POLLIN, 0}, {acl, POLLIN, 0}, {acn, POLLIN, 0}};
 		int to = sdl_on || (area_set && area_step < 3) || getenv("ATLVDEC_AREA_FILE") ? 20 : linger_on ? 100 : -1;
@@ -1425,6 +1500,7 @@ int main(int argc, char **argv)
 		if (sf_mode) {
 			sq_run();
 			sf_tick();
+			resize_check(cl);
 			sf_check();
 		}
 		if (gave_up && cl >= 0) {

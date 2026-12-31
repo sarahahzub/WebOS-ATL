@@ -60,6 +60,7 @@ use the assembled tree. Patch numbers specify application order.
 | 1935 | `MediaCodec`: keep a 2 MiB input buffer when `max-input-size` is smaller |
 | 1950 | A `Spinner` can have a background: apps with AppCompat's closed at the start |
 | 1960 | A job that waits for a change of content (a new photo) waits, instead of running again and again |
+| 1965 | `AudioTrack` notices at once that the video helper is gone: the position no longer stands still |
 
 ## Read or compare the source
 

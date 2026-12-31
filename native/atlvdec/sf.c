@@ -270,6 +270,7 @@ static int64_t fr_out_us[NSAMP], fr_at_ns[NSAMP]; /* recent FRAMEREADY: presente
 static int fr_n, fr_i;
 static int64_t fr_valid_after_ns;          /* samples older than the last Play/Pause are ignored */
 static int64_t fr_first_out_us, fr_first_at_ns; /* the first sample since then (fr_n > 0) */
+static int64_t fr_last_out_us;             /* the last one reported, whenever that was */
 static long long ev_displayed, ev_dropped, ev_frameready;
 static long long ev_displayed_all, ev_dropped_all; /* since the Load (stats() resets the others) */
 
@@ -292,6 +293,7 @@ static void on_event(int type, long long num, const char *str, void *ctx)
 	}
 	if (type == 0) { /* FRAMEREADY: num = presented pts in ns */
 		ev_frameready++;
+		fr_last_out_us = num / 1000;
 		if (now > fr_valid_after_ns) {
 			if (!fr_n)
 				fr_first_out_us = num / 1000, fr_first_at_ns = now;
@@ -353,6 +355,38 @@ static unsigned epoch;
 static struct avd_open cur;
 static char wid[128];
 static int area[4] = {0, 0, 1920, 1080};
+static uint32_t src_w, src_h; /* the size of the frames on the screen: cur's, or the one before while a resize is under way */
+static struct {
+	uint32_t w, h;
+	int fps;
+} lim_load; /* what the Load declared the stream may become (adaptiveStreaming); w 0: its size stays */
+
+/* Another size on the loaded pipeline. A player whose decoder was configured for one quality only closes it and opens
+ * one of the new size when the quality changes, while its audio track plays on. The pipeline went away with the old
+ * decoder and took the sound along: the track moved to ALSA for the rest of the video, and the picture came back up to
+ * 3 s behind it. The Load declares adaptiveResolution, so the decoder takes the new size in mid-stream. A pipeline that
+ * shows no frame of it within RESIZE_WAIT_NS of playing is given up: atlvdec starts a fresh one with the AUs kept here
+ * (sf_resize_failed) and this TV is not asked again (learnt.resize). ATLVDEC_SF_RESIZE=0 turns it off. */
+#define RESIZE_WAIT_NS 2500000000LL
+#define KEEP_MAX_BYTES (24u << 20)
+#define KEEP_MAX_N 500 /* they and the AUs queued behind them fit atlvdec's queue */
+static struct {
+	int on;           /* no frame of the new size was presented yet */
+	int failed;
+	int64_t from_out; /* timeline us of its first shown frame (INT64_MIN: not placed yet) */
+	int64_t ran_ns, last_ns; /* how long the clock ran past that with frames to show */
+} rsz;
+static struct {
+	struct kept {
+		uint8_t *p;
+		uint32_t len;
+		int64_t pts;
+	} *au;
+	int n, cap, over;
+	size_t bytes;
+} kept;
+static void resize_placed(int64_t out);
+static void kept_clear(void);
 
 static int playing, replayed;
 static int hidden; /* tv32: the app's SurfaceView is not shown: no region until it is */
@@ -406,6 +440,11 @@ static int64_t rel_pts, rel_out, rel_ns; /* the last frame the app released */
 #define LATE_RESYNC_NS 1000000000LL
 #define LATE_RESYNC_GAP_NS 10000000000LL
 static int64_t last_catchup_ns;
+static int catchup_on(void)
+{
+	const char *e = getenv("ATLVDEC_SF_CATCHUP");
+	return !(e && !strcmp(e, "0"));
+}
 static unsigned long feeds_total;
 
 /* Mode B (proto.h): the app's audio track feeds this pipeline (esData 2) and its position is this pipeline's clock.
@@ -451,10 +490,24 @@ static struct achunk *aq;
 static int aq_n, aq_cap;
 static size_t aq_bytes;
 static int a_gen_played; /* this generation's sound was placed and the clock was started with it */
+/* the sound in the pipeline that its clock has not passed yet: a flush takes it out, the app's track does not know and
+ * writes no more until it was played. A resized stream whose sound goes on feeds it again (a_refeed) */
+static struct aheld {
+	uint8_t *p;
+	uint32_t len;
+	int64_t out, end;
+} *ah;
+static int ah_n, ah_cap;
 /* Mode B segments: the Load opens one and so does each seek (see "Mode B: segments") */
 #define ALIGN_N 16
 #define ALIGN_AFTER_NS 1000000000LL
 #define ALIGN_MAX_US 500000LL /* 100 ms until 0.2.205: the app's clock was off for its first 10 s (atl_avb.c, fixed) */
+/* ExoPlayer eases its clock onto the track's position at 10 % (media3 1.6 and later): its due times start up to 200 ms
+ * off and come to the picture by themselves within 3 s. Measured in that time, the picture was moved off the sound by
+ * what was about to go away. Two medians this far apart must agree first, or ALIGN_SETTLE_MAX_NS be over */
+#define ALIGN_SETTLE_NS 500000000LL
+#define ALIGN_SETTLED_NS 15000000LL
+#define ALIGN_SETTLE_MAX_NS 8000000000LL
 #define ALIGN_LATE_NS 11000000000LL /* checked once more then: ExoPlayer has taken a new audio timestamp (every 10 s) */
 /* a check moves nothing if the clock estimate moved more than this since the app's clock last started running (the
  * segment went live, or a Play after a pause) less than ALIGN_FRESH_NS ago: the app (ExoPlayer) took its audio
@@ -486,7 +539,14 @@ static struct {
 	long long drop0, disp0;  /* the sink's counters when it opened */
 	int64_t err[ALIGN_N];    /* due time errors from ALIGN_AFTER after it went live: one alignment */
 	int err_n;
+	int64_t set_med, set_ns; /* their last median and when it was taken (0: none): moved onto only once they stand still */
 } seg;
+/* where the video was on the sound's timeline in the last segment that had both: a resized stream goes on there */
+static struct {
+	int valid;
+	unsigned gen;
+	int64_t a_base, shift;
+} cont;
 static struct avd_aclock *ack;
 static struct {
 	unsigned long feeds, full, late, errors, dropped, starved;
@@ -698,6 +758,7 @@ static int64_t map_pts(int64_t pts)
 		int64_t floor_us = playing ? pos_out_us(mono_ns()) + FEED_LEAD_US : hold_k_us;
 		int64_t base = (fed_max_out_us > floor_us ? fed_max_out_us : floor_us) + SPLICE_GAP_US;
 		shift_us = base - pts;
+		resize_placed(base);
 		if (playing)
 			hold_at_us = base - SPLICE_GAP_US / 2; /* what was fed before plays out, then the clock waits for the app */
 		LOG("splice: pts %.3f s -> %.3f s", pts / 1e6, base / 1e6);
@@ -731,6 +792,9 @@ static void state_reset(void)
 	feeds_total = 0;
 	memset(&seg, 0, sizeof(seg));
 	seg.base = -1;
+	cont.valid = 0;
+	memset(&rsz, 0, sizeof(rsz));
+	kept_clear();
 	a_gen_played = 0;
 	memset(&st, 0, sizeof(st));
 	st.last_ns = mono_ns();
@@ -831,6 +895,7 @@ static void build_load(char *p, size_t n, const struct avd_open *o, int audio)
 	         es, pcm, dv, audio || env_on("ATLVDEC_SF_AUDIOSYNC") ? "true" : "false", audio ? 1 << 20 : 32768, audio ? "true" : "false",
 	         env_on("ATLVDEC_SF_LOWDELAY") ? "true" : "false",
 	         o->fps_milli ? ",\"adaptiveResolution\":true" : "", mw, mh, mfps);
+	lim_load.w = o->fps_milli ? (uint32_t)mw : 0, lim_load.h = (uint32_t)mh, lim_load.fps = mfps;
 }
 
 /* setHdrInfo for HDR10 / HLG (Kodi's payload; SEI units: chromaticity 1/50000 = MediaFormat's 0.00002, luminance
@@ -880,7 +945,7 @@ static void place(void)
 		acb_place(area);
 		return;
 	}
-	int src[4] = {0, 0, cur.width ? (int)cur.width : 1920, cur.height ? (int)cur.height : 1080};
+	int src[4] = {0, 0, src_w ? (int)src_w : 1920, src_h ? (int)src_h : 1080};
 	SDL_webOSSetExportedWindow(wid, src, area);
 }
 
@@ -963,10 +1028,15 @@ static int64_t starved_at_ns;
 /* sf_tick: hold the clock at the end of the audio fed while the playing track has nothing more, play once it has */
 static void a_underrun(int64_t now)
 {
-	if (!underrun_us() || !a_attached || !a_playing || a_base_out < 0 || !a_fed_frames || !seg.live)
+	if (!underrun_us() || !a_attached || !a_playing || a_base_out < 0 || !a_fed_frames)
 		return;
 	if (playing && !a_starved) {
-		if (pos_out_us(now) < a_fed_end_out - UNDERRUN_EARLY_US)
+		if (!seg.live)
+			return;
+		int64_t end = a_fed_end_out, wrote = a_base_out + a_fed_frames * 1000000 / a_rate;
+		if (rsz.on && wrote > end) /* the flush took sound that a_refeed could not bring back: the app waits for its end */
+			end = wrote;
+		if (pos_out_us(now) < end - UNDERRUN_EARLY_US)
 			return;
 		a_starved = 1;
 		starved_at_ns = now;
@@ -975,6 +1045,7 @@ static void a_underrun(int64_t now)
 		                                           * stepped back by that much once it played again (ExoPlayer's end of
 		                                           * stream does not need the last ms: it counts them on from stop()) */
 	} else if (!playing && a_starved && a_fed_end_out - hold_k_us >= underrun_us()) {
+		/* also in a segment that showed nothing yet: one opened while the clock was held would never show anything */
 		a_starved = 0;
 		ast.starved_us += (now - starved_at_ns) / 1000;
 		do_play(now, "the app's audio came again");
@@ -1010,6 +1081,52 @@ static const char *feed_es(const void *buf, uint32_t len, int64_t out_us, int es
 		return legacy_result;
 	}
 	return result;
+}
+
+static void ah_drop(int n)
+{
+	for (int i = 0; i < n; i++)
+		free(ah[i].p);
+	ah_n -= n;
+	memmove(ah, ah + n, ah_n * sizeof(*ah));
+}
+
+static void ah_put(const uint8_t *p, uint32_t len, int64_t out, int64_t end, int64_t clk)
+{
+	int old = 0;
+	while (old < ah_n && ah[old].end <= clk)
+		old++;
+	if (old)
+		ah_drop(old);
+	if (ah_n == ah_cap) {
+		struct aheld *n = realloc(ah, (ah_cap + 32) * sizeof(*n));
+		if (!n)
+			return;
+		ah = n, ah_cap += 32;
+	}
+	uint8_t *q = malloc(len);
+	if (!q)
+		return;
+	memcpy(q, p, len);
+	ah[ah_n++] = (struct aheld){q, len, out, end};
+}
+
+/* after a flush: what the pipeline held of the sound that goes on, at its old place */
+static void a_refeed(int64_t clk)
+{
+	int n = 0;
+	for (int i = 0; i < ah_n; i++) {
+		if (ah[i].end <= clk || ah[i].end <= a_fed_end_out)
+			continue;
+		const char *r = feed_es(ah[i].p, ah[i].len, ah[i].out, 2);
+		if (!r || !strstr(r, "Ok"))
+			break;
+		a_fed_end_out = ah[i].end;
+		n++;
+	}
+	if (n)
+		LOG("Mode B: %d pieces of the sound fed again after the flush, up to %.0f ms after the clock", n,
+		    (a_fed_end_out - clk) / 1e3);
 }
 
 /* the queued audio up to ALEAD ahead of the clock (before its segment starts: of where it starts), in pieces of ACHUNK */
@@ -1055,6 +1172,7 @@ static void a_feed_some(void)
 			if (end > a_fed_end_out)
 				a_fed_end_out = end;
 			a_fed_frames = f0 + nf;
+			ah_put(c->p + c->off, len, out, end, clk);
 		} else if (++ast.errors <= 10) {
 			LOG("audio Feed reply \"%.80s\"", r ? r : "(null)");
 		}
@@ -1105,6 +1223,7 @@ static void a_new_gen(void)
 	a_gen_played = 0;
 	while (aq_n)
 		aq_pop();
+	ah_drop(ah_n);
 	a_frames = a_fed_frames = 0;
 	a_base_out = -1;
 	aclock_publish();
@@ -1117,6 +1236,25 @@ static int pcm_rate_ok(uint32_t r)
 		if (r == ok[i])
 			return 1;
 	return 0;
+}
+
+/* A fresh pipeline in mid-stream gets the frames from the last key frame on, seconds behind the one the app shows now:
+ * without a track they wait for that one, as after a seek, and those before it are decoded only. */
+static int behind;
+
+static void behind_wait(void)
+{
+	behind = 0;
+	post_seek = 1;
+	post_seek_ns = mono_ns();
+	seek_dropped = 0;
+}
+
+void sf_behind(void)
+{
+	behind = 1;
+	if (loaded && !mode_b)
+		behind_wait();
 }
 
 static int do_load(int audio, char *msg, size_t n);
@@ -1313,6 +1451,9 @@ int sf_audio_alive(void)
 #define DEC_SQUEEZE 16             /* decode-only frames: 1/16 of their spacing in the content ... */
 #define DEC_ROOM_US 1000000LL      /* ... within this much behind the clock */
 #define ALLOW_MAX_US 3000000LL
+#define GO_ON_BACK_US 10000000LL    /* a resized stream goes on with the sound if its first frame belongs this near the clock */
+#define GO_ON_AHEAD_US 3000000LL
+#define GO_ON_SAME_US 1000000LL     /* a flush at the same size while the sound goes on (the app chose its tracks again) */
 #define LIVE_WAIT_NS 3000000000LL
 #define REPLAY_NS 1500000000LL     /* no frame this long after Play: Play once more (Nuvio: after a flush Play is needed) */
 
@@ -1346,7 +1487,8 @@ enum { SEG_LOAD, SEG_SEEK, SEG_SPLICE };
 static struct {
 	int waits[3];  /* -1 not known, 0 the clock starts at Play, 1 it waits for the first frame */
 	int64_t dec_us;
-} learnt = {{-1, -1, -1}, -1};
+	int resize;    /* another size on the loaded pipeline: -1 not tried yet, 0 it showed nothing, 1 it works */
+} learnt = {{-1, -1, -1}, -1, -1};
 static char learn_path[300];
 
 static int64_t dec_frame_us(void)
@@ -1372,6 +1514,8 @@ static void learn_load(const char *clock_path)
 		LOG("Mode B: learnt: Play waits for the first frame: Load %d, seek %d, splice %d (-1 not known); decoder %lld us a frame",
 		    a, b, c, d);
 	}
+	if (fscanf(f, " resize %d", &a) == 1)
+		learnt.resize = a;
 	fclose(f);
 }
 
@@ -1381,8 +1525,8 @@ static void learn_save(void)
 		return;
 	FILE *f = fopen(learn_path, "w");
 	if (f) {
-		fprintf(f, "waits %d %d %d dec_us %lld\n", learnt.waits[0], learnt.waits[1], learnt.waits[2],
-		        (long long)dec_frame_us());
+		fprintf(f, "waits %d %d %d dec_us %lld\nresize %d\n", learnt.waits[0], learnt.waits[1], learnt.waits[2],
+		        (long long)dec_frame_us(), learnt.resize);
 		fclose(f);
 	}
 }
@@ -1424,6 +1568,10 @@ static void seg_open(int load, int how)
 {
 	int64_t now = mono_ns(), clk = playing ? pos_out_us(now) : hold_k_us;
 	int n = seg.n;
+	if (!load && seg.anchor_pts != INT64_MIN && !seg.guessed && a_attached && a_base_out >= 0) {
+		cont.valid = 1, cont.gen = a_gen, cont.a_base = a_base_out;
+		cont.shift = shift_us + corr_left_us;
+	}
 	memset(&seg, 0, sizeof(seg));
 	seg.n = load ? 0 : n + 1;
 	seg.kind = load ? SEG_LOAD : how == SEEK_SPLICE ? SEG_SPLICE : SEG_SEEK;
@@ -1463,6 +1611,30 @@ static void b_anchor(int64_t pts, int64_t now, const char *why)
 	if (allow > ALLOW_MAX_US)
 		allow = ALLOW_MAX_US;
 	seg.allow = allow;
+	if ((rsz.on || (seg.n && !seg.guessed)) && cont.valid && a_attached && cont.gen == a_gen && cont.a_base == a_base_out) {
+		/* the sound goes on, so the place of this frame is known: the frames of the old size already fed are shown
+		 * until the first new one after them, those before it are decoded only */
+		int64_t at = pts + cont.shift, half = (frame_us > 0 ? frame_us : 40000) / 2;
+		if (at > clk - (rsz.on ? GO_ON_BACK_US : GO_ON_SAME_US) && at < clk + (rsz.on ? GO_ON_AHEAD_US : GO_ON_SAME_US)) {
+			int64_t b = clk + (playing ? FEED_LEAD_US : 0) + allow;
+			if (at < b && allow) /* the app starts at a key frame behind the sound: decoded first, up to there */
+				b += (b - at) / (2 * half) * dec_frame_us();
+			if (fed_max_out_us + half > b)
+				b = fed_max_out_us + half;
+			seg.base = at > b ? at : b;
+			shift_us = cont.shift;
+			seg.anchor_pts = seg.base - shift_us;
+			seg.audio_free = 0;
+			seg.guessed = 0; /* the sound says where it belongs, whether the app has shown a frame yet or not */
+			have_shift = 1;
+			LOG("Mode B: segment %d goes on with the sound: the frame at %.3f s belongs to %.3f s of the timeline, shown "
+			    "from %.3f s on, %.0f ms after the clock (%lu decode-only frames released before it)", seg.n, pts / 1e6,
+			    at / 1e6, seg.base / 1e6, (seg.base - clk) / 1e3, seg.dec_released);
+			resize_placed(seg.base);
+			aclock_publish();
+			return;
+		}
+	}
 	int64_t base = clk + SPLICE_GAP_US + allow, fed = fed_max_out_us > a_fed_end_out ? fed_max_out_us : a_fed_end_out;
 	if (fed + SPLICE_GAP_US > base)
 		base = fed + SPLICE_GAP_US; /* after what the pipeline still holds (splice) */
@@ -1475,6 +1647,7 @@ static void b_anchor(int64_t pts, int64_t now, const char *why)
 	    seg.n, pts / 1e6, why, base / 1e6, (base - clk) / 1e3, seg.dec_released, seg.dec_fed, seg.dec_skipped,
 	    (now - seg.open_ns) / 1e6);
 	a_silence(clk > a_fed_end_out ? clk : a_fed_end_out, base);
+	resize_placed(base);
 	aclock_publish();
 }
 
@@ -1670,6 +1843,17 @@ static void b_due(int64_t due, int64_t pts)
 	memcpy(e, seg.err, sizeof(e));
 	qsort(e, ALIGN_N, sizeof(*e), cmp64);
 	int64_t med = (e[ALIGN_N / 2 - 1] + e[ALIGN_N / 2]) / 2;
+	if (!seg.guessed && !seg.late && now - seg.live_ns < ALIGN_SETTLE_MAX_NS) {
+		int64_t d = med - seg.set_med;
+		int settled = seg.set_ns && now - seg.set_ns >= ALIGN_SETTLE_NS && d <= ALIGN_SETTLED_NS && d >= -ALIGN_SETTLED_NS;
+		if (!settled) {
+			if (!seg.set_ns || now - seg.set_ns >= ALIGN_SETTLE_NS)
+				seg.set_med = med, seg.set_ns = now;
+			memmove(seg.err, seg.err + 1, (ALIGN_N - 1) * sizeof(*seg.err));
+			seg.err_n--;
+			return;
+		}
+	}
 	int64_t lim = (seg.guessed ? ALIGN_GUESS_MAX_US : ALIGN_MAX_US) * 1000;
 	int64_t drift = clock_c_ns() - seg.z_ref;
 	int stale = !seg.guessed && now - seg.z_ref_ns < ALIGN_FRESH_NS && (drift > ALIGN_DRIFT_NS || drift < -ALIGN_DRIFT_NS);
@@ -1695,10 +1879,23 @@ static void b_due(int64_t due, int64_t pts)
 		seg.err_n = 0; /* measured again once the move is done */
 }
 
+/* a seek before a frame of the new size was shown: it is waited for again from there on. The stream closed or was
+ * replaced: nothing is known, the next one is tried */
+static void resize_again(int closed)
+{
+	if (!rsz.on)
+		return;
+	kept_clear();
+	rsz.from_out = INT64_MIN;
+	rsz.ran_ns = 0;
+	rsz.on = !closed;
+}
+
 /* how: a seek (seek_how()) or SEEK_SPLICE (the app replaced its codec: nothing is flushed, the sound plays on) */
 static void b_flush(int how)
 {
 	int64_t now = mono_ns();
+	resize_again(0);
 	if (how != SEEK_SPLICE && playing)
 		do_pause(now, "seek");
 	char js[64];
@@ -1845,6 +2042,7 @@ static int do_load(int audio, char *msg, size_t n)
 	ev_load_completed = ev_unload_completed = ev_first_frame = ev_eos = ev_error = 0;
 	offered = taken = 0;
 	fr_n = fr_i = 0;
+	fr_last_out_us = 0;
 	ev_displayed = ev_dropped = ev_frameready = 0;
 	pthread_mutex_unlock(&mu);
 	if (use_acb)
@@ -1879,6 +2077,7 @@ static int do_load(int audio, char *msg, size_t n)
 	frame_us = o->fps_milli ? 1000000000LL / o->fps_milli : 0;
 	if (frame_us)
 		corr_step_us = frame_us / 8;
+	src_w = cur.width, src_h = cur.height;
 	place();
 	mode_b = audio;
 	memset(&ast, 0, sizeof(ast));
@@ -1891,7 +2090,10 @@ static int do_load(int audio, char *msg, size_t n)
 		seg.dec_released = pw_dec_n;
 		if (pw_pts != INT64_MIN)
 			b_due(pw_due, pw_pts);
+	} else if (behind) {
+		behind_wait();
 	}
+	behind = 0;
 	pair_reset();
 	return 0;
 }
@@ -1940,19 +2142,158 @@ static int hdr_kind(uint32_t transfer) /* what setHdrInfo declares with the Load
 	return transfer == 16 || transfer == 18 ? (int)transfer : 0;
 }
 
+/* the loaded pipeline takes this other size: within what its Load declared, at the same frame rate */
+static int takes_size(const struct avd_open *o)
+{
+	const char *e = getenv("ATLVDEC_SF_RESIZE");
+	return loaded && !use_acb && learnt.resize != 0 && !(e && !strcmp(e, "0")) && lim_load.w && o->width && o->height &&
+	       src_w && src_h && o->width <= lim_load.w && o->height <= lim_load.h + 8 /* 1088 coded lines */ && o->fps_milli &&
+	       cur.fps_milli && rate_class(o->fps_milli / 1000.0) == rate_class(cur.fps_milli / 1000.0);
+}
+
 int sf_same_stream(const struct avd_open *o)
 {
-	return (loaded || pair_wait) && o->codec == cur.codec && o->width == cur.width && o->height == cur.height &&
-	       o->dolby_profile == cur.dolby_profile && hdr_kind(o->transfer) == hdr_kind(cur.transfer);
+	return (loaded || pair_wait) && o->codec == cur.codec && o->dolby_profile == cur.dolby_profile &&
+	       hdr_kind(o->transfer) == hdr_kind(cur.transfer) &&
+	       ((o->width == cur.width && o->height == cur.height && !rsz.on) || takes_size(o));
 }
 
-void sf_reuse(void)
+static void kept_clear(void)
 {
-	LOG("new stream on the loaded pipeline: timeline spliced");
-	sf_hold();
+	for (int i = 0; i < kept.n; i++)
+		free(kept.au[i].p);
+	kept.n = kept.over = 0;
+	kept.bytes = 0;
 }
+
+/* an AU of the new size that was fed: a fresh pipeline would need it again */
+static void kept_put(const void *buf, uint32_t len, int64_t pts)
+{
+	if (kept.over)
+		return;
+	uint8_t *p = NULL;
+	if (kept.n < KEEP_MAX_N && kept.bytes + len <= KEEP_MAX_BYTES) {
+		if (kept.n == kept.cap) {
+			struct kept *n = realloc(kept.au, (kept.cap + 128) * sizeof(*n));
+			if (n)
+				kept.au = n, kept.cap += 128;
+		}
+		if (kept.n < kept.cap)
+			p = malloc(len ? len : 1);
+	}
+	if (!p) { /* too much: a fresh pipeline starts with the next key frame */
+		kept_clear();
+		kept.over = 1;
+		return;
+	}
+	memcpy(p, buf, len);
+	kept.au[kept.n++] = (struct kept){p, len, pts};
+	kept.bytes += len;
+}
+
+int sf_kept(int i, const void **buf, uint32_t *len, int64_t *pts)
+{
+	if (i >= kept.n)
+		return 0;
+	*buf = kept.au[i].p, *len = kept.au[i].len, *pts = kept.au[i].pts;
+	return 1;
+}
+
+static void resize_placed(int64_t out)
+{
+	if (rsz.on)
+		rsz.from_out = out;
+}
+
+static void resize_shown(void)
+{
+	if (src_w == cur.width && src_h == cur.height)
+		return;
+	src_w = cur.width, src_h = cur.height;
+	place();
+}
+
+/* sf_tick: the picture's place follows the clock into the new size, then a frame of it must be presented */
+static void resize_tick(int64_t now)
+{
+	if (!rsz.on)
+		return;
+	int64_t dt = rsz.last_ns ? now - rsz.last_ns : 0, pos = pos_out_us(now);
+	rsz.last_ns = now;
+	if (rsz.from_out == INT64_MIN)
+		return;
+	if (pos >= rsz.from_out)
+		resize_shown();
+	pthread_mutex_lock(&mu);
+	int64_t last = fr_last_out_us;
+	int error = ev_error;
+	pthread_mutex_unlock(&mu);
+	if (last >= rsz.from_out) {
+		rsz.on = 0;
+		kept_clear();
+		resize_shown();
+		LOG("the new size %ux%u is shown (from %.3f s of the timeline on)", cur.width, cur.height, rsz.from_out / 1e6);
+		if (learnt.resize != 1) {
+			learnt.resize = 1;
+			learn_save();
+		}
+		return;
+	}
+	if (playing && pos > rsz.from_out && fed_max_out_us > pos)
+		rsz.ran_ns += dt;
+	if (error || rsz.ran_ns > RESIZE_WAIT_NS) {
+		LOG("the pipeline %s with the new size %ux%u: a fresh one shows it, now and from now on",
+		    error ? "reported an error" : "shows nothing", cur.width, cur.height);
+		rsz.on = 0;
+		rsz.failed = 1;
+		learnt.resize = 0;
+		learn_save();
+	}
+}
+
+int sf_resize_failed(void)
+{
+	return rsz.failed;
+}
+
+void sf_reuse(const struct avd_open *o)
+{
+	int resized = o->width != src_w || o->height != src_h;
+	if (pair_wait || !resized) {
+		LOG("new stream on the loaded pipeline: timeline spliced");
+		sf_hold();
+		cur.width = o->width, cur.height = o->height; /* back to the size shown, before the other one was */
+		return;
+	}
+	LOG("new size on the loaded pipeline: %ux%u after %ux%u", o->width, o->height, src_w, src_h);
+	sf_hold();
+	cur = *o;
+	int64_t f = 1000000000LL / o->fps_milli; /* 23.976 after 24 */
+	if (f != frame_us) {
+		frame_us = f;
+		corr_step_us = f / 8;
+	}
+	rsz.on = 1;
+	rsz.from_out = INT64_MIN;
+	rsz.ran_ns = rsz.last_ns = 0;
+	if (mode_b && a_attached && a_base_out >= 0)
+		a_refeed(playing ? pos_out_us(mono_ns()) : hold_k_us);
+	pthread_mutex_lock(&mu);
+	ev_error = 0;
+	pthread_mutex_unlock(&mu);
+}
+
+static int feed_au(const void *buf, uint32_t len, int64_t pts_us);
 
 int sf_feed(const void *buf, uint32_t len, int64_t pts_us)
+{
+	int rc = feed_au(buf, len, pts_us);
+	if (!rc && rsz.on)
+		kept_put(buf, len, pts_us);
+	return rc;
+}
+
+static int feed_au(const void *buf, uint32_t len, int64_t pts_us)
 {
 	if (!loaded)
 		return pair_wait ? 1 : -1; /* Mode B: waits in atlvdec's queue for the Load */
@@ -1993,8 +2334,9 @@ static void plan_play(int64_t due, int64_t out, int64_t now)
 	int64_t t = due - (out - hold_k_us) * 1000;
 	if (t <= now + 2000000) {
 		do_play(now, "due now");
-		int64_t late = now - t; /* this frame comes that much after its due time: pull the timeline in */
-		if (late > DEADBAND_NS) {
+		int64_t late = now - t; /* this frame comes that much after its due time: pull the timeline in. By more than
+		                         * LATE_RESYNC_NS that took 20 s: sf_due catches up as after a seek instead */
+		if (late > DEADBAND_NS && (late <= LATE_RESYNC_NS || !catchup_on())) {
 			corr_left_us -= late / 1000;
 			corr_until_pts = INT64_MAX;
 		}
@@ -2053,6 +2395,7 @@ void sf_due(int64_t due, int64_t pts)
 		shift_us = base - pts;
 		seek_first_pts = pts;
 		out = base;
+		resize_placed(base);
 		LOG("after the seek: %lu frames before the first shown one decoded only; it goes to %.3f s%s (%+.1f ms off its due time)",
 		    seek_dropped, base / 1e6, playing ? "" : ", the clock starts on its due time", playing ? (base - want) / 1e3 : 0.0);
 	}
@@ -2088,7 +2431,7 @@ void sf_due(int64_t due, int64_t pts)
 	err_f_ns = err_n ? err_f_ns + (err - err_f_ns) / 8 : err;
 	err_n++;
 	if (err_n >= 8 && err_f_ns > LATE_RESYNC_NS && now - last_catchup_ns > LATE_RESYNC_GAP_NS &&
-	    !(getenv("ATLVDEC_SF_CATCHUP") && !strcmp(getenv("ATLVDEC_SF_CATCHUP"), "0"))) {
+	    catchup_on()) {
 		last_catchup_ns = now;
 		st.resyncs++;
 		LOG("video %.1f s behind the app: catching up as after a seek", err_f_ns / 1e9);
@@ -2134,6 +2477,7 @@ void sf_flush(void)
 		b_flush(seek_how());
 		return;
 	}
+	resize_again(0);
 	splice_pending = 1;
 	realign = playing;
 	post_seek = 1;
@@ -2157,6 +2501,7 @@ void sf_flush(void)
  * nothing, the sound may play on */
 void sf_hold(void)
 {
+	resize_again(1);
 	if (!loaded || !mode_b) {
 		sf_flush();
 		return;
@@ -2256,6 +2601,7 @@ void sf_tick(void)
 		replayed = 1;
 		LOG("Play after loadCompleted -> %d", A.play(obj) & 0xFF);
 	}
+	resize_tick(now);
 	if (mode_b) {
 		b_tick(now);
 		lone_tick(now);
@@ -2298,8 +2644,16 @@ void sf_area(int x, int y, int w, int h)
 	place();
 }
 
+int sf_area_now(int a[4])
+{
+	memcpy(a, area, sizeof(area));
+	return !hidden;
+}
+
 void sf_unload(void)
 {
+	kept_clear();
+	memset(&rsz, 0, sizeof(rsz));
 	pair_wait = load_failed = 0;
 	pair_reset();
 	if (a_attached || aq_n) {

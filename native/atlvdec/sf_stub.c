@@ -21,6 +21,9 @@
  * ~210 ms, "the clock started -195 ms after Play"). SFSTUB_CB_LATE_MS=<n>: after each start of the clock, the first
  * FRAMEREADY reports come late, n ms, then n/2, n/4 ... (a busy TV at a start): the helper's clock estimate, the earliest
  * report, moves after the app took its audio timestamp.
+ * A size in the AU (bytes 13..16 "SIZE", then width and height as 16 bit; avbtest.au): event 4 names it when a frame of a
+ * new one is shown, and "S <width> <height> <ns>" is logged. SFSTUB_RESIZE=0: a decoder that takes one size only, AUs of
+ * another one are swallowed; error: it reports an error (19) instead.
  * With SFSTUB_WEBOS4 (ACB): SFSTUB_ERROR=1 reports an error before loadCompleted, SFSTUB_NEVER_LOADED=1 never sends that. */
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -40,10 +43,13 @@ static pthread_t th;
 static int running, playing, loaded_once;
 static cb_t cb;
 static void *cb_ctx;
+static uint32_t dqs[4096], qs[4096], size_dec, size_shown; /* width << 16 | height, 0: the AU says nothing */
 static int64_t q[4096], qc[4096]; /* decoded frames: pts (ns, sorted) and the content pts the test put in the AU (us) */
 static int qn, cap = 90;
 static int64_t dq[4096], dqc[4096]; /* fed, not decoded yet (feed order) */
 static int dqn, dec_fps, preroll = 1, want_play;
+static uint32_t size_new;
+static int size_error;
 static double dec_credit;
 static int64_t seg_start_ns, dec_last_ns;
 static int jump_pending; /* a flush came: the next start of the clock jumps (SFSTUB_PLAY_JUMP_MS) */
@@ -113,11 +119,21 @@ static void *presenter(void *arg)
 		dec_last_ns = now;
 		while (dqn && (dec_fps <= 0 || dec_credit >= 1) && (playing || qn < 2)) {
 			int64_t pts = dq[0], cpts = dqc[0];
+			uint32_t sz = dqs[0];
+			memmove(dqs, dqs + 1, (dqn - 1) * sizeof(*dqs));
 			memmove(dq, dq + 1, (dqn - 1) * sizeof(*dq));
 			memmove(dqc, dqc + 1, (dqn - 1) * sizeof(*dqc));
 			dqn--;
 			if (dec_fps > 0)
 				dec_credit -= 1;
+			const char *rs = getenv("SFSTUB_RESIZE");
+			if (sz && !size_dec)
+				size_dec = sz;
+			if (sz && sz != size_dec && rs) {
+				if (!strcmp(rs, "error") && !size_error)
+					size_error = 1;
+				continue;
+			}
 			if (pts < seg_start_ns) {
 				if (lf)
 					fprintf(lf, "C %lld %lld\n", (long long)cpts, (long long)now);
@@ -128,6 +144,8 @@ static void *presenter(void *arg)
 				i--;
 			memmove(q + i + 1, q + i, (qn - i) * sizeof(*q));
 			memmove(qc + i + 1, qc + i, (qn - i) * sizeof(*qc));
+			memmove(qs + i + 1, qs + i, (qn - i) * sizeof(*qs));
+			qs[i] = sz;
 			q[i] = pts;
 			qc[i] = cpts;
 			qn++;
@@ -142,6 +160,8 @@ static void *presenter(void *arg)
 		int fr = 0;
 		while (playing && qn && q[0] <= clk) {
 			int64_t pts = q[0], cpts = qc[0];
+			uint32_t sz = qs[0];
+			memmove(qs, qs + 1, (qn - 1) * sizeof(*qs));
 			memmove(q, q + 1, (qn - 1) * sizeof(*q));
 			memmove(qc, qc + 1, (qn - 1) * sizeof(*qc));
 			qn--;
@@ -154,6 +174,11 @@ static void *presenter(void *arg)
 				n_disp++;
 			if (lf)
 				fprintf(lf, "%c %lld %lld\n", late ? 'D' : 'P', (long long)cpts, (long long)(late ? now : at));
+			if (!late && sz && sz != size_shown) {
+				size_shown = size_new = sz;
+				if (lf)
+					fprintf(lf, "S %u %u %lld\n", sz >> 16, sz & 0xffff, (long long)at);
+			}
 			last_pts = pts;
 			if (!late && now - last_fr >= 200000000LL)
 				fr = 1; /* FRAMEREADY for a frame as it is presented, at most every 200 ms */
@@ -196,7 +221,19 @@ static void *presenter(void *arg)
 				extra = cb_late_ns >> cb_n;
 			cb_n++;
 		}
+		uint32_t sn = size_new;
+		int se = size_error == 1;
+		size_new = 0;
+		if (se)
+			size_error = 2;
 		pthread_mutex_unlock(&m);
+		if (sn && c) {
+			char js[80];
+			snprintf(js, sizeof(js), "{\"video\":{\"width\":%u,\"height\":%u}}", sn >> 16, sn & 0xffff);
+			c(4, 0, js, x);
+		}
+		if (se && c)
+			c(19, 5, "stub: the size changed", x);
 		if (!sent_loaded && c) {
 			sent_loaded = 1;
 			usleep(50000);
@@ -265,6 +302,7 @@ int _ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_PvES2_(void *self, const char *payloa
 	if (lf)
 		setvbuf(lf, NULL, _IOLBF, 0);
 	cb = c, cb_ctx = ctx;
+	size_dec = size_shown = size_new = 0, size_error = 0;
 	qn = dqn = 0, base_ns = 0, playing = 0, running = 1, want_play = 0;
 	const char *df = getenv("SFSTUB_DEC_FPS"), *pr = getenv("SFSTUB_PREROLL"), *ptd = strstr(payload, "\"ptsToDecode\":");
 	dec_fps = df ? atoi(df) : 0;
@@ -317,6 +355,12 @@ void STUB_FEED(void *sret, void *self, const char *payload)
 	if (sscanf(payload, "{\"bufferAddr\":\"%p\",\"bufferSize\":%u", &addr, &size) == 2 && addr && size >= 13 &&
 	    !strstr(payload, "\"esData\":2"))
 		memcpy(&cpts, (const char *)addr + 5, 8);
+	uint32_t sz = 0;
+	if (cpts != -1 && size >= 21 && !memcmp((const char *)addr + 13, "SIZE", 4)) {
+		uint16_t wh[2];
+		memcpy(wh, (const char *)addr + 17, 4);
+		sz = (uint32_t)wh[0] << 16 | wh[1];
+	}
 	const char *es = strstr(payload, "\"esData\":");
 	pthread_mutex_lock(&m);
 	const char *ans = "Ok";
@@ -341,6 +385,7 @@ void STUB_FEED(void *sret, void *self, const char *payload)
 	} else {
 		dq[dqn] = pts;
 		dqc[dqn] = cpts;
+		dqs[dqn] = sz;
 		dqn++;
 	}
 	pthread_mutex_unlock(&m);

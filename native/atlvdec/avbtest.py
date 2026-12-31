@@ -86,10 +86,11 @@ def open_msg(flags, fps_milli=FPS_MILLI):
     return o + b"\0" * (56 - len(o))
 
 
-def au(pts_us, nal=0x65):
+def au(pts_us, nal=0x65, size=None):
     """an AU whose NAL header is `nal` (0x65 IDR, 0x41 a reference P slice, 0x01 a B slice no frame refers to); the
-    stub reads the content pts from bytes 5..12"""
-    return b"\x00\x00\x00\x01" + bytes([nal]) + int(pts_us).to_bytes(8, "little", signed=True) + b"\x00" * 200
+    stub reads the content pts from bytes 5..12, and the picture's size if there is one"""
+    s = b"SIZE" + struct.pack("<HH", *size) if size else b""
+    return b"\x00\x00\x00\x01" + bytes([nal]) + int(pts_us).to_bytes(8, "little", signed=True) + s + b"\x00" * 200
 
 
 def connect(path):

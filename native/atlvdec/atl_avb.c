@@ -270,6 +270,17 @@ static int64_t position_us(struct atl_avb *a, int64_t now)
 	return rep;
 }
 
+/* a helper that ended or started again stops the clock: with a full buffer nothing is sent any more, so no send fails */
+static int gone(struct atl_avb *a)
+{
+	char c;
+	if (!a->broken && !recv(a->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT)) {
+		a->broken = 1;
+		fprintf(stderr, "ATL_AVB: the video helper is gone (closed)\n");
+	}
+	return a->broken;
+}
+
 static long delay_locked(struct atl_avb *a, int64_t now)
 {
 	long long played = position_us(a, now) * a->rate / 1000000;
@@ -292,7 +303,7 @@ int atl_avb_write(struct atl_avb *a, const int16_t *pcm, int frames, float volum
 	while (total < frames && !a->broken) {
 		long room = a->buffer_frames - delay_locked(a, mono_ns());
 		if (room <= 0) {
-			if (nonblocking || !a->playing) /* a stopped track does not drain: what fits, as ALSA's start threshold */
+			if (gone(a) || nonblocking || !a->playing) /* a stopped track does not drain: what fits, as ALSA's start threshold */
 				break;
 			pthread_mutex_unlock(&a->lock);
 			usleep(5000);
@@ -355,7 +366,7 @@ int atl_avb_write_encoded(struct atl_avb *a, const uint8_t *data, int len, int n
 				}
 				break; /* a partial frame at the end: the caller sends it again with the rest */
 			}
-			if (nonblocking || !a->playing)
+			if (gone(a) || nonblocking || !a->playing)
 				break;
 			pthread_mutex_unlock(&a->lock);
 			usleep(5000);
