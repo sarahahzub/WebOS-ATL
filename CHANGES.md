@@ -2,6 +2,16 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.269
+
+A version for testing.
+
+- **Videos that change their quality.** At each change the sound was cut off for a moment, and the picture stayed one to three seconds behind it. The TV's player now goes on with the new size, and picture and sound stay together. If a TV's player does not take the new size, the video goes on as before.
+- **Pause and play.** After a pause early in a video the picture could stay up to half a second behind the sound. It no longer does.
+- **Adaptive streams.** Some streams could fail when they changed to a higher quality, because the space for a picture was too small.
+- **Apps that closed at the start.** Apps with a styled drop-down list, and apps that wait for new photos, now reach their first screen.
+- **Everything from 0.2.268**, so web pages inside apps on webOS 3 are still missing. If you need those there, stay on 0.2.267.
+
 ## 0.2.268
 
 A version for testing, mainly for TVs with webOS 3.4. Its new part has run only without a TV so far, so please report how it goes.
