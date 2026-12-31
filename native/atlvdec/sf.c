@@ -627,7 +627,12 @@ static void do_play(int64_t now, const char *why)
 		seg.replayed = 0;
 	} else if (mode_b) { /* a Play after a pause: the app's clock runs again from here, its audio timestamp taken now */
 		seg.z_ref = clock_c_ns();
-		seg.z_ref_ns = now;
+		seg.z_ref_ns = seg.late_from_ns = now;
+		/* the app's clock eases onto the track's position again: a check under way starts over */
+		if (seg.late == 1)
+			seg.late = 0, seg.err_n = ALIGN_N;
+		else if (seg.err_n < ALIGN_N)
+			seg.err_n = 0, seg.set_ns = 0;
 	}
 	if (mode_b && a_base_out >= 0)
 		a_gen_played = 1;
@@ -1813,7 +1818,7 @@ static void b_due(int64_t due, int64_t pts)
 		b_anchor(pts, now, "the first frame the app shows");
 		return; /* the app shows it at once (paused, it renders the first frame): its due time says nothing */
 	}
-	if (!due || !playing || !seg.live || now - seg.live_ns < ALIGN_AFTER_NS || clock_samples() < 2)
+	if (!due || !playing || !seg.live || now - seg.z_ref_ns < ALIGN_AFTER_NS || clock_samples() < 2)
 		return;
 	int64_t out = ring_find(pts);
 	if (out == INT64_MIN)
@@ -1843,7 +1848,7 @@ static void b_due(int64_t due, int64_t pts)
 	memcpy(e, seg.err, sizeof(e));
 	qsort(e, ALIGN_N, sizeof(*e), cmp64);
 	int64_t med = (e[ALIGN_N / 2 - 1] + e[ALIGN_N / 2]) / 2;
-	if (!seg.guessed && !seg.late && now - seg.live_ns < ALIGN_SETTLE_MAX_NS) {
+	if (!seg.guessed && !seg.late && now - seg.z_ref_ns < ALIGN_SETTLE_MAX_NS) {
 		int64_t d = med - seg.set_med;
 		int settled = seg.set_ns && now - seg.set_ns >= ALIGN_SETTLE_NS && d <= ALIGN_SETTLED_NS && d >= -ALIGN_SETTLED_NS;
 		if (!settled) {
