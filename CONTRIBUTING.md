@@ -78,6 +78,16 @@ Check rendering and playback on hardware before claiming device compatibility.
 
 ## Pull requests
 
+Every commit of a pull request is checked as it would be after the merge into main:
+
+- **Checks**: changed scripts and JSON files can be read, every patch applies, `test-host.sh` passes. Run the same
+  with `bash .github/scripts/check-changes.sh <main>` after merging main. Files you did not change are not checked,
+  and there is no style check.
+- **Runtime** and **Test package**: both are built when the change can touch them. The run's summary page has the IPK
+  as `atl-webos-0.1.<number>`. Its version is older than every release, so the next update replaces it.
+
+The first run of a new contributor waits for a maintainer's approval. A green run does not replace a test on a TV.
+
 Fill in the template: what changed and why, the apps and TV (model, webOS version) you tested on, the reports, and
 whether the xdgshim pin or the patch order changed. Bugs and app reports go to Issues (templates there).
 
