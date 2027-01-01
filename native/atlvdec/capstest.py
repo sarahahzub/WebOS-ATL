@@ -33,7 +33,7 @@ AVD_OPEN, AVD_HELLO, AVD_RESULT = 1, 8, 16
 def build(out):
     subprocess.check_call(["gcc", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror", "-Wno-format-truncation",
                            "-DNDL_STUB", "-DSF_STUB", "-rdynamic", "-o", out] +
-                          [os.path.join(HERE, f) for f in ("atlvdec.c", "sf.c", "acb.c", "caps.c", "ssguard.c", "ndl_stub.c", "sf_stub.c")] +
+                          [os.path.join(HERE, f) for f in ("atlvdec.c", "sf.c", "acb.c", "caps.c", "ssguard.c", "tg_vm.c", "ndl_stub.c", "sf_stub.c")] +
                           ["-ldl", "-lpthread"])
 
 
@@ -262,7 +262,7 @@ def check_secure_caps(exe, root, caps, env, check):
             h.stop()
         j = json.load(open(caps))
         got = j.get("drm")
-        want = {"securePipeline": True, "types": ["WIDEVINE_MODULAR"], "svpVersion": 30} if wanted else None
+        want = {"securePipeline": True, "types": ["WIDEVINE_MODULAR", "PLAYREADY"], "svpVersion": 30} if wanted else None
         check("secure DRM caps for %s/%s" % (fw, machine),
               st == 0 and j.get("backend") == "starfish" and got == want, "%s %s %s" % (st, reply, j))
 

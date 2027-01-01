@@ -42,6 +42,7 @@
 #include "ac3.h"
 #include "acb.h"
 #include "caps.h"
+#include "tg_vm.h"
 #include "sf.h"
 #include "ssguard.h"
 
@@ -1076,8 +1077,58 @@ static void aq_pop(void)
 	memmove(aq, aq + 1, aq_n * sizeof(*aq));
 }
 
+static void feed_clear_prefix(const void *buf, uint32_t len, int64_t out_us, int es)
+{
+	char json[160];
+	snprintf(json, sizeof(json), "{\"bufferAddr\":\"%p\",\"bufferSize\":%u,\"pts\":%lld,\"esData\":%d}", buf, len,
+	         (long long) out_us * 1000, es);
+	static _Alignas(8) unsigned char preply[32];
+	memset(preply, 0, sizeof(preply));
+	A.feed(preply, obj, json);
+	if (A.legacy_feed_dtor)
+		A.legacy_feed_dtor(preply);
+}
+
+/* The LG PlayReady decoder clones the rebuilt TEE context and keeps pointers into the pinned
+ * VM allocations after A.feed() returns. Each run releases its temporary allocations itself; the
+ * VM context (and its pinned state) lives for the loaded Starfish session and is destroyed once
+ * the LG Unload call has completed. */
+static struct tg_vm vm;
+static int vm_inited;
+
+static void vm_cleanup(void)
+{
+	if (!vm_inited)
+		return;
+	tg_vm_destroy(&vm);
+	memset(&vm, 0, sizeof(vm));
+	vm_inited = 0;
+}
+
 static const char *feed_es(const void *buf, uint32_t len, int64_t out_us, int es)
 {
+	uint8_t *fbuf = (uint8_t *) buf;
+	uint32_t flen = len, plen = 0;
+	if (es == 1) {
+		int off = tg_vm_find((uint8_t *) buf, len, &plen);
+		/* ATL prepends the first H.264/HEVC CSD NALs to the first AU; the TGVM SEI NAL
+		 * follows them, so hand the clear CSD to Starfish as its own clear packet first. */
+		if (off > 0) {
+			feed_clear_prefix(buf, (uint32_t) off, out_us, es);
+			buf = (const uint8_t *) buf + off;
+			fbuf = (uint8_t *) buf;
+		}
+		if (off >= 0) {
+			if (!vm_inited) {
+				if (tg_vm_init(&vm)) return NULL;
+				vm_inited = 1;
+			}
+			if (tg_vm_unwrap(&vm, fbuf, plen, &fbuf, &flen) < 0)
+				return NULL;
+		}
+	}
+	buf = fbuf;
+	len = flen;
 	char json[160];
 	snprintf(json, sizeof(json), "{\"bufferAddr\":\"%p\",\"bufferSize\":%u,\"pts\":%lld,\"esData\":%d}", buf, len,
 	         (long long)out_us * 1000, es);
@@ -2680,6 +2731,7 @@ void sf_unload(void)
 			aq_pop();
 	}
 	if (!loaded) {
+		vm_cleanup();
 		close_plane();
 		mode_b = 0;
 		aclock_publish();
@@ -2707,6 +2759,7 @@ void sf_unload(void)
 	close_plane();
 	if (done)
 		A.dtor(obj);
+	vm_cleanup(); /* the LG pipeline is gone: heap state rebuilt for it can be released */
 	caps_trial(TRIAL_CLOSED);
 	LOG("Unload -> %d, %s (%.1f ms)", rc, done ? "destroyed" : "no UnloadCompleted: object kept", (mono_ns() - t) / 1e6);
 	obj = NULL; /* the block itself is never freed */
