@@ -1,0 +1,54 @@
+Subject: [PATCH] AudioTrack: leave timestamps untouched when the delay query fails
+
+The native PCM delay query returns -1 when no measurement is available. The playback head getter deliberately falls back to its previous value, but getTimestamp then paired that stale value with a new time and reported success.
+
+diff --git a/src/api-impl/android/media/AudioTrack.java b/src/api-impl/android/media/AudioTrack.java
+index 49e18b8..c108b5d 100644
+--- a/src/api-impl/android/media/AudioTrack.java
++++ b/src/api-impl/android/media/AudioTrack.java
+@@ -487,20 +487,25 @@ public class AudioTrack {
+ 	 * frame as late ("skipping WxH frame!") and the picture froze on the first frame. */
+ 	private int lastHeadPosition = 0;
+
+-	public int getPlaybackHeadPosition() {
++	private long readHeadPosition() {
+ 		int pos;
+ 		if (enc != null) {
+ 			pos = (int)enc.position();
+ 		} else {
+ 			int queued = native_getPlaybackHeadPosition();
+ 			if (queued < 0)
+-				return lastHeadPosition;
++				return -1;
+ 			pos = playbackHeadPosition - queued;
+ 		}
+ 		if (pos < lastHeadPosition)
+ 			pos = lastHeadPosition;
+ 		lastHeadPosition = pos;
+-		return pos;
++		return pos & 0xFFFFFFFFL;
++	}
++
++	public int getPlaybackHeadPosition() {
++		long head = readHeadPosition();
++		return head < 0 ? lastHeadPosition : (int)head;
+ 	}
+
+ 	/* hidden API that players read through JNI (mpv's audio output needs it to start): the audio queued in ALSA in ms */
+@@ -530,11 +535,11 @@ public class AudioTrack {
+ 		// queued-frame count (snd_pcm_delay) it used to return: ExoPlayer/Media3 logged "Spurious audio timestamp
+ 		// (frame position mismatch)" for every poll and the playback clock stalled.
+ 		long now = System.nanoTime();
+-		try {
+-			timestamp.framePosition = getPlaybackHeadPosition() & 0xFFFFFFFFL;
+-		} catch (Throwable t) {
+-			timestamp.framePosition = 0;
+-		}
++		long head = readHeadPosition();
++		// A failed delay query has no presentation time. Preserve the caller's last sample.
++		if (head < 0)
++			return false;
++		timestamp.framePosition = head;
+ 		timestamp.nanoTime = now;
+ 		return true;
+ 	}
