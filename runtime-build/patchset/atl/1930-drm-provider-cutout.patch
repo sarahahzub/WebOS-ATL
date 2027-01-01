@@ -1,0 +1,2533 @@
+From 3956d5456c56da10bd862c30f1a26bf4bdcd0299 Mon Sep 17 00:00:00 2001
+From: Lauri Nomme <lauri.nomme@gmail.com>
+Date: Wed, 30 Dec 2026 10:08:02 +0200
+Subject: [PATCH] Add generic DRM provider cut-out and secure pipeline
+ descriptor
+
+---
+ meson.build                                   |   3 +-
+ src/api-impl-jni/drm/atl_drm_native.c         | 551 ++++++++++++++++++
+ src/api-impl-jni/drm/atl_drm_provider.h       | 195 +++++++
+ .../media/android_media_MediaCodec.c          |  37 +-
+ .../android/atl/drm/AtlDrmException.java      |  16 +
+ .../android/atl/drm/AtlDrmManager.java        | 156 +++++
+ src/api-impl/android/atl/drm/DrmBackend.java  |  88 +++
+ .../android/atl/drm/DrmCapabilities.java      |  41 ++
+ src/api-impl/android/atl/drm/NativeDrm.java   |  99 ++++
+ .../android/atl/drm/NativeDrmBackend.java     | 231 ++++++++
+ .../android/media/AtlClearKeyBackend.java     | 120 ++++
+ src/api-impl/android/media/AtlHwCaps.java     |  34 +-
+ .../android/media/AtlMediaCodecCrypto.java    | 126 ++++
+ .../android/media/AtlStubDrmBackend.java      | 101 ++++
+ src/api-impl/android/media/MediaCodec.java    |  45 +-
+ src/api-impl/android/media/MediaCrypto.java   |  27 +-
+ src/api-impl/android/media/MediaDrm.java      | 250 +++++---
+ src/api-impl/meson.build                      |   9 +
+ 18 files changed, 2015 insertions(+), 114 deletions(-)
+ create mode 100644 src/api-impl-jni/drm/atl_drm_native.c
+ create mode 100644 src/api-impl-jni/drm/atl_drm_provider.h
+ create mode 100644 src/api-impl/android/atl/drm/AtlDrmException.java
+ create mode 100644 src/api-impl/android/atl/drm/AtlDrmManager.java
+ create mode 100644 src/api-impl/android/atl/drm/DrmBackend.java
+ create mode 100644 src/api-impl/android/atl/drm/DrmCapabilities.java
+ create mode 100644 src/api-impl/android/atl/drm/NativeDrm.java
+ create mode 100644 src/api-impl/android/atl/drm/NativeDrmBackend.java
+ create mode 100644 src/api-impl/android/media/AtlClearKeyBackend.java
+ create mode 100644 src/api-impl/android/media/AtlMediaCodecCrypto.java
+ create mode 100644 src/api-impl/android/media/AtlStubDrmBackend.java
+
+diff --git a/meson.build b/meson.build
+index 9452ce7..4c06cc6 100644
+--- a/meson.build
++++ b/meson.build
+@@ -180,7 +180,8 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/graphics/android_graphics_drawable_DrawableContainer.c',
+                                                                   	'src/api-impl-jni/graphics/android_graphics_drawable_NinePatchDrawable.c',
+                                                                   	'src/api-impl-jni/location/android_location_LocationManager.c',
+-                                                                  	'src/api-impl-jni/media/android_media_MediaCodec.c',
++                                                                  	'src/api-impl-jni/drm/atl_drm_native.c',
++	'src/api-impl-jni/media/android_media_MediaCodec.c',
+                                                                   	'src/api-impl-jni/media/android_media_MediaExtractor.c',
+                                                                   	'src/api-impl-jni/media/android_media_session_MediaSession.c',
+                                                                   	'src/api-impl-jni/net/android_net_ConnectivityManager.c',
+diff --git a/src/api-impl-jni/drm/atl_drm_native.c b/src/api-impl-jni/drm/atl_drm_native.c
+new file mode 100644
+index 0000000..adb6552
+--- /dev/null
++++ b/src/api-impl-jni/drm/atl_drm_native.c
+@@ -0,0 +1,551 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * JNI bridge between android.atl.drm.NativeDrm and an external DRM provider shared library
++ * implementing atl_drm_provider.h. The provider is loaded dynamically with RTLD_LOCAL; a failed
++ * load/probe or unsupported provider merely returns null/error to Java, which falls back to the
++ * built-in ClearKey / compatibility stub paths. */
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "jni.h"
++#include "atl_drm_provider.h"
++
++typedef const atl_drm_provider *(*provider_get_fn)(uint32_t);
++
++struct provider_ctx {
++	const atl_drm_provider *prov;
++	void *inst;
++	char error[512];
++	pthread_mutex_t event_mu;
++	jobject event_obj;
++	jmethodID event_mid;
++};
++
++static JavaVM *g_vm;
++
++#define PROVIDER_HAS(p, field) \
++	((p)->struct_size >= offsetof(atl_drm_provider, field) + sizeof((p)->field) && (p)->field)
++
++static void set_err(char *err, size_t errn, const char *msg)
++{
++	if (!err || !errn)
++		return;
++	snprintf(err, errn, "%s", msg ? msg : "");
++}
++
++static const atl_drm_provider *load_provider(const char *path, char *err, size_t errn)
++{
++	dlerror();
++	void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++	if (!h) {
++		const char *e = dlerror();
++		snprintf(err, errn, "dlopen %s: %s", path, e ? e : "failed");
++		return NULL;
++	}
++	void *sym = dlsym(h, "atl_drm_provider_get");
++	if (!sym) {
++		snprintf(err, errn, "%s: missing atl_drm_provider_get", path);
++		return NULL;
++	}
++	provider_get_fn get = NULL;
++	memcpy(&get, &sym, sizeof(get));
++	const atl_drm_provider *p = get(ATL_DRM_ABI_VERSION);
++	if (!p) {
++		snprintf(err, errn, "%s: provider does not support ABI %u", path, ATL_DRM_ABI_VERSION);
++		return NULL;
++	}
++	if (p->abi_version != ATL_DRM_ABI_VERSION || p->struct_size < ATL_DRM_PROVIDER_V1_SIZE) {
++		snprintf(err, errn, "%s: provider ABI mismatch", path);
++		return NULL;
++	}
++	if (!p->probe_fn || !p->create_fn || !p->destroy_fn || !p->open_session_fn || !p->close_session_fn ||
++	    !p->get_key_request_fn || !p->provide_key_response_fn || !p->decrypt_fn) {
++		snprintf(err, errn, "%s: provider is missing required entry points", path);
++		return NULL;
++	}
++	/* Intentionally never dlclose: providers own CDM threads/state for the process lifetime. */
++	return p;
++}
++
++static void free_provider_bytes(const struct provider_ctx *c, void *p)
++{
++	if (!p)
++		return;
++	if (c->prov->free_bytes_fn)
++		c->prov->free_bytes_fn(c->inst, p);
++	else
++		free(p);
++}
++
++static int map_crypto_error(int rc)
++{
++	if (rc == ATL_DRM_ERR_NO_KEY)
++		return 1; /* MediaCodec.CryptoException.ERROR_NO_KEY */
++	if (rc == ATL_DRM_ERR_UNSUPPORTED)
++		return 6; /* ERROR_UNSUPPORTED_OPERATION */
++	return 1;
++}
++
++static jbyteArray to_jbytes(JNIEnv *env, const uint8_t *d, size_t n)
++{
++	jbyteArray a = (*env)->NewByteArray(env, (jsize) n);
++	if (a && n && d)
++		(*env)->SetByteArrayRegion(env, a, 0, (jsize) n, (const jbyte *) d);
++	return a;
++}
++
++static uint8_t *get_bytes(JNIEnv *env, jbyteArray a, size_t *len)
++{
++	*len = 0;
++	if (!a)
++		return NULL;
++	jsize n = (*env)->GetArrayLength(env, a);
++	if (n <= 0)
++		return NULL;
++	uint8_t *p = malloc((size_t) n);
++	if (!p)
++		return NULL;
++	(*env)->GetByteArrayRegion(env, a, 0, n, (jbyte *) p);
++	*len = (size_t) n;
++	return p;
++}
++
++static void provider_event_cb(void *user, int32_t event, const uint8_t *sid, size_t sid_len)
++{
++	struct provider_ctx *c = (struct provider_ctx *) user;
++	if (!c || !g_vm)
++		return;
++	JNIEnv *env = NULL;
++	jint r = (*g_vm)->GetEnv(g_vm, (void **) &env, JNI_VERSION_1_6);
++	int attached = 0;
++	if (r == JNI_EDETACHED) {
++		if ((*g_vm)->AttachCurrentThread(g_vm, (void **) &env, NULL) != 0)
++			return;
++		attached = 1;
++	} else if (r != JNI_OK) {
++		return;
++	}
++	pthread_mutex_lock(&c->event_mu);
++	jobject obj = c->event_obj ? (*env)->NewLocalRef(env, c->event_obj) : NULL;
++	jmethodID mid = c->event_mid;
++	pthread_mutex_unlock(&c->event_mu);
++	if (obj && mid) {
++		jbyteArray jsid = to_jbytes(env, sid, sid_len);
++		(*env)->CallVoidMethod(env, obj, mid, jsid, (jint) event);
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionDescribe(env);
++			(*env)->ExceptionClear(env);
++		}
++		if (jsid)
++			(*env)->DeleteLocalRef(env, jsid);
++	}
++	if (obj)
++		(*env)->DeleteLocalRef(env, obj);
++	if (attached)
++		(*g_vm)->DetachCurrentThread(g_vm);
++}
++
++static char *get_utf(JNIEnv *env, jstring s)
++{
++	if (!s)
++		return NULL;
++	const char *c = (*env)->GetStringUTFChars(env, s, NULL);
++	if (!c)
++		return NULL;
++	char *r = strdup(c);
++	(*env)->ReleaseStringUTFChars(env, s, c);
++	return r;
++}
++
++static void set_ctx_error(struct provider_ctx *c, const char *e)
++{
++	if (c)
++		set_err(c->error, sizeof(c->error), e);
++}
++
++JNIEXPORT jstring JNICALL Java_android_atl_drm_NativeDrm_nativeProbe(JNIEnv *env, jclass cls, jstring jpath, jstring juuid)
++{
++	(void) cls;
++	char *path = get_utf(env, jpath);
++	char *uuid = get_utf(env, juuid);
++	char err[512] = "";
++	const atl_drm_provider *p = NULL;
++	atl_drm_caps caps;
++	jstring out = NULL;
++	if (!path || !uuid)
++		goto done;
++	p = load_provider(path, err, sizeof(err));
++	if (!p)
++		goto done;
++	memset(&caps, 0, sizeof(caps));
++	caps.struct_size = sizeof(caps);
++	caps.abi_version = ATL_DRM_ABI_VERSION;
++	int rc = p->probe_fn(uuid, &caps);
++	if (rc != 0) {
++		snprintf(err, sizeof(err), "%s: probe %s returned %d", path, uuid, rc);
++		goto done;
++	}
++	/* Flatten capabilities into key=value lines; Java's NativeDrm.parseCaps reads them. */
++	{
++		char *buf = NULL;
++		size_t n = 0;
++		FILE *f = open_memstream(&buf, &n);
++		if (f) {
++			char hex[129] = "";
++			uint32_t dn = caps.device_unique_id_len;
++			if (dn > sizeof(caps.device_unique_id))
++				dn = sizeof(caps.device_unique_id);
++			for (uint32_t i = 0; i < dn && i < 32; i++)
++				snprintf(hex + i * 2, sizeof(hex) - i * 2, "%02x", caps.device_unique_id[i]);
++			fprintf(f, "provider=%s\n", caps.provider);
++			fprintf(f, "maxSecurityLevel=%d\n", caps.max_security_level);
++			fprintf(f, "securityLevel=%s\n", caps.security_level);
++			fprintf(f, "vendor=%s\n", caps.vendor);
++			fprintf(f, "version=%s\n", caps.version);
++			fprintf(f, "description=%s\n", caps.description);
++			fprintf(f, "algorithms=%s\n", caps.algorithms);
++			fprintf(f, "systemId=%s\n", caps.system_id);
++			fprintf(f, "deviceUniqueId=%s\n", hex);
++			fprintf(f, "drmType=%s\n", caps.drm_type);
++			fprintf(f, "svpVersion=%d\n", caps.svp_version);
++			fprintf(f, "securePipeline=%d\n", (caps.flags & ATL_DRM_CAP_SECURE_PIPELINE) ? 1 : 0);
++			fprintf(f, "priority=%u\n", caps.priority);
++			fclose(f);
++		}
++		if (buf) {
++			out = (*env)->NewStringUTF(env, buf);
++			free(buf);
++		}
++	}
++done:
++	if (!out && err[0])
++		fprintf(stderr, "ATL: DRM: provider probe failed: %s\n", err);
++	free(path);
++	free(uuid);
++	return out;
++}
++
++JNIEXPORT jlong JNICALL Java_android_atl_drm_NativeDrm_nativeCreate(JNIEnv *env, jclass cls, jstring jpath, jstring juuid)
++{
++	(void) cls;
++	char *path = get_utf(env, jpath);
++	char *uuid = get_utf(env, juuid);
++	char err[512] = "";
++	struct provider_ctx *c = NULL;
++	if (!path || !uuid)
++		goto fail;
++	const atl_drm_provider *p = load_provider(path, err, sizeof(err));
++	if (!p)
++		goto fail;
++	void *inst = p->create_fn(uuid, err, sizeof(err));
++	if (!inst)
++		goto fail;
++	c = calloc(1, sizeof(*c));
++	if (!c) {
++		p->destroy_fn(inst);
++		snprintf(err, sizeof(err), "out of memory");
++		goto fail;
++	}
++	c->prov = p;
++	c->inst = inst;
++	pthread_mutex_init(&c->event_mu, NULL);
++	(*env)->GetJavaVM(env, &g_vm);
++	if (p->set_log_fn) {
++		/* Keep provider logs on stderr for now; a Java log callback can be added without ABI change. */
++	}
++	free(path);
++	free(uuid);
++	return (jlong) (intptr_t) c;
++fail:
++	if (err[0])
++		fprintf(stderr, "ATL: DRM: provider create failed: %s\n", err);
++	free(path);
++	free(uuid);
++	return 0;
++}
++
++JNIEXPORT void JNICALL Java_android_atl_drm_NativeDrm_nativeSetEventCallback(JNIEnv *env, jclass cls, jlong h, jobject callback)
++{
++	(void) cls;
++	struct provider_ctx *c = (struct provider_ctx *) (intptr_t) h;
++	if (!c || !c->inst)
++		return;
++	pthread_mutex_lock(&c->event_mu);
++	if (c->event_obj) {
++		(*env)->DeleteGlobalRef(env, c->event_obj);
++		c->event_obj = NULL;
++	}
++	c->event_mid = NULL;
++	if (callback) {
++		c->event_obj = (*env)->NewGlobalRef(env, callback);
++		jclass clazz = (*env)->GetObjectClass(env, callback);
++		c->event_mid = (*env)->GetMethodID(env, clazz, "onNativeDrmEvent", "([BI)V");
++		(*env)->DeleteLocalRef(env, clazz);
++	}
++	pthread_mutex_unlock(&c->event_mu);
++	if (PROVIDER_HAS(c->prov, set_event_callback_fn))
++		c->prov->set_event_callback_fn(c->inst, callback && c->event_obj && c->event_mid ? provider_event_cb : NULL, c);
++}
++
++JNIEXPORT jint JNICALL Java_android_atl_drm_NativeDrm_nativeKeyRequestType(JNIEnv *env, jclass cls, jlong h, jbyteArray jsid)
++{
++	(void) cls;
++	struct provider_ctx *c = (struct provider_ctx *) (intptr_t) h;
++	if (!c || !c->inst || !PROVIDER_HAS(c->prov, last_key_request_type_fn))
++		return 0;
++	size_t sidn = 0;
++	uint8_t *sid = get_bytes(env, jsid, &sidn);
++	int t = c->prov->last_key_request_type_fn(c->inst, sid, sidn);
++	free(sid);
++	return (jint) t;
++}
++
++JNIEXPORT void JNICALL Java_android_atl_drm_NativeDrm_nativeDestroy(JNIEnv *env, jclass cls, jlong h)
++{
++	(void) cls;
++	struct provider_ctx *c = (struct provider_ctx *) (intptr_t) h;
++	if (!c)
++		return;
++	if (c->inst && c->prov) {
++		if (PROVIDER_HAS(c->prov, set_event_callback_fn))
++			c->prov->set_event_callback_fn(c->inst, NULL, NULL);
++		if (c->prov->destroy_fn)
++			c->prov->destroy_fn(c->inst);
++	}
++	pthread_mutex_lock(&c->event_mu);
++	if (c->event_obj) {
++		(*env)->DeleteGlobalRef(env, c->event_obj);
++		c->event_obj = NULL;
++	}
++	c->event_mid = NULL;
++	pthread_mutex_unlock(&c->event_mu);
++	pthread_mutex_destroy(&c->event_mu);
++	free(c);
++}
++
++JNIEXPORT jstring JNICALL Java_android_atl_drm_NativeDrm_nativeLastError(JNIEnv *env, jclass cls, jlong h)
++{
++	(void) cls;
++	struct provider_ctx *c = (struct provider_ctx *) (intptr_t) h;
++	const char *e = c ? c->error : "no provider instance";
++	return (*env)->NewStringUTF(env, e ? e : "");
++}
++
++JNIEXPORT jint JNICALL Java_android_atl_drm_NativeDrm_nativeOpenSession(JNIEnv *env, jclass cls, jlong h, jbyteArray jsid)
++{
++	(void) cls;
++	struct provider_ctx *c = (struct provider_ctx *) (intptr_t) h;
++	if (!c || !c->inst)
++		return ATL_DRM_ERR_INVALID;
++	size_t n = 0;
++	uint8_t *sid = get_bytes(env, jsid, &n);
++	char err[512] = "";
++	int rc = c->prov->open_session_fn(c->inst, sid, n, err, sizeof(err));
++	free(sid);
++	if (rc != 0)
++		set_ctx_error(c, err[0] ? err : "open session failed");
++	return rc;
++}
++
++JNIEXPORT void JNICALL Java_android_atl_drm_NativeDrm_nativeCloseSession(JNIEnv *env, jclass cls, jlong h, jbyteArray jsid)
++{
++	(void) cls;
++	struct provider_ctx *c = (struct provider_ctx *) (intptr_t) h;
++	if (!c || !c->inst)
++		return;
++	size_t n = 0;
++	uint8_t *sid = get_bytes(env, jsid, &n);
++	c->prov->close_session_fn(c->inst, sid, n);
++	free(sid);
++}
++
++JNIEXPORT jint JNICALL Java_android_atl_drm_NativeDrm_nativeRemoveKeys(JNIEnv *env, jclass cls, jlong h, jbyteArray jsid)
++{
++	(void) cls;
++	struct provider_ctx *c = (struct provider_ctx *) (intptr_t) h;
++	if (!c || !c->inst)
++		return ATL_DRM_ERR_INVALID;
++	if (!c->prov->remove_keys_fn)
++		return ATL_DRM_OK;
++	size_t n = 0;
++	uint8_t *sid = get_bytes(env, jsid, &n);
++	int rc = c->prov->remove_keys_fn(c->inst, sid, n);
++	free(sid);
++	if (rc != 0)
++		set_ctx_error(c, "remove keys failed");
++	return rc;
++}
++
++JNIEXPORT jbyteArray JNICALL Java_android_atl_drm_NativeDrm_nativeGetKeyRequest(JNIEnv *env, jclass cls, jlong h, jbyteArray jsid, jbyteArray jinit, jstring jmime, jint key_type, jobjectArray jparams)
++{
++	(void) cls;
++	struct provider_ctx *c = (struct provider_ctx *) (intptr_t) h;
++	if (!c || !c->inst)
++		return NULL;
++	size_t sidn = 0, initn = 0;
++	uint8_t *sid = get_bytes(env, jsid, &sidn);
++	uint8_t *init = get_bytes(env, jinit, &initn);
++	char *mime = get_utf(env, jmime);
++	char **params = NULL;
++	int nparams = jparams ? (*env)->GetArrayLength(env, jparams) : 0;
++	if (nparams > 0) {
++		params = calloc((size_t) nparams + 1, sizeof(char *));
++		for (int i = 0; i < nparams && params; i++) {
++			jstring s = (jstring) (*env)->GetObjectArrayElement(env, jparams, i);
++			params[i] = get_utf(env, s);
++			if (s)
++				(*env)->DeleteLocalRef(env, s);
++		}
++	}
++	uint8_t *out = NULL;
++	size_t outn = 0;
++	char err[512] = "";
++	int rc = c->prov->get_key_request_fn(c->inst, sid, sidn, init, initn, mime, key_type,
++	                                     (const char *const *) params, err, sizeof(err), &out, &outn);
++	jbyteArray result = NULL;
++	if (rc == 0) {
++		result = to_jbytes(env, out, outn);
++		free_provider_bytes(c, out);
++	} else {
++		set_ctx_error(c, err[0] ? err : "key request failed");
++	}
++	if (params) {
++		for (int i = 0; i < nparams; i++)
++			free(params[i]);
++		free(params);
++	}
++	free(mime);
++	free(init);
++	free(sid);
++	return result;
++}
++
++JNIEXPORT jbyteArray JNICALL Java_android_atl_drm_NativeDrm_nativeProvideKeyResponse(JNIEnv *env, jclass cls, jlong h, jbyteArray jsid, jbyteArray jresponse)
++{
++	(void) cls;
++	struct provider_ctx *c = (struct provider_ctx *) (intptr_t) h;
++	if (!c || !c->inst)
++		return NULL;
++	size_t sidn = 0, respn = 0;
++	uint8_t *sid = get_bytes(env, jsid, &sidn);
++	uint8_t *resp = get_bytes(env, jresponse, &respn);
++	uint8_t *out = NULL;
++	size_t outn = 0;
++	char err[512] = "";
++	int rc = c->prov->provide_key_response_fn(c->inst, sid, sidn, resp, respn, err, sizeof(err), &out, &outn);
++	jbyteArray result = NULL;
++	if (rc == 0) {
++		result = to_jbytes(env, out, outn);
++		free_provider_bytes(c, out);
++	} else {
++		set_ctx_error(c, err[0] ? err : "provide key response failed");
++	}
++	free(resp);
++	free(sid);
++	return result;
++}
++
++JNIEXPORT jstring JNICALL Java_android_atl_drm_NativeDrm_nativeQueryKeyStatus(JNIEnv *env, jclass cls, jlong h, jbyteArray jsid)
++{
++	(void) cls;
++	struct provider_ctx *c = (struct provider_ctx *) (intptr_t) h;
++	if (!c || !c->inst || !c->prov->query_key_status_fn)
++		return NULL;
++	size_t sidn = 0;
++	uint8_t *sid = get_bytes(env, jsid, &sidn);
++	char buf[4096] = "";
++	char err[512] = "";
++	int rc = c->prov->query_key_status_fn(c->inst, sid, sidn, buf, sizeof(buf), err, sizeof(err));
++	free(sid);
++	if (rc != 0) {
++		set_ctx_error(c, err[0] ? err : "query key status failed");
++		return NULL;
++	}
++	return (*env)->NewStringUTF(env, buf);
++}
++
++JNIEXPORT jbyteArray JNICALL Java_android_atl_drm_NativeDrm_nativeDecrypt(
++    JNIEnv *env, jclass cls, jlong h, jbyteArray jsid, jboolean jvideo, jstring jcodec, jstring jmime,
++    jbyteArray jdata, jbyteArray jkey, jbyteArray jiv, jintArray jclear, jintArray jenc,
++    jint jnsubs, jint jcrypt, jint jskip, jint jmode, jlong jpts, jintArray jmeta)
++{
++	(void) cls;
++	struct provider_ctx *c = (struct provider_ctx *) (intptr_t) h;
++	if (!c || !c->inst)
++		return NULL;
++	size_t sidn = 0, datan = 0, keyn = 0, ivn = 0;
++	uint8_t *sid = get_bytes(env, jsid, &sidn);
++	uint8_t *data = get_bytes(env, jdata, &datan);
++	uint8_t *key = get_bytes(env, jkey, &keyn);
++	uint8_t *iv = get_bytes(env, jiv, &ivn);
++	char *codec = get_utf(env, jcodec);
++	char *mime = get_utf(env, jmime);
++	int *clear = NULL, *enc = NULL;
++	if (jnsubs > 0 && jclear) {
++		clear = malloc((size_t) jnsubs * sizeof(int));
++		if (clear)
++			(*env)->GetIntArrayRegion(env, jclear, 0, jnsubs, clear);
++	}
++	if (jnsubs > 0 && jenc) {
++		enc = malloc((size_t) jnsubs * sizeof(int));
++		if (enc)
++			(*env)->GetIntArrayRegion(env, jenc, 0, jnsubs, enc);
++	}
++	atl_drm_sample s;
++	memset(&s, 0, sizeof(s));
++	s.struct_size = sizeof(s);
++	s.abi_version = ATL_DRM_ABI_VERSION;
++	s.video = jvideo ? 1 : 0;
++	s.mode = jmode;
++	s.sid = sid;
++	s.sid_len = sidn;
++	s.codec_name = codec;
++	s.mime_type = mime;
++	s.data = data;
++	s.data_len = datan;
++	s.key = key;
++	s.key_len = keyn;
++	s.iv = iv;
++	s.iv_len = ivn;
++	s.clear_bytes = clear;
++	s.enc_bytes = enc;
++	s.num_subsamples = jnsubs;
++	s.crypt_blocks = (uint32_t) jcrypt;
++	s.skip_blocks = (uint32_t) jskip;
++	s.pts_us = jpts;
++	atl_drm_decrypt_result res;
++	memset(&res, 0, sizeof(res));
++	res.struct_size = sizeof(res);
++	res.abi_version = ATL_DRM_ABI_VERSION;
++	char err[512] = "";
++	int rc = c->prov->decrypt_fn(c->inst, &s, &res, err, sizeof(err));
++	jbyteArray out = NULL;
++	if (rc == 0) {
++		out = to_jbytes(env, res.data, res.data_len);
++		if (jmeta) {
++			int meta[3] = { (int) res.output_mode, 0, res.svp_version };
++			(*env)->SetIntArrayRegion(env, jmeta, 0, 3, meta);
++		}
++		free_provider_bytes(c, res.data);
++	} else {
++		set_ctx_error(c, err[0] ? err : "decrypt failed");
++		if (jmeta) {
++			int meta[3] = { 0, map_crypto_error(rc), 0 };
++			(*env)->SetIntArrayRegion(env, jmeta, 0, 3, meta);
++		}
++	}
++	free(clear);
++	free(enc);
++	free(codec);
++	free(mime);
++	free(iv);
++	free(key);
++	free(data);
++	free(sid);
++	return out;
++}
+diff --git a/src/api-impl-jni/drm/atl_drm_provider.h b/src/api-impl-jni/drm/atl_drm_provider.h
+new file mode 100644
+index 0000000..63fbb80
+--- /dev/null
++++ b/src/api-impl-jni/drm/atl_drm_provider.h
+@@ -0,0 +1,195 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * atl_drm_provider.h: the stable C ABI between WebOS-ATL and an external DRM provider.
++ * The provider is a shared library loaded with dlopen(RTLD_LOCAL) inside the
++ * ATL app process. It owns the platform CDM/session/licence implementation; ATL owns
++ * Android MediaDrm/MediaCrypto/MediaCodec semantics, fallback and decoder integration.
++ *
++ * Rules:
++ *  - Pure C ABI, no exceptions across the boundary, caller-owned fixed-size error buffers.
++ *  - Structs start with struct_size and abi_version; unknown trailing fields are zero.
++ *  - Returned byte buffers are allocated by the provider and released with free_bytes_fn.
++ *  - probe_fn must be side-effect free beyond loading platform libraries and must not
++ *    start threads or persistent work; ATL may call it in an isolated probe process.
++ *  - All functions may be called from multiple threads; the provider serializes as needed.
++ */
++#ifndef ATL_DRM_PROVIDER_H
++#define ATL_DRM_PROVIDER_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define ATL_DRM_ABI_VERSION 1u
++#define ATL_DRM_UUID_STR_MAX 40
++#define ATL_DRM_DRM_TYPE_MAX 48
++
++/* Error codes (functions also return a negative status where noted). */
++enum {
++	ATL_DRM_OK = 0,
++	ATL_DRM_ERR_UNSUPPORTED = -1,
++	ATL_DRM_ERR_ABI = -2,
++	ATL_DRM_ERR_INVALID = -3,
++	ATL_DRM_ERR_NO_KEY = -4,
++	ATL_DRM_ERR_DECRYPT = -5,
++	ATL_DRM_ERR_INTERNAL = -6,
++};
++
++/* atl_drm_decrypt_result.output_mode */
++enum {
++	ATL_DRM_OUTPUT_CLEAR = 0,            /* decrypted audio sample ready for a normal decoder */
++	ATL_DRM_OUTPUT_SECURE_PIPELINE = 1,  /* sample + SVP metadata for the TV secure pipeline */
++};
++
++/* atl_drm_sample.mode (matches MediaCodec.CryptoInfo.mode) */
++enum {
++	ATL_DRM_CRYPTO_UNENCRYPTED = 0,
++	ATL_DRM_CRYPTO_AES_CTR = 1,
++	ATL_DRM_CRYPTO_AES_CBC = 2,
++};
++
++/* atl_drm_caps.flags */
++enum {
++	ATL_DRM_CAP_SECURE_PIPELINE = 1u << 0, /* required for video: decrypt() returns ATL_DRM_OUTPUT_SECURE_PIPELINE */
++	ATL_DRM_CAP_CBCS = 1u << 1,            /* cbcs / pattern encryption supported */
++};
++
++typedef struct atl_drm_caps {
++	uint32_t struct_size;
++	uint32_t abi_version;
++	char provider[64];
++	char uuid[ATL_DRM_UUID_STR_MAX];       /* canonical lowercase UUID string */
++	int32_t max_security_level;            /* MediaDrm.SECURITY_LEVEL_* */
++	char security_level[8];                /* e.g. "L1" / "L3" */
++	char vendor[64];
++	char version[32];
++	char description[128];
++	char algorithms[64];
++	char system_id[64];
++	uint8_t device_unique_id[64];
++	uint32_t device_unique_id_len;
++	char drm_type[ATL_DRM_DRM_TYPE_MAX];   /* e.g. "WIDEVINE_MODULAR"; "" if clear output only */
++	int32_t svp_version;                   /* e.g. 30 on webOS 4 Widevine v8 */
++	uint32_t flags;
++	uint32_t priority;                     /* optional, higher wins among providers */
++} atl_drm_caps;
++
++typedef struct atl_drm_sample {
++	uint32_t struct_size;
++	uint32_t abi_version;
++	int32_t video;                         /* 1 video, 0 audio */
++	int32_t mode;                          /* ATL_DRM_CRYPTO_* */
++	const uint8_t *sid;                    /* Android MediaDrm session id */
++	size_t sid_len;
++	const char *codec_name;
++	const char *mime_type;
++	const uint8_t *data;
++	size_t data_len;
++	const uint8_t *key;
++	size_t key_len;
++	const uint8_t *iv;
++	size_t iv_len;
++	const int32_t *clear_bytes;            /* num_subsamples entries */
++	const int32_t *enc_bytes;              /* num_subsamples entries */
++	int32_t num_subsamples;
++	uint32_t crypt_blocks;                 /* pattern encryption blocks */
++	uint32_t skip_blocks;
++	int64_t pts_us;
++} atl_drm_sample;
++
++typedef struct atl_drm_decrypt_result {
++	uint32_t struct_size;
++	uint32_t abi_version;
++	uint8_t *data;                         /* provider-allocated, freed by free_bytes_fn */
++	size_t data_len;
++	uint32_t output_mode;                  /* ATL_DRM_OUTPUT_* */
++	char drm_type[ATL_DRM_DRM_TYPE_MAX];
++	int32_t svp_version;
++} atl_drm_decrypt_result;
++
++typedef void (*atl_drm_log_fn)(void *user, const char *msg);
++
++/* Asynchronous session events, matching android.media.MediaDrm.EVENT_* values. Events may be
++ * delivered on any provider thread; the provider guarantees the session id remains owned by
++ * the callback only for the duration of the call. */
++enum {
++	ATL_DRM_EVENT_PROVISION_REQUIRED = 1,
++	ATL_DRM_EVENT_KEY_REQUIRED = 2,
++	ATL_DRM_EVENT_KEY_EXPIRED = 3,
++	ATL_DRM_EVENT_VENDOR_DEFINED = 4,
++	ATL_DRM_EVENT_SESSION_RECLAIMED = 5,
++};
++typedef void (*atl_drm_event_fn)(void *user, int32_t event, const uint8_t *sid, size_t sid_len);
++
++/* KeyRequest request types (android.media.MediaDrm.KeyRequest.REQUEST_TYPE_*). */
++enum {
++	ATL_DRM_REQUEST_INITIAL = 0,
++	ATL_DRM_REQUEST_RENEWAL = 1,
++	ATL_DRM_REQUEST_RELEASE = 2,
++	ATL_DRM_REQUEST_NONE = 3,
++	ATL_DRM_REQUEST_UPDATE = 4,
++};
++
++typedef struct atl_drm_provider {
++	uint32_t struct_size;
++	uint32_t abi_version;
++	const char *name;
++
++	/* Fill caps for uuid. 0 = supported/ready, negative = unsupported/not ready. */
++	int (*probe_fn)(const char *uuid, atl_drm_caps *caps);
++
++	/* Create a provider instance bound to uuid. NULL on error (err filled). */
++	void *(*create_fn)(const char *uuid, char *err, size_t errn);
++	void (*destroy_fn)(void *instance);
++
++	/* Android openSession() generates the session id; the provider records it. */
++	int (*open_session_fn)(void *instance, const uint8_t *sid, size_t sid_len, char *err, size_t errn);
++	void (*close_session_fn)(void *instance, const uint8_t *sid, size_t sid_len);
++
++	/* Key request / response; out is provider-allocated. optional_params is a NULL-terminated
++	 * array of "key=value" strings (or NULL). */
++	int (*get_key_request_fn)(void *instance, const uint8_t *sid, size_t sid_len,
++	                          const uint8_t *init, size_t init_len, const char *mime_type,
++	                          int key_type, const char *const *optional_params,
++	                          char *err, size_t errn, uint8_t **out, size_t *out_len);
++	int (*provide_key_response_fn)(void *instance, const uint8_t *sid, size_t sid_len,
++	                               const uint8_t *response, size_t response_len,
++	                               char *err, size_t errn, uint8_t **out, size_t *out_len);
++
++	/* Write "kidhex=STATUS;kidhex2=STATUS" into out ("" if none). */
++	int (*query_key_status_fn)(void *instance, const uint8_t *sid, size_t sid_len,
++	                           char *out, size_t out_n, char *err, size_t errn);
++	int (*remove_keys_fn)(void *instance, const uint8_t *sid, size_t sid_len);
++
++	/* Decrypt/process one sample. result->data is provider-allocated (free_bytes_fn). Audio may
++	 * return ATL_DRM_OUTPUT_CLEAR; encrypted video must return ATL_DRM_OUTPUT_SECURE_PIPELINE and
++	 * the provider must declare ATL_DRM_CAP_SECURE_PIPELINE, else ATL rejects the sample. */
++	int (*decrypt_fn)(void *instance, const atl_drm_sample *sample,
++	                  atl_drm_decrypt_result *result, char *err, size_t errn);
++
++	void (*free_bytes_fn)(void *instance, void *ptr);
++	void (*set_log_fn)(void *instance, atl_drm_log_fn fn, void *user);
++
++	/* Optional trailing ABI-1 entry points (present when struct_size covers them).
++	 * set_event_callback_fn registers a listener for asynchronous key-status/expiry/license
++	 * renewal events; pass NULL to unregister. last_key_request_type_fn returns the
++	 * ATL_DRM_REQUEST_* type of the most recent get_key_request_fn result for this session. */
++	void (*set_event_callback_fn)(void *instance, atl_drm_event_fn fn, void *user);
++	int (*last_key_request_type_fn)(void *instance, const uint8_t *sid, size_t sid_len);
++} atl_drm_provider;
++
++/* Size of the original ABI-1 provider struct without the trailing optional entry points. */
++#define ATL_DRM_PROVIDER_V1_SIZE offsetof(atl_drm_provider, set_event_callback_fn)
++
++/* Entry point exported by the provider shared library. Returns NULL if the requested ABI
++ * is not supported. */
++const atl_drm_provider *atl_drm_provider_get(uint32_t abi_version);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* ATL_DRM_PROVIDER_H */
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index ad685fe..29c027b 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -61,6 +61,9 @@ struct ATL_codec_context {
+ 	uint8_t hw_hdr[25];
+ 	int hw_dolby; /* Dolby Vision: 5 or 8 = the TV shows it, -1 = only the HDR10 base layer plays */
+ 	int hw_hdr_len;
++	uint32_t drm_flags; /* 1 = secure DRM pipeline */
++	char drm_type[48];
++	uint32_t drm_svp_version;
+ };
+ 
+ /* ---------------- ATL_HWDEC: hardware decode through the 32-bit atlvdec helper (gpu/atlvdec/proto.h) ---------------- */
+@@ -79,8 +82,13 @@ struct avd_open2 {
+ 	uint16_t primaries_xy[3][2], white_xy[2];
+ 	uint32_t max_luminance, min_luminance;
+ 	uint16_t max_cll, max_fall;
++	/* protocol 3: optional DRM descriptor; old atlvdec helpers ignore these extra bytes */
++	uint32_t drm_flags;
++	char drm_type[48];
++	uint32_t svp_version;
++	uint32_t drm_reserved;
+ };
+-_Static_assert(sizeof(struct avd_open2) == 56, "avd_open layout");
++_Static_assert(sizeof(struct avd_open2) == 116, "avd_open layout");
+ 
+ 
+ #include "../audio/atl_avb.h"
+@@ -535,11 +543,19 @@ static gboolean hwdec_open(struct ATL_codec_context *ctx, const uint8_t *csd, si
+ 	if (o.o.flags && atl_avb_wanted())
+ 		o.o.flags |= 2; /* AVD_OPEN_AUDIO: Mode B, ATL_AV_MODE=B */
+ 	o.o.fps_milli = ctx->hw_fps_milli;
++	if (ctx->drm_flags) {
++		o.o.drm_flags = ctx->drm_flags;
++		snprintf(o.o.drm_type, sizeof(o.o.drm_type), "%s", ctx->drm_type);
++		o.o.svp_version = ctx->drm_svp_version;
++	}
+ 	hw_colour(ctx, &o.o);
+ 	if (hevc && ctx->hw_dolby > 0)
+ 		o.o.dolby_profile = ctx->hw_dolby;
+ 	/* NDL load takes ~2 s on the TV */
+-	int status = hw_write_all(fd, &o, sizeof(o)) ? -1000 : hw_result(fd, 30000, rmsg, sizeof(rmsg));
++	/* Write the header and the protocol-3 open payload separately: the enclosing struct can have
++	 * trailing padding (avd_hdr aligns to 8, payload is 116 bytes), which would desync the helper. */
++	int status = (hw_write_all(fd, &o.h, sizeof(o.h)) || hw_write_all(fd, &o.o, sizeof(o.o))) ? -1000
++	                                                                                              : hw_result(fd, 30000, rmsg, sizeof(rmsg));
+ 	/* 30 s, was 10 s. A fresh atlvdec loads libplayerAPIs, SDL and the Starfish pipeline (each OPEN after
+ 	 * the first); on a busy TV (load 40, 60 MB free) that took 14 s, ATL gave up and the video fell back to
+ 	 * software decoding (SmartTube 2026-11-27) */
+@@ -1126,6 +1142,23 @@ static jint video_discard_dequeue(JNIEnv *env, struct ATL_codec_context *ctx, jo
+ 
+ void atl_pageout_before_video(void);
+ 
++JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1set_1drm(JNIEnv *env, jobject this, jlong codec, jstring drm_type, jint svp_version, jboolean secure)
++{
++	struct ATL_codec_context *ctx = _PTR(codec);
++	ctx->drm_flags = secure ? 1u : 0u;
++	ctx->drm_svp_version = (uint32_t) svp_version;
++	ctx->drm_type[0] = 0;
++	if (drm_type) {
++		const char *t = (*env)->GetStringUTFChars(env, drm_type, NULL);
++		if (t) {
++			snprintf(ctx->drm_type, sizeof(ctx->drm_type), "%s", t);
++			(*env)->ReleaseStringUTFChars(env, drm_type, t);
++		}
++	}
++	fprintf(stderr, "ATL_DRM: codec pipeline %s %s svpVersion %u\n", secure ? "secure" : "clear",
++	        ctx->drm_type, ctx->drm_svp_version);
++}
++
+ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1video(JNIEnv *env, jobject this, jlong codec, jobject csd0, jobject csd1, jobject surface_obj)
+ {
+ 	struct ATL_codec_context *ctx = _PTR(codec);
+diff --git a/src/api-impl/android/atl/drm/AtlDrmException.java b/src/api-impl/android/atl/drm/AtlDrmException.java
+new file mode 100644
+index 0000000..9a60b35
+--- /dev/null
++++ b/src/api-impl/android/atl/drm/AtlDrmException.java
+@@ -0,0 +1,16 @@
++package android.atl.drm;
++
++/* Failure reported by an ATL DRM backend. MediaDrm maps it to MediaDrmException; MediaCodec
++ * maps it to MediaCodec.CryptoException (using code when it is one of Android's crypto codes). */
++public final class AtlDrmException extends Exception {
++	public final int code;
++
++	public AtlDrmException(int code, String message) {
++		super(message);
++		this.code = code;
++	}
++
++	public AtlDrmException(String message) {
++		this(0, message);
++	}
++}
+diff --git a/src/api-impl/android/atl/drm/AtlDrmManager.java b/src/api-impl/android/atl/drm/AtlDrmManager.java
+new file mode 100644
+index 0000000..0db566c
+--- /dev/null
++++ b/src/api-impl/android/atl/drm/AtlDrmManager.java
+@@ -0,0 +1,156 @@
++package android.atl.drm;
++
++import android.media.AtlClearKeyBackend;
++import android.media.AtlStubDrmBackend;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.UUID;
++
++/* Selects the backend for an Android DRM UUID. Built-in ClearKey is always available; an external
++ * provider listed in ATL_DRM_PROVIDER (colon-separated .so paths) is probed and preferred for its
++ * key systems if ready; otherwise the existing L3 stub/no-DRM behaviour is kept. One backend
++ * instance is shared per UUID in the process; it owns that UUID's sessions and can coexist with
++ * other UUID backends. ATL_DRM=0 disables external providers; ATL_DRM_STUB=0 disables the
++ * compatibility stub (and ClearKey, as before). */
++public final class AtlDrmManager {
++	public static final UUID WIDEVINE_UUID = UUID.fromString("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed");
++	public static final UUID CLEARKEY_UUID = UUID.fromString("e2719d58-a985-b3c9-781a-b030af78d30e");
++	public static final UUID COMMON_PSSH_UUID = UUID.fromString("1077efec-c0b2-4d02-ace3-3c1e52e2fb4b");
++	public static final UUID PLAYREADY_UUID = UUID.fromString("9a04f079-9840-4286-ab92-e65be0885f95");
++
++	private static final HashMap<UUID, DrmBackend> cache = new HashMap<>();
++	private static final HashMap<UUID, Boolean> selected = new HashMap<>();
++	private static final HashMap<UUID, Integer> refs = new HashMap<>();
++
++	private AtlDrmManager() {}
++
++	public static boolean stubDisabled() {
++		return "0".equals(System.getenv("ATL_DRM_STUB"));
++	}
++
++	public static boolean providersDisabled() {
++		return "0".equals(System.getenv("ATL_DRM"));
++	}
++
++	public static boolean isClearKey(UUID uuid) {
++		return CLEARKEY_UUID.equals(uuid) || COMMON_PSSH_UUID.equals(uuid);
++	}
++
++	public static boolean isKnownScheme(UUID uuid) {
++		return WIDEVINE_UUID.equals(uuid) || isClearKey(uuid) || PLAYREADY_UUID.equals(uuid);
++	}
++
++	private static String[] providerPaths() {
++		String s = System.getenv("ATL_DRM_PROVIDER");
++		if (s == null || s.isEmpty())
++			return new String[0];
++		List<String> out = new ArrayList<>();
++		for (String p : s.split(":")) {
++			p = p.trim();
++			if (!p.isEmpty())
++				out.add(p);
++		}
++		return out.toArray(new String[0]);
++	}
++
++	public static synchronized DrmBackend backendFor(UUID uuid) {
++		if (uuid == null)
++			return null;
++		if (selected.containsKey(uuid))
++			return cache.get(uuid);
++		DrmBackend b = null;
++		if (!stubDisabled()) {
++			if (isClearKey(uuid)) {
++				b = new AtlClearKeyBackend(uuid);
++			} else {
++				if (!providersDisabled()) {
++					for (String path : providerPaths()) {
++						NativeDrmBackend nb = NativeDrmBackend.open(path, uuid);
++						if (nb != null) {
++							b = nb;
++							break;
++						}
++					}
++				}
++				if (b == null)
++					b = new AtlStubDrmBackend(uuid);
++			}
++		} else if (!providersDisabled() && !isClearKey(uuid)) {
++			for (String path : providerPaths()) {
++				NativeDrmBackend nb = NativeDrmBackend.open(path, uuid);
++				if (nb != null) {
++					b = nb;
++					break;
++				}
++			}
++		}
++		selected.put(uuid, Boolean.TRUE);
++		cache.put(uuid, b);
++		return b;
++	}
++
++	/* MediaDrm and MediaCrypto hold a reference while they can still use the shared backend.
++	 * The last release detaches/destroys the provider and lets the next caller select again. */
++	public static synchronized DrmBackend acquireBackend(UUID uuid) {
++		DrmBackend b = backendFor(uuid);
++		if (b != null) {
++			Integer n = refs.get(uuid);
++			refs.put(uuid, n == null ? 1 : n + 1);
++		}
++		return b;
++	}
++
++	public static void releaseBackend(UUID uuid, DrmBackend b) {
++		DrmBackend destroy = null;
++		synchronized (AtlDrmManager.class) {
++			if (uuid == null || b == null)
++				return;
++			Integer n = refs.get(uuid);
++			if (n == null || n <= 1) {
++				refs.remove(uuid);
++				if (cache.get(uuid) == b) {
++					cache.remove(uuid);
++					selected.remove(uuid);
++					destroy = b;
++				}
++			} else {
++				refs.put(uuid, n - 1);
++			}
++		}
++		if (destroy != null)
++			destroy.release();
++	}
++
++	public static synchronized boolean isCryptoSchemeSupported(UUID uuid) {
++		return isKnownScheme(uuid) && backendFor(uuid) != null;
++	}
++
++	public static synchronized boolean isCryptoSchemeSupported(UUID uuid, int securityLevel) {
++		if (!isKnownScheme(uuid))
++			return false;
++		DrmBackend b = backendFor(uuid);
++		DrmCapabilities c = b == null ? null : b.capabilities();
++		return c != null && securityLevel <= c.maxSecurityLevel;
++	}
++
++	public static synchronized int maxSecurityLevel() {
++		int max = 0;
++		UUID[] schemes = {WIDEVINE_UUID, CLEARKEY_UUID, PLAYREADY_UUID};
++		for (UUID u : schemes) {
++			DrmBackend b = backendFor(u);
++			if (b != null)
++				max = Math.max(max, b.capabilities().maxSecurityLevel);
++		}
++		return max;
++	}
++
++	public static synchronized List<UUID> supportedCryptoSchemes() {
++		List<UUID> out = new ArrayList<>();
++		if (backendFor(WIDEVINE_UUID) != null)
++			out.add(WIDEVINE_UUID);
++		if (backendFor(CLEARKEY_UUID) != null)
++			out.add(CLEARKEY_UUID);
++		return out;
++	}
++}
+diff --git a/src/api-impl/android/atl/drm/DrmBackend.java b/src/api-impl/android/atl/drm/DrmBackend.java
+new file mode 100644
+index 0000000..aa83c13
+--- /dev/null
++++ b/src/api-impl/android/atl/drm/DrmBackend.java
+@@ -0,0 +1,88 @@
++package android.atl.drm;
++
++import java.util.HashMap;
++import java.util.UUID;
++
++/* One DRM implementation for one Android MediaDrm UUID. The manager keeps one backend instance
++ * per UUID per process; sessions are identified by Android's session id bytes. */
++public interface DrmBackend {
++	interface EventListener {
++		void onEvent(byte[] sessionId, int event, int extra, byte[] data);
++	}
++
++	/* atl_drm_decrypt_result.output_mode values (atl_drm_provider.h). */
++	int OUTPUT_CLEAR = 0;
++	int OUTPUT_SECURE_PIPELINE = 1;
++
++	UUID uuid();
++
++	DrmCapabilities capabilities();
++
++	/* ClearKey has always decrypted its samples in the app process before the normal decoder;
++	 * external DRM providers must never hand clear video to the app. */
++	boolean allowsClearVideo();
++
++	/* Optional asynchronous events (Android MediaDrm.EVENT_*), routed by session id to the listener
++	 * of the MediaDrm that opened the session. Backends without events ignore registration. */
++	void registerSession(byte[] sessionId, EventListener listener);
++
++	void unregisterSession(byte[] sessionId, EventListener listener);
++
++	/* android.media.MediaDrm.KeyRequest.REQUEST_TYPE_* of the last getKeyRequest for this session. */
++	int getKeyRequestType(byte[] sessionId);
++
++	void openSession(byte[] sessionId) throws AtlDrmException;
++
++	void closeSession(byte[] sessionId);
++
++	byte[] getKeyRequest(byte[] sessionId, byte[] init, String mimeType, int keyType,
++	                     HashMap<String, String> optionalParameters) throws AtlDrmException;
++
++	byte[] provideKeyResponse(byte[] sessionId, byte[] response) throws AtlDrmException;
++
++	HashMap<String, String> queryKeyStatus(byte[] sessionId);
++
++	void removeKeys(byte[] sessionId);
++
++	Pipeline pipeline(boolean video, String mimeType);
++
++	DecryptResult decrypt(byte[] sessionId, Sample sample) throws AtlDrmException;
++
++	void release();
++
++	final class Pipeline {
++		public static final Pipeline CLEAR = new Pipeline(false, "", 0);
++		public final boolean securePipeline;
++		public final String drmType;
++		public final int svpVersion;
++
++		public Pipeline(boolean securePipeline, String drmType, int svpVersion) {
++			this.securePipeline = securePipeline;
++			this.drmType = drmType == null ? "" : drmType;
++			this.svpVersion = svpVersion;
++		}
++	}
++
++	final class Sample {
++		public boolean video;
++		public String codecName;
++		public String mimeType;
++		public byte[] data;
++		public byte[] key;
++		public byte[] iv;
++		public int[] clear;
++		public int[] enc;
++		public int nsubs;
++		public int cryptBlocks;
++		public int skipBlocks;
++		public int mode;
++		public long ptsUs;
++	}
++
++	final class DecryptResult {
++		public byte[] data;
++		public int outputMode; /* OUTPUT_CLEAR or OUTPUT_SECURE_PIPELINE */
++		public String drmType = "";
++		public int svpVersion;
++	}
++}
+diff --git a/src/api-impl/android/atl/drm/DrmCapabilities.java b/src/api-impl/android/atl/drm/DrmCapabilities.java
+new file mode 100644
+index 0000000..9567f65
+--- /dev/null
++++ b/src/api-impl/android/atl/drm/DrmCapabilities.java
+@@ -0,0 +1,41 @@
++package android.atl.drm;
++
++/* What one backend reports for one Android DRM UUID. A provider's probe fills these fields; the
++ * built-in ClearKey and compatibility stub backends use the values ATL shipped before. */
++public final class DrmCapabilities {
++	public String provider = "";
++	public String securityLevel = "L3";
++	public int maxSecurityLevel = 1; /* MediaDrm.SECURITY_LEVEL_* */
++	public String vendor = "";
++	public String version = "";
++	public String description = "";
++	public String algorithms = "";
++	public String systemId = "";
++	public byte[] deviceUniqueId = new byte[0];
++	public String drmType = "";      /* e.g. WIDEVINE_MODULAR */
++	public int svpVersion = 0;
++	public boolean securePipeline = false;
++	public int priority = 0;
++
++	public String propertyString(String name) {
++		if ("securityLevel".equals(name))
++			return securityLevel;
++		if ("vendor".equals(name))
++			return vendor;
++		if ("version".equals(name))
++			return version;
++		if ("description".equals(name))
++			return description;
++		if ("algorithms".equals(name))
++			return algorithms;
++		if ("systemId".equals(name))
++			return systemId;
++		return "";
++	}
++
++	public byte[] propertyBytes(String name) {
++		if ("deviceUniqueId".equals(name))
++			return deviceUniqueId.clone();
++		return new byte[0];
++	}
++}
+diff --git a/src/api-impl/android/atl/drm/NativeDrm.java b/src/api-impl/android/atl/drm/NativeDrm.java
+new file mode 100644
+index 0000000..363b57a
+--- /dev/null
++++ b/src/api-impl/android/atl/drm/NativeDrm.java
+@@ -0,0 +1,99 @@
++package android.atl.drm;
++
++/* JNI bridge to the ATL-owned native provider loader (libtranslation_layer_main.so). The provider
++ * shared library itself implements atl_drm_provider.h; it is not tied to Java JNI names. */
++final class NativeDrm {
++	static {
++		/* Development/test hook: the full runtime links atl_drm_native.c into
++		 * libtranslation_layer_main.so; a small test build can load the JNI shim alone. */
++		String p = System.getenv("ATL_DRM_JNI_LIB");
++		if (p != null && !p.isEmpty()) {
++			try {
++				System.load(p);
++			} catch (Throwable t) {
++				System.err.println("ATL: DRM: cannot load " + p + ": " + t);
++			}
++		}
++	}
++
++	private NativeDrm() {}
++
++	static native String nativeProbe(String path, String uuid);
++
++	static native long nativeCreate(String path, String uuid);
++
++	static native void nativeDestroy(long handle);
++
++	static native String nativeLastError(long handle);
++
++	static native void nativeSetEventCallback(long handle, Object callback);
++
++	static native int nativeOpenSession(long handle, byte[] sid);
++
++	static native void nativeCloseSession(long handle, byte[] sid);
++
++	static native int nativeRemoveKeys(long handle, byte[] sid);
++
++	static native int nativeKeyRequestType(long handle, byte[] sid);
++
++	static native byte[] nativeGetKeyRequest(long handle, byte[] sid, byte[] init, String mimeType,
++	                                         int keyType, String[] optionalParameters);
++
++	static native byte[] nativeProvideKeyResponse(long handle, byte[] sid, byte[] response);
++
++	static native String nativeQueryKeyStatus(long handle, byte[] sid);
++
++	static native byte[] nativeDecrypt(long handle, byte[] sid, boolean video, String codecName,
++	                                   String mimeType, byte[] data, byte[] key, byte[] iv,
++	                                   int[] clear, int[] enc, int nsubs, int crypt, int skip,
++	                                   int mode, long ptsUs, int[] meta);
++
++	static DrmCapabilities parseCaps(String text) {
++		if (text == null)
++			return null;
++		DrmCapabilities c = new DrmCapabilities();
++		for (String line : text.split("\n")) {
++			int eq = line.indexOf('=');
++			if (eq <= 0)
++				continue;
++			String k = line.substring(0, eq), v = line.substring(eq + 1);
++			switch (k) {
++				case "provider": c.provider = v; break;
++				case "maxSecurityLevel": c.maxSecurityLevel = parseInt(v, 1); break;
++				case "securityLevel": c.securityLevel = v; break;
++				case "vendor": c.vendor = v; break;
++				case "version": c.version = v; break;
++				case "description": c.description = v; break;
++				case "algorithms": c.algorithms = v; break;
++				case "systemId": c.systemId = v; break;
++				case "deviceUniqueId": c.deviceUniqueId = unhex(v); break;
++				case "drmType": c.drmType = v; break;
++				case "svpVersion": c.svpVersion = parseInt(v, 0); break;
++				case "securePipeline": c.securePipeline = !"0".equals(v) && !"false".equals(v); break;
++				case "priority": c.priority = parseInt(v, 0); break;
++			}
++		}
++		return c;
++	}
++
++	private static int parseInt(String s, int def) {
++		try {
++			return Integer.parseInt(s.trim());
++		} catch (NumberFormatException e) {
++			return def;
++		}
++	}
++
++	private static byte[] unhex(String s) {
++		if ((s.length() & 1) != 0)
++			return new byte[0];
++		byte[] out = new byte[s.length() / 2];
++		for (int i = 0; i < out.length; i++) {
++			int a = Character.digit(s.charAt(2 * i), 16), b = Character.digit(s.charAt(2 * i + 1), 16);
++			if (a < 0 || b < 0)
++				return new byte[0];
++			out[i] = (byte) ((a << 4) | b);
++		}
++		return out;
++	}
++}
+diff --git a/src/api-impl/android/atl/drm/NativeDrmBackend.java b/src/api-impl/android/atl/drm/NativeDrmBackend.java
+new file mode 100644
+index 0000000..8b42a77
+--- /dev/null
++++ b/src/api-impl/android/atl/drm/NativeDrmBackend.java
+@@ -0,0 +1,231 @@
++package android.atl.drm;
++
++import android.media.AtlHwCaps;
++import android.media.MediaCodec;
++import java.util.Arrays;
++import java.util.HashMap;
++import java.util.UUID;
++
++/* Backend backed by an external provider shared library implementing atl_drm_provider.h. */
++final class NativeDrmBackend implements DrmBackend {
++	private final String path;
++	private final UUID uuid;
++	private final DrmCapabilities caps;
++	private long handle;
++	private final HashMap<SessionId, EventListener> sessionListeners = new HashMap<>();
++
++	private static final class SessionId {
++		final byte[] id;
++
++		SessionId(byte[] id) {
++			this.id = id == null ? new byte[0] : id.clone();
++		}
++
++		@Override
++		public int hashCode() {
++			return Arrays.hashCode(id);
++		}
++
++		@Override
++		public boolean equals(Object other) {
++			return other instanceof SessionId && Arrays.equals(id, ((SessionId) other).id);
++		}
++	}
++
++	private NativeDrmBackend(String path, UUID uuid, DrmCapabilities caps, long handle) {
++		this.path = path;
++		this.uuid = uuid;
++		this.caps = caps;
++		this.handle = handle;
++		NativeDrm.nativeSetEventCallback(handle, this);
++	}
++
++	/* Called from the provider's native event callback thread. */
++	public void onNativeDrmEvent(byte[] sessionId, int event) {
++		EventListener l;
++		synchronized (sessionListeners) {
++			l = sessionListeners.get(new SessionId(sessionId));
++		}
++		if (l != null)
++			l.onEvent(sessionId, event, 0, null);
++	}
++
++	/* Null when the provider cannot serve this UUID in the current environment. Decoder support is
++	 * checked later, when a codec is configured: hwcaps.json may not exist yet when the first DRM
++	 * question arrives, and selecting the provider must not permanently fall back to the stub. */
++	static NativeDrmBackend open(String path, UUID uuid) {
++		try {
++			DrmCapabilities caps = NativeDrm.parseCaps(NativeDrm.nativeProbe(path, uuid.toString()));
++			if (caps == null) {
++				System.err.println("ATL: DRM: provider " + path + " cannot serve " + uuid);
++				return null;
++			}
++			long h = NativeDrm.nativeCreate(path, uuid.toString());
++			if (h == 0) {
++				System.err.println("ATL: DRM: provider " + path + " failed to create " + uuid + ": " + NativeDrm.nativeLastError(0));
++				return null;
++			}
++			System.err.println("ATL: DRM: provider " + caps.provider + " active for " + uuid + " (" + caps.securityLevel
++			                   + (caps.securePipeline ? ", secure pipeline " + caps.drmType + "/" + caps.svpVersion : ", clear output") + ")");
++			return new NativeDrmBackend(path, uuid, caps, h);
++		} catch (Throwable t) {
++			System.err.println("ATL: DRM: provider " + path + " unavailable: " + t);
++			return null;
++		}
++	}
++
++	private AtlDrmException fail(String op) {
++		String e = handle != 0 ? NativeDrm.nativeLastError(handle) : null;
++		return new AtlDrmException((e == null || e.isEmpty() ? op + " failed" : e));
++	}
++
++	@Override
++	public UUID uuid() {
++		return uuid;
++	}
++
++	@Override
++	public DrmCapabilities capabilities() {
++		return caps;
++	}
++
++	@Override
++	public boolean allowsClearVideo() {
++		return false;
++	}
++
++	@Override
++	public void registerSession(byte[] sessionId, EventListener listener) {
++		if (sessionId == null || listener == null)
++			return;
++		synchronized (sessionListeners) {
++			sessionListeners.put(new SessionId(sessionId), listener);
++		}
++	}
++
++	@Override
++	public void unregisterSession(byte[] sessionId, EventListener listener) {
++		if (sessionId == null)
++			return;
++		synchronized (sessionListeners) {
++			SessionId key = new SessionId(sessionId);
++			if (listener == null || sessionListeners.get(key) == listener)
++				sessionListeners.remove(key);
++		}
++	}
++
++	@Override
++	public int getKeyRequestType(byte[] sessionId) {
++		long h = handle;
++		return h == 0 ? 0 : NativeDrm.nativeKeyRequestType(h, sessionId);
++	}
++
++	@Override
++	public synchronized void openSession(byte[] sessionId) throws AtlDrmException {
++		if (handle == 0 || NativeDrm.nativeOpenSession(handle, sessionId) != 0)
++			throw fail("openSession");
++	}
++
++	@Override
++	public synchronized void closeSession(byte[] sessionId) {
++		if (handle != 0)
++			NativeDrm.nativeCloseSession(handle, sessionId);
++	}
++
++	@Override
++	public synchronized byte[] getKeyRequest(byte[] sessionId, byte[] init, String mimeType, int keyType,
++	                                         HashMap<String, String> optionalParameters) throws AtlDrmException {
++		String[] params = null;
++		if (optionalParameters != null && !optionalParameters.isEmpty()) {
++			params = new String[optionalParameters.size()];
++			int i = 0;
++			for (java.util.Map.Entry<String, String> e : optionalParameters.entrySet())
++				params[i++] = e.getKey() + "=" + (e.getValue() == null ? "" : e.getValue());
++		}
++		byte[] out = handle == 0 ? null : NativeDrm.nativeGetKeyRequest(handle, sessionId, init, mimeType, keyType, params);
++		if (out == null)
++			throw fail("getKeyRequest");
++		return out;
++	}
++
++	@Override
++	public synchronized byte[] provideKeyResponse(byte[] sessionId, byte[] response) throws AtlDrmException {
++		byte[] out = handle == 0 ? null : NativeDrm.nativeProvideKeyResponse(handle, sessionId, response);
++		if (out == null)
++			throw fail("provideKeyResponse");
++		return out;
++	}
++
++	@Override
++	public synchronized HashMap<String, String> queryKeyStatus(byte[] sessionId) {
++		HashMap<String, String> map = new HashMap<>();
++		if (handle == 0)
++			return map;
++		String s = NativeDrm.nativeQueryKeyStatus(handle, sessionId);
++		if (s == null || s.isEmpty())
++			return map;
++		for (String kv : s.split(";")) {
++			int eq = kv.indexOf('=');
++			if (eq > 0)
++				map.put(kv.substring(0, eq), kv.substring(eq + 1));
++		}
++		return map;
++	}
++
++	@Override
++	public synchronized void removeKeys(byte[] sessionId) {
++		if (handle == 0)
++			return;
++		int rc = NativeDrm.nativeRemoveKeys(handle, sessionId);
++		if (rc != 0)
++			System.err.println("ATL: DRM: removeKeys failed: " + fail("removeKeys").getMessage());
++	}
++
++	@Override
++	public Pipeline pipeline(boolean video, String mimeType) {
++		if (!video || !caps.securePipeline || caps.drmType.isEmpty()
++		    || !AtlHwCaps.supportsDrm(caps.drmType, caps.svpVersion))
++			return Pipeline.CLEAR;
++		return new Pipeline(true, caps.drmType, caps.svpVersion);
++	}
++
++	@Override
++	public synchronized DecryptResult decrypt(byte[] sessionId, Sample sample) throws AtlDrmException {
++		if (sample.video && !pipeline(true, sample.mimeType).securePipeline) {
++			throw new AtlDrmException(MediaCodec.CryptoException.ERROR_UNSUPPORTED_OPERATION,
++			                          "ATL: protected video requires the TV secure pipeline");
++		}
++		int[] meta = new int[3];
++		meta[1] = MediaCodec.CryptoException.ERROR_NO_KEY;
++		byte[] out = handle == 0 ? null : NativeDrm.nativeDecrypt(handle, sessionId, sample.video,
++		        sample.codecName, sample.mimeType, sample.data, sample.key, sample.iv, sample.clear,
++		        sample.enc, sample.nsubs, sample.cryptBlocks, sample.skipBlocks, sample.mode,
++		        sample.ptsUs, meta);
++		if (out == null) {
++			String e = handle != 0 ? NativeDrm.nativeLastError(handle) : null;
++			throw new AtlDrmException(meta[1] != 0 ? meta[1] : MediaCodec.CryptoException.ERROR_NO_KEY,
++			                          e == null || e.isEmpty() ? "decrypt failed" : e);
++		}
++		if (sample.video && meta[0] != DrmBackend.OUTPUT_SECURE_PIPELINE)
++			throw new AtlDrmException(MediaCodec.CryptoException.ERROR_UNSUPPORTED_OPERATION,
++			                          "ATL: DRM provider returned clear video");
++		DecryptResult r = new DecryptResult();
++		r.data = out;
++		r.outputMode = meta[0];
++		r.drmType = caps.drmType;
++		r.svpVersion = caps.svpVersion;
++		return r;
++	}
++
++	@Override
++	public synchronized void release() {
++		synchronized (sessionListeners) {
++			sessionListeners.clear();
++		}
++		if (handle != 0) {
++			NativeDrm.nativeSetEventCallback(handle, null);
++			NativeDrm.nativeDestroy(handle);
++			handle = 0;
++		}
++	}
++}
+diff --git a/src/api-impl/android/media/AtlClearKeyBackend.java b/src/api-impl/android/media/AtlClearKeyBackend.java
+new file mode 100644
+index 0000000..ea06c83
+--- /dev/null
++++ b/src/api-impl/android/media/AtlClearKeyBackend.java
+@@ -0,0 +1,120 @@
++package android.media;
++
++import android.atl.drm.AtlDrmException;
++import android.atl.drm.DrmBackend;
++import android.atl.drm.DrmCapabilities;
++import java.util.HashMap;
++import java.util.UUID;
++
++/* Built-in software ClearKey backend. Always selected for ClearKey/common-PSSH UUIDs and never
++ * disabled by an external provider; samples are decrypted to clear bytes before MediaCodec. */
++public final class AtlClearKeyBackend implements DrmBackend {
++	private final UUID uuid;
++	private final DrmCapabilities caps;
++
++	public AtlClearKeyBackend(UUID uuid) {
++		this.uuid = uuid;
++		this.caps = new DrmCapabilities();
++		this.caps.provider = "atl-clearkey";
++		this.caps.securityLevel = "L3";
++		this.caps.maxSecurityLevel = MediaDrm.SECURITY_LEVEL_SW_SECURE_CRYPTO;
++		this.caps.vendor = "Google";
++		this.caps.version = "1.4";
++		this.caps.description = "ATL MediaDrm stub (no CDM)";
++		this.caps.algorithms = "AESCTR";
++		this.caps.systemId = "00000000000000000000000000000000";
++		this.caps.deviceUniqueId = MediaDrm.DEVICE_UNIQUE_ID.clone();
++	}
++
++	@Override
++	public UUID uuid() {
++		return uuid;
++	}
++
++	@Override
++	public DrmCapabilities capabilities() {
++		return caps;
++	}
++
++	@Override
++	public boolean allowsClearVideo() {
++		return true;
++	}
++
++	@Override
++	public void registerSession(byte[] sessionId, EventListener listener) {
++		/* ClearKey has no asynchronous session events. */
++	}
++
++	@Override
++	public void unregisterSession(byte[] sessionId, EventListener listener) {
++	}
++
++	@Override
++	public int getKeyRequestType(byte[] sessionId) {
++		return MediaDrm.KeyRequest.REQUEST_TYPE_INITIAL;
++	}
++
++	@Override
++	public void openSession(byte[] sessionId) {
++		AtlClearKey.open(sessionId);
++	}
++
++	@Override
++	public void closeSession(byte[] sessionId) {
++		AtlClearKey.close(sessionId);
++	}
++
++	@Override
++	public byte[] getKeyRequest(byte[] sessionId, byte[] init, String mimeType, int keyType,
++	                            HashMap<String, String> optionalParameters) {
++		return AtlClearKey.keyRequest(init, mimeType, keyType);
++	}
++
++	@Override
++	public byte[] provideKeyResponse(byte[] sessionId, byte[] response) throws AtlDrmException {
++		try {
++			AtlClearKey.provide(sessionId, response);
++		} catch (AtlClearKey.Failure e) {
++			System.err.println(e.getMessage());
++			throw new AtlDrmException(e.code, e.getMessage());
++		}
++		return new byte[0];
++	}
++
++	@Override
++	public HashMap<String, String> queryKeyStatus(byte[] sessionId) {
++		return AtlClearKey.keyStatus(sessionId);
++	}
++
++	@Override
++	public void removeKeys(byte[] sessionId) {
++		AtlClearKey.removeKeys(sessionId);
++	}
++
++	@Override
++	public Pipeline pipeline(boolean video, String mimeType) {
++		return Pipeline.CLEAR;
++	}
++
++	@Override
++	public DecryptResult decrypt(byte[] sessionId, Sample sample) throws AtlDrmException {
++		byte[] out = sample.data == null ? new byte[0] : sample.data.clone();
++		try {
++			AtlClearKey.decrypt(AtlClearKey.is(uuid) ? sessionId : null, sample.key, sample.iv, sample.mode,
++			                    sample.cryptBlocks, sample.skipBlocks, sample.nsubs, sample.clear,
++			                    sample.enc, out, 0, sample.codecName);
++		} catch (AtlClearKey.Failure e) {
++			System.err.println(e.getMessage());
++			throw new AtlDrmException(e.code, e.getMessage());
++		}
++		DecryptResult r = new DecryptResult();
++		r.data = out;
++		r.outputMode = 0;
++		return r;
++	}
++
++	@Override
++	public void release() {
++	}
++}
+diff --git a/src/api-impl/android/media/AtlHwCaps.java b/src/api-impl/android/media/AtlHwCaps.java
+index 24da192..ebc4dbb 100644
+--- a/src/api-impl/android/media/AtlHwCaps.java
++++ b/src/api-impl/android/media/AtlHwCaps.java
+@@ -4,6 +4,7 @@ import java.io.File;
+ import java.io.FileInputStream;
+ import java.util.HashMap;
+ import java.util.Map;
++import org.json.JSONArray;
+ import org.json.JSONObject;
+ 
+ /* tv32: what the TV's hardware decodes, as atlvdec probed it (native/atlvdec/caps.c writes the JSON to the file
+@@ -32,6 +33,9 @@ public final class AtlHwCaps {
+ 	private static boolean ok;
+ 	private static int webos;
+ 	private static boolean hdr, dv, dts, atmos, starfish;
++	private static boolean drmSecure;
++	private static int drmSvpVersion;
++	private static final java.util.List<String> drmTypes = new java.util.ArrayList<String>();
+ 	private static final Map<String, Limit> video = new HashMap<String, Limit>();
+ 
+ 	private static String key(String mime) {
+@@ -63,6 +67,9 @@ public final class AtlHwCaps {
+ 		ok = false;
+ 		video.clear();
+ 		hdr = dv = dts = atmos = starfish = false;
++		drmSecure = false;
++		drmSvpVersion = 0;
++		drmTypes.clear();
+ 		if (!f.isFile())
+ 			return;
+ 		try (FileInputStream in = new FileInputStream(f)) {
+@@ -81,6 +88,18 @@ public final class AtlHwCaps {
+ 					if (l != null && l.optInt("w") > 0 && l.optInt("h") > 0)
+ 						video.put(c, new Limit(l.optInt("w"), l.optInt("h"), l.optInt("fps", 60)));
+ 				}
++			JSONObject di = j.optJSONObject("drm");
++			if (di != null) {
++				drmSecure = di.optBoolean("securePipeline", false);
++				drmSvpVersion = di.optInt("svpVersion", 0);
++				JSONArray dt = di.optJSONArray("types");
++				if (dt != null)
++					for (int i = 0; i < dt.length(); i++) {
++						String t = dt.optString(i, "");
++						if (!t.isEmpty())
++							drmTypes.add(t);
++					}
++			}
+ 			JSONObject tv = j.optJSONObject("tv");
+ 			if (tv != null) {
+ 				hdr = tv.optBoolean("hdr10", false) && j.optBoolean("setHdrInfo", false);
+@@ -91,7 +110,8 @@ public final class AtlHwCaps {
+ 			ok = true;
+ 			System.err.println("ATL_HWDEC: TV capabilities " + path + ": webOS " + j.optString("fw", "?") + ", backend " +
+ 			                   j.optString("backend", "?") + ", video " + video.keySet() + (hdr ? ", HDR10" : "") +
+-			                   (dv ? ", Dolby Vision" : "") + (dts ? ", DTS" : "") + (atmos ? ", Atmos" : ""));
++			                   (dv ? ", Dolby Vision" : "") + (dts ? ", DTS" : "") + (atmos ? ", Atmos" : "")
++				                   + (drmSecure ? ", DRM " + drmTypes + "/" + drmSvpVersion : ""));
+ 		} catch (Exception e) {
+ 			System.err.println("ATL_HWDEC: cannot read " + path + ": " + e);
+ 		}
+@@ -153,6 +173,18 @@ public final class AtlHwCaps {
+ 		return t;
+ 	}
+ 
++
++	/* Whether atlvdec on this TV advertised the secure decoder pipeline for this DRM type and
++	 * SVP metadata version. A provider that needs a secure pipeline is accepted only then. */
++	public static boolean supportsDrm(String drmType, int svpVersion) {
++		load();
++		if (!ok || !drmSecure || drmType == null || drmType.isEmpty())
++			return false;
++		if (svpVersion != 0 && drmSvpVersion != 0 && svpVersion != drmSvpVersion)
++			return false;
++		return drmTypes.contains(drmType);
++	}
++
+ 	static boolean dts() {
+ 		load();
+ 		return ok && dts;
+diff --git a/src/api-impl/android/media/AtlMediaCodecCrypto.java b/src/api-impl/android/media/AtlMediaCodecCrypto.java
+new file mode 100644
+index 0000000..32ee829
+--- /dev/null
++++ b/src/api-impl/android/media/AtlMediaCodecCrypto.java
+@@ -0,0 +1,126 @@
++package android.media;
++
++import android.atl.drm.AtlDrmException;
++import android.atl.drm.DrmBackend;
++import java.nio.ByteBuffer;
++
++/* Generic crypto input path for MediaCodec.queueSecureInputBuffer: the codec's MediaCrypto selects
++ * the backend (ClearKey, external provider or stub), which returns either clear bytes or a secure
++ * pipeline packet to hand to the decoder. */
++final class AtlMediaCodecCrypto {
++	private AtlMediaCodecCrypto() {}
++
++	static void queueSecureInputBuffer(MediaCrypto crypto, MediaCodec codec, int index, int offset,
++	                                   MediaCodec.CryptoInfo info, long presentationTimeUs, int flags) {
++		int size = info.size();
++		if (size <= 0 || (flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
++			codec.queueInputBuffer(index, offset, Math.max(0, size), presentationTimeUs, flags);
++			return;
++		}
++		/* A clear sample sent through the secure API keeps the old pass-through behaviour, even
++		 * when the app has no MediaCrypto or the scheme has no CDM. */
++		if (info.mode == MediaCodec.CRYPTO_MODE_UNENCRYPTED) {
++			codec.queueInputBuffer(index, offset, size, presentationTimeUs, flags);
++			return;
++		}
++		if (crypto == null) {
++			throw new MediaCodec.CryptoException(MediaCodec.CryptoException.ERROR_SESSION_NOT_OPENED,
++			                                     "ATL: encrypted input to " + codec.getName() + ", configured without a MediaCrypto");
++		}
++		DrmBackend backend = crypto.backend();
++		if (backend == null) {
++			throw new MediaCodec.CryptoException(MediaCodec.CryptoException.ERROR_SESSION_NOT_OPENED,
++			                                     "ATL: no DRM backend for " + crypto.scheme());
++		}
++		boolean video = !MediaCodecList.isAudioDecoder(codec.getName());
++		String mime = codec.configuredMime();
++		if (video && !backend.allowsClearVideo()) {
++			DrmBackend.Pipeline pipe = backend.pipeline(true, mime);
++			if (pipe == null || !pipe.securePipeline) {
++				throw new MediaCodec.CryptoException(MediaCodec.CryptoException.ERROR_UNSUPPORTED_OPERATION,
++				                                     "ATL: protected video requires the TV secure pipeline");
++			}
++		}
++		ByteBuffer in = codec.getInputBuffer(index);
++		if (in == null)
++			throw new MediaCodec.CryptoException(MediaCodec.CryptoException.ERROR_SESSION_NOT_OPENED,
++			                                     "ATL: no input buffer " + index);
++		if (offset < 0 || offset + size > in.capacity())
++			throw new MediaCodec.CryptoException(MediaCodec.CryptoException.ERROR_FRAME_TOO_LARGE,
++			                                     "ATL: encrypted sample of " + size + " bytes at " + offset + " in a buffer of " + in.capacity());
++		/* Media3's WebM reader can count the 4-byte sample-size prefix of a block with supplemental data in
++		 * its CryptoInfo sizes while the sample itself (what Media3 wrote to the input buffer) does not
++		 * contain it (encrypted Opus: CryptoInfo said 770 bytes, the buffer held 766). The buffer limit is
++		 * what was actually written; trim the trailing sizes to it so we do not read past the sample. */
++		int avail = in.limit() - offset;
++		if (avail < 0)
++			avail = 0;
++		int actual = Math.min(size, avail);
++		int[] clear = info.numBytesOfClearData;
++		int[] enc = info.numBytesOfEncryptedData;
++		if (actual != size) {
++			int excess = size - actual;
++			clear = clear == null ? null : clear.clone();
++			enc = enc == null ? null : enc.clone();
++			for (int i = info.numSubSamples - 1; i >= 0 && excess > 0; i--) {
++				if (enc != null && i < enc.length && enc[i] > 0) {
++					int t = Math.min(enc[i], excess);
++					enc[i] -= t;
++					excess -= t;
++				}
++				if (clear != null && i < clear.length && clear[i] > 0 && excess > 0) {
++					int t = Math.min(clear[i], excess);
++					clear[i] -= t;
++					excess -= t;
++				}
++			}
++			if (excess != 0)
++				throw new MediaCodec.CryptoException(MediaCodec.CryptoException.ERROR_FRAME_TOO_LARGE,
++				                                     "ATL: encrypted sample sizes do not fit its buffer ("
++				                                     + size + " declared, " + actual + " present)");
++			size = actual;
++		}
++		byte[] sample = new byte[size];
++		int oldPos = in.position();
++		in.position(offset);
++		in.get(sample, 0, size);
++		in.position(oldPos);
++
++		MediaCodec.CryptoInfo.Pattern pat = info.getPattern();
++		DrmBackend.Sample s = new DrmBackend.Sample();
++		s.video = video;
++		s.codecName = codec.getName();
++		s.mimeType = mime;
++		s.data = sample;
++		s.key = info.key;
++		s.iv = info.iv;
++		s.clear = clear;
++		s.enc = enc;
++		s.nsubs = info.numSubSamples;
++		s.cryptBlocks = pat != null ? pat.getEncryptBlocks() : 0;
++		s.skipBlocks = pat != null ? pat.getSkipBlocks() : 0;
++		s.mode = info.mode;
++		s.ptsUs = presentationTimeUs;
++		DrmBackend.DecryptResult res;
++		try {
++			res = backend.decrypt(crypto.session(), s);
++		} catch (AtlDrmException e) {
++			System.err.println("ATL: DRM: decrypt failed: " + e.getMessage());
++			int code = e.code >= 1 && e.code <= 9 ? e.code : MediaCodec.CryptoException.ERROR_NO_KEY;
++			throw new MediaCodec.CryptoException(code, e.getMessage());
++		}
++		if (video && !backend.allowsClearVideo()
++		    && (res == null || res.outputMode != DrmBackend.OUTPUT_SECURE_PIPELINE))
++			throw new MediaCodec.CryptoException(MediaCodec.CryptoException.ERROR_UNSUPPORTED_OPERATION,
++			                                     "ATL: DRM provider returned clear video");
++		byte[] out = res != null && res.data != null ? res.data : sample;
++		if (offset + out.length > in.capacity())
++			throw new MediaCodec.CryptoException(MediaCodec.CryptoException.ERROR_FRAME_TOO_LARGE,
++			                                     "ATL: DRM output " + out.length + " at " + offset + " > buffer " + in.capacity());
++		in.limit(in.capacity());
++		in.position(offset);
++		in.put(out, 0, out.length);
++		in.position(oldPos);
++		codec.queueInputBuffer(index, offset, out.length, presentationTimeUs, flags);
++	}
++}
+diff --git a/src/api-impl/android/media/AtlStubDrmBackend.java b/src/api-impl/android/media/AtlStubDrmBackend.java
+new file mode 100644
+index 0000000..3a552a9
+--- /dev/null
++++ b/src/api-impl/android/media/AtlStubDrmBackend.java
+@@ -0,0 +1,101 @@
++package android.media;
++
++import android.atl.drm.AtlDrmException;
++import android.atl.drm.DrmBackend;
++import android.atl.drm.DrmCapabilities;
++import java.util.HashMap;
++import java.util.UUID;
++
++/* Existing compatibility stub for Widevine/PlayReady/unknown schemes when no real provider is
++ * available. It keeps apps alive with plausible L3 properties and fails key requests cleanly. */
++public final class AtlStubDrmBackend implements DrmBackend {
++	private final UUID uuid;
++	private final DrmCapabilities caps;
++
++	public AtlStubDrmBackend(UUID uuid) {
++		this.uuid = uuid;
++		this.caps = new DrmCapabilities();
++		this.caps.provider = "atl-stub";
++		this.caps.securityLevel = "L3";
++		this.caps.maxSecurityLevel = MediaDrm.SECURITY_LEVEL_SW_SECURE_CRYPTO;
++		this.caps.vendor = "Google";
++		this.caps.version = "1.4";
++		this.caps.description = "ATL MediaDrm stub (no CDM)";
++		this.caps.algorithms = "AESCTR";
++		this.caps.systemId = "00000000000000000000000000000000";
++		this.caps.deviceUniqueId = MediaDrm.DEVICE_UNIQUE_ID.clone();
++	}
++
++	@Override
++	public UUID uuid() {
++		return uuid;
++	}
++
++	@Override
++	public DrmCapabilities capabilities() {
++		return caps;
++	}
++
++	@Override
++	public boolean allowsClearVideo() {
++		return false;
++	}
++
++	@Override
++	public void registerSession(byte[] sessionId, EventListener listener) {
++	}
++
++	@Override
++	public void unregisterSession(byte[] sessionId, EventListener listener) {
++	}
++
++	@Override
++	public int getKeyRequestType(byte[] sessionId) {
++		return MediaDrm.KeyRequest.REQUEST_TYPE_INITIAL;
++	}
++
++	@Override
++	public void openSession(byte[] sessionId) {
++	}
++
++	@Override
++	public void closeSession(byte[] sessionId) {
++	}
++
++	@Override
++	public byte[] getKeyRequest(byte[] sessionId, byte[] init, String mimeType, int keyType,
++	                            HashMap<String, String> optionalParameters) throws AtlDrmException {
++		System.err.println("ATL: DRM: key request for " + MediaDrm.schemeName(uuid) + " (" + uuid + "), " + mimeType + ", "
++				+ (init == null ? 0 : init.length) + " bytes of init data: no CDM, the stream cannot play");
++		throw new AtlDrmException("ATL: no CDM - key requests unsupported");
++	}
++
++	@Override
++	public byte[] provideKeyResponse(byte[] sessionId, byte[] response) throws AtlDrmException {
++		throw new AtlDrmException("ATL: no CDM - key responses unsupported");
++	}
++
++	@Override
++	public HashMap<String, String> queryKeyStatus(byte[] sessionId) {
++		return new HashMap<String, String>();
++	}
++
++	@Override
++	public void removeKeys(byte[] sessionId) {
++	}
++
++	@Override
++	public Pipeline pipeline(boolean video, String mimeType) {
++		return Pipeline.CLEAR;
++	}
++
++	@Override
++	public DecryptResult decrypt(byte[] sessionId, Sample sample) throws AtlDrmException {
++		throw new AtlDrmException(MediaCodec.CryptoException.ERROR_UNSUPPORTED_OPERATION,
++		                          "ATL: no CDM - encrypted samples unsupported for " + MediaDrm.schemeName(uuid));
++	}
++
++	@Override
++	public void release() {
++	}
++}
+diff --git a/src/api-impl/android/media/MediaCodec.java b/src/api-impl/android/media/MediaCodec.java
+index 9fede62..8a9c2e8 100644
+--- a/src/api-impl/android/media/MediaCodec.java
++++ b/src/api-impl/android/media/MediaCodec.java
+@@ -75,6 +75,19 @@ public class MediaCodec {
+ 		System.out.println("MediaCodec.configure(" + format + ", " + surface + ", " + crypto + ", " + flags + "): codecName=" + codecName);
+ 		this.mediaFormat = format;
+ 		this.crypto = crypto;
++		if (crypto != null) {
++			try {
++				android.atl.drm.DrmBackend backend = crypto.backend();
++				if (backend != null) {
++					android.atl.drm.DrmBackend.Pipeline pipe = backend.pipeline(!MediaCodecList.isAudioDecoder(codecName),
++					        format.getString(MediaFormat.KEY_MIME));
++					if (pipe != null && pipe.securePipeline)
++						native_set_drm(native_codec, pipe.drmType, pipe.svpVersion, true);
++				}
++			} catch (Throwable t) {
++				System.err.println("ATL: DRM: pipeline setup failed: " + t);
++			}
++		}
+ 
+ 		/* max-input-size 0 (VLC) or absent: the codec chooses. A 0-byte buffer took no data, every access unit
+ 		 * reached the decoder empty and the TV refused them; big enough for a 4K key frame */
+@@ -479,32 +492,11 @@ public class MediaCodec {
+ 	 * goes on as a clear one, to whichever decoder this is. The subsamples give its size: Android's signature has
+ 	 * none. Other DRM systems have no keys in ATL: their samples fail as on a device without that CDM. */
+ 	public synchronized void queueSecureInputBuffer(int index, int offset, CryptoInfo info, long presentationTimeUs, int flags) {
+-		int size = info.size();
+-		if (info.mode != CRYPTO_MODE_UNENCRYPTED && size > 0 && (flags & BUFFER_FLAG_END_OF_STREAM) == 0) {
+-			if (crypto == null)
+-				throw new CryptoException(CryptoException.ERROR_SESSION_NOT_OPENED,
+-				                          "ATL: encrypted input to " + codecName + ", configured without a MediaCrypto");
+-			ByteBuffer in = inputBuffers[index];
+-			if (offset < 0 || offset + size > in.capacity())
+-				throw new CryptoException(CryptoException.ERROR_FRAME_TOO_LARGE,
+-				                          "ATL: encrypted sample of " + size + " bytes at " + offset + " in a buffer of " + in.capacity());
+-			if (cryptoScratch == null || cryptoScratch.length < size)
+-				cryptoScratch = new byte[Math.max(size, 256 << 10)];
+-			in.clear();
+-			in.position(offset);
+-			in.get(cryptoScratch, 0, size);
+-			try {
+-				AtlClearKey.decrypt(AtlClearKey.is(crypto.scheme()) ? crypto.session() : null, info.key, info.iv, info.mode,
+-				                    info.pattern.getEncryptBlocks(), info.pattern.getSkipBlocks(), info.numSubSamples,
+-				                    info.numBytesOfClearData, info.numBytesOfEncryptedData, cryptoScratch, 0, codecName);
+-			} catch (AtlClearKey.Failure e) {
+-				System.err.println(e.getMessage());
+-				throw new CryptoException(e.code, e.getMessage());
+-			}
+-			in.position(offset);
+-			in.put(cryptoScratch, 0, size);
+-		}
+-		queueInputBuffer(index, offset, size, presentationTimeUs, flags);
++		AtlMediaCodecCrypto.queueSecureInputBuffer(crypto, this, index, offset, info, presentationTimeUs, flags);
++	}
++
++	String configuredMime() {
++		return mediaFormat != null ? mediaFormat.getString(MediaFormat.KEY_MIME) : null;
+ 	}
+ 
+ 	public void setVideoScalingMode(int mode) {
+@@ -567,6 +559,7 @@ public class MediaCodec {
+ 	private native long native_constructor(String codecName);
+ 	private native void native_configure_audio(long codec, ByteBuffer extradata, int sampleRate, int channelCount);
+ 	private native void native_configure_video(long codec, ByteBuffer csd0, ByteBuffer csd1, Surface surface);
++	private native void native_set_drm(long codec, String drmType, int svpVersion, boolean secure);
+ 	private native void native_set_video_size(long codec, int width, int height);
+ 	private native void native_set_dolby_vision(long codec, int profile);
+ 	private native void native_set_video_info(long codec, int fpsMilli, int colorStandard, int colorTransfer, int colorRange, ByteBuffer hdrStaticInfo);
+diff --git a/src/api-impl/android/media/MediaCrypto.java b/src/api-impl/android/media/MediaCrypto.java
+index 3fce569..3594ea4 100644
+--- a/src/api-impl/android/media/MediaCrypto.java
++++ b/src/api-impl/android/media/MediaCrypto.java
+@@ -1,27 +1,33 @@
+ package android.media;
+ 
++import android.atl.drm.AtlDrmManager;
++import android.atl.drm.DrmBackend;
+ import java.util.UUID;
+ 
+-/* tv32: the crypto half of a DRM session, given to MediaCodec.configure. A ClearKey session's samples are decrypted
+- * by MediaCodec.queueSecureInputBuffer (AtlClearKey); other schemes have no keys in ATL, so their samples fail there.
+- * It was an empty class: a player that made one for its decoder (ExoPlayer, for every protected stream) died with
+- * NoSuchMethodError. */
++/* tv32: the crypto half of a DRM session, given to MediaCodec.configure. The UUID selects the
++ * ATL DRM backend (built-in ClearKey, external widevine/PlayReady provider, or compatibility stub);
++ * encrypted samples are handled by AtlMediaCodecCrypto through this backend. Other schemes with
++ * no backend fail as on a device without that CDM. */
+ public final class MediaCrypto {
+ 	private final UUID uuid;
+ 	private byte[] sessionId;
++	private final DrmBackend backend;
++	private boolean released;
+ 
+ 	public MediaCrypto(UUID uuid, byte[] sessionId) throws MediaCryptoException {
+ 		if (uuid == null || sessionId == null)
+ 			throw new MediaCryptoException("ATL: MediaCrypto needs a scheme and a session");
+ 		this.uuid = uuid;
+ 		this.sessionId = sessionId.clone();
++		this.backend = AtlDrmManager.acquireBackend(uuid);
+ 	}
+ 
+ 	public static boolean isCryptoSchemeSupported(UUID uuid) {
+ 		return MediaDrm.isCryptoSchemeSupported(uuid);
+ 	}
+ 
+-	/* no secure decoders in ATL: what can be decrypted is decrypted in software, and the decoders take it clear */
++	/* no secure decoder component names in ATL: secure pipeline is selected internally when a
++	 * provider and the TV decoder both support it */
+ 	public boolean requiresSecureDecoderComponent(String mime) {
+ 		return false;
+ 	}
+@@ -32,7 +38,12 @@ public final class MediaCrypto {
+ 		this.sessionId = sessionId.clone();
+ 	}
+ 
+-	public void release() {
++	public synchronized void release() {
++		if (released)
++			return;
++		released = true;
++		if (backend != null)
++			AtlDrmManager.releaseBackend(uuid, backend);
+ 	}
+ 
+ 	UUID scheme() {
+@@ -42,4 +53,8 @@ public final class MediaCrypto {
+ 	synchronized byte[] session() {
+ 		return sessionId;
+ 	}
++
++	DrmBackend backend() {
++		return backend;
++	}
+ }
+diff --git a/src/api-impl/android/media/MediaDrm.java b/src/api-impl/android/media/MediaDrm.java
+index d6e9680..7d98ba1 100644
+--- a/src/api-impl/android/media/MediaDrm.java
++++ b/src/api-impl/android/media/MediaDrm.java
+@@ -1,9 +1,15 @@
+ package android.media;
+ 
++import android.atl.drm.AtlDrmException;
++import android.atl.drm.AtlDrmManager;
++import android.atl.drm.DrmBackend;
++import android.atl.drm.DrmCapabilities;
+ import android.os.Handler;
++import android.os.Looper;
+ import android.os.PersistableBundle;
+ 
+ import java.util.ArrayList;
++import java.util.Arrays;
+ import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+@@ -30,11 +36,11 @@ public final class MediaDrm implements AutoCloseable {
+ 	public static final String PROPERTY_SYSTEM_ID = "systemId";
+ 	public static final String PROPERTY_DEVICE_UNIQUE_ID = "deviceUniqueId";
+ 
+-	public static final int EVENT_KEY_REQUIRED = 1;
+-	public static final int EVENT_KEY_EXPIRED = 2;
+-	public static final int EVENT_PROVISION_REQUIRED = 3;
+-	public static final int EVENT_SESSION_RECLAIMED = 4;
+-	public static final int EVENT_VENDOR_DEFINED = 5;
++	public static final int EVENT_PROVISION_REQUIRED = 1;
++	public static final int EVENT_KEY_REQUIRED = 2;
++	public static final int EVENT_KEY_EXPIRED = 3;
++	public static final int EVENT_VENDOR_DEFINED = 4;
++	public static final int EVENT_SESSION_RECLAIMED = 5;
+ 
+ 	public static final int KEY_TYPE_STREAMING = 1;
+ 	public static final int KEY_TYPE_OFFLINE = 2;
+@@ -138,7 +144,7 @@ public final class MediaDrm implements AutoCloseable {
+ 	private static int sNextSessionId = 1;
+ 
+ 	/* Fixed fake device-unique id (32 bytes); the stub has no real device identity. */
+-	private static final byte[] DEVICE_UNIQUE_ID = new byte[] {
++	static final byte[] DEVICE_UNIQUE_ID = new byte[] {
+ 		(byte) 0x41, (byte) 0x54, (byte) 0x4c, (byte) 0x2d, (byte) 0x4d, (byte) 0x65, (byte) 0x64, (byte) 0x69,
+ 		(byte) 0x61, (byte) 0x44, (byte) 0x72, (byte) 0x6d, (byte) 0x2d, (byte) 0x73, (byte) 0x74, (byte) 0x75,
+ 		(byte) 0x62, (byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00,
+@@ -146,7 +152,18 @@ public final class MediaDrm implements AutoCloseable {
+ 	};
+ 
+ 	private final UUID mUuid;
++	private final DrmBackend mBackend;
++	private final ArrayList<byte[]> mSessions = new ArrayList<byte[]>();
+ 	private int mOpenSessions = 0;
++	private volatile boolean mReleased;
++	private volatile OnEventListener mOnEventListener;
++	private volatile Handler mOnEventListenerHandler;
++	private final DrmBackend.EventListener mBackendListener = new DrmBackend.EventListener() {
++		@Override
++		public void onEvent(byte[] sessionId, int event, int extra, byte[] data) {
++			dispatchDrmEvent(sessionId, event, extra, data);
++		}
++	};
+ 
+ 	/* tv32: ATL_DRM_STUB=0 (an app's settings) reports no DRM at all, as Android does on a device without a CDM:
+ 	 * an app that picks a protected stream because MediaDrm answered, and then fails at the key request, takes
+@@ -157,61 +174,61 @@ public final class MediaDrm implements AutoCloseable {
+ 	}
+ 
+ 	public MediaDrm(UUID uuid) throws UnsupportedSchemeException {
+-		/* Stub: accept every scheme (Widevine/ClearKey/PlayReady at least) so apps
+-		 * get past construction; there is no CDM behind it. */
+-		if (noDrm())
+-			throw new UnsupportedSchemeException("ATL: no DRM (ATL_DRM_STUB=0)");
+ 		mUuid = uuid;
++		mBackend = AtlDrmManager.acquireBackend(uuid);
++		if (mBackend == null)
++			throw new UnsupportedSchemeException("ATL: no DRM (ATL_DRM_STUB=0)");
++	}
++
++	private void dispatchDrmEvent(byte[] sessionId, int event, int extra, byte[] data) {
++		if (mReleased)
++			return;
++		OnEventListener listener = mOnEventListener;
++		if (listener == null)
++			return;
++		final Handler handler = mOnEventListenerHandler;
++		if (handler != null) {
++			final OnEventListener l = listener;
++			handler.post(new Runnable() {
++				@Override
++				public void run() {
++					if (!mReleased && mOnEventListener == l)
++						l.onEvent(MediaDrm.this, sessionId, event, extra, data);
++				}
++			});
++		} else {
++			listener.onEvent(this, sessionId, event, extra, data);
++		}
+ 	}
+ 
+ 	public static boolean isCryptoSchemeSupported(UUID uuid) {
+-		return !noDrm() && isKnownScheme(uuid);
++		return AtlDrmManager.isCryptoSchemeSupported(uuid);
+ 	}
+ 
+ 	public static boolean isCryptoSchemeSupported(UUID uuid, String mimeType) {
+-		return !noDrm() && isKnownScheme(uuid);
++		return AtlDrmManager.isCryptoSchemeSupported(uuid);
+ 	}
+ 
+ 	public static boolean isCryptoSchemeSupported(UUID uuid, String mimeType, int securityLevel) {
+-		return !noDrm() && isKnownScheme(uuid) && securityLevel <= SECURITY_LEVEL_SW_SECURE_CRYPTO;
++		return AtlDrmManager.isCryptoSchemeSupported(uuid, securityLevel);
+ 	}
+ 
+ 	public static List<UUID> getSupportedCryptoSchemes() {
+-		List<UUID> schemes = new ArrayList<UUID>();
+-		if (noDrm())
+-			return schemes;
+-		schemes.add(WIDEVINE_UUID);
+-		schemes.add(CLEARKEY_UUID);
+-		return schemes;
++		return AtlDrmManager.supportedCryptoSchemes();
+ 	}
+ 
+ 	public static int getMaxSecurityLevel() {
+-		/* Widevine L3 == software-secure crypto, no secure decode. */
+-		return SECURITY_LEVEL_SW_SECURE_CRYPTO;
++		return AtlDrmManager.maxSecurityLevel();
+ 	}
+ 
+ 	public String getPropertyString(String propertyName) {
+-		if (PROPERTY_SECURITY_LEVEL.equals(propertyName)) {
+-			return "L3";
+-		} else if (PROPERTY_VENDOR.equals(propertyName)) {
+-			return "Google";
+-		} else if (PROPERTY_VERSION.equals(propertyName)) {
+-			return "1.4";
+-		} else if (PROPERTY_DESCRIPTION.equals(propertyName)) {
+-			return "ATL MediaDrm stub (no CDM)";
+-		} else if (PROPERTY_ALGORITHMS.equals(propertyName)) {
+-			return "AESCTR";
+-		} else if (PROPERTY_SYSTEM_ID.equals(propertyName)) {
+-			return "00000000000000000000000000000000";
+-		}
+-		return "";
++		DrmCapabilities c = mBackend.capabilities();
++		return c == null ? "" : c.propertyString(propertyName);
+ 	}
+ 
+ 	public byte[] getPropertyByteArray(String propertyName) {
+-		if (PROPERTY_DEVICE_UNIQUE_ID.equals(propertyName)) {
+-			return DEVICE_UNIQUE_ID.clone();
+-		}
+-		return new byte[0];
++		DrmCapabilities c = mBackend.capabilities();
++		return c == null ? new byte[0] : c.propertyBytes(propertyName);
+ 	}
+ 
+ 	public void setPropertyString(String propertyName, String value) {
+@@ -228,52 +245,87 @@ public final class MediaDrm implements AutoCloseable {
+ 		return newSessionId();
+ 	}
+ 
+-	public void closeSession(byte[] sessionId) {
+-		if (mOpenSessions > 0) {
++	public synchronized void closeSession(byte[] sessionId) {
++		if (mReleased || sessionId == null)
++			return;
++		byte[] owned = removeSessionLocked(sessionId);
++		if (owned == null)
++			return;
++		if (mOpenSessions > 0)
+ 			mOpenSessions--;
+-		}
+-		if (AtlClearKey.is(mUuid))
+-			AtlClearKey.close(sessionId);
++		mBackend.unregisterSession(owned, mBackendListener);
++		mBackend.closeSession(owned);
++	}
++
++	/* Stored session ids are private clones; callers compare by value but every backend
++	 * operation uses the stored copy. */
++	private byte[] ownedSessionLocked(byte[] sessionId) {
++		if (mReleased || sessionId == null)
++			return null;
++		for (byte[] sid : mSessions)
++			if (Arrays.equals(sid, sessionId))
++				return sid;
++		return null;
+ 	}
+ 
+-	public KeyRequest getKeyRequest(byte[] scope, byte[] init, String mimeType,
++	private byte[] removeSessionLocked(byte[] sessionId) {
++		if (mReleased || sessionId == null)
++			return null;
++		for (int i = 0; i < mSessions.size(); i++)
++			if (Arrays.equals(mSessions.get(i), sessionId))
++				return mSessions.remove(i);
++		return null;
++	}
++
++	public synchronized KeyRequest getKeyRequest(byte[] scope, byte[] init, String mimeType,
+ 			int keyType, HashMap<String, String> optionalParameters)
+ 			throws MediaDrmException {
+-		/* tv32: ClearKey is done in software (AtlClearKey); the request names the init data's key ids */
+-		if (AtlClearKey.is(mUuid))
+-			return new KeyRequest(AtlClearKey.keyRequest(init, mimeType, keyType), "", KeyRequest.REQUEST_TYPE_INITIAL);
+-		/* tv32: which DRM a stream wants, for the problem report: Widevine and PlayReady cannot be done (their CDM
+-		 * is the TV's own, for LG's apps) */
+-		System.err.println("ATL: DRM: key request for " + schemeName(mUuid) + " (" + mUuid + "), " + mimeType + ", "
+-				+ (init == null ? 0 : init.length) + " bytes of init data: no CDM, the stream cannot play");
+-		throw new MediaDrmException("ATL: no CDM - key requests unsupported");
++		byte[] owned = ownedSessionLocked(scope);
++		/* A provider release request may have no open session; ClearKey and every other
++		 * request must name a session owned by this MediaDrm. */
++		boolean noSessionRelease = owned == null && scope == null
++				&& keyType == KEY_TYPE_RELEASE && !AtlDrmManager.isClearKey(mUuid);
++		if (mReleased || (owned == null && !noSessionRelease))
++			throw new MediaDrmException("ATL: invalid or closed session");
++		try {
++			byte[] data = mBackend.getKeyRequest(owned, init, mimeType, keyType, optionalParameters);
++			int type = mBackend.getKeyRequestType(owned);
++			if (type < KeyRequest.REQUEST_TYPE_INITIAL || type > KeyRequest.REQUEST_TYPE_UPDATE)
++				type = KeyRequest.REQUEST_TYPE_INITIAL;
++			return new KeyRequest(data, "", type);
++		} catch (AtlDrmException e) {
++			throw new MediaDrmException(e.getMessage());
++		}
+ 	}
+ 
+-	public byte[] provideKeyResponse(byte[] scope, byte[] response)
++	public synchronized byte[] provideKeyResponse(byte[] scope, byte[] response)
+ 			throws MediaDrmException {
+-		if (AtlClearKey.is(mUuid)) {
+-			try {
+-				AtlClearKey.provide(scope, response);
+-			} catch (AtlClearKey.Failure e) {
+-				System.err.println(e.getMessage());
+-				throw new MediaDrmException(e.getMessage());
+-			}
+-			return new byte[0]; /* streaming keys: no key set id, as Android's ClearKey */
++		byte[] owned = ownedSessionLocked(scope);
++		if (owned == null)
++			throw new MediaDrmException("ATL: invalid or closed session");
++		try {
++			return mBackend.provideKeyResponse(owned, response);
++		} catch (AtlDrmException e) {
++			throw new MediaDrmException(e.getMessage());
+ 		}
+-		throw new MediaDrmException("ATL: no CDM - key responses unsupported");
+ 	}
+ 
+-	public HashMap<String, String> queryKeyStatus(byte[] sessionId) {
+-		return AtlClearKey.keyStatus(sessionId);
++	public synchronized HashMap<String, String> queryKeyStatus(byte[] sessionId) {
++		byte[] owned = ownedSessionLocked(sessionId);
++		if (owned == null)
++			return new HashMap<String, String>();
++		return mBackend.queryKeyStatus(owned);
+ 	}
+ 
+ 	public int getSecurityLevel(byte[] sessionId) {
+-		return SECURITY_LEVEL_SW_SECURE_CRYPTO;
++		DrmCapabilities c = mBackend.capabilities();
++		return c != null ? c.maxSecurityLevel : SECURITY_LEVEL_SW_SECURE_CRYPTO;
+ 	}
+ 
+-	public void removeKeys(byte[] sessionId) {
+-		if (AtlClearKey.is(mUuid))
+-			AtlClearKey.removeKeys(sessionId);
++	public synchronized void removeKeys(byte[] sessionId) {
++		byte[] owned = ownedSessionLocked(sessionId);
++		if (owned != null && mBackend != null)
++			mBackend.removeKeys(owned);
+ 	}
+ 
+ 	public void restoreKeys(byte[] sessionId, byte[] keySetId) {
+@@ -296,9 +348,28 @@ public final class MediaDrm implements AutoCloseable {
+ 	}
+ 
+ 	public void setOnEventListener(OnEventListener listener) {
++		setOnEventListener(listener, null);
+ 	}
+ 
+ 	public void setOnEventListener(OnEventListener listener, Handler handler) {
++		if (listener == null) {
++			mOnEventListener = null;
++			mOnEventListenerHandler = null;
++			return;
++		}
++		if (handler == null) {
++			Looper looper = Looper.myLooper();
++			if (looper == null)
++				looper = Looper.getMainLooper();
++			if (looper != null)
++				handler = new Handler(looper);
++		}
++		mOnEventListenerHandler = handler;
++		mOnEventListener = listener;
++	}
++
++	public void clearOnEventListener() {
++		setOnEventListener(null, null);
+ 	}
+ 
+ 	public void setOnExpirationUpdateListener(OnExpirationUpdateListener listener) {
+@@ -334,18 +405,32 @@ public final class MediaDrm implements AutoCloseable {
+ 		return 16;
+ 	}
+ 
+-	public int getOpenSessionCount() {
++	public synchronized int getOpenSessionCount() {
+ 		return mOpenSessions;
+ 	}
+ 
+ 	@Override
+ 	public void close() {
++		release();
++	}
++
++	public synchronized void release() {
++		if (mReleased)
++			return;
++		mReleased = true;
++		mOnEventListener = null;
++		mOnEventListenerHandler = null;
++		ArrayList<byte[]> sessions = new ArrayList<byte[]>(mSessions);
++		mSessions.clear();
++		mOpenSessions = 0;
++		for (byte[] sid : sessions) {
++			mBackend.unregisterSession(sid, mBackendListener);
++			mBackend.closeSession(sid);
++		}
++		AtlDrmManager.releaseBackend(mUuid, mBackend);
+ 	}
+ 
+-	public void release() {
+-	}
+-
+-	private static String schemeName(UUID uuid) {
++	static String schemeName(UUID uuid) {
+ 		return WIDEVINE_UUID.equals(uuid) ? "Widevine" : AtlClearKey.is(uuid) ? "ClearKey"
+ 			: PLAYREADY_UUID.equals(uuid) ? "PlayReady" : "an unknown scheme";
+ 	}
+@@ -356,19 +441,28 @@ public final class MediaDrm implements AutoCloseable {
+ 				|| PLAYREADY_UUID.equals(uuid);
+ 	}
+ 
+-	private synchronized byte[] newSessionId() {
++	private synchronized byte[] newSessionId() throws MediaDrmException {
++		if (mReleased)
++			throw new MediaDrmException("ATL: MediaDrm released");
+ 		byte[] sessionId = new byte[16];
+ 		int id;
+-		synchronized (MediaDrm.class) { /* the counter is shared: ClearKey keeps keys by session id */
++		synchronized (MediaDrm.class) { /* the counter is shared across MediaDrm instances */
+ 			id = sNextSessionId++;
+ 		}
+ 		sessionId[12] = (byte) ((id >> 24) & 0xff);
+ 		sessionId[13] = (byte) ((id >> 16) & 0xff);
+ 		sessionId[14] = (byte) ((id >> 8) & 0xff);
+ 		sessionId[15] = (byte) (id & 0xff);
++		mBackend.registerSession(sessionId, mBackendListener);
++		try {
++			mBackend.openSession(sessionId);
++		} catch (AtlDrmException e) {
++			mBackend.unregisterSession(sessionId, mBackendListener);
++			throw new MediaDrmException(e.getMessage());
++		}
+ 		mOpenSessions++;
+-		if (AtlClearKey.is(mUuid))
+-			AtlClearKey.open(sessionId);
++		mSessions.add(sessionId.clone());
+ 		return sessionId;
+ 	}
+ }
++
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 162c1a8..919fa38 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -405,6 +405,15 @@ srcs = [
+ 	'android/media/AudioTrack.java',
+ 	'android/media/ExifInterface.java',
+ 	'android/media/ImageReader.java',
++	'android/atl/drm/AtlDrmException.java',
++	'android/atl/drm/AtlDrmManager.java',
++	'android/atl/drm/DrmBackend.java',
++	'android/atl/drm/DrmCapabilities.java',
++	'android/atl/drm/NativeDrm.java',
++	'android/atl/drm/NativeDrmBackend.java',
++	'android/media/AtlClearKeyBackend.java',
++	'android/media/AtlMediaCodecCrypto.java',
++	'android/media/AtlStubDrmBackend.java',
+ 	'android/media/MediaCodec.java',
+ 	'android/media/AtlAes.java',
+ 	'android/media/AtlClearKey.java',
+-- 
+2.53.0
+

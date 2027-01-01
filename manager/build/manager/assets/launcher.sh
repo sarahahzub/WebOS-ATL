@@ -198,7 +198,11 @@ SHIM=$!
 i=0; while [ ! -S "$S" ] && [ $i -lt 1000 ] && kill -0 $SHIM 2>/dev/null; do sleep 0.02; i=$((i+1)); done
 o "wayland socket $( [ -S "$S" ] && echo ok || echo missing) after $i polls"
 # the manager's General settings (run/general.conf) first: the app's own ENV_ lines, later, win
-EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; sed -n 's/^ENV_//p' "$R/settings.conf" 2>/dev/null) | tr '\n' ' ')
+EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/drm/active.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; sed -n 's/^ENV_//p' "$R/settings.conf" 2>/dev/null) | tr '\n' ' ' )
+# per-app private storage for DRM provider persistent data (licences/certificates); no /tmp paths
+mkdir -p "$P/data/drm" 2>/dev/null
+chmod 700 "$P/data/drm" 2>/dev/null
+DRMENV="ATL_DRM_STORAGE_DIR=$P/data/drm"
 # atlfix32.so is optional. If the TV's loader can't load a preload (e.g. a symbol version is missing),
 # the process dies at exec, so test it with /bin/true first and leave it out if it fails.
 PRELOAD=
@@ -207,6 +211,14 @@ if [ -f "$M/bin/atlfix32.so" ] && LD_PRELOAD="$M/bin/atlfix32.so" /bin/true 2>/d
 else
 	o "atlfix32.so does not load under this TV's loader; starting without the preload (LG PulseAudio fix + crash backtrace off)"
 fi
+# webOS 4's Widevine CDM (libwvcdm_shared) needs libgmp.so.3, which asks for an executable
+# stack. When the app starts without the GPU path (ATL_GL=sw, run/gpu-off), the loader has
+# not made the stack executable early and dlopen(libwvcdm) fails (EINVAL). Preload it with
+# the app whenever a DRM provider is configured.
+case " $EXTRA " in
+*" ATL_DRM_PROVIDER="*)
+	[ -f /usr/lib/libgmp.so.3 ] && PRELOAD="${PRELOAD:+$PRELOAD:}/usr/lib/libgmp.so.3" ;;
+esac
 # sound goes to the TV's PulseAudio; without its socket ALSA's default falls back to a hardware device that takes the
 # audio without playing it (no sound, an underrun at every write). Where the socket is differs between webOS versions.
 PS=
@@ -265,7 +277,7 @@ env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$P/home" ANDROID_A
 	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS $PAENV \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
 	ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
-	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA \
+	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $DRMENV $EXTRA \
 	sh "$M/rt/AppRun" $TVSIZE "$D/app.apk" ${RESAPK:+"$RESAPK"} >> "$R/app.log" 2>&1 &
 ATL=$!
 o "ATL pid $ATL (kernel $(uname -r))"

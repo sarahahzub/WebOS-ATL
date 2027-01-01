@@ -68,7 +68,17 @@ struct avd_open {
 	uint32_t max_luminance;      /* cd/m2 */
 	uint32_t min_luminance;      /* 0.0001 cd/m2 */
 	uint16_t max_cll, max_fall;  /* cd/m2 */
+	/* protocol 3 (optional, ignored by protocol-2 helpers): DRM descriptor for this stream.
+	 * drm_flags 0 = clear; AVD_DRM_SECURE_PIPELINE = samples carry SVP metadata for the secure
+	 * decoder path configured with drm_type + svp_version (e.g. WIDEVINE_MODULAR, 30). */
+	uint32_t drm_flags;
+	char drm_type[48];
+	uint32_t svp_version;
+	uint32_t drm_reserved;
 };
+
+/* avd_open.drm_flags */
+enum { AVD_DRM_SECURE_PIPELINE = 1u };
 
 #define AVD_OPEN_V1_LEN 12u
 
@@ -106,7 +116,7 @@ struct avd_aclock {
 #define AVD_MAX_PAYLOAD (16u << 20)
 
 _Static_assert(sizeof(struct avd_hdr) == 16, "avd_hdr layout");
-_Static_assert(sizeof(struct avd_open) == 56, "avd_open layout");
+_Static_assert(sizeof(struct avd_open) == 116, "avd_open layout");
 _Static_assert(sizeof(struct avd_result) == 64, "avd_result layout");
 _Static_assert(sizeof(struct avd_aopen) == 16, "avd_aopen layout");
 _Static_assert(sizeof(struct avd_aclock) == 32, "avd_aclock layout");

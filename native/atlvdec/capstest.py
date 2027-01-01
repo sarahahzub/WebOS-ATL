@@ -237,6 +237,36 @@ def check_trial(exe, root, caps, env, check):
     check("4.4 has no trial", a[:3] == (True, "", ""), str(a))
 
 
+def check_secure_caps(exe, root, caps, env, check):
+    """Only the TV/platform combination verified with a secure provider advertises DRM support."""
+    cases = [
+        ("4.10.2", "m16p3", True),
+        ("4.10.2", "m16p", False),
+        ("4.10.3", "m16p3", False),
+        ("4.4.3", "m16p3", False),
+        ("3.9.3", "m16p3", False),
+        ("5.5.0", "m16p3", False),
+    ]
+    for fw, machine, wanted in cases:
+        fs(root, fw, machine, True)
+        if os.path.exists(caps):
+            os.unlink(caps)
+        if int(fw.split(".")[0]) < 5:
+            config = dict(env, ATLVDEC_LUNA="0", ATLVDEC_WINID_FILE=os.path.join(root, "missing"), SFSTUB_WEBOS4="1")
+        else:
+            config = dict(env, ATLVDEC_LUNA="0")
+        h = Helper(exe, root, caps, config)
+        try:
+            st, reply = h.ask(AVD_OPEN, open_msg(1, True))
+        finally:
+            h.stop()
+        j = json.load(open(caps))
+        got = j.get("drm")
+        want = {"securePipeline": True, "types": ["WIDEVINE_MODULAR"], "svpVersion": 30} if wanted else None
+        check("secure DRM caps for %s/%s" % (fw, machine),
+              st == 0 and j.get("backend") == "starfish" and got == want, "%s %s %s" % (st, reply, j))
+
+
 def check_places(exe, root, caps, env, check):
     """a picture smaller than the screen on models with a smaller menu layer (tv.model.osdResolution, width << 12 | height)"""
     log = Path(root, "helper.log")
@@ -411,6 +441,7 @@ def main():
     h.stop()
     check("webOS 5.5: NDL v2 loads", st == 0, "%d %s" % (st, m))
     check_dolby(exe, root, caps, env, check)
+    check_secure_caps(exe, root, caps, env, check)
 
     if fails or keep:
         print("logs in", root)

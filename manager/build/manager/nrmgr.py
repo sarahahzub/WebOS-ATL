@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.join(D, "bin"))
 import apkinfo  # noqa: E402
 import bundleapk  # noqa: E402
 import report  # noqa: E402
+import drm_plugins  # noqa: E402
 import jail_config  # noqa: E402
 import storage_files  # noqa: E402
 import tv_lights  # noqa: E402
@@ -54,6 +55,7 @@ STATUS = os.path.join(RUN, "status.txt")
 LOG = os.path.join(RUN, "nrmgr.log")
 PORT = int(os.environ.get("NRMGR_PORT", "8792"))
 MAX_APK = 400 << 20
+MAX_PLUGIN = 64 << 20
 CODE_SITE = "https://go.aftvnews.com/"  # what the Downloader app opens for a code
 WEB_PAGE = ("That link opens a web page, not an app file. Open it on your phone or PC, then upload the app here or paste "
             "the link of its download button.")
@@ -69,7 +71,7 @@ _pin_lock = threading.Lock()
 lock = threading.Lock()
 _report_lock = threading.Lock()
 busy = {"what": ""}
-NAMES = {"set_startup": "preparing an app's startup code", "from_url": "installing from a link", "from_upload": "installing an uploaded APK", "remove_app": "removing an app", "rebuild_app": "updating an app", "storage_move": "moving storage", "claim_usb_drive": "claiming a USB drive", "remove_all_apps": "removing all apps", "remove_legacy": "removing a leftover"}
+NAMES = {"set_startup": "preparing an app's startup code", "from_url": "installing from a link", "from_upload": "installing an uploaded APK", "remove_app": "removing an app", "rebuild_app": "updating an app", "storage_move": "moving storage", "claim_usb_drive": "claiming a USB drive", "remove_all_apps": "removing all apps", "remove_legacy": "removing a leftover", "install_plugin": "installing a DRM plugin", "remove_plugin": "removing a DRM plugin"}
 
 
 def log(*a):
@@ -1731,9 +1733,26 @@ CAPS_RUN = [
 
 
 # launchers made before 0.2.222 do not read the manager's General settings (run/general.conf): the line that collects
-# the app's ENV_ settings reads that file first. Rewritten like the stamp.
+# the app's ENV_ settings reads that file first. The current launcher reads the DRM plugin activation before both.
 GENERAL_RUN = (b"""EXTRA=$( (sed -n 's/^ENV_//p' "$D/apk.conf"; """,
-               b"""EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; """)
+               b"""EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/drm/active.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; """)
+GENERAL_RUN_PREV = b"""EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; """
+DRM_STORAGE_RUN = b"""# per-app private storage for DRM provider persistent data (licences/certificates); no /tmp paths
+mkdir -p "$P/data/drm" 2>/dev/null
+chmod 700 "$P/data/drm" 2>/dev/null
+DRMENV="ATL_DRM_STORAGE_DIR=$P/data/drm"
+"""
+DRM_GMP_RUN = b"""# webOS 4's Widevine CDM (libwvcdm_shared) needs libgmp.so.3, which asks for an executable
+# stack. When the app starts without the GPU path (ATL_GL=sw, run/gpu-off), the loader has
+# not made the stack executable early and dlopen(libwvcdm) fails (EINVAL). Preload it with
+# the app whenever a DRM provider is configured.
+case " $EXTRA " in
+*" ATL_DRM_PROVIDER="*)
+	[ -f /usr/lib/libgmp.so.3 ] && PRELOAD="${PRELOAD:+$PRELOAD:}/usr/lib/libgmp.so.3" ;;
+esac
+"""
+DRM_ENV_RUN = ((b'GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA \\\n',
+                b'GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $DRMENV $EXTRA \\\n'),)
 
 
 INPUT_RUN = (
@@ -1802,8 +1821,24 @@ def upgrade_launcher_stamp(appid):
     if all(o in new for o, _n in CAPS_RUN) and all(n.decode() in RUN_SH for _o, n in CAPS_RUN):
         for o, n in CAPS_RUN:
             new = new.replace(o, n, 1)
-    if GENERAL_RUN[0] in new and GENERAL_RUN[1].decode() in RUN_SH:
+    if GENERAL_RUN[0] in new:
         new = new.replace(GENERAL_RUN[0], GENERAL_RUN[1], 1)
+    elif GENERAL_RUN_PREV in new:
+        new = new.replace(GENERAL_RUN_PREV, GENERAL_RUN[1], 1)
+    if GENERAL_RUN[1] in new:
+        new = new.replace(b") | tr '\\n' ' ')\n", b") | tr '\\n' ' ' )\n", 1)
+    if DRM_STORAGE_RUN not in new and GENERAL_RUN[1] in new:
+        at = new.find(GENERAL_RUN[1])
+        end = new.find(b'\n', at)
+        if end >= 0:
+            new = new[:end + 1] + DRM_STORAGE_RUN + new[end + 1:]
+    if DRM_GMP_RUN not in new:
+        at = new.find(b"# sound goes to the TV's PulseAudio;")
+        if at >= 0:
+            new = new[:at] + DRM_GMP_RUN + new[at:]
+    for old, changed in DRM_ENV_RUN:
+        if old in new and changed not in new:
+            new = new.replace(old, changed, 1)
     for old, changed in INPUT_RUN + SOCKET_RUN:
         if old in new and changed not in new and changed.decode() in RUN_SH:
             new = new.replace(old, changed, 1)
@@ -2708,6 +2743,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                               "status": "\n".join(reversed(lines)),
                                               "storage": storage_status(),
                                               "general": read_general(),
+                                              "plugins": drm_plugins.installed_plugins(D, RUN),
                                               "legacy": legacy_items()}), "application/json")
         self.send(200, PAGE % {"css": CSS})
 
@@ -2726,7 +2762,27 @@ class H(http.server.BaseHTTPRequestHandler):
         if not self.authed():
             return self.send(403, json.dumps({"ok": False, "msg": "PIN needed (reload the page)"}), "application/json")
         more = {}  # beside ok and msg in the reply
-        if path.path == "/api/upload":
+        if path.path == "/api/drm/upload":
+            if n <= 0 or n > MAX_PLUGIN:
+                return self.send(400, json.dumps({"ok": False, "msg": "plugin file too big or empty"}), "application/json")
+            if lock.locked():
+                left = n
+                while left > 0:
+                    block = self.rfile.read(min(left, 65536))
+                    if not block:
+                        break
+                    left -= len(block)
+                return self.send(200, json.dumps({"ok": False, "msg": "busy: %s" % busy["what"]}), "application/json")
+            os.makedirs(WORK, exist_ok=True)
+            name = urllib.parse.parse_qs(path.query).get("name", ["plugin.tar.gz"])[0][:60]
+            status("receiving DRM plugin %s (%.1f MB)" % (name, n / 1048576.0))
+            try:
+                with tempfile.NamedTemporaryFile(dir=WORK, prefix="drm-", suffix=".upload") as tmp:
+                    _receive(self.rfile, tmp, n)
+                    ok, msg = work(drm_plugins.install_plugin, tmp.name, D, RUN, name)
+            except (ValueError, OSError) as exc:
+                ok, msg = False, str(exc)
+        elif path.path == "/api/upload":
             if n <= 0 or n > MAX_APK:
                 return self.send(400, json.dumps({"ok": False, "msg": "file too big or empty"}), "application/json")
             if lock.locked():
@@ -2776,6 +2832,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 ok, msg = work(storage_move, str(body.get("id", "")), str(body.get("to", "")))
             elif path.path == "/api/general":
                 ok, msg = set_general(body.get("memguard") if body.get("memguard") in ("on", "off") else None)
+            elif path.path == "/api/drm/remove":
+                ok, msg = work(drm_plugins.remove_plugin, D, RUN, str(body.get("name", "")))
             elif path.path == "/api/settings" and "startup" in body:
                 ok, msg = work(set_startup, str(body.get("id", "")), body.get("startup"))
             elif path.path == "/api/settings":
@@ -2804,6 +2862,13 @@ def main():
     write_general(read_general())  # the General settings' file for the apps' launchers: the defaults, or kept as set
     srv = Server(("0.0.0.0", PORT), H)
     url = "http://%s:%d" % (tv_ip(), PORT)
+    # Plugin probes can take their full timeout on a broken plugin; never delay the page for them.
+    def _refresh_drm_plugins():
+        try:
+            drm_plugins.refresh(D, RUN)
+        except Exception as e:
+            log("drm_plugins refresh:", repr(e))
+    threading.Thread(target=_refresh_drm_plugins, daemon=True).start()
     # the TV window shows the QR code next to the address (written before run/url: a new address makes the window
     # load the code again). Both are best effort: with the flash full the page must still start.
     png = report.qr_png(url + "/", scale=7)

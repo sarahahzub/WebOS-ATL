@@ -888,16 +888,27 @@ static void build_load(char *p, size_t n, const struct avd_open *o, int audio)
 	if (o->dolby_profile && o->codec == AVD_CODEC_HEVC && caps.dolby_vision != 0 && !(no_dv && !strcmp(no_dv, "0")))
 		snprintf(dv, sizeof(dv), ",\"DolbyHdrInfo\":{\"encryptionType\":\"clear\",\"profileId\":%u,\"trackType\":\"single\"}",
 		         o->dolby_profile);
+	char drm[160] = "", svp[48] = "";
+	if ((o->drm_flags & AVD_DRM_SECURE_PIPELINE) && o->drm_type[0]) {
+		char t[80];
+		json_str(t, sizeof(t), o->drm_type);
+		snprintf(drm, sizeof(drm), ",\"drm\":{\"type\":\"%s\"}", t);
+		if (o->svp_version)
+			snprintf(svp, sizeof(svp), ",\"svpVersion\":%u", o->svp_version);
+	}
+	/* Clear streams keep the provider name every webOS player already expects; only the secure DRM
+	 * pipeline uses the app id. */
+	const char *provider = drm[0] ? app : "webosatl";
 	snprintf(p, n,
-	         "{\"args\":[{\"mediaTransportType\":\"BUFFERSTREAM\",\"option\":{\"appId\":\"%s\"%s%s%s,"
-	         "\"externalStreamingInfo\":{\"contents\":{\"codec\":{\"video\":\"%s\"%s},\"esInfo\":%s,\"format\":\"RAW\",\"provider\":\"webosatl\"%s%s},"
-	         "\"streamQualityInfo\":true,\"streamQualityInfoNonFlushable\":true,\"audioSync\":%s,\"restartStreaming\":false,"
+	         "{\"args\":[{\"mediaTransportType\":\"BUFFERSTREAM\",\"option\":{\"appId\":\"%s\"%s%s%s%s,"
+	         "\"externalStreamingInfo\":{\"contents\":{\"codec\":{\"video\":\"%s\"%s},\"esInfo\":%s,\"format\":\"RAW\",\"provider\":\"%s\"%s%s},"
+	         "\"streamQualityInfo\":true,\"streamQualityInfoNonFlushable\":true,\"audioSync\":%s,\"restartStreaming\":false%s,"
 	         "\"bufferingCtrInfo\":{\"bufferMaxLevel\":0,\"bufferMinLevel\":0,\"preBufferByte\":0,\"qBufferLevelAudio\":0,\"qBufferLevelVideo\":0,"
 	         "\"srcBufferLevelAudio\":{\"minimum\":1,\"maximum\":%d},\"srcBufferLevelVideo\":{\"minimum\":1,\"maximum\":8388608}}},"
 	         "\"needAudio\":%s,\"queryPosition\":false,\"lowDelayMode\":%s,\"transmission\":{\"contentsType\":\"LIVE\"},"
 	         "\"adaptiveStreaming\":{\"audioOnly\":false%s,\"maxWidth\":%d,\"maxHeight\":%d,\"maxFrameRate\":%d}}}]}",
-	         app, win[0] ? ",\"windowId\":\"" : "", win, win[0] ? "\"" : "", codec_name(o->codec), !audio ? "" : a_enc == 5 ? ",\"audio\":\"AC3\"" : a_enc == 6 ? ",\"audio\":\"AC3 PLUS\"" : ",\"audio\":\"PCM\"",
-	         es, pcm, dv, audio || env_on("ATLVDEC_SF_AUDIOSYNC") ? "true" : "false", audio ? 1 << 20 : 32768, audio ? "true" : "false",
+	         app, win[0] ? ",\"windowId\":\"" : "", win, win[0] ? "\"" : "", drm, codec_name(o->codec), !audio ? "" : a_enc == 5 ? ",\"audio\":\"AC3\"" : a_enc == 6 ? ",\"audio\":\"AC3 PLUS\"" : ",\"audio\":\"PCM\"",
+	         es, provider, pcm, dv, audio || env_on("ATLVDEC_SF_AUDIOSYNC") ? "true" : "false", svp, audio ? 1 << 20 : 32768, audio ? "true" : "false",
 	         env_on("ATLVDEC_SF_LOWDELAY") ? "true" : "false",
 	         o->fps_milli ? ",\"adaptiveResolution\":true" : "", mw, mh, mfps);
 	lim_load.w = o->fps_milli ? (uint32_t)mw : 0, lim_load.h = (uint32_t)mh, lim_load.fps = mfps;
@@ -2160,7 +2171,9 @@ int sf_same_stream(const struct avd_open *o)
 {
 	return (loaded || pair_wait) && o->codec == cur.codec && o->dolby_profile == cur.dolby_profile &&
 	       hdr_kind(o->transfer) == hdr_kind(cur.transfer) &&
-	       ((o->width == cur.width && o->height == cur.height && !rsz.on) || takes_size(o));
+	       ((o->width == cur.width && o->height == cur.height && !rsz.on) || takes_size(o)) &&
+	       o->drm_flags == cur.drm_flags && o->svp_version == cur.svp_version &&
+	       !strcmp(o->drm_type, cur.drm_type);
 }
 
 static void kept_clear(void)

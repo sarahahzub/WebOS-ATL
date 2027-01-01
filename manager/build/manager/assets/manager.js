@@ -27,6 +27,19 @@ $('file').onchange=e=>{const f=e.target.files[0];upload(f);e.target.value=''}; /
 ['dragenter','dragover'].forEach(n=>d.addEventListener(n,e=>{e.preventDefault();d.classList.add('on')}));
 ['dragleave','drop'].forEach(n=>d.addEventListener(n,e=>{e.preventDefault();d.classList.remove('on')}));
 d.addEventListener('drop',e=>upload(e.dataTransfer.files[0]));
+function drmUpload(f){if(!f||busy)return;
+ const m=$('dmsg');m.textContent='';m.className='msg ';
+ if(f.size>64*1048576){m.textContent='That plugin file is over 64 MB, too big to install.';m.className='msg err';return} /* MAX_PLUGIN in nrmgr.py */
+ if(!/\.(tar\.gz|tgz|zip)$/i.test(f.name)){m.textContent='That is not a plugin bundle (.tar.gz, .tgz or .zip)';m.className='msg err';return}
+ prog(true,'Uploading '+f.name+' and installing...');
+ api('/api/drm/upload?name='+encodeURIComponent(f.name),f,{'Content-Type':'application/octet-stream'}).then(j=>{m.textContent=j.msg;m.className='msg '+(j.ok?'ok':'err')}).catch(e=>{m.textContent=LOST;m.className='msg err'}).then(()=>{prog(false);refresh()})}
+$('drmfile').onchange=e=>{const f=e.target.files[0];drmUpload(f);e.target.value=''};
+const dd=$('drmdrop');
+['dragenter','dragover'].forEach(n=>dd.addEventListener(n,e=>{e.preventDefault();dd.classList.add('on')}));
+['dragleave','drop'].forEach(n=>dd.addEventListener(n,e=>{e.preventDefault();dd.classList.remove('on')}));
+dd.addEventListener('drop',e=>drmUpload(e.dataTransfer.files[0]));
+function drmRemove(name){if(confirm('Remove DRM plugin '+name+'? Apps will fall back to the built-in DRM stub until another plugin is installed.'))run('/api/drm/remove',JSON.stringify({name:name}),null,'Removing DRM plugin '+name+'...')}
+function drmCard(items){if(!items||!items.length)return '<div class=empty>No DRM plugins installed.</div>';let h='';items.forEach(p=>{h+='<div class=row2><span class=lbl>'+esc(p.label)+' <small>'+(p.builtin?'built-in':'uploaded')+' &middot; priority '+p.priority+' &middot; '+(p.active?'probe passed':'inactive')+'</small></span>'+(p.builtin?'':'<button class=bad style="padding:6px 10px;font-size:13px" onclick="drmRemove(\''+esc(p.name.replace(/['\\\r\n\u2028\u2029]/g,' '))+'\')">Remove</button>')+'</div>'});return h}
 function esc(t){return (t||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function seg(id,key,val,opts){return '<span class=seg>'+opts.map(o=>'<button class="'+(o[0]==val?'sel':'')+'" onclick="set(\''+id+'\',\''+key+'\',\''+o[0]+'\')">'+o[1]+'</button>').join('')+'</span>'}
 async function set(id,k,v){const b={id:id};b[k]=(k=='cursor'||k=='hw')?v=='on':v;const j=await api('/api/settings',JSON.stringify(b));msg(j.msg,j.ok?'ok':'err');refresh()}
@@ -73,7 +86,7 @@ function storageCard(s){
  const blocked=s.apps.filter(a=>a.on_usb&&!a.usb_ok);
  if(blocked.length)h+='<div class=msg err>USB drive not connected — reconnect '+(blocked[0].usb_drive||'it')+' to use: '+blocked.map(a=>esc(a.title)).join(', ')+'</div>';
  return h}
-const open_={};let last='';
+const open_={};let last='',lastPlugins='';
 function tog(id){open_[id]=!open_[id];const e=document.getElementById('a_'+id.replace(/\./g,'_'));if(e)e.classList.toggle('open',!!open_[id])}
 const CHEV='<svg width=18 height=18 viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill=none stroke="#e8eaf0" stroke-width=2.4 stroke-linecap=round stroke-linejoin=round></path></svg>';
 $('genchev').innerHTML=CHEV;let lastGen='';
@@ -108,6 +121,7 @@ async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-
  $('log').textContent=s.status||'';if(s.busy&&(!busy||theirs)){prog(true,'Busy: '+s.busy);theirs=true}else if(!s.busy&&theirs)prog(false)
  $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;
  if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}
+ const plugs=s.plugins||[];const pk=JSON.stringify(plugs);if(pk!==lastPlugins){lastPlugins=pk;$('drmplugins').innerHTML=drmCard(plugs)}
  const key=JSON.stringify([s.apps,s.legacy]);if(key===last)return;last=key;
  $('apps').innerHTML=s.apps.length?s.apps.map(card).join(''):'<div class=empty>No apps yet. Add your first one above.</div>'
  $('legacy').innerHTML=legacyCard(s.legacy);}
