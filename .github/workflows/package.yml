@@ -1,0 +1,94 @@
+name: Manager IPK
+# manager/build/build.sh in the Debian armel build environment of the runtime, as the artifact atl-webos-<version>.
+# Called by build.yml with the permissions of the caller; actions: write replaces a stale build
+# environment cache entry.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "IPK version (x.y.z)"
+        type: string
+        required: true
+      sha:
+        description: "commit to build"
+        type: string
+        required: true
+      runtime:
+        description: "runtime image in release builds-2 (atl32-<name>-<run>.sqfs); empty = the artifact `runtime` of this run"
+        type: string
+        default: ""
+    outputs:
+      runtime:
+        description: "file name of the runtime image in the IPK"
+        value: ${{ jobs.ipk.outputs.runtime }}
+jobs:
+  ipk:
+    name: Build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    outputs:
+      runtime: ${{ steps.rt.outputs.asset }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VER: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ inputs.sha }}" }
+      - name: Run 32-bit ARM natively (no QEMU handlers)
+        run: bash .github/scripts/check-arm32.sh
+      - name: Host tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq squashfs-tools zstd binutils-arm-linux-gnueabi libdeflate-tools > /dev/null
+      - name: Plan (build environment key)
+        id: plan
+        run: sudo -E env "PATH=$PATH" bash runtime-build/build/32/ci.sh plan "$GITHUB_WORKSPACE/runtime-build"
+      - name: Prepare armel build environment
+        uses: ./.github/actions/build-environment
+        with:
+          key: ${{ steps.plan.outputs.env_key }}
+      - name: Build container
+        run: docker run -d --name atl32-build --platform linux/arm/v5 atl32-env setarch linux32 sleep infinity
+      - name: Runtime image of this run
+        if: inputs.runtime == ''
+        uses: actions/download-artifact@v4
+        with: { name: runtime, path: rt }
+      - name: Runtime image
+        id: rt
+        env: { A: "${{ inputs.runtime }}" }
+        run: |
+          [ -z "$A" ] || { mkdir -p rt && gh release download builds-2 -R "$GITHUB_REPOSITORY" -p "$A" -p "$A.sha256" -D rt; }
+          [ -n "$A" ] || A=$(cd rt && ls atl32-*.sqfs)
+          [ -f "rt/$A" ] || { echo "::error::no runtime image"; exit 1; }
+          (cd rt && sha256sum -c "$A.sha256")
+          echo "asset=$A" >> "$GITHUB_OUTPUT"
+          echo "Runtime: \`$A\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: "cache: FFmpeg libraries"
+        id: c_ff
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ffmpeg
+          key: atl32-ffmpeg-${{ hashFiles('runtime-build/build/32/ffmpeg/**') }}
+      - name: "FFmpeg from source (runtime-build/build/32/ffmpeg/: decoders, libavformat)"
+        if: steps.c_ff.outputs.cache-hit != 'true'
+        run: bash runtime-build/build/32/ffmpeg/ffmpeg.sh build "$RUNNER_TEMP/ffmpeg"
+      - name: "save: FFmpeg libraries"
+        if: steps.c_ff.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ffmpeg
+          key: atl32-ffmpeg-${{ hashFiles('runtime-build/build/32/ffmpeg/**') }}
+      - name: Build (manager/build/build.sh)
+        env: { FFMPEG_LIBS: "${{ runner.temp }}/ffmpeg" }
+        run: bash manager/build/build.sh "rt/${{ steps.rt.outputs.asset }}" "$VER" out
+      - name: IPK
+        run: |
+          f=out/io.github.sarahahzub.webosatl_${VER}_arm.ipk
+          ls -la "$f"
+          echo "| IPK | Size | SHA-256 |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| \`$(basename "$f")\` | $(stat -c %s "$f") B | \`$(sha256sum "$f" | cut -d' ' -f1)\` |" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atl-webos-${{ inputs.version }}
+          path: out/io.github.sarahahzub.webosatl_${{ inputs.version }}_arm.ipk
+          retention-days: 30
+          compression-level: 0

@@ -4,7 +4,8 @@ Builds `runtime32.sqfs`: Android Translation Layer (ATL), ART, bionic_translatio
 armel softfp (armv7), with GTK 4 and the libraries they need, as a relocatable AppDir with a precompiled ART boot
 image. `../manager/build/build.sh` turns it into the no-root manager IPK.
 
-The build runs on GitHub Actions (`../.github/workflows/atl-build32.yml`) on one `ubuntu-24.04-arm` runner: its
+The build runs on GitHub Actions (`../.github/workflows/runtime.yml`, started by hand
+with `atl-build32.yml`) on one `ubuntu-24.04-arm` runner: its
 Neoverse N2 runs AArch32 natively, so there is no emulation.
 
 ## Inputs (`atl-build32.yml`)
