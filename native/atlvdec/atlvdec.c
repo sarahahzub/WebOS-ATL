@@ -47,6 +47,7 @@
 
 #include "caps.h"
 #include "proto.h"
+#include "tg_vm.h"
 #include "ssguard.h"
 #include "sf.h"
 
@@ -483,13 +484,30 @@ static int load(void)
 static int linger_on;
 static struct timespec linger_t0;
 
+/* NDL keeps the pinned pointers rebuilt by a TGVM program past p_Play(), for the whole loaded
+ * stream; per-run temporary allocations are already released by tg_vm_exec. */
+static struct tg_vm vm;
+static int vm_inited;
+
+static void vm_cleanup(void)
+{
+	if (!vm_inited)
+		return;
+	tg_vm_destroy(&vm);
+	memset(&vm, 0, sizeof(vm));
+	vm_inited = 0;
+}
+
 static void unload(void)
 {
 	linger_on = 0;
-	if (!loaded)
+	if (!loaded) {
+		vm_cleanup();
 		return;
+	}
 	loaded = 0;
 	int rc = p_Unload();
+	vm_cleanup();
 	LOG("NDL_DirectMediaUnload() = %d (fed %lu, failed %lu)", rc, nfeed, nfail);
 }
 
@@ -841,7 +859,23 @@ static void do_feed(void *buf, uint32_t len, long long due_ns, long long recv_ns
 			return;
 	}
 	long long pts = ms_since_load(), now = mono_ns();
-	int rc = p_Play(buf, len, pts);
+	uint8_t *fbuf = (uint8_t *) buf;
+	uint32_t flen = len, plen = 0;
+	int off = tg_vm_find(buf, len, &plen);
+	if (off > 0) {
+		p_Play(buf, (uint32_t) off, pts);
+		fbuf += off;
+	}
+	if (off >= 0) {
+		if (!vm_inited) {
+			if (tg_vm_init(&vm)) return;
+			vm_inited = 1;
+		}
+		if (tg_vm_unwrap(&vm, fbuf, plen, &fbuf, &flen) < 0)
+			return;
+	}
+	int rc = p_Play(fbuf, flen, pts);
+	len = flen;
 	nfeed++;
 	if (rc)
 		nfail++;

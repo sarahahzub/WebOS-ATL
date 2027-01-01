@@ -379,6 +379,7 @@ void caps_write(const char *backend)
 			int svp;
 		} tested[] = {
 			{"4.10.2", "m16p3", "WIDEVINE_MODULAR", 30},
+			{"4.10.2", "m16p3", "PLAYREADY", 30},
 		};
 		const char *types[4];
 		int ntypes = 0, svp = 0;

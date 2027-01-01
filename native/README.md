@@ -31,6 +31,9 @@ all of them.
 - **Screensaver guard** (`ssguard.c`): keeps the TV's screensaver off while video plays.
 - **Bench without a TV:** `python3 atlvdec/sftest.py` builds atlvdec against the stub pipeline (`ndl_stub.c`,
   `sf_stub.c`) and plays scripted scenarios; `feedtest.c` feeds a raw stream.
+- **TGVM Secure State Unit (SSU):** the H.264 SEI `user_data_unregistered` carrier, SSU payload,
+  role-based trust boundaries, VM instruction set, memory model, sealing/CRC verification and
+  resource limits are specified in [atlvdec/tgvm-secure-state-unit.md](atlvdec/tgvm-secure-state-unit.md).
 
 ## atlcbe
 
