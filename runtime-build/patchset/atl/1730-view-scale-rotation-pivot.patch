@@ -1,0 +1,397 @@
+From 2cb3de42a0da29a32cb6d8d1cabc274ae4a8815b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 17:38:20 -0600
+Subject: [PATCH] View: scale, rotation and pivot
+
+setScaleX/Y, setRotation, setRotationX/Y and setPivotX/Y did nothing: a card that grows with the focus, a turning icon and
+every scale animation stood still. The view is now placed with them, so clicks and visible rectangles follow. getMatrix()
+is the view's matrix, and View.ROTATION, ROTATION_X, ROTATION_Y, X and Y, which apps found empty, are there.
+
+The native side read a view's size and translation by the fields' names in the app's own class: a view with fields named
+left, right, top, bottom or translationX was misplaced or not drawn. They are looked up in View.
+---
+
+diff --git a/src/api-impl-jni/handle_cache.c b/src/api-impl-jni/handle_cache.c
+index 5ea1dfd..754ece1 100644
+--- a/src/api-impl-jni/handle_cache.c
++++ b/src/api-impl-jni/handle_cache.c
+@@ -58,6 +58,19 @@ void set_up_handle_cache(JNIEnv *env)
+ 	handle_cache.view.class = _REF((*env)->FindClass(env, "android/view/View"));
+ 	if ((*env)->ExceptionCheck(env))
+ 		atl_describe_exception(env, __func__);
++	/* looked up in View: an app's own view may have fields of the same names */
++	handle_cache.view_field.left = _FIELD_ID(handle_cache.view.class, "left", "I");
++	handle_cache.view_field.top = _FIELD_ID(handle_cache.view.class, "top", "I");
++	handle_cache.view_field.right = _FIELD_ID(handle_cache.view.class, "right", "I");
++	handle_cache.view_field.bottom = _FIELD_ID(handle_cache.view.class, "bottom", "I");
++	handle_cache.view_field.translationX = _FIELD_ID(handle_cache.view.class, "translationX", "F");
++	handle_cache.view_field.translationY = _FIELD_ID(handle_cache.view.class, "translationY", "F");
++	handle_cache.view_field.atlTransformed = _FIELD_ID(handle_cache.view.class, "atlTransformed", "Z");
++	handle_cache.view_field.pivotX = _FIELD_ID(handle_cache.view.class, "pivotX", "F");
++	handle_cache.view_field.pivotY = _FIELD_ID(handle_cache.view.class, "pivotY", "F");
++	handle_cache.view_field.atlDrawnScaleX = _FIELD_ID(handle_cache.view.class, "atlDrawnScaleX", "F");
++	handle_cache.view_field.atlDrawnScaleY = _FIELD_ID(handle_cache.view.class, "atlDrawnScaleY", "F");
++	handle_cache.view_field.rotation = _FIELD_ID(handle_cache.view.class, "rotation", "F");
+ 	handle_cache.view.setLayoutParams = _METHOD(handle_cache.view.class, "setLayoutParams", "(Landroid/view/ViewGroup$LayoutParams;)V");
+ 	if ((*env)->ExceptionCheck(env))
+ 		atl_describe_exception(env, __func__);
+diff --git a/src/api-impl-jni/handle_cache.h b/src/api-impl-jni/handle_cache.h
+index 3cb7d5b..58f290e 100644
+--- a/src/api-impl-jni/handle_cache.h
++++ b/src/api-impl-jni/handle_cache.h
+@@ -206,6 +206,20 @@ struct handle_cache {
+ 	struct {
+ 		jclass class;
+ 	} io_exception;
++	struct {
++		jfieldID left;
++		jfieldID top;
++		jfieldID right;
++		jfieldID bottom;
++		jfieldID translationX;
++		jfieldID translationY;
++		jfieldID atlTransformed;
++		jfieldID pivotX;
++		jfieldID pivotY;
++		jfieldID atlDrawnScaleX;
++		jfieldID atlDrawnScaleY;
++		jfieldID rotation;
++	} view_field;
+ };
+ 
+ extern struct handle_cache handle_cache;
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 73ffa40..1db101f 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1293,8 +1293,23 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobjec
+ 	}
+ 
+ 	if (wrapper->jobj) {
+-		allocation.x += _GET_FLOAT_FIELD(wrapper->jobj, "translationX");
+-		allocation.y += _GET_FLOAT_FIELD(wrapper->jobj, "translationY");
++		allocation.x += (*env)->GetFloatField(env, wrapper->jobj, handle_cache.view_field.translationX);
++		allocation.y += (*env)->GetFloatField(env, wrapper->jobj, handle_cache.view_field.translationY);
++		if ((*env)->GetBooleanField(env, wrapper->jobj, handle_cache.view_field.atlTransformed)) {
++			float px = (*env)->GetFloatField(env, wrapper->jobj, handle_cache.view_field.pivotX), py = (*env)->GetFloatField(env, wrapper->jobj, handle_cache.view_field.pivotY);
++			float sx = (*env)->GetFloatField(env, wrapper->jobj, handle_cache.view_field.atlDrawnScaleX), sy = (*env)->GetFloatField(env, wrapper->jobj, handle_cache.view_field.atlDrawnScaleY);
++			px = isnan(px) ? width / 2.f : px;
++			py = isnan(py) ? height / 2.f : py;
++			/* 0 has no way back from the screen to the view, which GTK needs: too small to be seen instead */
++			sx = fabsf(sx) < 1e-4f ? 1e-4f : sx;
++			sy = fabsf(sy) < 1e-4f ? 1e-4f : sy;
++			GskTransform *t = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(allocation.x + px, allocation.y + py));
++			t = gsk_transform_rotate(t, atl_normalize_angle((*env)->GetFloatField(env, wrapper->jobj, handle_cache.view_field.rotation)));
++			t = gsk_transform_scale(t, sx, sy);
++			t = gsk_transform_translate(t, &GRAPHENE_POINT_INIT(-px, -py));
++			gtk_widget_allocate(widget, allocation.width, allocation.height, -1, t); /* takes the transform */
++			return;
++		}
+ 	}
+ 
+ 	gtk_widget_size_allocate(widget, &allocation, -1);
+@@ -1615,8 +1630,8 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetFullscreen(JNIEnv *env, j
+ 				if (monitor && layout->real_width <= geometry.width && layout->real_width > geometry.width - 200 && layout->real_height <= geometry.height && layout->real_height > geometry.height - 200) {
+ 					layout->real_width = geometry.width;
+ 					layout->real_height = geometry.height;
+-					_SET_INT_FIELD(this, "right", geometry.width);
+-					_SET_INT_FIELD(this, "bottom", geometry.height);
++					(*env)->SetIntField(env, this, handle_cache.view_field.right, geometry.width);
++					(*env)->SetIntField(env, this, handle_cache.view_field.bottom, geometry.height);
+ 				}
+ 			}
+ 		} else {
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 4eeead2..8a6a070 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -210,8 +210,8 @@ static gboolean wrapper_java_size_empty(WrapperWidget *wrapper)
+ 	JNIEnv *env = get_jni_env();
+ 	if (!wrapper->jobj)
+ 		return TRUE;
+-	jint w = _GET_INT_FIELD(wrapper->jobj, "right") - _GET_INT_FIELD(wrapper->jobj, "left");
+-	jint h = _GET_INT_FIELD(wrapper->jobj, "bottom") - _GET_INT_FIELD(wrapper->jobj, "top");
++	jint w = (*env)->GetIntField(env, wrapper->jobj, handle_cache.view_field.right) - (*env)->GetIntField(env, wrapper->jobj, handle_cache.view_field.left);
++	jint h = (*env)->GetIntField(env, wrapper->jobj, handle_cache.view_field.bottom) - (*env)->GetIntField(env, wrapper->jobj, handle_cache.view_field.top);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		(*env)->ExceptionClear(env);
+ 		return FALSE;
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 660ea64..9b1c67e 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -655,6 +655,61 @@ public class View implements Drawable.Callback {
+ 		}
+ 	};
+ 
++	public static final Property<View, Float> ROTATION = new FloatProperty<View>("rotation") {
++		@Override
++		public void setValue(View object, float value) {
++			object.setRotation(value);
++		}
++		@Override
++		public Float get(View object) {
++			return object.getRotation();
++		}
++	};
++
++	public static final Property<View, Float> ROTATION_X = new FloatProperty<View>("rotationX") {
++		@Override
++		public void setValue(View object, float value) {
++			object.setRotationX(value);
++		}
++		@Override
++		public Float get(View object) {
++			return object.getRotationX();
++		}
++	};
++
++	public static final Property<View, Float> ROTATION_Y = new FloatProperty<View>("rotationY") {
++		@Override
++		public void setValue(View object, float value) {
++			object.setRotationY(value);
++		}
++		@Override
++		public Float get(View object) {
++			return object.getRotationY();
++		}
++	};
++
++	public static final Property<View, Float> X = new FloatProperty<View>("x") {
++		@Override
++		public void setValue(View object, float value) {
++			object.setX(value);
++		}
++		@Override
++		public Float get(View object) {
++			return object.getX();
++		}
++	};
++
++	public static final Property<View, Float> Y = new FloatProperty<View>("y") {
++		@Override
++		public void setValue(View object, float value) {
++			object.setY(value);
++		}
++		@Override
++		public Float get(View object) {
++			return object.getY();
++		}
++	};
++
+ 	public static final Property<View, Float> SCALE_Y = new FloatProperty<View>("scaleY") {
+ 		@Override
+ 		public void setValue(View object, float value) {
+@@ -1091,6 +1146,20 @@ public class View implements Drawable.Callback {
+ 			setTranslationX(a.getDimension(com.android.internal.R.styleable.View_translationX, 0));
+ 		if (a.hasValue(com.android.internal.R.styleable.View_translationY))
+ 			setTranslationY(a.getDimension(com.android.internal.R.styleable.View_translationY, 0));
++		if (a.hasValue(com.android.internal.R.styleable.View_scaleX))
++			setScaleX(a.getFloat(com.android.internal.R.styleable.View_scaleX, 1f));
++		if (a.hasValue(com.android.internal.R.styleable.View_scaleY))
++			setScaleY(a.getFloat(com.android.internal.R.styleable.View_scaleY, 1f));
++		if (a.hasValue(com.android.internal.R.styleable.View_rotation))
++			setRotation(a.getFloat(com.android.internal.R.styleable.View_rotation, 0f));
++		if (a.hasValue(com.android.internal.R.styleable.View_rotationX))
++			setRotationX(a.getFloat(com.android.internal.R.styleable.View_rotationX, 0f));
++		if (a.hasValue(com.android.internal.R.styleable.View_rotationY))
++			setRotationY(a.getFloat(com.android.internal.R.styleable.View_rotationY, 0f));
++		if (a.hasValue(com.android.internal.R.styleable.View_transformPivotX))
++			setPivotX(a.getDimension(com.android.internal.R.styleable.View_transformPivotX, 0));
++		if (a.hasValue(com.android.internal.R.styleable.View_transformPivotY))
++			setPivotY(a.getDimension(com.android.internal.R.styleable.View_transformPivotY, 0));
+ 		if (a.hasValue(com.android.internal.R.styleable.View_minWidth))
+ 			minWidth = a.getDimensionPixelSize(com.android.internal.R.styleable.View_minWidth, 0);
+ 
+@@ -1270,7 +1339,8 @@ public class View implements Drawable.Callback {
+ 			return;
+ 		}
+ 		int saved = c.save();
+-		c.translate(v.getLeft() - g.getScrollX() + v.getTranslationX(), v.getTop() - g.getScrollY() + v.getTranslationY());
++		c.translate(v.getLeft() - g.getScrollX(), v.getTop() - g.getScrollY());
++		c.concat(v.getMatrix());
+ 		if (atl_is_video(v)) {
+ 			c.atlMarkVideo(v.getWidth(), v.getHeight(), v.widget);
+ 		} else {
+@@ -2416,7 +2486,6 @@ public class View implements Drawable.Callback {
+ 		return java.util.Arrays.copyOf(tmp, n);
+ 	}
+ 
+-	public float getRotation() { return 0.f; }
+ 
+ 	public void bringToFront() {
+ 		if (parent instanceof ViewGroup)
+@@ -2501,7 +2570,14 @@ public class View implements Drawable.Callback {
+ 
+ 	protected native boolean native_getMatrix(long widget, long matrix);
+ 	public Matrix getMatrix() {
+-		return Matrix.IDENTITY_MATRIX;
++		if (!atlTransformed && translationX == 0 && translationY == 0)
++			return Matrix.IDENTITY_MATRIX;
++		Matrix m = new Matrix();
++		m.setTranslate(-getPivotX(), -getPivotY());
++		m.postScale(atlDrawnScaleX, atlDrawnScaleY);
++		m.postRotate(rotation);
++		m.postTranslate(getPivotX() + translationX, getPivotY() + translationY);
++		return m;
+ 	}
+ 
+ 	protected static final int[] EMPTY_STATE_SET = new int[0];
+@@ -3117,24 +3193,85 @@ public class View implements Drawable.Callback {
+ 
+ 	public native void getWindowVisibleDisplayFrame(Rect rect);
+ 
+-	public void setRotation(float rotation) {}
+-	public void setRotationX(float deg) {}
+-	public void setRotationY(float deg) {}
++	private float scaleX = 1, scaleY = 1, rotation, rotationX, rotationY;
++	private float pivotX = Float.NaN, pivotY = Float.NaN; /* NaN: the middle */
++	/* read by native_layout, which places the view with them */
++	private boolean atlTransformed;
++	private float atlDrawnScaleX = 1, atlDrawnScaleY = 1;
++
++	private void atlTransformChanged() {
++		/* ponytail: a turn around X or Y only makes the view narrower; add the perspective if an app's card flips need it */
++		atlDrawnScaleX = scaleX * (float)Math.cos(Math.toRadians(rotationY));
++		atlDrawnScaleY = scaleY * (float)Math.cos(Math.toRadians(rotationX));
++		atlTransformed = atlDrawnScaleX != 1 || atlDrawnScaleY != 1 || rotation != 0;
++		if (parent instanceof View)
++			((View)parent).native_queueAllocate(((View)parent).widget);
++		atlLookChanged();
++	}
++
++	public void setRotation(float value) {
++		if (rotation == value)
++			return;
++		rotation = value;
++		atlTransformChanged();
++	}
++
++	public void setRotationX(float value) {
++		if (rotationX == value)
++			return;
++		rotationX = value;
++		atlTransformChanged();
++	}
++
++	public void setRotationY(float value) {
++		if (rotationY == value)
++			return;
++		rotationY = value;
++		atlTransformChanged();
++	}
++
++	public void setScaleX(float value) {
++		if (scaleX == value)
++			return;
++		scaleX = value;
++		atlTransformChanged();
++	}
+ 
+-	public float getRotationX() { return 0.f; }
+-	public float getRotationY() { return 0.f; }
++	public void setScaleY(float value) {
++		if (scaleY == value)
++			return;
++		scaleY = value;
++		atlTransformChanged();
++	}
++
++	public void setPivotX(float value) {
++		if (pivotX == value)
++			return;
++		pivotX = value;
++		atlTransformChanged();
++	}
+ 
+-	public void setScaleX(float scaleX) {}
+-	public void setScaleY(float scaleY) {}
++	public void setPivotY(float value) {
++		if (pivotY == value)
++			return;
++		pivotY = value;
++		atlTransformChanged();
++	}
+ 
+-	public float getScaleX() { return 1.f; }
+-	public float getScaleY() { return 1.f; }
++	public void resetPivot() {
++		pivotX = pivotY = Float.NaN;
++		atlTransformChanged();
++	}
+ 
+-	public void setPivotX(float pivot_x) {}
+-	public void setPivotY(float pivot_y) {}
++	public boolean isPivotSet() { return !Float.isNaN(pivotX) || !Float.isNaN(pivotY); }
+ 
+-	public float getPivotX() { return 0.f; }
+-	public float getPivotY() { return 0.f; }
++	public float getRotation() { return rotation; }
++	public float getRotationX() { return rotationX; }
++	public float getRotationY() { return rotationY; }
++	public float getScaleX() { return scaleX; }
++	public float getScaleY() { return scaleY; }
++	public float getPivotX() { return Float.isNaN(pivotX) ? getWidth() / 2f : pivotX; }
++	public float getPivotY() { return Float.isNaN(pivotY) ? getHeight() / 2f : pivotY; }
+ 
+ 	private float atl_translation_z;
+ 
+diff --git a/src/api-impl/android/view/ViewPropertyAnimator.java b/src/api-impl/android/view/ViewPropertyAnimator.java
+index 240e8c0..bc8a46d 100644
+--- a/src/api-impl/android/view/ViewPropertyAnimator.java
++++ b/src/api-impl/android/view/ViewPropertyAnimator.java
+@@ -124,6 +124,54 @@ public class ViewPropertyAnimator {
+ 		return this;
+ 	}
+ 
++	public ViewPropertyAnimator rotationX(float value) {
++		values.add(PropertyValuesHolder.ofFloat("rotationX", value));
++		scheduleAutoStart();
++		return this;
++	}
++
++	public ViewPropertyAnimator rotationY(float value) {
++		values.add(PropertyValuesHolder.ofFloat("rotationY", value));
++		scheduleAutoStart();
++		return this;
++	}
++
++	public ViewPropertyAnimator rotationXBy(float value) {
++		values.add(PropertyValuesHolder.ofFloat("rotationX", view.getRotationX() + value));
++		scheduleAutoStart();
++		return this;
++	}
++
++	public ViewPropertyAnimator rotationYBy(float value) {
++		values.add(PropertyValuesHolder.ofFloat("rotationY", view.getRotationY() + value));
++		scheduleAutoStart();
++		return this;
++	}
++
++	public ViewPropertyAnimator scaleXBy(float value) {
++		values.add(PropertyValuesHolder.ofFloat(View.SCALE_X, view.getScaleX() + value));
++		scheduleAutoStart();
++		return this;
++	}
++
++	public ViewPropertyAnimator scaleYBy(float value) {
++		values.add(PropertyValuesHolder.ofFloat(View.SCALE_Y, view.getScaleY() + value));
++		scheduleAutoStart();
++		return this;
++	}
++
++	public ViewPropertyAnimator translationYBy(float value) {
++		values.add(PropertyValuesHolder.ofFloat(View.TRANSLATION_Y, view.getTranslationY() + value));
++		scheduleAutoStart();
++		return this;
++	}
++
++	public ViewPropertyAnimator alphaBy(float value) {
++		values.add(PropertyValuesHolder.ofFloat("alpha", view.getAlpha() + value));
++		scheduleAutoStart();
++		return this;
++	}
++
+ 	public void start() {
+ 		start_pending = false;
+ 		if (animator != null)

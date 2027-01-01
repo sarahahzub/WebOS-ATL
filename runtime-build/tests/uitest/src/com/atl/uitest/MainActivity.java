@@ -149,6 +149,55 @@ public class MainActivity extends Activity {
 			h.postDelayed(new Step(this, 99), 4500);
 			return;
 		}
+		if ("transforms".equals(System.getenv("UITEST_CASE"))) {
+			new Transforms(this).start();
+			return;
+		}
+		if ("textlook".equals(System.getenv("UITEST_CASE"))) {
+			new TextLook(this).start();
+			h.postDelayed(new Step(this, 99), 1500);
+			return;
+		}
+		if ("viewanimations".equals(System.getenv("UITEST_CASE"))) {
+			new ViewAnimations(this).start();
+			return;
+		}
+		if ("drawables".equals(System.getenv("UITEST_CASE"))) {
+			new Drawables(this).start();
+			return;
+		}
+		if ("seen".equals(System.getenv("UITEST_CASE"))) {
+			new Seen(this).start();
+			return;
+		}
+		if ("dialogfocus".equals(System.getenv("UITEST_CASE"))) {
+			new DialogFocus(this).start();
+			return;
+		}
+		if ("memory".equals(System.getenv("UITEST_CASE"))) {
+			new Memory(this).start();
+			return;
+		}
+		if ("bars".equals(System.getenv("UITEST_CASE"))) {
+			new Bars(this).start();
+			return;
+		}
+		if ("textstate".equals(System.getenv("UITEST_CASE"))) {
+			new TextState(this).start();
+			return;
+		}
+		if ("calls".equals(System.getenv("UITEST_CASE"))) {
+			new Calls(this).start();
+			return;
+		}
+		if ("pictures".equals(System.getenv("UITEST_CASE"))) {
+			new Pictures(this).start();
+			return;
+		}
+		if ("clips".equals(System.getenv("UITEST_CASE"))) {
+			new Clips(this).start();
+			return;
+		}
 		if ("hiddenviews".equals(System.getenv("UITEST_CASE"))) {
 			new HiddenViews(this).start();
 			return;
@@ -179,6 +228,16 @@ public class MainActivity extends Activity {
 		if ("recordedviews".equals(System.getenv("UITEST_CASE"))) {
 			new RecordedViews(this).start();
 			h.postDelayed(new Step(this, 99), 3000);
+			return;
+		}
+		if ("appfont".equals(System.getenv("UITEST_CASE"))) {
+			AppFont.start(this);
+			h.postDelayed(new Step(this, 99), 1500);
+			return;
+		}
+		if ("viewevents".equals(System.getenv("UITEST_CASE"))) {
+			ViewEvents.start(this);
+			h.postDelayed(new Step(this, 99), 1500);
 			return;
 		}
 		if ("typeface".equals(System.getenv("UITEST_CASE"))) {

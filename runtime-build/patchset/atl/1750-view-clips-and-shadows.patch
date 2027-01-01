@@ -1,0 +1,508 @@
+From 4d529b780234f53691492f80ff86cebc17ade1d5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 18:20:16 -0600
+Subject: [PATCH] View: clipping to the outline and to clip bounds; shadows of
+ text and shapes
+
+setClipToOutline, setOutlineProvider and setClipBounds did nothing: cards and covers with round corners had square ones. A
+view and its children are now cut off at the outline's rounded rectangle and at the clip bounds. Drawables have their
+outlines. A view with a video in it is not rounded: the TV shows the video in a rectangle.
+
+Paint.setShadowLayer (drawn by Skia) and TextView's shadow, also from a layout, are there.
+---
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 1db101f..71cfd5c 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1315,6 +1315,21 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobjec
+ 	gtk_widget_size_allocate(widget, &allocation, -1);
+ }
+ 
++JNIEXPORT void JNICALL Java_android_view_View_native_1setClip(JNIEnv *env, jclass clazz, jlong widget_ptr, jboolean rounded, jint left, jint top, jint right, jint bottom, jfloat radius,
++                                                                jboolean bounds, jint l, jint t, jint r, jint b)
++{
++	GtkWidget *parent = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	if (!atl_is_wrapper_widget(parent, __func__))
++		return;
++	WrapperWidget *wrapper = WRAPPER_WIDGET(parent);
++	wrapper->clip_rounded = rounded;
++	gsk_rounded_rect_init_from_rect(&wrapper->rounded, &GRAPHENE_RECT_INIT(left, top, right - left, bottom - top), radius);
++	gsk_rounded_rect_normalize(&wrapper->rounded);
++	wrapper->clip_rect = bounds;
++	wrapper->rect = GRAPHENE_RECT_INIT(l, t, MAX(r - l, 0), MAX(b - t, 0));
++	wrapper_widget_queue_draw(wrapper);
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_native_1requestLayout(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 8a6a070..4d7a8c2 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -407,6 +407,11 @@ static void wrapper_widget_snapshot_view(GtkWidget *widget, GdkSnapshot *snapsho
+ 	if (wrapper->real_height > 0 && wrapper->real_width > 0) {
+ 		gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(0, 0, wrapper->real_width, wrapper->real_height));
+ 	}
++	const gboolean clip_rounded = wrapper->clip_rounded, clip_rect = wrapper->clip_rect; /* draw() may change them */
++	if (clip_rounded)
++		gtk_snapshot_push_rounded_clip(snapshot, &wrapper->rounded);
++	if (clip_rect)
++		gtk_snapshot_push_clip(snapshot, &wrapper->rect);
+ 	if (wrapper->draw_method && wrapper_widget_empty(wrapper) && wrapper_java_size_empty(wrapper)) {
+ 		/* AOSP never calls draw() for a view with an empty rect (ViewGroup.drawChild -> quickReject). Views that
+ 		 * size their drawing from getWidth()/getHeight() threw on 0 (458 Lexica LexicaLogo Random.nextInt(bound <= 0),
+@@ -482,6 +487,10 @@ static void wrapper_widget_snapshot_view(GtkWidget *widget, GdkSnapshot *snapsho
+ 			child = gtk_widget_get_next_sibling(child);
+ 		}
+ 	}
++	if (clip_rect)
++		gtk_snapshot_pop(snapshot);
++	if (clip_rounded)
++		gtk_snapshot_pop(snapshot);
+ 	if (wrapper->real_height > 0 && wrapper->real_width > 0) {
+ 		gtk_snapshot_pop(snapshot);
+ 	}
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index b1be3c1..0b5194a 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -36,6 +36,9 @@ struct _WrapperWidget {
+ 	int hover_y;
+ 	gboolean layer;        /* View.setLayerType: the view has a layer */
+ 	gboolean layer_blends; /* something in it was drawn with a blend mode */
++	gboolean clip_rounded, clip_rect; /* View.setClipToOutline, View.setClipBounds */
++	GskRoundedRect rounded;
++	graphene_rect_t rect;
+ };
+ 
+ struct _WrapperWidgetClass {
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index 6e36578..2419aef 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -86,6 +86,24 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextColor(JNIEnv
+ 	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+ 	g_object_set_data(G_OBJECT(widget), "color_style_provider", css_provider);
+ }
++
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setShadow(JNIEnv *env, jclass clazz, jlong widget_ptr, jfloat radius, jfloat dx, jfloat dy, jint color)
++{
++	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
++	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
++	GtkCssProvider *provider = g_object_get_data(G_OBJECT(widget), "shadow_style_provider");
++	if (!provider) {
++		if (radius <= 0)
++			return;
++		provider = gtk_css_provider_new();
++		gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++		g_object_set_data_full(G_OBJECT(widget), "shadow_style_provider", provider, g_object_unref);
++	}
++	/* whole numbers: printf's decimal point depends on the language. CSS' blur is twice the deviation (Android's radius * 0.577 + 0.5) */
++	char *css = radius > 0 ? g_strdup_printf("* { text-shadow: %dpx %dpx %dpx #%06x%02x; }", (int)roundf(dx), (int)roundf(dy), (int)roundf(radius * 1.155f + 1), color & 0xFFFFFF, (color >> 24) & 0xFF) : g_strdup("");
++	gtk_css_provider_load_from_string(provider, css);
++	g_free(css);
++}
+ #pragma GCC diagnostic pop
+ 
+ JNIEXPORT void JNICALL Java_android_widget_TextView_setTextSize(JNIEnv *env, jobject this, jfloat size)
+diff --git a/src/api-impl/android/graphics/Paint.java b/src/api-impl/android/graphics/Paint.java
+index 4ad187f..ebd8a01 100644
+--- a/src/api-impl/android/graphics/Paint.java
++++ b/src/api-impl/android/graphics/Paint.java
+@@ -27,6 +27,8 @@ public class Paint {
+ 	private float skewX;
+ 	private float letterSpacing, textScaleX = 1;
+ 	private boolean underline, strike;
++	float shadowRadius, shadowDx, shadowDy; /* a radius of 0: none */
++	int shadowColor;
+ 
+ 	public Paint() {
+ 		paint = native_create();
+@@ -56,6 +58,7 @@ public class Paint {
+ 		this.textScaleX = src.textScaleX;
+ 		this.underline = src.underline;
+ 		this.strike = src.strike;
++		setShadowLayer(src.shadowRadius, src.shadowDx, src.shadowDy, src.shadowColor);
+ 	}
+ 
+ 	public void setColor(int color) {
+@@ -403,7 +406,13 @@ public class Paint {
+ 		return native_get_font_metrics_int(paint, fmi);
+ 	}
+ 
+-	public void setShadowLayer(float radius, float dx, float dy, int color) {}
++	/* ponytail: drawn by SkiaCanvas only; a view drawn by GTK's canvas has none */
++	public void setShadowLayer(float radius, float dx, float dy, int color) {
++		shadowRadius = radius;
++		shadowDx = dx;
++		shadowDy = dy;
++		shadowColor = color;
++	}
+ 
+ 	public Xfermode setXfermode(Xfermode xfermode) {
+ 		this.xfermode = xfermode;
+@@ -530,7 +539,7 @@ public class Paint {
+ 		return n;
+ 	}
+ 
+-	public void clearShadowLayer() {}
++	public void clearShadowLayer() { setShadowLayer(0, 0, 0, 0); }
+ 
+ 	public boolean hasShadowLayer() {
+ 		return false;
+@@ -642,6 +651,7 @@ public class Paint {
+ 		letterSpacing = 0;
+ 		textScaleX = 1;
+ 		underline = strike = false;
++		clearShadowLayer();
+ 	}
+ 
+ 	private static native long native_create();
+diff --git a/src/api-impl/android/graphics/SkiaPaint.java b/src/api-impl/android/graphics/SkiaPaint.java
+index ac4748f..0c98156 100644
+--- a/src/api-impl/android/graphics/SkiaPaint.java
++++ b/src/api-impl/android/graphics/SkiaPaint.java
+@@ -8,14 +8,14 @@ import java.util.Arrays;
+  * parts of the Paint classes.
+  */
+ public final class SkiaPaint {
+-	public static final int FP_LEN = 76;
+-	public static final int IP_LEN = 40;
++	public static final int FP_LEN = 79;
++	public static final int IP_LEN = 41;
+ 
+ 	private static final int FP_STYLE = 0, FP_STROKE_W = 1, FP_MITER = 2, FP_CAP = 3, FP_JOIN = 4, FP_TEXT_SIZE = 5, FP_AA = 6,
+ 	    FP_TEXT_ALIGN = 7, FP_SH0 = 8, FP_TILE_X = 12, FP_TILE_Y = 13, FP_HAS_LOCAL = 14, FP_LOCAL = 15, FP_CMATRIX = 24,
+-	    FP_POS = 44;
++	    FP_POS = 44, FP_SHADOW = 76;
+ 	private static final int IP_COLOR = 0, IP_BLEND = 1, IP_CF_TYPE = 2, IP_CF_COLOR = 3, IP_CF_BLEND = 4, IP_SHADER = 5,
+-	    IP_NSTOPS = 6, IP_HAS_POS = 7, IP_COLORS = 8;
++	    IP_NSTOPS = 6, IP_HAS_POS = 7, IP_COLORS = 8, IP_SHADOW = 40;
+ 	private static final int MAX_STOPS = 32;
+ 
+ 	/* SkBlendMode index of PorterDuff.Mode.nativeInt (BlendMode's numbering is Skia's own) */
+@@ -73,6 +73,12 @@ public final class SkiaPaint {
+ 		Paint.Align align = p.getTextAlign();
+ 		fp[FP_TEXT_ALIGN] = align == null ? 0 : align.ordinal();
+ 		ip[IP_BLEND] = blendIndex(p.getXfermode());
++		if (p.shadowRadius > 0) {
++			fp[FP_SHADOW] = p.shadowRadius;
++			fp[FP_SHADOW + 1] = p.shadowDx;
++			fp[FP_SHADOW + 2] = p.shadowDy;
++			ip[IP_SHADOW] = p.shadowColor;
++		}
+ 		packColorFilter(p.getColorFilter(), fp, ip);
+ 		return packShader(p.getShader(), fp, ip);
+ 	}
+diff --git a/src/api-impl/android/graphics/drawable/Drawable.java b/src/api-impl/android/graphics/drawable/Drawable.java
+index 8f9d39d..fff50b8 100644
+--- a/src/api-impl/android/graphics/drawable/Drawable.java
++++ b/src/api-impl/android/graphics/drawable/Drawable.java
+@@ -488,6 +488,11 @@ public class Drawable {
+ 		return this;
+ 	}
+ 
++	public void getOutline(android.graphics.Outline outline) {
++		outline.setRect(mBounds);
++		outline.setAlpha(0);
++	}
++
+ 	public Rect copyBounds() {
+ 		return new Rect(mBounds);
+ 	}
+diff --git a/src/api-impl/android/graphics/drawable/DrawableContainer.java b/src/api-impl/android/graphics/drawable/DrawableContainer.java
+index 8d5c93d..bfce91b 100644
+--- a/src/api-impl/android/graphics/drawable/DrawableContainer.java
++++ b/src/api-impl/android/graphics/drawable/DrawableContainer.java
+@@ -108,6 +108,13 @@ public class DrawableContainer extends Drawable {
+ 		return curIndex != -1 ? state.drawables[curIndex] : null;
+ 	}
+ 
++	@Override
++	public void getOutline(android.graphics.Outline outline) {
++		Drawable current = getCurrent();
++		if (current != null)
++			current.getOutline(outline);
++	}
++
+ 	@Override
+ 	public void draw(Canvas canvas) {
+ 		if (curIndex != -1)
+diff --git a/src/api-impl/android/graphics/drawable/DrawableWrapper.java b/src/api-impl/android/graphics/drawable/DrawableWrapper.java
+index d98a2e2..d594221 100644
+--- a/src/api-impl/android/graphics/drawable/DrawableWrapper.java
++++ b/src/api-impl/android/graphics/drawable/DrawableWrapper.java
+@@ -385,14 +385,14 @@ public abstract class DrawableWrapper extends Drawable implements Drawable.Callb
+ 		return mDrawable != null ? mDrawable.getIntrinsicHeight() : -1;
+ 	}
+ 
+-	/*@Override
++	@Override
+ 	public void getOutline(@NonNull Outline outline) {
+ 		if (mDrawable != null) {
+ 			mDrawable.getOutline(outline);
+ 		} else {
+ 			super.getOutline(outline);
+ 		}
+-	}*/
++	}
+ 
+ 	/*@Override
+ 	@Nullable
+diff --git a/src/api-impl/android/graphics/drawable/GradientDrawable.java b/src/api-impl/android/graphics/drawable/GradientDrawable.java
+index b327ade..552a0fe 100644
+--- a/src/api-impl/android/graphics/drawable/GradientDrawable.java
++++ b/src/api-impl/android/graphics/drawable/GradientDrawable.java
+@@ -710,6 +710,24 @@ public class GradientDrawable extends Drawable {
+ 	}
+ 
+ 	//@Override
++	public void getOutline(android.graphics.Outline outline) {
++		final GradientState st = mGradientState;
++		final android.graphics.Rect bounds = getBounds();
++		if (st.mShape == OVAL) {
++			outline.setOval(bounds);
++		} else if (st.mShape == RECTANGLE) {
++			float radius = st.mRadius;
++			if (st.mRadiusArray != null) {
++				radius = st.mRadiusArray[0];
++				for (float r : st.mRadiusArray)
++					if (r != radius)
++						return; /* a path on Android, which does not clip */
++			}
++			outline.setRoundRect(bounds, Math.min(radius, Math.min(bounds.width(), bounds.height()) * 0.5f));
++		}
++	}
++
++	@Override
+ 	public int getOpacity() {
+ 		return mGradientState.mOpaque ? PixelFormat.OPAQUE : PixelFormat.TRANSLUCENT;
+ 	}
+diff --git a/src/api-impl/android/graphics/drawable/LayerDrawable.java b/src/api-impl/android/graphics/drawable/LayerDrawable.java
+index 1381986..c32de6c 100644
+--- a/src/api-impl/android/graphics/drawable/LayerDrawable.java
++++ b/src/api-impl/android/graphics/drawable/LayerDrawable.java
+@@ -364,6 +364,19 @@ public class LayerDrawable extends Drawable implements Drawable.Callback {
+ 	 * Returns the number of layers contained within this.
+ 	 * @return The number of layers.
+ 	 */
++	/* the first layer that has one; a ripple's mask is not drawn */
++	@Override
++	public void getOutline(android.graphics.Outline outline) {
++		final ChildDrawable[] array = mLayerState.mChildren;
++		for (int i = 0; i < mLayerState.mNum; i++) {
++			if (array[i].mDrawable == null || array[i].mId == com.android.internal.R.id.mask)
++				continue;
++			array[i].mDrawable.getOutline(outline);
++			if (!outline.isEmpty())
++				return;
++		}
++	}
++
+ 	public int getNumberOfLayers() {
+ 		return mLayerState.mNum;
+ 	}
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 9b1c67e..66952b4 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1146,6 +1146,10 @@ public class View implements Drawable.Callback {
+ 			setTranslationX(a.getDimension(com.android.internal.R.styleable.View_translationX, 0));
+ 		if (a.hasValue(com.android.internal.R.styleable.View_translationY))
+ 			setTranslationY(a.getDimension(com.android.internal.R.styleable.View_translationY, 0));
++		int outline = a.getInt(com.android.internal.R.styleable.View_outlineProvider, 0); /* background, none, bounds, paddedBounds */
++		if (outline != 0)
++			outlineProvider = outline == 2 ? ViewOutlineProvider.BOUNDS : outline == 3 ? ViewOutlineProvider.PADDED_BOUNDS : null;
++		clipToOutline = a.getBoolean(com.android.internal.R.styleable.View_clipToOutline, false);
+ 		if (a.hasValue(com.android.internal.R.styleable.View_scaleX))
+ 			setScaleX(a.getFloat(com.android.internal.R.styleable.View_scaleX, 1f));
+ 		if (a.hasValue(com.android.internal.R.styleable.View_scaleY))
+@@ -1660,6 +1664,8 @@ public class View implements Drawable.Callback {
+ 	public void invalidateDrawable(Drawable drawable) {
+ 		if (drawable != null && drawable == background && drawable instanceof ColorDrawable)
+ 			native_setBackgroundColor(widget, ((ColorDrawable)drawable).getColor());
++		if (clipToOutline && drawable != null && drawable == background)
++			atlUpdateClip();
+ 		invalidate();
+ 	}
+ 
+@@ -2081,6 +2087,7 @@ public class View implements Drawable.Callback {
+ 				native_queueAllocate(widget);
+ 			native_layout(widget, l, t, r, b);
+ 		}
++		atlUpdateClip();
+ 		boolean moved = oldL != l || oldT != t || oldR != r || oldB != b;
+ 		if (moved)
+ 			atlLookChanged();
+@@ -2236,6 +2243,7 @@ public class View implements Drawable.Callback {
+ 			 * comes back here through invalidateDrawable (a faded-out scrim stayed at its full colour) */
+ 			backgroundDrawable.setCallback(this);
+ 			native_setBackgroundColor(widget, ((ColorDrawable)backgroundDrawable).getColor());
++			atlUpdateClip();
+ 			atlLookChanged();
+ 			return;
+ 		}
+@@ -2246,6 +2254,7 @@ public class View implements Drawable.Callback {
+ 		}
+ 		atlApplyBackgroundTint();
+ 		native_setBackgroundDrawable(widget, backgroundDrawable != null ? backgroundDrawable.paintable : 0);
++		atlUpdateClip();
+ 		atlLookChanged();
+ 	}
+ 
+@@ -2847,14 +2856,49 @@ public class View implements Drawable.Callback {
+ 
+ 	public boolean isNestedScrollingEnabled() { return false; }
+ 
+-	public void setClipToOutline(boolean clipToOutline) {}
++	private boolean clipToOutline, atlClipped;
++	private ViewOutlineProvider outlineProvider = ViewOutlineProvider.BACKGROUND;
++	private Rect clipBounds;
++
++	public void setClipToOutline(boolean clipToOutline) {
++		if (this.clipToOutline == clipToOutline)
++			return;
++		this.clipToOutline = clipToOutline;
++		atlUpdateClip();
++	}
++
++	/* where the view and its children are cut off: the outline's rounded rectangle and the clip bounds */
++	private void atlUpdateClip() {
++		if (!clipToOutline && clipBounds == null && !atlClipped)
++			return;
++		int w = right - left, h = bottom - top;
++		Rect o = new Rect();
++		boolean rounded = false;
++		float radius = 0;
++		if (clipToOutline && outlineProvider != null && w > 0 && h > 0 && !atl_has_video(this, 0)) { /* the TV shows a video in a rectangle */
++			if (background != null && (background.getBounds().width() != w || background.getBounds().height() != h))
++				background.setBounds(0, 0, w, h);
++			android.graphics.Outline outline = new android.graphics.Outline();
++			outlineProvider.getOutline(this, outline);
++			rounded = outline.getRect(o); /* a path does not clip, as on Android */
++			radius = Math.max(0, outline.getRadius());
++		}
++		Rect b = clipBounds != null ? clipBounds : new Rect();
++		atlClipped = rounded || clipBounds != null;
++		native_setClip(widget, rounded, o.left, o.top, o.right, o.bottom, radius, clipBounds != null, b.left, b.top, b.right, b.bottom);
++		atlLookChanged();
++	}
++	private static native void native_setClip(long widget, boolean rounded, int left, int top, int right, int bottom, float radius, boolean bounds, int l, int t, int r, int b);
+ 
+ 	public boolean hasTransientState() { return false; }
+ 
+ 	public final void cancelPendingInputEvents() {}
+ 
+-	public ViewOutlineProvider getOutlineProvider() { return new ViewOutlineProvider(); }
+-	public void setOutlineProvider(ViewOutlineProvider provider) {}
++	public ViewOutlineProvider getOutlineProvider() { return outlineProvider; }
++	public void setOutlineProvider(ViewOutlineProvider provider) {
++		outlineProvider = provider;
++		atlUpdateClip();
++	}
+ 
+ 	public void setStateListAnimator(StateListAnimator stateListAnimator) {
+ 		if (stateListAnimator != null && stateListAnimator.enabledAnimator != null) {
+@@ -3098,7 +3142,7 @@ public class View implements Drawable.Callback {
+ 
+ 	public void setAccessibilityLiveRegion(int mode) {}
+ 
+-	public void invalidateOutline() {}
++	public void invalidateOutline() { atlUpdateClip(); }
+ 
+ 	public int getMeasuredWidthAndState() {
+ 		return measuredWidth;
+@@ -3372,9 +3416,15 @@ public class View implements Drawable.Callback {
+ 		return false;
+ 	}
+ 
+-	public void setClipBounds(Rect clipBounds) {}
++	public void setClipBounds(Rect clipBounds) {
++		if (java.util.Objects.equals(clipBounds, this.clipBounds))
++			return;
++		this.clipBounds = clipBounds != null ? new Rect(clipBounds) : null;
++		atlUpdateClip();
++	}
++	public Rect getClipBounds() { return clipBounds != null ? new Rect(clipBounds) : null; }
+ 
+-	public boolean getClipToOutline() { return false; }
++	public boolean getClipToOutline() { return clipToOutline; }
+ 
+ 	public void setLeft(int left) {
+ 		layout(left, top, right, bottom);
+diff --git a/src/api-impl/android/view/ViewOutlineProvider.java b/src/api-impl/android/view/ViewOutlineProvider.java
+index 2a9873f..1dcf654 100644
+--- a/src/api-impl/android/view/ViewOutlineProvider.java
++++ b/src/api-impl/android/view/ViewOutlineProvider.java
+@@ -1,7 +1,35 @@
+ package android.view;
+ 
+-public class ViewOutlineProvider {
+-	public static final ViewOutlineProvider BACKGROUND = new ViewOutlineProvider();
+-	public static final ViewOutlineProvider BOUNDS = new ViewOutlineProvider();
+-	public static final ViewOutlineProvider PADDED_BOUNDS = new ViewOutlineProvider();
++import android.graphics.Outline;
++import android.graphics.drawable.Drawable;
++
++public abstract class ViewOutlineProvider {
++	public static final ViewOutlineProvider BACKGROUND = new ViewOutlineProvider() {
++		@Override
++		public void getOutline(View view, Outline outline) {
++			Drawable background = view.getBackground();
++			if (background != null) {
++				background.getOutline(outline);
++			} else {
++				outline.setRect(0, 0, view.getWidth(), view.getHeight());
++				outline.setAlpha(0);
++			}
++		}
++	};
++
++	public static final ViewOutlineProvider BOUNDS = new ViewOutlineProvider() {
++		@Override
++		public void getOutline(View view, Outline outline) {
++			outline.setRect(0, 0, view.getWidth(), view.getHeight());
++		}
++	};
++
++	public static final ViewOutlineProvider PADDED_BOUNDS = new ViewOutlineProvider() {
++		@Override
++		public void getOutline(View view, Outline outline) {
++			outline.setRect(view.getPaddingLeft(), view.getPaddingTop(), view.getWidth() - view.getPaddingRight(), view.getHeight() - view.getPaddingBottom());
++		}
++	};
++
++	public abstract void getOutline(View view, Outline outline);
+ }
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 1cf7e8c..8e0fdf7 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -116,6 +116,9 @@ public class TextView extends View {
+ 				atlEllipsize = TextUtils.TruncateAt.values()[cut - 1];
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_letterSpacing))
+ 				paint.setLetterSpacing(a.getFloat(com.android.internal.R.styleable.TextView_letterSpacing, 0));
++			if (a.getFloat(com.android.internal.R.styleable.TextView_shadowRadius, 0) > 0)
++				setShadowLayer(a.getFloat(com.android.internal.R.styleable.TextView_shadowRadius, 0), a.getFloat(com.android.internal.R.styleable.TextView_shadowDx, 0),
++				               a.getFloat(com.android.internal.R.styleable.TextView_shadowDy, 0), a.getInt(com.android.internal.R.styleable.TextView_shadowColor, 0));
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_gravity))
+ 				gravity = a.getInt(com.android.internal.R.styleable.TextView_gravity, gravity);
+ 			/* TextView size limits, applied in onMeasure like AOSP */
+@@ -941,7 +944,14 @@ public class TextView extends View {
+ 
+ 	public int getImeOptions() { return 0; }
+ 
+-	public void setShadowLayer(float radius, float dx, float dy, int color) {}
++	public void setShadowLayer(float radius, float dx, float dy, int color) {
++		paint.setShadowLayer(radius, dx, dy, color);
++		if (this instanceof EditText)
++			return;
++		native_setShadow(widget, radius, dx, dy, color);
++		atlLookChanged();
++	}
++	private static native void native_setShadow(long widget, float radius, float dx, float dy, int color);
+ 
+ 	public int getBreakStrategy() {
+ 		return break_strategy;

@@ -1,0 +1,60 @@
+From 7ff679b40d0417a058dd798747dbf2f652883813 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 15:37:21 -0600
+Subject: [PATCH] GL views: their frames reach the window without a copy, and
+ end when nobody sees them
+
+What an app draws with OpenGL into a view (TextureView, GLSurfaceView) was read back from the graphics chip and uploaded
+again for every frame. The texture now carries its GL name, and libatlskia samples it directly.
+
+A TextureView also never told the app that its surface ended (onSurfaceTextureDestroyed): an animated banner that was
+scrolled out of sight went on drawing and kept the graphics chip busy.
+---
+
+diff --git a/src/api-impl/android/view/TextureView.java b/src/api-impl/android/view/TextureView.java
+index 7119afc..6f6fc08 100644
+--- a/src/api-impl/android/view/TextureView.java
++++ b/src/api-impl/android/view/TextureView.java
+@@ -52,7 +52,7 @@ public class TextureView extends View {
+ 
+ 	/* called by android_view_TextureView.c on the main thread when the widget is realized or resized */
+ 	private void nativeSurfaceChanged(int width, int height) {
+-		if (width <= 0 || height <= 0)
++		if (width <= 0 || height <= 0 || !isAttachedToWindow())
+ 			return;
+ 		if (surfaceTexture == null) {
+ 			surfaceTexture = new SurfaceTexture(false);
+@@ -72,6 +72,20 @@ public class TextureView extends View {
+ 		}
+ 	}
+ 
++	/* AOSP releaseSurfaceTexture: the view left its window (a list row scrolled away, a page closed), its surface ends.
++	 * Without it an app went on drawing for a view nobody saw. Attached again, it gets a new one (nativeSurfaceChanged). */
++	@Override
++	protected void onDetachedFromWindow() {
++		super.onDetachedFromWindow();
++		SurfaceTexture gone = surfaceTexture;
++		if (gone == null)
++			return;
++		if (surfaceTextureListener == null || surfaceTextureListener.onSurfaceTextureDestroyed(gone))
++			gone.release();
++		surfaceTexture = null;
++		available = false;
++	}
++
+ 	public void setSurfaceTextureListener(SurfaceTextureListener surfaceTextureListener) {
+ 		this.surfaceTextureListener = surfaceTextureListener;
+ 	}
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 3bce339..d7099a9 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -1140,6 +1140,8 @@ static gboolean queue_texture(gpointer data)
+ 		g_string_free(chain, TRUE);
+ 	}
+ 	g_object_set_data(G_OBJECT(texture), "atl-egl-frame", atl_surface); /* see atl_surface_ended */
++	if (!g_atomic_int_get(&atl_surface->import_failed)) /* libatlskia samples it directly, with no copy */
++		g_object_set_data(G_OBJECT(texture), "atl-gl-texture", GUINT_TO_POINTER(gdk_gl_texture_builder_get_id(buffer->texture_builder)));
+ 	g_atomic_int_inc(&atl_queued_count);
+ 	if (surface_view_widget_set_frame_above(atl_surface->surface_view_widget, buffer->video_shown ? &buffer->video : NULL))
+ 		atl_ndk_hwdec_place(atl_surface->surface_view_widget);

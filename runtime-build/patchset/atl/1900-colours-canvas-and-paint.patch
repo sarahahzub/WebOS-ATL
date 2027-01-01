@@ -1,0 +1,218 @@
+From 7489a0aa1cd7be9eed3df6d4366e9441a6ce06bb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 20:52:05 -0600
+Subject: [PATCH] Hue, saturation and value of a colour, and Canvas, Paint and
+ Bitmap calls that did nothing
+
+Color.colorToHSV was 120 degrees off for greens and 240 for blues, HSVToColor wrong for every mixed colour: a colour an app
+made lighter or darker came out as another one. RGBToHSV, luminance and the float calls, Canvas.skew, drawRGB and
+drawDoubleRoundRect, Paint.getFontSpacing, Bitmap.sameAs, Path.offset into another path.
+---
+
+diff --git a/src/api-impl/android/graphics/Bitmap.java b/src/api-impl/android/graphics/Bitmap.java
+index 10d8177..440f6e7 100644
+--- a/src/api-impl/android/graphics/Bitmap.java
++++ b/src/api-impl/android/graphics/Bitmap.java
+@@ -481,6 +481,22 @@ public final class Bitmap implements Parcelable {
+ 
+ 	public void setPremultiplied(boolean premultiplied) {}
+ 
++	public boolean isPremultiplied() { return hasAlpha(); }
++
++	public Color getColor(int x, int y) { return Color.valueOf(getPixel(x, y)); }
++
++	public boolean sameAs(Bitmap other) {
++		if (other == null || other.getWidth() != getWidth() || other.getHeight() != getHeight() || other.getConfig() != getConfig())
++			return false;
++		int w = getWidth(), h = getHeight();
++		int[] a = new int[w * h], b = new int[w * h];
++		getPixels(a, 0, w, 0, 0, w, h);
++		other.getPixels(b, 0, w, 0, 0, w, h);
++		return java.util.Arrays.equals(a, b);
++	}
++
++	public static Bitmap createBitmap(int width, int height, Config config, boolean hasAlpha) { return createBitmap(width, height, config); }
++
+ 	public Bitmap extractAlpha() {
+ 		return this.copy(config, mutable);
+ 	}
+diff --git a/src/api-impl/android/graphics/Canvas.java b/src/api-impl/android/graphics/Canvas.java
+index 3a30cae..1db4e11 100644
+--- a/src/api-impl/android/graphics/Canvas.java
++++ b/src/api-impl/android/graphics/Canvas.java
+@@ -649,6 +649,32 @@ public class Canvas {
+ 		drawPaint(paint);
+ 	}
+ 
++	public void drawColor(long color) { drawColor((int)(color >>> 32)); } /* Color.pack(int) */
++
++	public void drawRGB(int r, int g, int b) { drawColor(Color.rgb(r, g, b)); }
++
++	public void skew(float sx, float sy) {
++		Matrix m = new Matrix();
++		m.setSkew(sx, sy);
++		concat(m);
++	}
++
++	public boolean isOpaque() { return false; }
++
++	/* the ring between two rounded rectangles */
++	public void drawDoubleRoundRect(RectF outer, float outerRx, float outerRy, RectF inner, float innerRx, float innerRy, Paint paint) {
++		drawDoubleRoundRect(outer, new float[] {outerRx, outerRy, outerRx, outerRy, outerRx, outerRy, outerRx, outerRy}, inner,
++		                    new float[] {innerRx, innerRy, innerRx, innerRy, innerRx, innerRy, innerRx, innerRy}, paint);
++	}
++
++	public void drawDoubleRoundRect(RectF outer, float[] outerRadii, RectF inner, float[] innerRadii, Paint paint) {
++		Path ring = new Path();
++		ring.setFillType(Path.FillType.EVEN_ODD);
++		ring.addRoundRect(outer, outerRadii, Path.Direction.CW);
++		ring.addRoundRect(inner, innerRadii, Path.Direction.CW);
++		drawPath(ring, paint);
++	}
++
+ 	public void drawARGB(int a, int r, int g, int b) {
+ 		drawColor(Color.argb(a, r, g, b));
+ 	}
+diff --git a/src/api-impl/android/graphics/Color.java b/src/api-impl/android/graphics/Color.java
+index e2ca0bb..75454e9 100644
+--- a/src/api-impl/android/graphics/Color.java
++++ b/src/api-impl/android/graphics/Color.java
+@@ -146,39 +146,57 @@ public class Color {
+ 		sColorNameMap.put("teal", 0x008080);
+ 	}
+ 
++	/* hsv: hue 0 to 360, saturation and value 0 to 1 */
+ 	public static void colorToHSV(int color, float[] hsv) {
+-		float red = ((color >> 16) & 0xFF) / 255.0f;
+-		float green = ((color >> 8) & 0xFF) / 255.0f;
+-		float blue = (color & 0xFF) / 255.0f;
+-		float min = Math.min(red, Math.min(green, blue));
+-		float max = Math.max(red, Math.max(green, blue));
+-		float delta = max - min;
+-
+-		if (delta == 0) {
+-			hsv[0] = 6;
+-		} else if (max == red) {
+-			hsv[0] = (green - blue) / delta % 6;
+-		} else if (max == green) {
+-			hsv[0] = 2 + (blue - red) / delta + 2;
+-		} else {
+-			hsv[0] = 4 + (red - green) / delta + 4;
+-		}
+-		hsv[0] *= 60;
+-
+-		if (max == 0) {
+-			hsv[1] = 0;
+-		} else {
+-			hsv[1] = delta / max;
+-		}
++		float red = red(color) / 255f, green = green(color) / 255f, blue = blue(color) / 255f;
++		float max = Math.max(red, Math.max(green, blue)), delta = max - Math.min(red, Math.min(green, blue));
++		if (delta == 0)
++			hsv[0] = 0;
++		else if (max == red)
++			hsv[0] = 60 * (green - blue) / delta;
++		else if (max == green)
++			hsv[0] = 60 * (2 + (blue - red) / delta);
++		else
++			hsv[0] = 60 * (4 + (red - green) / delta);
++		if (hsv[0] < 0)
++			hsv[0] += 360;
++		hsv[1] = max == 0 ? 0 : delta / max;
+ 		hsv[2] = max;
+ 	}
+ 
++	public static void RGBToHSV(int red, int green, int blue, float[] hsv) { colorToHSV(rgb(red, green, blue), hsv); }
++
++	private static double linear(int channel) {
++		double c = channel / 255.0;
++		return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
++	}
++
++	/** how bright a colour looks, 0 (black) to 1 (white) */
++	public static float luminance(int color) {
++		return (float)(0.2126 * linear(red(color)) + 0.7152 * linear(green(color)) + 0.0722 * linear(blue(color)));
++	}
++
++	public float luminance() { return luminance(color); }
++	public float alpha() { return alpha(color) / 255f; }
++	public float red() { return red(color) / 255f; }
++	public float green() { return green(color) / 255f; }
++	public float blue() { return blue(color) / 255f; }
++
++	public static int argb(float alpha, float red, float green, float blue) {
++		return argb((int)(alpha * 255 + 0.5f), (int)(red * 255 + 0.5f), (int)(green * 255 + 0.5f), (int)(blue * 255 + 0.5f));
++	}
++
++	public static int rgb(float red, float green, float blue) { return argb(1f, red, green, blue); }
++
++	public static Color valueOf(float red, float green, float blue) { return new Color(rgb(red, green, blue)); }
++	public static Color valueOf(float red, float green, float blue, float alpha) { return new Color(argb(alpha, red, green, blue)); }
++
+ 	public static int HSVToColor(float[] hsv) {
+-		float h = hsv[0];
+-		float s = hsv[1];
+-		float v_ = hsv[2];
+-		int hi = (int)Math.floor(h / 60) % 6;
+-		float f = (h / 60 - (float)Math.floor(h / 60)) * 6;
++		float h = hsv[0] < 0 || hsv[0] >= 360 ? 0 : hsv[0];
++		float s = Math.max(0, Math.min(1, hsv[1]));
++		float v_ = Math.max(0, Math.min(1, hsv[2]));
++		int hi = (int)(h / 60);
++		float f = h / 60 - hi;
+ 		int p = (int)(v_ * (1 - s) * 255.f + 0.5f);
+ 		int q = (int)(v_ * (1 - f * s) * 255.f + 0.5f);
+ 		int t = (int)(v_ * (1 - (1 - f) * s) * 255.f + 0.5f);
+diff --git a/src/api-impl/android/graphics/Paint.java b/src/api-impl/android/graphics/Paint.java
+index 26999a5..d5b1384 100644
+--- a/src/api-impl/android/graphics/Paint.java
++++ b/src/api-impl/android/graphics/Paint.java
+@@ -152,6 +152,9 @@ public class Paint {
+ 			end = text.length();
+ 		native_get_text_bounds(paint, text.substring(start, end), bounds);
+ 	}
++	public void getTextBounds(CharSequence text, int start, int end, Rect bounds) {
++		getTextBounds(text.toString(), start, end, bounds);
++	}
+ 	public void getTextBounds(char[] text, int index, int count, Rect bounds) {
+ 		native_get_text_bounds(paint, new String(text, index, count), bounds);
+ 	}
+@@ -413,6 +416,9 @@ public class Paint {
+ 		getFontMetrics(metrics);
+ 		return metrics.descent;
+ 	}
++	/* from one line of text to the next */
++	public float getFontSpacing() { return getFontMetrics(null); }
++
+ 	public float getFontMetrics(FontMetrics metrics) {
+ 		return native_get_font_metrics(paint, metrics);
+ 	}
+@@ -553,6 +559,11 @@ public class Paint {
+ 		return n;
+ 	}
+ 
++	public float getShadowLayerRadius() { return shadowRadius; }
++	public float getShadowLayerDx() { return shadowDx; }
++	public float getShadowLayerDy() { return shadowDy; }
++	public int getShadowLayerColor() { return shadowColor; }
++
+ 	public void clearShadowLayer() { setShadowLayer(0, 0, 0, 0); }
+ 
+ 	public boolean hasShadowLayer() {
+diff --git a/src/api-impl/android/graphics/Path.java b/src/api-impl/android/graphics/Path.java
+index 6c05d6d..2062574 100644
+--- a/src/api-impl/android/graphics/Path.java
++++ b/src/api-impl/android/graphics/Path.java
+@@ -278,6 +278,12 @@ public class Path {
+ 		addPath(src);
+ 	}
+ 
++	public void offset(float dx, float dy, Path dst) {
++		Matrix matrix = new Matrix();
++		matrix.setTranslate(dx, dy);
++		transform(matrix, dst);
++	}
++
+ 	public void offset(float dx, float dy) {
+ 		Matrix matrix = new Matrix();
+ 		matrix.setTranslate(dx, dy);

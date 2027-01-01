@@ -1,0 +1,239 @@
+From 5f5c196db36ff0dbc4423c4ae74832e751cf2511 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 15:37:21 -0600
+Subject: [PATCH] Views: layout events, several attach listeners, overlays,
+ spacers
+
+ImageView, TextView and ProgressBar never called onSizeChanged(), onLayout() and the layout listeners, so apps that load a
+picture once its view has a size showed none. A second OnAttachStateChangeListener replaced the first one. A view in a
+ViewGroupOverlay had no parent, which apps ask for. A Space took all the room it was offered and pushed the screen away.
+android:translationX and translationY were ignored, and hasOnClickListeners() was always false.
+
+DpadFocus: a hidden view inside a button no longer keeps the focus away from the button.
+---
+
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index 0849da4..4215fc7 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -1833,7 +1833,7 @@ public final class DpadFocus {
+ 	private static boolean hasMarkedDescendant(ViewGroup g, Rect gr, boolean wrapped) {
+ 		for (int i = 0; i < g.getChildCount(); i++) {
+ 			View c = g.getChildAt(i);
+-			if (c == null || !c.isEnabled())
++			if (c == null || !c.isEnabled() || c.getVisibility() != View.VISIBLE) /* a hidden view hid the button around it */
+ 				continue;
+ 			if (marked(c) && !rect(c).equals(gr)
+ 					&& ((c instanceof ViewGroup && ((ViewGroup) c).getChildCount() > 0)
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 0784066..660ea64 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1087,6 +1087,10 @@ public class View implements Drawable.Callback {
+ 		if (a.hasValue(com.android.internal.R.styleable.View_visibility) || alpha != 1f)
+ 			native_setVisibility(widget, visibility, alpha * transitionAlpha, atl_enabled);
+ 
++		if (a.hasValue(com.android.internal.R.styleable.View_translationX))
++			setTranslationX(a.getDimension(com.android.internal.R.styleable.View_translationX, 0));
++		if (a.hasValue(com.android.internal.R.styleable.View_translationY))
++			setTranslationY(a.getDimension(com.android.internal.R.styleable.View_translationY, 0));
+ 		if (a.hasValue(com.android.internal.R.styleable.View_minWidth))
+ 			minWidth = a.getDimensionPixelSize(com.android.internal.R.styleable.View_minWidth, 0);
+ 
+@@ -1809,7 +1813,9 @@ public class View implements Drawable.Callback {
+ 	}
+ 
+ 	public void addOnAttachStateChangeListener(OnAttachStateChangeListener l) {
+-		onAttachStateChangeListener = l;
++		if (onAttachStateChangeListeners == null)
++			onAttachStateChangeListeners = new CopyOnWriteArrayList<OnAttachStateChangeListener>();
++		onAttachStateChangeListeners.add(l);
+ 	}
+ 
+ 	public Context getContext() {
+@@ -2005,15 +2011,20 @@ public class View implements Drawable.Callback {
+ 				native_queueAllocate(widget);
+ 			native_layout(widget, l, t, r, b);
+ 		}
+-		if (oldL != l || oldT != t || oldR != r || oldB != b)
++		boolean moved = oldL != l || oldT != t || oldR != r || oldB != b;
++		if (moved)
+ 			atlLookChanged();
++		if (!haveCustomMeasure && !(this instanceof ViewGroup)) {
++			if (moved || atl_layout_required)
++				atlLaidOut(moved, l, t, r, b, oldL, oldT, oldR, oldB);
++			return;
++		}
+ 		/* AOSP: layout() tells the OnLayoutChangeListeners at once. ATL told them from GTK's allocation, which a view
+ 		 * that is in no window never gets. React Native keeps the children it clips away (removeClippedSubviews, a
+ 		 * FlatList's default on Android) out of the view tree and puts each one back from such a listener once its
+ 		 * bounds reach the visible area: they were created with empty bounds, the call never came, and lists and
+ 		 * scroll views stayed empty (a black page with only the side bar). */
+-		if (parent == null && on_layout_change_listeners != null && !isAttachedToWindow() &&
+-		    (oldL != l || oldT != t || oldR != r || oldB != b)) {
++		if (parent == null && on_layout_change_listeners != null && !isAttachedToWindow() && moved) {
+ 			if (System.getenv("ATL_VIEW_DUMP_AT") != null && atl_detached_layouts++ < 20)
+ 				System.out.println("ATL: layout listeners of " + getClass().getName() + " (in no window): " + l + "," + t + " " + (r - l) + "x" + (b - t));
+ 			for (OnLayoutChangeListener listener : on_layout_change_listeners)
+@@ -2021,6 +2032,24 @@ public class View implements Drawable.Callback {
+ 		}
+ 	}
+ 
++	/* An ImageView, TextView, ProgressBar is a GTK widget that lays itself out: layoutInternal() is never called for it, and
++	 * so the app's onSizeChanged(), onLayout() and layout listeners were not either. An app that loads a cover once a
++	 * listener says the view has a size showed none. The order is AOSP's. */
++	private void atlLaidOut(boolean moved, int l, int t, int r, int b, int oldL, int oldT, int oldR, int oldB) {
++		atl_layout_required = false;
++		int w = r - l, h = b - t, oldW = oldWidth, oldH = oldHeight;
++		oldWidth = w;
++		oldHeight = h;
++		if (w != oldW || h != oldH) {
++			atl_size_changes++;
++			onSizeChanged(w, h, oldW, oldH);
++		}
++		onLayout(moved, l, t, r, b);
++		if (on_layout_change_listeners != null)
++			for (OnLayoutChangeListener listener : on_layout_change_listeners)
++				listener.onLayoutChange(this, l, t, r, b, oldL, oldT, oldR, oldB);
++	}
++
+ 	/** Helper function to be called from GTKs LayoutManager via JNI */
+ 	private void layoutInternal(int width, int height) {
+ 		in_layout = true;
+@@ -2878,8 +2907,9 @@ public class View implements Drawable.Callback {
+ 
+ 	protected void onAttachedToWindow() {
+ 		mAttachInfo = AttachInfo.INSTANCE;
+-		if (onAttachStateChangeListener != null) {
+-			onAttachStateChangeListener.onViewAttachedToWindow(this);
++		if (onAttachStateChangeListeners != null) {
++			for (OnAttachStateChangeListener listener : onAttachStateChangeListeners)
++				listener.onViewAttachedToWindow(this);
+ 		}
+ 		if (keepScreenOn)
+ 			keepScreen(true);
+@@ -2889,8 +2919,9 @@ public class View implements Drawable.Callback {
+ 		}
+ 	}
+ 	protected void onDetachedFromWindow() {
+-		if (onAttachStateChangeListener != null) {
+-			onAttachStateChangeListener.onViewDetachedFromWindow(this);
++		if (onAttachStateChangeListeners != null) {
++			for (OnAttachStateChangeListener listener : onAttachStateChangeListeners)
++				listener.onViewDetachedFromWindow(this);
+ 		}
+ 		if (keepScreenOn)
+ 			keepScreen(false);
+@@ -3010,11 +3041,12 @@ public class View implements Drawable.Callback {
+ 		}
+ 	}
+ 
+-	private OnAttachStateChangeListener onAttachStateChangeListener;
++	/* a list, as on Android: with one place the last caller replaced the others (an image loader's listener on a view that a
++	 * second library watches too, so its pictures never loaded) */
++	private CopyOnWriteArrayList<OnAttachStateChangeListener> onAttachStateChangeListeners;
+ 	public void removeOnAttachStateChangeListener(OnAttachStateChangeListener listener) {
+-		if (onAttachStateChangeListener == listener) {
+-			onAttachStateChangeListener = null;
+-		}
++		if (onAttachStateChangeListeners != null)
++			onAttachStateChangeListeners.remove(listener);
+ 	}
+ 
+ 	public boolean onInterceptTouchEvent(MotionEvent event) { return false; }
+@@ -3050,7 +3082,7 @@ public class View implements Drawable.Callback {
+ 
+ 	public boolean onCheckIsTextEditor() { return false; }
+ 
+-	public boolean hasOnClickListeners() { return false; }
++	public boolean hasOnClickListeners() { return on_click_listener != null; }
+ 
+ 	public void setTextAlignment(int textAlignment) {
+ 		String[] classesToRemove = {"ATL-text-align-left", "ATL-text-align-center", "ATL-text-align-right"};
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 7c53749..c70830e 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -1024,7 +1024,7 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 
+ 	public ViewGroupOverlay getOverlay() {
+ 		if (viewGroupOverlay == null)
+-			viewGroupOverlay = new ViewGroupOverlay();
++			viewGroupOverlay = new ViewGroupOverlay(this);
+ 		return viewGroupOverlay;
+ 	}
+ 
+diff --git a/src/api-impl/android/view/ViewGroupOverlay.java b/src/api-impl/android/view/ViewGroupOverlay.java
+index 23726b6..bf081c4 100644
+--- a/src/api-impl/android/view/ViewGroupOverlay.java
++++ b/src/api-impl/android/view/ViewGroupOverlay.java
+@@ -1,15 +1,38 @@
+ package android.view;
+ 
++/* The views an app lays over a group, for a transition: they leave their old parent, and their parent is the overlay's own
++ * group, as on Android: apps ask the view for it.
++ * They are not drawn: a view that fades out in the overlay is gone at once. */
+ public class ViewGroupOverlay extends ViewOverlay {
++	private final ViewGroup group;
++
++	ViewGroupOverlay(ViewGroup host) {
++		group = new ViewGroup(host.getContext()) {
++			@Override
++			protected void onLayout(boolean changed, int l, int t, int r, int b) {}
++		};
++	}
++
+ 	public void add(View view) {
+-		if (view == null) {
++		if (view == null)
+ 			throw new IllegalArgumentException();
+-		}
++		ViewParent old = view.getParent();
++		if (old == group)
++			group.removeView(view); /* to the top */
++		else if (old instanceof ViewGroup)
++			((ViewGroup)old).removeView(view);
++		group.addView(view);
+ 	}
+ 
+ 	public void remove(View view) {
+-		if (view == null) {
++		if (view == null)
+ 			throw new IllegalArgumentException();
+-		}
++		group.removeView(view);
++	}
++
++	@Override
++	public void clear() {
++		super.clear();
++		group.removeAllViews();
+ 	}
+ }
+diff --git a/src/api-impl/android/widget/Space.java b/src/api-impl/android/widget/Space.java
+index 138409a..3c16450 100644
+--- a/src/api-impl/android/widget/Space.java
++++ b/src/api-impl/android/widget/Space.java
+@@ -13,4 +13,22 @@ public class Space extends View {
+ 	public Space(Context context, AttributeSet attributeSet) {
+ 		super(context, attributeSet);
+ 	}
++
++	/* AOSP: a spacer takes its minimum of the room it is offered, where a plain View takes all of it. A ConstraintLayout
++	 * offers the whole height to a spacer of 0dp, which then pushed the rest of the screen out of sight. */
++	private static int sizeFor(int size, int measureSpec) {
++		switch (MeasureSpec.getMode(measureSpec)) {
++			case MeasureSpec.EXACTLY:
++				return MeasureSpec.getSize(measureSpec);
++			case MeasureSpec.AT_MOST:
++				return Math.min(size, MeasureSpec.getSize(measureSpec));
++			default:
++				return size;
++		}
++	}
++
++	@Override
++	protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
++		setMeasuredDimension(sizeFor(getSuggestedMinimumWidth(), widthMeasureSpec), sizeFor(getSuggestedMinimumHeight(), heightMeasureSpec));
++	}
+ }

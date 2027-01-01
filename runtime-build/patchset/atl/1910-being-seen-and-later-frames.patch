@@ -1,0 +1,307 @@
+From 0ab93d91c2896783470e756199396b2ee734a9f7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 20:52:05 -0600
+Subject: [PATCH] What views hear about being seen, frames asked for later
+
+View.postInvalidateDelayed did nothing, so a view that asks for each next frame itself stood still. onVisibilityAggregated and
+onWindowVisibilityChanged were never called, onVisibilityChanged not for a ViewGroup. ImageView.setImageURI showed
+nothing. AudioManager.adjustStreamVolume and setStreamMute, TextView.setEms, and
+Window.getCurrentFocus and getLayoutInflater.
+---
+ src/api-impl-jni/handle_cache.c               |  4 +-
+ src/api-impl/android/media/AudioManager.java  | 28 +++++++++-
+ src/api-impl/android/view/View.java           | 53 +++++++++++++++++--
+ src/api-impl/android/view/ViewGroup.java      | 13 +++++
+ src/api-impl/android/view/Window.java         | 17 ++++++
+ .../android/view/WindowManagerImpl.java       |  2 +-
+ src/api-impl/android/widget/ImageView.java    | 34 ++++++------
+ src/api-impl/android/widget/TextView.java     |  6 +++
+ 8 files changed, 130 insertions(+), 27 deletions(-)
+
+diff --git a/src/api-impl-jni/handle_cache.c b/src/api-impl-jni/handle_cache.c
+index 4ca593c..8850f49 100644
+--- a/src/api-impl-jni/handle_cache.c
++++ b/src/api-impl-jni/handle_cache.c
+@@ -102,8 +102,8 @@ void set_up_handle_cache(JNIEnv *env)
+ 	handle_cache.view.getAllSuperClasses = _METHOD(handle_cache.view.class, "getAllSuperClasses", "()Ljava/lang/String;");
+ 	handle_cache.view.dispatchKeyEvent = _METHOD(handle_cache.view.class, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
+ 	handle_cache.view.onKeyDown = _METHOD(handle_cache.view.class, "onKeyDown", "(ILandroid/view/KeyEvent;)Z");
+-	handle_cache.view.onAttachedToWindow = _METHOD(handle_cache.view.class, "onAttachedToWindow", "()V");
+-	handle_cache.view.onDetachedFromWindow = _METHOD(handle_cache.view.class, "onDetachedFromWindow", "()V");
++	handle_cache.view.onAttachedToWindow = _METHOD(handle_cache.view.class, "atlAttached", "()V");
++	handle_cache.view.onDetachedFromWindow = _METHOD(handle_cache.view.class, "atlDetached", "()V");
+ 	handle_cache.view.dispatchHoverEvent = _METHOD(handle_cache.view.class, "dispatchHoverEvent", "(Landroid/view/MotionEvent;)Z");
+ 	handle_cache.view.propagateInvalidation = _METHOD(handle_cache.view.class, "propagateInvalidation", "()V");
+ 
+diff --git a/src/api-impl/android/media/AudioManager.java b/src/api-impl/android/media/AudioManager.java
+index ac5c46c..1a8aa41 100644
+--- a/src/api-impl/android/media/AudioManager.java
++++ b/src/api-impl/android/media/AudioManager.java
+@@ -97,8 +97,34 @@ public class AudioManager {
+ 		nativeSetStreamVolume(index);
+ 	}
+ 
++	public static final int ADJUST_RAISE = 1;
++	public static final int ADJUST_LOWER = -1;
++	public static final int ADJUST_SAME = 0;
++	public static final int ADJUST_MUTE = -100;
++	public static final int ADJUST_UNMUTE = 100;
++	public static final int ADJUST_TOGGLE_MUTE = 101;
++
++	private static int volumeBeforeMute = 100;
++
++	public void adjustStreamVolume(int streamType, int direction, int flags) {
++		int now = getStreamVolume(streamType), max = getStreamMaxVolume(streamType);
++		boolean mute = direction == ADJUST_MUTE || direction == ADJUST_TOGGLE_MUTE && now > 0;
++		if (mute && now > 0) {
++			volumeBeforeMute = now;
++			setStreamVolume(streamType, 0, flags);
++		} else if ((direction == ADJUST_UNMUTE || direction == ADJUST_TOGGLE_MUTE) && now == 0) {
++			setStreamVolume(streamType, volumeBeforeMute, flags);
++		} else if (direction == ADJUST_RAISE || direction == ADJUST_LOWER) {
++			setStreamVolume(streamType, now + direction * Math.max(1, max / 15), flags); /* Android's volume has 15 steps */
++		}
++	}
++
++	public void adjustVolume(int direction, int flags) { adjustStreamVolume(STREAM_MUSIC, direction, flags); }
++	public void adjustSuggestedStreamVolume(int direction, int stream, int flags) { adjustVolume(direction, flags); }
++	public void setStreamMute(int streamType, boolean mute) { adjustStreamVolume(streamType, mute ? ADJUST_MUTE : ADJUST_UNMUTE, 0); }
++
+ 	public boolean isStreamMute(int streamType) {
+-		return false;
++		return volume == 0;
+ 	}
+ 
+ 	public boolean isMusicActive() {
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 09cc424..676bcba 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1726,6 +1726,39 @@ public class View implements Drawable.Callback {
+ 		onVisibilityChanged(changedView, visibility);
+ 	}
+ 
++	protected void onWindowVisibilityChanged(int visibility) {}
++
++	/* whether the view can be seen: it and all its parents are visible and in a window; what moves rests when it is not */
++	public void onVisibilityAggregated(boolean isVisible) {
++		if (background != null)
++			background.setVisible(isVisible, false);
++	}
++
++	/* package */ boolean dispatchVisibilityAggregated(boolean isVisible) {
++		boolean visible = getVisibility() == VISIBLE;
++		if (visible || !isVisible)
++			onVisibilityAggregated(isVisible);
++		return visible && isVisible;
++	}
++
++	/* called by WrapperWidget.c when the view comes into a window and leaves it, for each view of a tree */
++	/* package */ void atlAttached() {
++		onAttachedToWindow();
++		if (getVisibility() != GONE) {
++			onWindowVisibilityChanged(VISIBLE);
++			if (isShown())
++				onVisibilityAggregated(true);
++		}
++	}
++
++	/* package */ void atlDetached() {
++		if (getVisibility() != GONE) {
++			onWindowVisibilityChanged(GONE);
++			onVisibilityAggregated(false);
++		}
++		onDetachedFromWindow();
++	}
++
+ 	public void setVisibility(int visibility) {
+ 		if (visibility == this.visibility)
+ 			return;
+@@ -1744,6 +1777,8 @@ public class View implements Drawable.Callback {
+ 		else
+ 			propagateInvalidation(); /* a recording of the parent still has it */
+ 		dispatchVisibilityChanged(this, visibility);
++		if (mAttachInfo != null && (!(parent instanceof ViewGroup) || ((ViewGroup)parent).isShown()))
++			dispatchVisibilityAggregated(visibility == VISIBLE);
+ 	}
+ 
+ 	public void setPadding(int left, int top, int right, int bottom) {
+@@ -1845,6 +1880,20 @@ public class View implements Drawable.Callback {
+ 		});
+ 	}
+ 
++	/* a view that draws itself again and again asks for its next frame with this */
++	public void postInvalidateDelayed(long delayMilliseconds) {
++		getHandler().postDelayed(new Runnable() {
++			@Override
++			public void run() {
++				invalidate();
++			}
++		}, delayMilliseconds);
++	}
++
++	public void postInvalidateDelayed(long delayMilliseconds, int left, int top, int right, int bottom) {
++		postInvalidateDelayed(delayMilliseconds);
++	}
++
+ 	public void postInvalidate(final int left, final int top, final int right, final int bottom) {
+ 		getHandler().post(new Runnable() {
+ 			@Override
+@@ -3116,8 +3165,6 @@ public class View implements Drawable.Callback {
+ 		}
+ 		if (keepScreenOn)
+ 			keepScreen(true);
+-		if (background != null)
+-			background.setVisible(getVisibility() == VISIBLE, false);
+ 		if (floating_observer != null) {
+ 			getViewTreeObserver().merge(floating_observer);
+ 			floating_observer = null;
+@@ -3130,8 +3177,6 @@ public class View implements Drawable.Callback {
+ 		}
+ 		if (keepScreenOn)
+ 			keepScreen(false);
+-		if (background != null)
+-			background.setVisible(false, false); /* what moves in it rests */
+ 		mAttachInfo = null;
+ 	}
+ 
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index c70830e..dd08801 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -288,6 +288,7 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 
+ 	@Override
+ 	protected void dispatchVisibilityChanged(View changedView, int visibility) {
++		super.dispatchVisibilityChanged(changedView, visibility);
+ 		if (children == null) // happens if this gets called during super constructor
+ 			return;
+ 
+@@ -296,6 +297,18 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		}
+ 	}
+ 
++	@Override
++	/* package */ boolean dispatchVisibilityAggregated(boolean isVisible) {
++		isVisible = super.dispatchVisibilityAggregated(isVisible);
++		if (children != null) {
++			for (View child : new java.util.ArrayList<>(children)) {
++				if (child.getVisibility() == VISIBLE)
++					child.dispatchVisibilityAggregated(isVisible);
++			}
++		}
++		return isVisible;
++	}
++
+ 	protected native void native_addView(long widget, long child, int index, LayoutParams params);
+ 	protected native void native_removeView(long widget, long child);
+ 	@Override
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 01952cc..6d7f71b 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -195,6 +195,23 @@ public class Window {
+ 		setContentView(LayoutInflater.from(context).inflate(layoutResID, null));
+ 	}
+ 
++	public void setContentView(View view, ViewGroup.LayoutParams params) {
++		if (params != null)
++			view.setLayoutParams(params);
++		setContentView(view);
++	}
++
++	public LayoutInflater getLayoutInflater() { return LayoutInflater.from(context); }
++
++	public View getCurrentFocus() { return decorView.findFocus(); }
++
++	public final <T extends View> T requireViewById(int id) {
++		T view = (T)findViewById(id);
++		if (view == null)
++			throw new IllegalArgumentException("ID does not reference a View inside this Window");
++		return view;
++	}
++
+ 	public View getDecorView() {
+ 		return decorView;
+ 	}
+diff --git a/src/api-impl/android/view/WindowManagerImpl.java b/src/api-impl/android/view/WindowManagerImpl.java
+index c21c286..9a9ba72 100644
+--- a/src/api-impl/android/view/WindowManagerImpl.java
++++ b/src/api-impl/android/view/WindowManagerImpl.java
+@@ -82,7 +82,7 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 		Slog.v(TAG, "addView(" + view + ", " + params + ") called");
+ 		view.setLayoutParams(params);
+ 		view.parent = new WindowViewParent();
+-		view.onAttachedToWindow();
++		view.atlAttached();
+ 		Rect displayFrame = new Rect();
+ 		view.getWindowVisibleDisplayFrame(displayFrame);
+ 		view.internalSetDefaultMeasureSpec(View.MeasureSpec.AT_MOST | displayFrame.width(), View.MeasureSpec.AT_MOST | displayFrame.height());
+diff --git a/src/api-impl/android/widget/ImageView.java b/src/api-impl/android/widget/ImageView.java
+index f82898b..c567219 100644
+--- a/src/api-impl/android/widget/ImageView.java
++++ b/src/api-impl/android/widget/ImageView.java
+@@ -287,28 +287,24 @@ public class ImageView extends View {
+ 			drawable.setLevel(level);
+ 	}
+ 
+-	/* a moving picture rests while the view is hidden or in no window */
+-	private void showDrawable(boolean visible) {
+-		if (shownDrawable != null)
+-			shownDrawable.setVisible(visible && getVisibility() == VISIBLE, false);
+-	}
+-
+-	@Override
+-	protected void onAttachedToWindow() {
+-		super.onAttachedToWindow();
+-		showDrawable(true);
+-	}
+-
++	/* a moving picture rests while nobody can see it */
+ 	@Override
+-	protected void onDetachedFromWindow() {
+-		super.onDetachedFromWindow();
+-		showDrawable(false);
++	public void onVisibilityAggregated(boolean isVisible) {
++		super.onVisibilityAggregated(isVisible);
++		if (shownDrawable != null)
++			shownDrawable.setVisible(isVisible, false);
+ 	}
+ 
+-	@Override
+-	public void setVisibility(int visibility) {
+-		super.setVisibility(visibility);
+-		showDrawable(isAttachedToWindow());
++	public void setImageURI(android.net.Uri uri) {
++		Bitmap b = null;
++		if (uri != null) {
++			try (java.io.InputStream in = uri.getScheme() == null ? new java.io.FileInputStream(uri.getPath()) : getContext().getContentResolver().openInputStream(uri)) {
++				b = BitmapFactory.decodeStream(in);
++			} catch (Exception e) {
++				android.util.Log.w("ImageView", "resolveUri failed on bad bitmap uri", e);
++			}
++		}
++		setImageBitmap(b);
+ 	}
+ 
+ 	@Override
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index bca40a2..8fa4c47 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -644,6 +644,12 @@ public class TextView extends View {
+ 		requestLayout();
+ 	}
+ 
++	public void setEms(int ems) {
++		setMinEms(ems);
++		setMaxEms(ems);
++	}
++	public void setMinEms(int ems) { setMinWidth(ems * getLineHeight()); }
++	public void setMaxEms(int ems) { setMaxWidth(ems * getLineHeight()); }
+ 	public void setMinWidth(int minWidth) { atlMinWidth = minWidth; requestLayout(); }
+ 	public void setMaxWidth(int maxWidth) { atlMaxWidth = maxWidth; requestLayout(); }
+ 
+-- 
+2.56.0
+
