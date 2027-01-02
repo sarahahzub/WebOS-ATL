@@ -30,6 +30,18 @@ public class WebViewCallbackTest {
     f.evaluate(f.view, "4+4", null);
     check("no writes after disconnect", sent == f.written);
 
+    CbeFixture u = new CbeFixture();
+    u.load(u.view, "one");
+    check("no user agent sent for an app that sets none", u.sent.toString().equals("load one\n"));
+    u.view.settings.ua = "app/1";
+    u.load(u.view, "two");
+    u.load(u.view, "three");
+    check("the app's user agent goes before the page, once", u.sent.toString().equals("load one\nua app/1\nload two\nload three\n"));
+    u.view.settings.ua = "android";
+    u.sent.setLength(0);
+    u.load(u.view, "four");
+    check("the engine gets its own user agent back", u.sent.toString().equals("ua \nload four\n"));
+
     CbeFixture w = new CbeFixture();
     ArrayList<String> writeValues = new ArrayList<>();
     w.evaluate(w.view, "1", writeValues::add);
